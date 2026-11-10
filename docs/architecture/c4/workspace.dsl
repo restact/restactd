@@ -85,6 +85,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
                     telemetry = component "telemetry" "The tracing foundation and the OTLP exporter." "Rust module" "Component"
+                    wasi_limits = component "wasi_limits" "The guest-driven allocation caps (WASI random, live handles, poll lists, stream writes) and the table-element cap, as…" "Rust module" "Component"
                 }
             }
             verbs = container "Verbs" "Uploaded verb components, each confined to the capabilities it was granted." "wasip2 components"
@@ -350,6 +351,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
+        r_wasm_exec_wasi_limits = restactd.host.wasm_exec -> restactd.host.wasi_limits "uses" "" "Minor"
         cli.core.client -> cli.core.exit "uses"
         cli.core.client -> cli.core.output "uses"
         cli.core.client -> cli.core.problem "uses"
@@ -637,6 +639,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.sub_tokens
             include restactd.host.sync
             include restactd.host.telemetry
+            include restactd.host.wasi_limits
             include restactd.host.wasm_exec
             exclude r_lib_quota
             exclude r_lib_shared_state
@@ -649,6 +652,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_wasm_exec_quota
             exclude r_wasm_exec_reown
             exclude r_wasm_exec_sync
+            exclude r_wasm_exec_wasi_limits
             autoLayout tb
         }
         component mcp.bridge "BridgeComponents" {
