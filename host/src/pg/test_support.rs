@@ -70,7 +70,7 @@ impl Gate {
     fn acquire(&'static self, units: u32) -> Budget {
         assert!(
             units <= self.total,
-            "a PG test asked for {units} connection units but the whole budget is {} (restact#1166)",
+            "a PG test asked for {units} connection units but the whole budget is {}",
             self.total
         );
         let mut st = self.lock();
@@ -88,7 +88,7 @@ impl Gate {
                 drop(st);
                 panic!(
                     "a PG test waited {GATE_WAIT:?} for {units} connection units: {free} free of {}, ticket {ticket} \
-                     with {serving} being served; some test holds units it is not releasing (restact#1166)",
+                     with {serving} being served; some test holds units it is not releasing",
                     self.total
                 );
             }
@@ -134,7 +134,7 @@ impl Budget {
     pub(crate) fn split(&mut self, units: u32) -> Budget {
         assert!(
             self.held - self.spent >= units,
-            "this PG test reserved too few connection units: needs {units} more, has {} (restact#1166)",
+            "this PG test reserved too few connection units: needs {units} more, has {}",
             self.held - self.spent
         );
         self.held -= units;
@@ -145,7 +145,7 @@ impl Budget {
     fn spend_one(&mut self) {
         assert!(
             self.spent < self.held,
-            "this PG test opened more raw connections than it reserved units for (restact#1166)"
+            "this PG test opened more raw connections than it reserved units for"
         );
         self.spent += 1;
     }
@@ -288,7 +288,7 @@ pub(crate) fn backend_in(budget: Budget, url: &str) -> io::Result<Arc<PgBackend>
 pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
     AMBIENT.with(|a| match a.borrow_mut().as_mut() {
         Some(b) => b.spend_one(),
-        None => panic!("a raw PG connection needs a test_support::scope reserved up front (restact#1166)"),
+        None => panic!("a raw PG connection needs a test_support::scope reserved up front"),
     });
     sqlx::PgConnection::connect(url).await
 }
