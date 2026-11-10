@@ -3171,6 +3171,7 @@ fn cors_layer(
             LOCATION,
             HeaderName::from_static("restact-read-set"),
             HeaderName::from_static("restact-read-set-coarse"),
+            HeaderName::from_static("restact-warning"),
         ]);
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 
@@ -5264,6 +5265,9 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
     resp
 }
 
+/// The accessor names a bare-object `GET` dispatches to, in preference order.
+pub(crate) const GET_ACCESSORS: &[&str] = &["get", "list"];
+
 /// The representation accessors a bare-object HTTP method may dispatch to, in
 /// **preference order**, plus the kind they share (ADR-0031 + ADR-0037, draft
 /// §Active Properties). The first candidate actually deployed handles the request:
@@ -5279,7 +5283,7 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
 /// the returned `VerbKind`, so the caller's response handling is uniform.
 fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static str])> {
     match *method {
-        Method::GET => Some((VerbKind::Function, &["get", "list"])),
+        Method::GET => Some((VerbKind::Function, GET_ACCESSORS)),
         Method::PUT => Some((VerbKind::Action, &["update"])),
         Method::PATCH => Some((VerbKind::Action, &["set", "update"])),
         Method::POST => Some((VerbKind::Action, &["create"])),
@@ -5624,7 +5628,43 @@ mod cors_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("null")
         );
+    }
 
+    /// A browser client reads the accessor advisory off a deploy or policy write, so it
+    /// is listed in `Access-Control-Expose-Headers` beside the headers already exposed.
+    #[test]
+    fn expose_headers_list_the_accessor_advisory() {
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
+            None,
+            auth::TrustedHeaders::default(),
+        )
+        .expect("CORS on");
+        let app = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        let exposed = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Control: the layer is exposing headers at all.
+        assert!(exposed.contains("etag") && exposed.contains("restact-read-set"), "{exposed}");
+        assert!(exposed.contains("restact-warning"), "restact-warning must be exposed: {exposed}");
     }
 }
 

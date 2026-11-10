@@ -1505,6 +1505,7 @@ impl Executor for ConflictExec {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
+    fn accessor_read_advisory(&self, r: &str, who: &crate::auth::Principal, anon: bool) -> Option<crate::executors::AccessorAdvisory> { self.inner.accessor_read_advisory(r, who, anon) }
     fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
         self.inner.object_delete(p, who, cascade, pre)
     }

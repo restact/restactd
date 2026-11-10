@@ -68,6 +68,7 @@ pub struct Reply {
     pub status: u16,
     pub content_type: Option<String>,
     pub etag: Option<String>,
+    pub warnings: Vec<restact::warning::AccessorReadBoundary>,
     pub body: Vec<u8>,
 }
 
@@ -276,6 +277,12 @@ impl Client {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let warnings = restact::warning::parse_restact_warnings(
+            resp.headers()
+                .get_all("restact-warning")
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
             return Err(self.too_large());
         }
@@ -291,6 +298,7 @@ impl Client {
                 status,
                 content_type,
                 etag,
+                warnings,
                 body,
             });
         }

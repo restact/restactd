@@ -329,6 +329,14 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
     }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        WasmtimeExecutor::accessor_read_advisory(self, route, caller, anonymous_only)
+    }
     fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
         WasmtimeExecutor::object_provenance(self, object_path, principal)
     }
