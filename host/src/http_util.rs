@@ -663,9 +663,24 @@ mod tests {
         assert_eq!(restact_status("unavailable"), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// A server-side deadline is a gateway-style timeout (504), never the 408 that reports a client
+    /// too slow to send its request; the status table and the invoke mapping agree.
+    #[test]
+    fn a_server_deadline_timeout_answers_504_on_every_mapping() {
+        assert_eq!(restact_status("timeout"), StatusCode::GATEWAY_TIMEOUT);
+        let (s, code, _) = invoke_error_parts(InvokeError::Timeout);
+        assert_eq!((s, code.as_str()), (StatusCode::GATEWAY_TIMEOUT, "timeout"));
+        let row = CODES.iter().find(|(c, ..)| *c == "timeout").expect("timeout is a reserved code");
+        assert_eq!(row.1, 504);
+        // A composed callee's `timeout` passed up the tree keeps its code and so its status.
+        let (s, code, _) = invoke_error_parts(InvokeError::Guest { code: "timeout".into(), message: "x".into() });
+        assert_eq!(code, "timeout");
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+    }
+
     #[test]
     fn restact_status_maps_reserved_codes_and_defaults_to_422() {
-        assert_eq!(restact_status("timeout"), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(restact_status("timeout"), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(restact_status("cpu-budget"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("quota"), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(restact_status("forbidden"), StatusCode::FORBIDDEN);

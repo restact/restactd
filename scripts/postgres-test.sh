@@ -1870,7 +1870,7 @@ if [ -n "$TOP" ]; then
   ( for _ in $(seq 1 600); do [ "$(t_count "$ssha")" = 1 ] && { : > "$seen"; break; }; sleep 0.05; done ) &
   tw=$!
   c=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary "setbytes-spin text/plain $spin" "$A/v1/gct/t7s:probe")
-  [ "$c" = 408 ] && ok "V7: the spinning worker is killed at the deadline (408)" || bad "V7: spin answered HTTP $c (want 408)"
+  [ "$c" = 504 ] && ok "V7: the spinning worker is killed at the deadline (504)" || bad "V7: spin answered HTTP $c (want 504)"
   kill "$tw" 2>/dev/null; wait "$tw" 2>/dev/null
   [ -f "$seen" ] && ok "V7: the worker wrote its blob before the kill" || bad "V7: the worker never wrote before the kill (vacuous)"
   rm -f "$seen"

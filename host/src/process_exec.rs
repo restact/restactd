@@ -2200,10 +2200,10 @@ mod tests {
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
-    /// timeout (408) that consumed no fuel. Drives the real worker binary with a raw request, so
+    /// timeout (504) that consumed no fuel. Drives the real worker binary with a raw request, so
     /// it pins the call site in `invoke_core`, not only the deadline helper.
     #[test]
-    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_408_with_no_fuel() {
+    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
             crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -2229,7 +2229,7 @@ mod tests {
         req["deadline_unix_ms"] = serde_json::json!(1);
         let late = run(&req);
         assert!(!late.ok);
-        assert_eq!(late.status, Some(408), "{:?}", late.detail);
+        assert_eq!(late.status, Some(504), "{:?}", late.detail);
         assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
 

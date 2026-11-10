@@ -75,7 +75,7 @@ check_header() {
 
 # check_code_any <desc> <code1|code2|...> <curl-args...> — passes if the status
 # is ANY of the pipe-separated codes (used where >1 outcome is correct, e.g. a
-# runaway script may trip the fuel cap (429) OR the wall-clock deadline (408)).
+# runaway script may trip the fuel cap (429) OR the wall-clock deadline (504)).
 check_code_any() {
   local desc="$1" want="$2"; shift 2
   local code; code="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"
@@ -452,7 +452,7 @@ check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-bin
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
 check_code "upload slow:op"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=slow:op&fuel=50000000000&wall_ms=500"
-check_code "epoch deadline kills loop" 408 -X POST --data-binary 'loop'    "$B/v1/slow:op"
+check_code "epoch deadline kills loop" 504 -X POST --data-binary 'loop'    "$B/v1/slow:op"
 
 say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/v1/demo:run"
@@ -629,9 +629,9 @@ if [ -f "$RUNNER" ]; then
 
   # Resource bounds: the host fuel/epoch/stack limits bound a hostile script the
   # same as any wasm verb (the compile-only upload check does NOT run the script).
-  # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
+  # A tight infinite loop trips the fuel cap (429) or the wall-clock deadline (504).
   check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
-  check_code_any "js infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/jb:loop?input=x"
+  check_code_any "js infinite loop bounded -> 504|429" "504|429" --max-time 10 "$B/v1/jb:loop?input=x"
   # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
   # request (a wasm StackOverflow trap -> 507 memory-limit, since QuickJS's own stack check does
   # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
@@ -738,11 +738,11 @@ if [ -f "$PYRUNNER" ]; then
   check_body "the foreign object got the value (py)" "hi" "$B/v1/ptgt"
 
   # Resource bounds: the host fuel/epoch limits bound a hostile script. A tight
-  # infinite loop trips the fuel cap (429) or the wall-clock deadline (408).
+  # infinite loop trips the fuel cap (429) or the wall-clock deadline (504).
   check_code "deploy pb:loop (while True)"           201 -X POST -H "$PY" --data-binary 'def invoke(i):
     while True:
         pass' "$M?verb=pb:loop&kind=function&lang=text/x-python"
-  check_code_any "py infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/pb:loop?input=x"
+  check_code_any "py infinite loop bounded -> 504|429" "504|429" --max-time 10 "$B/v1/pb:loop?input=x"
   # Unbounded recursion is bounded and CONTAINED. Unlike the JS runner (a wasm
   # StackOverflow trap -> 507), monty's own recursion limit raises a catchable
   # RecursionError first, so this surfaces as script-error (422) — still 422|507.

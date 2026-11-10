@@ -148,8 +148,8 @@ fn only_snapshot(ckpt: &Path) -> PathBuf {
     snaps[0].clone()
 }
 
-/// Seeds `/v1/blobby`. A host booted with a short request timeout can refuse the PUT with 408
-/// on a loaded machine; the PUT is idempotent, so a 408 is retried for up to 30 s.
+/// Seeds `/v1/blobby`. A host booted with a short request timeout can refuse the PUT with 504
+/// on a loaded machine; the PUT is idempotent, so a 504 is retried for up to 30 s.
 fn seed_blob(h: &Host) {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
@@ -157,8 +157,8 @@ fn seed_blob(h: &Host) {
         if (200..300).contains(&st) {
             return;
         }
-        assert!(st == 408, "seeding a binary object: {st} {body}");
-        assert!(Instant::now() < end, "seeding a binary object: still 408 after retrying for 30 s: {body}");
+        assert!(st == 504, "seeding a binary object: {st} {body}");
+        assert!(Instant::now() < end, "seeding a binary object: still 504 after retrying for 30 s: {body}");
         std::thread::sleep(Duration::from_millis(100));
     }
 }

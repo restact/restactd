@@ -819,13 +819,13 @@ fn is_root() -> bool {
 /// `datadir_lock/tests.rs` pins the host's text to this literal.
 const CANNOT_LOCK_PREFIX: &str = "cannot lock data directory";
 
-/// Deploy a JS verb, retrying a 408 (a loaded machine can trip the short request timeout the
+/// Deploy a JS verb, retrying a 504 (a loaded machine can trip the short request timeout the
 /// test sets for the later invoke). Any other status is returned at once.
 fn deploy_js_retry(h: &Host, verb: &str, wall_ms: u32, fuel: u64, src: &str) -> u16 {
     let mut code = 0;
     for _ in 0..6 {
         code = h.deploy_js_with_fuel(verb, wall_ms, fuel, src);
-        if code != 408 {
+        if code != 504 {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -855,7 +855,7 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
         201
     );
     let (code, _) = a.post("/v1/spin/1:burn", "x");
-    assert_eq!(code, 408, "precondition: the request must time out while the verb keeps running");
+    assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     a.sigterm();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -919,7 +919,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         201
     );
     let (code, _) = a.post("/v1/spin/1:burn", "x");
-    assert_eq!(code, 408, "precondition: the request must time out while the verb keeps running");
+    assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     drop(out); // the reader is gone: the host's next println! panics
     a.sigterm();

@@ -358,7 +358,7 @@ grep -q 'per-request worker process' "$LOG" || true
 # --- WASI host calls end at the verb's wall limit (restact#976) ---------------------------
 # A verb parked in a WASI import (sleep(Duration::MAX) = subscribe-duration + a blocking poll) is
 # out of reach of fuel and epoch interruption. It must end at the verb's own wall limit with the
-# wall-limit status (408 timeout), well before the worker kill (RESTACT_WORKER_TIMEOUT_MS, left
+# wall-limit status (504 timeout), well before the worker kill (RESTACT_WORKER_TIMEOUT_MS, left
 # at 60 s here, so the kill cannot satisfy the cell), and must not hold the host's single wasm
 # in-flight permit (RESTACT_MAX_WASM_INFLIGHT=1): the next call runs.
 CLOCK=examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm
@@ -379,7 +379,7 @@ wasi_wall_matrix() { # wasi_wall_matrix <label> [KEY=VAL env...]
   code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/v1/modules?verb=wl:probe&kind=action&wall_ms=1500"
   body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/v1/wl:probe"
   for mode in sleep:max poll:never; do
-    code "[$p] $mode -> 408 (the wall-limit status)" 408 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"
+    code "[$p] $mode -> 504 (the wall-limit status)" 504 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"
     under "[$p] $mode ended near the wall limit, not at the worker kill" 8 -X POST --data-binary "$mode" "$B/v1/wl:probe"
     body "[$p] the next call runs (the in-flight permit was released)" "slept:10" -m 10 -X POST --data-binary 'sleep:10' "$B/v1/wl:probe"
   done

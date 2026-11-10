@@ -553,7 +553,7 @@ sandbox_matrix() {
 def invoke(i):
     return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 2**31-1).hex()' "$B/v1/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
   c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/v1/sbx:burn")"
-  case "$c" in 429|408) ok "[$p] pbkdf2 with 2**31-1 rounds (the largest count 1.4.0 accepts; more is a catchable OverflowError) ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 408, got HTTP $c";; esac
+  case "$c" in 429|504) ok "[$p] pbkdf2 with 2**31-1 rounds (the largest count 1.4.0 accepts; more is a catchable OverflowError) ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 504, got HTTP $c";; esac
   code "[$p] the host is still healthy" 200 "$B/healthz"
 }
 
