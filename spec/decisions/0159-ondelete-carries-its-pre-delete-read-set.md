@@ -1,11 +1,11 @@
 ---
 status: accepted
-amends: [50, 83, 110]
+amends: [50, 83, 110, 120]
 summary: >-
   An onDelete carries the read policy that governed the object at deletion, resolved under the delete
   lock into principal-independent atoms, in place of its attributes. Mem and Fs keep it in memory only;
   PostgreSQL stores it in an event_log column cleared after RESTACT_PG_RETENTION_SECS. One store-free
-  check gates every onDelete event delivery. The hook gate is unchanged. No feature token.
+  check gates every onDelete event delivery. The hook gate uses it too. No feature token.
 ---
 # ADR-0159 — An `onDelete` carries its pre-delete read set on every transport (restactd#219)
 
@@ -14,7 +14,8 @@ Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residu
 
 - ADR-0050: `event_log` gains a column and `restact_event_append` a parameter (migration 0016);
 - ADR-0083: what an `onDelete` carries for the subtree read gate, and the ring no longer keeps it;
-- ADR-0110: `onDelete` deliveries work on PostgreSQL, and alternative M's premise is restated (D6).
+- ADR-0110: `onDelete` deliveries work on PostgreSQL, and alternative M's premise is restated (D6);
+- ADR-0120: D8's `onDelete` hook gate admits the registrant against the carried set, not a live walk of the anchors after unlock (D4).
 
 ADR-0120 D8's hook gate keeps its rule; its mechanism moves to the carried set (D4).
 
@@ -257,7 +258,7 @@ modes.
   `docs/configuration.md` (`RESTACT_EVENT_RING_MAX_BYTES` no longer counts a snapshot;
   `RESTACT_PG_EVENT_LOG_MAX_BYTES` counts the set; `RESTACT_PG_RETENTION_SECS` and
   `RESTACT_PG_PRUNE_INTERVAL_SECS` describe the clear), the schedules-events plugin cheat-sheet,
-  and "Amended by" notes on ADR-0050, 0083 and 0110.
+  and "Amended by" notes on ADR-0050, 0083, 0110 and 0120.
 - **Conformance.** New checks for the topic's own and the subtree `onDelete` gates;
   `AUTHZ/SUBDELIVER-DELETE`'s comment about PostgreSQL goes.
 

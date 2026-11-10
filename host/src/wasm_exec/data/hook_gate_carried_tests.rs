@@ -3,10 +3,9 @@
 //! changes between the delete's lock and the hook's run.
 //!
 //! The window is driven deterministically: `object_delete_locked` returns what the hook gate takes,
-//! the anchor is rewritten, and `on_object_delete` is handed that value unchanged. Nothing here names
-//! the type of the value, so the tests compile whether it is the attrs snapshot or the carried set.
-//! Every refusal test has a control in the same body (no rewrite) proving the hook fires when the
-//! registrant could read, so a missing hook or runner cannot pass as a skip.
+//! the anchor is rewritten, and `on_object_delete` is handed that value unchanged. Each refusal test
+//! also fires the hook once for a registrant the set admits, so a missing hook or runner cannot pass
+//! as a skip.
 //!
 //! The hooks are JavaScript verbs, so the js-runner artifact is required: a test skips with a note
 //! when it is absent, and panics when `RESTACT_REQUIRE_JS=1`.
@@ -198,6 +197,11 @@ async fn hook_is_refused_on_the_carried_set_when_the_anchor_opens_after_the_dele
         assert!(!rig.delete_then(&control, || {}), "control: the event set refuses bob");
         assert!(!rig.fired(&control).await, "control: an unchanged anchor skips the hook");
 
+        rig.set_anchor(&["sub:alice", "sub:bob"]);
+        let admitted_child = rig.seed_child("admitted");
+        assert!(rig.delete_then(&admitted_child, || {}), "positive control: the set admits bob");
+        assert!(rig.fired(&admitted_child).await, "positive control: the hook fires when the set admits bob");
+
         for (name, open) in [("widened", true), ("removed", false)] {
             rig.set_anchor(&["sub:alice"]);
             let child = rig.seed_child(name);
@@ -232,8 +236,30 @@ fn object_delete_locked_hands_back_the_read_set_and_not_the_object() {
         let handed = exec
             .object_delete_locked("anch/c", &alice(), false, None, &mut |_| Ok(()), &mut |_| Ok(()))
             .expect("alice may delete");
-        let shown = format!("{handed:?}");
-        assert!(shown.contains("bob"), "the anchor's read list is what comes back: {shown}");
-        assert!(!shown.contains("secret-body") && !shown.contains("$owner"), "no object content comes back: {shown}");
+        let want = crate::policy::PreDeleteRead::from_atoms(vec![
+            crate::policy::ReadAtom::Sub("alice".into()),
+            crate::policy::ReadAtom::Sub("bob".into()),
+        ]);
+        assert_eq!(*handed, want, "the anchor's read list is what comes back");
     }
+}
+
+/// A read set over the event cap withholds the event (an empty set rides it) but the hook still
+/// decides on the full set: a registrant it admits is run.
+#[tokio::test]
+async fn an_over_cap_set_withholds_the_event_but_the_hook_still_fires_for_an_admitted_registrant() {
+    each_backend!(rig, {
+        let mut read: Vec<String> = (0..).map(|i| format!("sub:filler-reader-{i:06}")).take(crate::events::max_event_data_bytes() / 16).collect();
+        read.push("sub:alice".into());
+        read.push("sub:bob".into());
+        let refs: Vec<&str> = read.iter().map(String::as_str).collect();
+        rig.set_anchor(&refs);
+        let child = rig.seed_child("huge");
+        let mut rx = rig.exec.event_bus().subscribe_subtree(&rig.root());
+        rig.exec.object_delete(&child, &alice(), false, None).expect("the delete succeeds");
+        let ev = rx.try_recv().expect("the onDelete is still published");
+        let carried = ev.pre_delete_read.as_deref().expect("a set rides the event");
+        assert!(!carried.admits(&registrant_principal("bob")), "the event carries the empty set, so no subscriber sees it");
+        assert!(rig.fired(&child).await, "the hook decides on the full set, which admits bob");
+    });
 }

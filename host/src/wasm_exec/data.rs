@@ -1135,8 +1135,8 @@ filled: delete and recreate the slot as the anchor owner"
             })
         });
         match result {
-            Ok(snapshot) => {
-                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), snapshot);
+            Ok(read_set) => {
+                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), read_set);
                 crate::secrets::audit("delete", object_path, principal.label(), "ok");
                 Ok(())
             }
