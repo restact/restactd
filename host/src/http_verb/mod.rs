@@ -1,6 +1,6 @@
 //! HTTP-shaped verbs (ADR-0161).
 
-// The consumers (the engine, the edge, the isolation parent) arrive in later tasks.
+// Consumers: the engine, the edge and the isolation parent (ADR-0161 D11).
 #[allow(dead_code)]
 pub(crate) mod response;
 

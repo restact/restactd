@@ -634,3 +634,157 @@ fn the_two_new_host_codes_have_rows_and_no_guest_can_raise_them() {
         assert!(!guest_raisable(code), "{code}");
     }
 }
+
+// ---- review round: authority, grammar, format characters, parameters, the stored values -------
+
+fn rules_l<'a>(kind: crate::wasm_exec::VerbKind, grant: RedirectGrant) -> ResponseRules<'a> {
+    rules(kind, grant)
+}
+
+#[test]
+fn an_empty_userinfo_or_authority_is_refused_in_the_absolute_form() {
+    for bad in [
+        "https://@partner.example/cb",
+        "https://:@partner.example/cb",
+        "https:///partner.example/cb",
+        "https:////partner.example/cb",
+        "https://?x=1",
+        "https://#f",
+    ] {
+        refused(check_location(bad, ListedOrigins, &[PARTNER]));
+    }
+}
+
+#[test]
+fn brackets_and_a_second_fragment_mark_are_not_in_the_grammar() {
+    for bad in ["/a[b]", "/a?x=[1]", "/a#b#c", "https://partner.example/a[b]", "https://partner.example/a#b#c"] {
+        refused(check_location(bad, ListedOrigins, &[PARTNER]));
+    }
+}
+
+#[test]
+fn format_and_bidi_characters_in_a_file_name_are_refused() {
+    for enc in ["%E2%80%AE", "%E2%80%A8", "%E2%80%A9", "%EF%BB%BF", "%E2%80%8B", "%C2%AD"] {
+        let e = refused(rebuild_content_disposition(&format!("attachment; filename*=UTF-8''invoice{enc}fdp.exe")));
+        assert!(!e.detail.contains("invoice"), "{}", e.detail);
+    }
+    refused(rebuild_content_disposition("attachment; filename=\"a\u{202e}b\""));
+}
+
+#[test]
+fn content_type_parameters_follow_the_same_rules() {
+    for bad in [
+        "text/html; charset=\u{e9}",
+        "text/html; x=\u{202e}",
+        "text/html;text/plain",
+        " text/html",
+        "text/html;",
+        "text/html; a=b;; c=d",
+        "text/html; a=\"b",
+        "text/html; a=b c",
+        "text/html\t",
+    ] {
+        refused(check_content_type(bad, DECLARED));
+    }
+    check_content_type("text/html; charset=\"utf-8\"", DECLARED).unwrap();
+    check_content_type("text/html; a=\"b;c\"; d=e", DECLARED).unwrap();
+}
+
+#[test]
+fn the_servers_own_media_types_are_refused_even_when_declared() {
+    let d = ["application/problem+json", "application/problem+xml", "text/event-stream", "text/html"];
+    for t in ["application/problem+json", "Application/Problem+XML", "text/event-stream; charset=utf-8"] {
+        refused(check_content_type(t, &d));
+    }
+    check_content_type("text/html", &d).unwrap();
+}
+
+#[test]
+fn cache_control_trims_only_space_and_tab() {
+    refused(check_cache_control(Function, "no-store\u{2028}"));
+    refused(check_cache_control(Function, "no-store,\u{a0}must-revalidate"));
+    check_cache_control(Function, " No-Store ,\tMust-Revalidate").unwrap();
+}
+
+#[test]
+fn validate_header_runs_every_check_and_returns_the_value_to_store() {
+    let r = rules_l(Function, SameOrigin);
+    assert_eq!(validate_header(&r, "Cache-Control", "no-store").unwrap(), "no-store");
+    assert_eq!(validate_header(&r, "content-language", "en-US").unwrap(), "en-US");
+    assert_eq!(validate_header(&r, "Location", "/a").unwrap(), "/a");
+    refused(validate_header(&r, "Set-Cookie", "x"));
+    refused(validate_header(&r, "Location", "//evil.example/"));
+    refused(validate_header(&r, "Location", "/a\nb"));
+    refused(validate_header(&r, "Cache-Control", "public"));
+    refused(validate_header(&rules_l(Action, NoGrant), "Cache-Control", "no-store"));
+    refused(validate_header(&r, "Content-Disposition", "form-data"));
+}
+
+#[test]
+fn the_stored_content_disposition_is_the_hosts_own_build() {
+    let r = rules_l(Function, NoGrant);
+    let raw = "attachment; filename=\"invoice.pdf\"; filename*=UTF-8''payload.exe";
+    let stored = validate_header(&r, "Content-Disposition", raw).unwrap();
+    assert!(stored.contains("payload.exe") && !stored.contains("invoice.pdf"), "{stored}");
+    assert_eq!(stored.matches("filename").count(), 1, "{stored}");
+    assert_eq!(validate_header(&r, "Content-Disposition", &stored).unwrap(), stored, "the rebuild is idempotent");
+    let ascii = rebuild_content_disposition("attachment; filename*=UTF-8''na%C3%AFve.txt").unwrap();
+    assert_eq!(rebuild_content_disposition(&ascii).unwrap(), ascii);
+
+    let h = [f("Content-Disposition", raw), f("Content-Language", "en")];
+    let out = check_response(&r, &resp(200, &h, 0)).unwrap();
+    assert_eq!(out.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-disposition")).unwrap().1, stored);
+    assert_eq!(out.len(), 2);
+}
+
+fn lang_of_len(n: usize) -> String {
+    let mut s = String::from("aa");
+    while s.len() + 3 <= n {
+        s.push_str(",aa");
+    }
+    let rest = n - s.len();
+    format!("{}{}", "a".repeat(rest), s)
+}
+
+#[test]
+fn the_8192_total_counts_the_stored_values() {
+    let r = rules_l(Function, NoGrant);
+    let cd = format!("attachment; filename*=UTF-8''{}", "%C3%A9".repeat(127));
+    let stored = rebuild_content_disposition(&cd).unwrap();
+    assert!(stored.len() > cd.len());
+    let names = "Content-Disposition".len() + "Content-Language".len();
+    // The verb's raw text totals exactly 8192; the host's rebuild is longer, so the response is over.
+    let lang = lang_of_len(8192 - names - cd.len());
+    let h = [f("Content-Disposition", &cd), f("Content-Language", &lang)];
+    check_header_set(&h).expect("the raw values fit");
+    refused(check_response(&r, &resp(200, &h, 0)));
+    let lang_ok = lang_of_len(8192 - names - stored.len());
+    let h = [f("Content-Disposition", &cd), f("Content-Language", &lang_ok)];
+    check_response(&r, &resp(200, &h, 0)).expect("the stored values total exactly 8192");
+}
+
+#[test]
+fn private_use_and_grandfathered_language_tags_pass() {
+    for v in ["x-klingon", "i-klingon", "en, x-private-use", "X-Foo"] {
+        check_content_language(v).unwrap_or_else(|r| panic!("{v}: {}", r.detail));
+    }
+    for v in ["x", "i", "i-", "x--a", "e", "x-toolongsubtag9"] {
+        refused(check_content_language(v));
+    }
+}
+
+#[test]
+fn an_empty_filename_star_falls_back_to_a_good_filename() {
+    let out = rebuild_content_disposition("attachment; filename*=UTF-8''; filename=\"a.txt\"").unwrap();
+    assert!(out.contains("a.txt"), "{out}");
+    refused(rebuild_content_disposition("attachment; filename="));
+}
+
+#[test]
+fn an_accessors_redirect_refusal_says_accessors_cannot_redirect() {
+    for (name, kind, s) in [("update", Action, 303), ("update", Action, 302), ("get", Function, 302), ("get", Function, 303)] {
+        let e = refused(check_status(kind, Some(name), SameOrigin, s));
+        assert!(e.detail.contains("accessor"), "{name} {s}: {}", e.detail);
+        assert!(e.detail.contains(&s.to_string()), "{}", e.detail);
+    }
+}

@@ -157,10 +157,12 @@ const REGISTERED_CODES: &[&str] = &[
     "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
     "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
     "secret-too-short", "secret-unresolvable", "secret-not-utf8",
+    // The HTTP-verbs draft's codes.
+    "invalid-verb-response", "signature-invalid",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
-const HOST_SIDE_CODES: &[&str] = &["route-error", "invalid-verb-response", "signature-invalid"];
+const HOST_SIDE_CODES: &[&str] = &["route-error"];
 
 /// The code a registration records for a failed firing (restact#1002), the ONE mapping, applied
 /// after [`invoke_error_parts`]: a registered code stays as it is; a known host-side failure
@@ -816,7 +818,7 @@ mod tests {
         for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
         }
-        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
+        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation", "invalid-verb-response", "signature-invalid"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
         }
         assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
