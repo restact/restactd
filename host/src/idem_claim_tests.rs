@@ -253,7 +253,7 @@ mod per_principal {
     /// own share, distinct from `Saturated` (the whole table full). Matched by exclusion so the
     /// tests compile, and fail on behaviour, before the variant exists.
     fn principal_saturated(o: &IdemOutcome) -> bool {
-        !matches!(o, IdemOutcome::Claimed | IdemOutcome::Replay(_) | IdemOutcome::InProgress | IdemOutcome::Saturated)
+        matches!(o, IdemOutcome::PrincipalSaturated)
     }
 
     fn fill(s: &InProcessSharedState, principal: &str) {

@@ -39,8 +39,9 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
   finished, a repeat replays its result whatever the body. A request whose
   client timed out or disconnected keeps its key until its verb ends: `409`
   meanwhile, then a replay.
-- `503` `unavailable` while the host's table of in-flight keys is full, or
-  while one caller holds its share of it; retry with backoff.
+- `503` `unavailable` while the whole server's table of in-flight keys is full;
+  `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
+  Retry with backoff.
 - Keys are honored **only for authenticated callers** (all anonymous callers
   share one identity, so their keys are ignored).
 - Combine with async: the replay of a 202-producing action returns the same

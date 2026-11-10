@@ -333,6 +333,14 @@ pub(crate) async fn invoke_action(
                 route,
             )
         }
+        IdemOutcome::PrincipalSaturated => {
+            return problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota",
+                "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
+                route,
+            )
+        }
         IdemOutcome::Claimed => {}
     }
     // The claim moves into the blocking closure, so it outlives a dropped request for as

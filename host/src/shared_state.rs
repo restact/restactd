@@ -54,6 +54,9 @@ pub(crate) enum IdemOutcome {
     /// The in-process table is full of in-flight claims (none can be evicted without
     /// losing single-flight) — refuse with `503`; the client retries.
     Saturated,
+    /// This principal already holds its share of the in-flight claims — refuse with
+    /// `429` `quota`; the client retries once one of its own requests ends.
+    PrincipalSaturated,
 }
 
 /// Result of registering a new async operation.
@@ -190,13 +193,15 @@ impl SharedState for InProcessSharedState {
                 }
                 // One principal may hold only a share of the in-flight claims, so it
                 // cannot fill the table and refuse everyone else's keyed requests.
+                // The label is the cache key's first NUL-delimited field; principal labels
+                // never hold a control character (auth.rs `classify` refuses one).
                 let principal = ck.split('\0').next().unwrap_or(ck);
                 let held = cache
-                    .iter()
+                    .entries()
                     .filter(|(k, e)| !is_done(e) && k.split('\0').next() == Some(principal))
                     .count();
                 if held >= MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL {
-                    return IdemOutcome::Saturated;
+                    return IdemOutcome::PrincipalSaturated;
                 }
                 cache.insert_evicting(ck.to_string(), IdemEntry::Pending, |e| matches!(e, IdemEntry::Done(_)));
                 IdemOutcome::Claimed
@@ -205,6 +210,8 @@ impl SharedState for InProcessSharedState {
     }
 
     fn idem_commit(&self, ck: &str, result: Vec<u8>) {
+        // The key is the run's own Pending claim; it is missing only after an admin reset,
+        // when dropping a full table's insert loses nothing a retry needs.
         self.idempotency
             .lock_safe()
             .insert_evicting(ck.to_string(), IdemEntry::Done(result), |e| matches!(e, IdemEntry::Done(_)));

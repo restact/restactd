@@ -41,7 +41,7 @@ impl<V> BoundedMap<V> {
         self.map.get_mut(k)
     }
     /// Insert `k`; when over `cap` evicts the oldest entry for which
-    /// `can_evict` is true rather than the oldest outright (MOD-C5: never evict a
+    /// `can_evict` is true rather than the oldest outright (never evict a
     /// still-RUNNING async operation, whose result would then be lost when the
     /// worker later finds its entry gone). If nothing is evictable the insert is dropped, so
     /// the map never exceeds `cap`; callers gate on `count_non_evictable` first to refuse
@@ -73,9 +73,6 @@ impl<V> BoundedMap<V> {
             }
         }
         self.map.insert(k, v);
-    }
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.map.iter()
     }
     /// Count the entries `insert_evicting` may NOT drop (i.e. `can_evict` is false).
     /// `start_async` consults this to refuse new work once the table is already
