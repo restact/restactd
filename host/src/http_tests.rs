@@ -7292,7 +7292,7 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
 // render-html must keep rendering in a browser.
 
 const VERB_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox";
 
 /// A native verb of `kind` at `route` producing `produces`, public execute.
 fn register_csp_probe(exec: &WasmtimeExecutor, route: &str, kind: crate::wasm_exec::VerbKind, produces: &str) {
