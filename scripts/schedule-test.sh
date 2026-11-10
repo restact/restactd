@@ -251,6 +251,7 @@ say "Kill switch: RESTACT_DISABLE_SCHEDULES"
 start_host RESTACT_DISABLE_SCHEDULES=1 || exit 1
 deploy_targets "killswitch"
 nbody "discovery omits the schedules token" '"schedules"' "$B/.well-known/restact"
+body "schedules off, events on: discovery still advertises registration-outcomes" '"registration-outcomes"' "$B/.well-known/restact"
 code "registration refused -> 501" 501 -X POST -H "$JA" \
   -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules"
 

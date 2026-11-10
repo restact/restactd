@@ -620,6 +620,7 @@ async fn create_registration(
             .filter(|st| st.actor == principal.label())
             .map(|st| st.grant),
     };
+    let now = now_unix();
     let rec = RegistrationRecord {
         id: state.regs.next_id(kind),
         kind: kind.to_string(),
@@ -628,10 +629,11 @@ async fn create_registration(
         interval_seconds,
         topic,
         event,
-        created_at_unix: now_unix(),
+        created_at_unix: now,
         // A schedule's first firing is one interval AFTER registration (not
-        // immediately), so registering is never itself an invocation.
-        last_fired_unix: now_unix(),
+        // immediately), so registering is never itself an invocation. Both fields read one
+        // clock sample: a second boundary between two reads would show `lastFiredAt` before any firing.
+        last_fired_unix: now,
         grant,
         outcome: Default::default(),
     };

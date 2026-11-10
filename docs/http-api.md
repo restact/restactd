@@ -774,8 +774,9 @@ These routes are brief here; the guides carry the worked examples.
 A registration body is strict. `POST /v1/schedules` takes `target` and `intervalSeconds`;
 `POST /v1/subscriptions` takes `target`, `topic` and `event`. An unknown member (host-owned ones such as
 `id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
-nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and `DELETE` and neither `PUT` nor `PATCH`. The
-per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`) answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
+nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
+`DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
 
 `lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
 members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows

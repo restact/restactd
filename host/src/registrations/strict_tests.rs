@@ -157,13 +157,15 @@ async fn a_schedule_create_with_an_unknown_or_ill_typed_member_is_400_and_create
         json!({}),
         // An integer carries no fraction or exponent, so a whole-valued double is refused too.
         json!({"target": TARGET, "intervalSeconds": 60.0}),
-        json!({"target": TARGET, "intervalSeconds": 6e1}),
     ];
     for b in bad {
         let r = fx.post("schedules", b.clone()).await;
         assert_problem(&r, StatusCode::BAD_REQUEST, "invalid-input");
     }
     let (s, _, v) = fx.http(Method::POST, "/v1/schedules", Some("[1]")).await;
+    assert_problem(&(s, v), StatusCode::BAD_REQUEST, "invalid-input");
+    // The exponent form is sent raw: serde_json would write the f64 as `60.0`.
+    let (s, _, v) = fx.http(Method::POST, "/v1/schedules", Some(r#"{"target":"rat/tick:act","intervalSeconds":6e1}"#)).await;
     assert_problem(&(s, v), StatusCode::BAD_REQUEST, "invalid-input");
     assert_eq!(fx.count("schedules").await, 0, "a refused create creates nothing");
 }
@@ -219,6 +221,41 @@ async fn the_per_owner_cap_is_429_quota() {
 }
 
 // ---- dueAt and lastFiredAt --------------------------------------------------------------
+
+/// A coordinator whose claim reports the row's previous `last_fired` as `prev - 100`, as a
+/// cluster does when another node's claim made this node's copy stale.
+struct EarlierRowCoord(Arc<dyn crate::coordinator::Coordinator>);
+
+impl crate::coordinator::Coordinator for EarlierRowCoord {
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.0.lock_for(key)
+    }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
+        Ok(self.0.claim_schedule(rec, prev)?.map(|p| p - 100))
+    }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.0.claim_subscription_fire(id, seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.0.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.0.notify_registration_change()
+    }
+}
+
+#[tokio::test]
+async fn due_at_comes_from_the_claimed_row_not_this_nodes_copy() {
+    let mut fx = Fx::new();
+    let st = Arc::get_mut(&mut fx.st).expect("unshared state");
+    st.coordinator = Arc::new(EarlierRowCoord(st.coordinator.clone()));
+    let v = fx.created(json!({"intervalSeconds": 60})).await;
+    let created = v["createdAt"].as_u64().unwrap();
+    assert_eq!(fx.sweep(created + 60).await, 1);
+    // The row's previous firing was `created - 100`, so the due time served is 100 s earlier
+    // than this node's copy says.
+    assert_eq!(fx.fired()[0]["dueAt"], created - 100 + 60, "{}", fx.fired()[0]);
+}
 
 #[tokio::test]
 async fn an_interval_firing_carries_due_at_and_last_fired_at_is_absent_until_it_fires() {

@@ -685,17 +685,18 @@ dchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/sch" \
   | CREATED="$screated" python3 -c "import os,sys,json;d=json.loads(json.load(sys.stdin).get('first','{}'));print('ok' if d['dueAt'] == int(os.environ['CREATED'])+1 and d['dueAt'] <= d['firedAt'] else 'bad %s' % d)" 2>/dev/null || echo "bad: unreadable")
 [ "$dchk" = "ok" ] && ok "the first firing's dueAt is creation plus the interval, not after firedAt" \
   || bad "firing input dueAt: $dchk"
-# lastFiredAt is read from the claim's column on a PostgreSQL host: present on node B once it has fired.
-lchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid" \
-  | python3 -c "import sys,json;print('ok' if json.load(sys.stdin).get('lastFiredAt') else 'missing')" 2>/dev/null || echo "bad: unreadable")
-[ "$lchk" = "ok" ] && ok "a fired schedule carries lastFiredAt on node B" || bad "lastFiredAt on B after firing: $lchk"
-# A schedule that cannot have fired yet (a long interval) has none, read on the other node.
+# lastFiredAt on node B comes from the store's `last_fired` column. B's copy changes only on a reload,
+# and a registration NOTIFY triggers one, so register a 1 h schedule on A: once it shows on B, B has
+# reloaded every row, the fired one (carrying its column value) and the new one (never fired).
 hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   -d '{"target":"sch:tick","intervalSeconds":3600}' "$A/v1/schedules"
 setup_ok "Phase G setup: register a 1 h schedule" || exit 2
 sid_long=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid_long" \
   || bad "the 1 h schedule did not reach node B (last HTTP '$POLL_GOT')"
+lchk=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid" \
+  | python3 -c "import sys,json;print('ok' if json.load(sys.stdin).get('lastFiredAt') else 'missing')" 2>/dev/null || echo "bad: unreadable")
+[ "$lchk" = "ok" ] && ok "a fired schedule carries lastFiredAt on node B" || bad "lastFiredAt on B after firing: $lchk"
 lnone=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/schedules/$sid_long" \
   | python3 -c "import sys,json;print('ok' if 'lastFiredAt' not in json.load(sys.stdin) else 'present')" 2>/dev/null || echo "bad: unreadable")
 [ "$lnone" = "ok" ] && ok "a schedule that has not fired has no lastFiredAt on node B" || bad "lastFiredAt before any firing: $lnone"
