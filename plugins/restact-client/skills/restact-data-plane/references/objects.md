@@ -81,7 +81,7 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
-- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes` fails with the same status.
+- A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
   `binary-values`): `put_blob {path, file, content_type}` uploads a file and
@@ -118,6 +118,8 @@ When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
 to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`.
 On a secrets-mount path no method dispatches to an accessor.
+
+An accessor is not a read boundary: its `execute` policy governs only the method it serves, so `get-at`, `query`, the `GET /v1` listing, subscriptions, `?meta=` and `readers:` still read under the object's `$policy`. Set `$policy` (or sit under a governing anchor) to keep data private. Deploying a `get`/`list` accessor, or a `PUT …/policy` on one, whose `execute` is narrower than the read it fronts answers with `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`; it is advisory, and silence does not prove the data is private.
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).

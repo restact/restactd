@@ -84,6 +84,7 @@ pub(crate) use data::WritePrecondition;
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
+use data::{store_fault, store_fault_def_key};
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -114,13 +115,19 @@ wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
     path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
-    // through a typed host error. This import, and only it, is trappable.
+    // through a typed host error.
     // restact#999: `get-bytes`/`get-bytes-at` return an option, which cannot carry a store fault;
     // a fault traps the guest through a typed host error rather than reading as "no value".
     imports: {
         "rest-act:plugin/object.query": trappable,
         "rest-act:plugin/object.get-bytes": trappable,
         "rest-act:plugin/object.get-bytes-at": trappable,
+        // restact#1011: the same for the JSON reads that touch a record other than the
+        // snapshot: a store fault is an unavailable trap, never "no value" / an empty shape.
+        "rest-act:plugin/object.get": trappable,
+        "rest-act:plugin/object.get-at": trappable,
+        "rest-act:plugin/object.shape": trappable,
+        "rest-act:plugin/object.shape-at": trappable,
     },
 });
 
@@ -188,6 +195,8 @@ struct ScriptRuntime {
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     engine: Engine,
+    /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
+    wasi_limits: crate::wasi_limits::WasiLimits,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
@@ -381,11 +390,17 @@ impl ExecCtx {
     /// `host::llm::complete` seam this accessor block exists for).
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
-    pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
-        match self.store.get_attrs(object_path).ok()?.get("$owner")? {
-            serde_json::Value::String(s) => Some(s.clone()),
-            _ => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
-        }
+    ///
+    /// `Err` is a store fault (`Unavailable`, 503), never "absent": a caller that reads the answer
+    /// as "the object does not exist" would admit a create over an object it cannot see
+    /// (restact#1082).
+    pub(crate) fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        Ok(match attrs.get("$owner") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
+            None => None,
+        })
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -1954,25 +1969,6 @@ impl WasiView for HostState {
     }
 }
 
-/// Max table elements one store's guest tables may hold in total (MOD-D2). Tables live in host
-/// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
-/// for legitimate verbs (function/element tables rarely exceed thousands).
-pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
-
-/// The most live component handles (WASI resources and the like) one verb store may hold. A guest can
-/// create handles without dropping them; past this the creating call traps. Applied in
-/// `instantiate_and_call` (the store's component-handle cap and the `ResourceTable` capacity).
-pub(crate) const MAX_LIVE_HANDLES_PER_STORE: usize = 10_000;
-
-/// The most bytes one `wasi:io/streams` `output-stream.write` may carry: the permit `check-write`
-/// advertises for the discarding sink a verb's stdio is bound to (wasmtime-wasi's
-/// `MAX_READ_SIZE_ALLOC`). The stock sink ignores the permit and copies whatever the guest lifted,
-/// so the shadow checks the length before the bytes are copied out of guest memory.
-pub(crate) const MAX_OUTPUT_STREAM_WRITE_BYTES: usize = 64 * 1024;
-
-/// The most bytes one `blocking-write-and-flush` may carry (the WASI-specified 4096).
-pub(crate) const MAX_BLOCKING_WRITE_BYTES: usize = 4096;
-
 /// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
 ///
 /// A component can hold many core instances, each with a memory and tables of its own, so comparing
@@ -2017,9 +2013,9 @@ impl wasmtime::ResourceLimiter for HostState {
     ) -> wasmtime::Result<bool> {
         // MOD-D2: bound table growth too. A table's elements live in host memory OUTSIDE the
         // linear-memory limiter, so the elements of ALL the store's tables together are held to
-        // `MAX_TABLE_ELEMENTS` (the on-demand allocator fallback has no pool cap).
+        // the table-element cap (the on-demand allocator fallback has no pool cap).
         let delta = desired.saturating_sub(current);
-        if self.tally.tables.saturating_add(delta) > MAX_TABLE_ELEMENTS {
+        if self.tally.tables.saturating_add(delta) > self.ctx.wasi_limits.table_elements {
             self.oom = true;
             Ok(false)
         } else {
@@ -2165,7 +2161,7 @@ impl HostState {
                 Err(BlobReadError::OverCap) => Ok(None),
             },
         };
-        capped.map_err(|e| wasmtime::Error::new(BlobReadTrap(e)))
+        capped.map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))
     }
 
     /// The invocation's view of `path` when it has a `set-bytes` staged for it: the bound object's
@@ -2308,15 +2304,15 @@ impl HostState {
 }
 
 impl HostState {
-    fn get_value(&mut self, name: String) -> Option<serde_json::Value> {
+    fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
-            return None;
+            return Ok(None);
         }
         // restact#451: resolve (and remember, a miss included) an inherited member the
         // snapshot did not seed, so repeated gets agree and do not re-walk.
         {
-            let d = self.data.as_mut()?;
+            let Some(d) = self.data.as_mut() else { return Ok(None) };
             if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
@@ -2328,8 +2324,8 @@ impl HostState {
                 }
             }
         }
-        let d = self.data.as_ref()?;
-        self.ctx.buffered_prop_read(
+        let Some(d) = self.data.as_ref() else { return Ok(None) };
+        self.ctx.buffered_prop_read_checked(
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
@@ -2425,13 +2421,13 @@ impl HostState {
         }
     }
 
-    fn get_at_value(&mut self, path: String, name: String) -> Option<serde_json::Value> {
+    fn get_at_value(&mut self, path: String, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation + deny-by-default, same as get/set. The read core (resolve +
         // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
         // `object_set_at`, so it is the single source of truth shared with any other
         // caller and is unit-testable without a full `HostState`.
         if !self.effective.data {
-            return None;
+            return Ok(None);
         }
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
@@ -2443,7 +2439,7 @@ impl HostState {
                     .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
             }
         }
-        self.ctx.object_get_at(&path, &name, &self.principal)
+        self.ctx.object_get_at_checked(&path, &name, &self.principal)
     }
 
     fn set_at_value(
@@ -2830,7 +2826,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(&path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -2985,7 +2981,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(&path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -3093,8 +3089,9 @@ impl rest_act::plugin::object::Host for HostState {
         Some(p.clone())
     }
 
-    fn get(&mut self, name: String) -> Option<PropertyValue> {
-        self.get_value(name).map(|v| value_out(&v))
+    fn get(&mut self, name: String) -> wasmtime::Result<Option<PropertyValue>> {
+        let v = self.get_value(name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(v.map(|v| value_out(&v)))
     }
 
     fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
@@ -3102,8 +3099,9 @@ impl rest_act::plugin::object::Host for HostState {
         self.set_value(name, value)
     }
 
-    fn get_at(&mut self, path: String, name: String) -> Option<PropertyValue> {
-        self.get_at_value(path, name).map(|v| value_out(&v))
+    fn get_at(&mut self, path: String, name: String) -> wasmtime::Result<Option<PropertyValue>> {
+        let v = self.get_at_value(path, name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(v.map(|v| value_out(&v)))
     }
 
     fn set_at(
@@ -3273,27 +3271,33 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(())
     }
 
-    fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
+    fn shape(&mut self) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
         if !self.effective.data {
-            return empty_object_shape();
+            return Ok(empty_object_shape());
         }
         // `this` is the concrete object the verb was invoked on — always present
         // once `effective.data` holds (the `None` arm is unreachable given that
         // invariant; defensive, mirroring `set`).
         let object_path = match self.data.as_ref() {
             Some(d) => d.object_path.clone(),
-            None => return empty_object_shape(),
+            None => return Ok(empty_object_shape()),
         };
-        let shape = self.ctx.object_shape(&object_path, &self.principal);
-        object_shape_to_wit(shape)
+        let shape = self
+            .ctx
+            .object_shape_checked(&object_path, &self.principal)
+            .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(object_shape_to_wit(shape))
     }
 
-    fn shape_at(&mut self, path: String) -> rest_act::plugin::object::ObjectShape {
+    fn shape_at(&mut self, path: String) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
         if !self.effective.data || !is_addressable_object_path(&path) {
-            return empty_object_shape();
+            return Ok(empty_object_shape());
         }
-        let shape = self.ctx.object_shape(&path, &self.principal);
-        object_shape_to_wit(shape)
+        let shape = self
+            .ctx
+            .object_shape_checked(&path, &self.principal)
+            .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(object_shape_to_wit(shape))
     }
 
     fn get_bytes(&mut self) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
@@ -3850,18 +3854,19 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// The host error a `get-bytes`/`get-bytes-at` store fault traps the guest with; carries the
-/// `InvokeError` the request is answered with (restact#999).
+/// The host error a store fault on an `object` read import (`get-at`, `shape`, `shape-at`,
+/// `get-bytes`, `get-bytes-at`) traps the guest with; carries the `InvokeError` the request is
+/// answered with (restact#999, restact#1011).
 #[derive(Debug)]
-struct BlobReadTrap(InvokeError);
+struct StoreFaultTrap(InvokeError);
 
-impl std::fmt::Display for BlobReadTrap {
+impl std::fmt::Display for StoreFaultTrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
 }
 
-impl std::error::Error for BlobReadTrap {}
+impl std::error::Error for StoreFaultTrap {}
 
 /// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
 /// `oom` flag directly so it is independent of the concrete `Store` state type.
@@ -3870,8 +3875,8 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
         return InvokeError::OutOfMemory;
     }
     // restact#999: a binary read's store fault (503) or dangling/corrupt ref (500).
-    match err.downcast::<BlobReadTrap>() {
-        Ok(BlobReadTrap(e)) => return e,
+    match err.downcast::<StoreFaultTrap>() {
+        Ok(StoreFaultTrap(e)) => return e,
         Err(back) => err = back,
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
@@ -3990,9 +3995,10 @@ fn instantiate_and_call(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
-    state.table.set_max_capacity(MAX_LIVE_HANDLES_PER_STORE);
+    let max_handles = state.ctx.wasi_limits.handles;
+    state.table.set_max_capacity(max_handles);
     let mut store = Store::new(engine, state);
-    store.set_max_component_handles(MAX_LIVE_HANDLES_PER_STORE);
+    store.set_max_component_handles(max_handles);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
@@ -4088,7 +4094,7 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Shadow `output-stream.write` and `.blocking-write-and-flush`: the stock functions copy the guest's
+/// Shadow `output-stream.write`, `.check-write`, `.blocking-write-and-flush` and the zero-fill and splice forms: the stock functions copy the guest's
 /// whole `list<u8>` into a host `Vec` before checking (or, for the sink, ignoring) the permit, so the
 /// length is checked first and an over-permit write traps. Same literal-version caveat as
 /// [`clamp_monotonic_clock`].
@@ -4096,18 +4102,17 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
     use wasmtime::component::{Resource, WasmList};
     use wasmtime::AsContext as _;
     use wasmtime::StoreContextMut;
-    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, OutputStream};
+    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, InputStream, OutputStream};
+    type SpliceResult = wasmtime::Result<(std::result::Result<u64, wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
     type WriteResult = wasmtime::Result<(std::result::Result<(), wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
     linker.allow_shadowing(true);
     let mut inst = linker.instance("wasi:io/streams@0.2.12")?;
     inst.func_wrap(
         "[method]output-stream.write",
         |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
-            if list.len() > MAX_OUTPUT_STREAM_WRITE_BYTES {
-                return Err(wasmtime::format_err!(
-                    "output-stream.write of {} bytes exceeds limit {MAX_OUTPUT_STREAM_WRITE_BYTES}",
-                    list.len()
-                ));
+            let max = c.data().ctx.wasi_limits.stream_write_bytes;
+            if list.len() > max {
+                return Err(wasmtime::format_err!("output-stream.write of {} bytes exceeds limit {max}", list.len()));
             }
             let bytes = list.as_le_slice(c.as_context()).to_vec();
             let t = &mut c.data_mut().table;
@@ -4117,12 +4122,79 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
             }
         },
     )?;
+    // The permit follows the write bound, so a guest that honours `check-write` never exceeds it.
+    inst.func_wrap(
+        "[method]output-stream.check-write",
+        |mut c: StoreContextMut<'_, HostState>, (s,): (Resource<OutputStream>,)| -> wasmtime::Result<(std::result::Result<u64, wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)> {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes as u64;
+            let t = &mut c.data_mut().table;
+            match t.check_write(s) {
+                Ok(n) => Ok((Ok(n.min(max)),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    // The zero-fill and splice forms reach the stock permit (64 KiB, 4096 blocking), not the configured
+    // bounds, so each is held to the same setting as its byte-list sibling.
+    inst.func_wrap(
+        "[method]output-stream.write-zeroes",
+        |mut c: StoreContextMut<'_, HostState>, (s, len): (Resource<OutputStream>, u64)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes;
+            if len > max as u64 {
+                return Err(wasmtime::format_err!("output-stream.write-zeroes of {len} bytes exceeds limit {max}"));
+            }
+            let t = &mut c.data_mut().table;
+            match t.write_zeroes(s, len) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-write-zeroes-and-flush",
+        |mut c: StoreContextMut<'_, HostState>, (s, len): (Resource<OutputStream>, u64)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.blocking_write_bytes;
+            if len > max as u64 {
+                return Err(wasmtime::format_err!(
+                    "output-stream.blocking-write-zeroes-and-flush of {len} bytes exceeds limit {max}"
+                ));
+            }
+            let t = &mut c.data_mut().table;
+            match t.blocking_write_zeroes_and_flush(s, len) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.splice",
+        |mut c: StoreContextMut<'_, HostState>, (d, src, len): (Resource<OutputStream>, Resource<InputStream>, u64)| -> SpliceResult {
+            let len = len.min(c.data().ctx.wasi_limits.stream_write_bytes as u64);
+            let t = &mut c.data_mut().table;
+            match t.splice(d, src, len) {
+                Ok(n) => Ok((Ok(n),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-splice",
+        |mut c: StoreContextMut<'_, HostState>, (d, src, len): (Resource<OutputStream>, Resource<InputStream>, u64)| -> SpliceResult {
+            let len = len.min(c.data().ctx.wasi_limits.blocking_write_bytes as u64);
+            let t = &mut c.data_mut().table;
+            match t.blocking_splice(d, src, len) {
+                Ok(n) => Ok((Ok(n),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
     inst.func_wrap(
         "[method]output-stream.blocking-write-and-flush",
         |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
-            if list.len() > MAX_BLOCKING_WRITE_BYTES {
+            let max = c.data().ctx.wasi_limits.blocking_write_bytes;
+            if list.len() > max {
                 return Err(wasmtime::format_err!(
-                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {MAX_BLOCKING_WRITE_BYTES}",
+                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {max}",
                     list.len()
                 ));
             }
@@ -4152,11 +4224,9 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
     inst.func_wrap(
         "poll",
         |mut c: StoreContextMut<'_, HostState>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
-            if list.len() > MAX_LIVE_HANDLES_PER_STORE {
-                return Err(wasmtime::format_err!(
-                    "poll of {} pollables exceeds limit {MAX_LIVE_HANDLES_PER_STORE}",
-                    list.len()
-                ));
+            let max = c.data().ctx.wasi_limits.poll_list;
+            if list.len() > max {
+                return Err(wasmtime::format_err!("poll of {} pollables exceeds limit {max}", list.len()));
             }
             let mut v = Vec::with_capacity(list.len());
             for p in list.iter(c.as_context_mut())? {
@@ -4489,13 +4559,20 @@ fn invoke_core_resolved(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                Some(load_object_snapshot(ctx, object_path, &def_path, &dv, principal))
+                match try_load_object_snapshot(ctx, object_path, &def_path, &dv, principal) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        call_stack.lock_safe().pop();
+                        refund_fuel(pool, grant);
+                        return Err(e);
+                    }
+                }
             } else {
                 None
             };
             let state = HostState {
                 wall: WallGuard::default(),
-                wasi: clocks::verb_wasi_ctx(),
+                wasi: clocks::verb_wasi_ctx(&ctx.wasi_limits),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
                 tally: LimitTally::default(),
@@ -4698,13 +4775,17 @@ mod worker_deadline_tests {
 /// applied. No lock is held across the guest run / a nested compose (deadlock-safe).
 /// Shared by the wasm path (`HostState`) and native verbs (`NativeCtx`) so both
 /// observe identical data.
-fn load_object_snapshot(
+///
+/// `Err` is a store fault on the bound record or the `@shared/<def>` record (`Unavailable`,
+/// 503): the invocation fails before the verb runs rather than seeing an empty object
+/// (restact#1011). A never-created object is `Ok` with empty attrs.
+fn try_load_object_snapshot(
     ctx: &ExecCtx,
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
     principal: &Principal,
-) -> ObjData {
+) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
     // property — otherwise the second read + parse is pure waste (review M-perf2).
@@ -4720,11 +4801,11 @@ fn load_object_snapshot(
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let locks = ctx.coordinator.lock_set_for(&key_refs);
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+    let instance_attrs = ctx.store.get_attrs(&instance_key).map_err(|e| store_fault(&instance_key, "read", &e))?;
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.
     let pending_create = instance_attrs.is_empty();
     let shared_attrs = if needs_shared {
-        ctx.store.get_attrs(&shared_key).unwrap_or_default()
+        ctx.store.get_attrs(&shared_key).map_err(|e| store_fault_def_key(&shared_key, "read", &e))?
     } else {
         BTreeMap::new()
     };
@@ -4749,7 +4830,7 @@ fn load_object_snapshot(
         }
     }
     drop(guards);
-    ObjData {
+    Ok(ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
         stored_instance: instance_attrs.clone(),
@@ -4762,7 +4843,19 @@ fn load_object_snapshot(
         ancestry_checked: None,
         inherited,
         inherit_checked,
-    }
+    })
+}
+
+/// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
+#[cfg(test)]
+fn load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+    principal: &Principal,
+) -> ObjData {
+    try_load_object_snapshot(ctx, object_path, def_path, dv, principal).expect("snapshot")
 }
 
 /// Dispatch a native (host-implemented) verb (ADR-0052). Mirrors the wasm path's
@@ -4816,7 +4909,13 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        Some(load_object_snapshot(ctx, object_path, def_path, dv, principal))
+        match try_load_object_snapshot(ctx, object_path, def_path, dv, principal) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                call_stack.lock_safe().pop();
+                return Err(e);
+            }
+        }
     } else {
         None
     };
@@ -4949,6 +5048,11 @@ impl WasmtimeExecutor {
     /// Set the ancestor-creation guard (restact#292); `serve()` passes its once-computed value.
     pub fn set_ancestry_guard(&mut self, g: crate::ancestry_guard::AncestryGuard) {
         self.ctx.ancestry_guard = g;
+    }
+
+    /// The WASI and table caps this executor runs with (what a worker is handed).
+    pub(crate) fn wasi_limits(&self) -> crate::wasi_limits::WasiLimits {
+        self.ctx.wasi_limits
     }
 
     /// The guard this executor runs with (what a worker is handed).
@@ -6237,6 +6341,9 @@ mod script_blob_read_tests {
         assert!(store.injected() > before, "the injected anchor fault must have fired");
     }
 }
+
+#[cfg(test)]
+pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {
