@@ -357,13 +357,19 @@ impl EventTransport for PgEventTransport {
 
     fn retains_under(&self, path: &str, up_to: u64) -> Option<bool> {
         let pool = self.backend.pool();
-        // Byte-order ranges on the topic, served by `event_log_topic_c_seq`; `0` is `/` + 1.
+        // Byte-order ranges on the topic. `event_log_topic_c_seq` keys a 512-character prefix (`left` is monotone
+        // under C), so the prefix bounds use the index and the full-topic predicates recheck what it returns.
+        // `0` is `/` + 1. The mark counts seqs of appends not yet committed; the deletion's own committed `onDelete`
+        // row at the path keeps its tombstone until that row is trimmed, which covers them.
         let (exact, from, to) = (path.to_string(), format!("{path}/"), format!("{path}0"));
         let up_to = i64::try_from(up_to).unwrap_or(i64::MAX);
         let r: io::Result<bool> = self.backend.block(async move {
             sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic COLLATE \"C\" = $1 AND seq <= $4) \
-                     OR EXISTS (SELECT 1 FROM event_log WHERE topic COLLATE \"C\" >= $2 AND topic COLLATE \"C\" < $3 AND seq <= $4)",
+                "SELECT EXISTS (SELECT 1 FROM event_log WHERE left(topic, 512) COLLATE \"C\" = left($1, 512) COLLATE \"C\" \
+                                  AND topic COLLATE \"C\" = $1 AND seq <= $4) \
+                     OR EXISTS (SELECT 1 FROM event_log WHERE left(topic, 512) COLLATE \"C\" >= left($2, 512) COLLATE \"C\" \
+                                  AND left(topic, 512) COLLATE \"C\" <= left($3, 512) COLLATE \"C\" \
+                                  AND topic COLLATE \"C\" >= $2 AND topic COLLATE \"C\" < $3 AND seq <= $4)",
             )
             .bind(exact)
             .bind(from)
@@ -1130,6 +1136,34 @@ mod tests {
                 t.publish("ru/other", "n", &format!("{{\"i\":{i}}}"));
             }
             assert_eq!(ask("ru/a", u64::MAX).await, Some(false), "a trimmed row is not retained");
+        })
+        .await;
+    }
+
+    /// A topic far past the btree row limit still logs, and the range lookup tells paths apart that share the
+    /// whole 512-character index prefix. Kills: an index over the full topic (the append fails, seq 0); a
+    /// lookup that stops at the prefix.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_long_topics_log_and_are_told_apart_past_the_index_prefix() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 100));
+            let t = pg.event_transport.clone();
+            let base = format!("lt/{}", "q".repeat(2687));
+            let child = format!("{base}/x");
+            let sib = format!("{base}y");
+            let s1 = t.publish(&child, "n", "{}");
+            assert!(s1 > 0, "a topic of {} bytes is logged", child.len());
+            let s2 = t.publish(&sib, "n", "{}");
+            let ask = |p: String, b: u64| {
+                let t = t.clone();
+                async move { tokio::task::spawn_blocking(move || t.retains_under(&p, b)).await.expect("join") }
+            };
+            assert_eq!(ask(base.clone(), s1).await, Some(true), "the child is under the path");
+            assert_eq!(ask(base.clone(), s1 - 1).await, Some(false), "past the bound");
+            assert_eq!(ask(sib.clone(), s2).await, Some(true), "the exact topic");
+            assert_eq!(ask(format!("{base}z"), u64::MAX).await, Some(false), "a sibling that shares the prefix is not under it");
+            assert_eq!(ask(child.clone(), u64::MAX).await, Some(true));
+            assert_eq!(ask(format!("{child}/deeper"), u64::MAX).await, Some(false));
         })
         .await;
     }
