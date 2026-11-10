@@ -50,8 +50,6 @@ pub(crate) struct EnvValues<'a> {
     pub(crate) webhook: Option<&'a str>,
     pub(crate) request_headers: Option<&'a str>,
     pub(crate) redirect_origins: Option<&'a str>,
-    /// Extra names the server reads identity from, by name only.
-    pub(crate) trusted_headers: Vec<String>,
     /// Every header authentication reads, with the variable that names it, as [`identity_headers`]
     /// resolved them; it joins the deny and labels the boot line for a dropped default.
     pub(crate) identity: Vec<IdentityHeader>,
@@ -119,11 +117,11 @@ const FIXED_DENY: &[&str] = &[
 ];
 
 /// The fixed deny: the built-in names plus every header this server reads identity from.
-pub(crate) fn fixed_deny(trusted_headers: &[String]) -> BTreeSet<String> {
+pub(crate) fn fixed_deny(identity: &[IdentityHeader]) -> BTreeSet<String> {
     FIXED_DENY
         .iter()
         .map(|s| s.to_string())
-        .chain(trusted_headers.iter().map(|h| h.trim().to_ascii_lowercase()))
+        .chain(identity.iter().map(|h| h.name.trim().to_ascii_lowercase()))
         .collect()
 }
 
@@ -213,8 +211,7 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     if !handlers {
         return Ok(None);
     }
-    let names: Vec<String> = v.trusted_headers.iter().cloned().chain(v.identity.iter().map(|i| i.name.clone())).collect();
-    let deny = fixed_deny(&names);
+    let deny = fixed_deny(&v.identity);
     let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny, &v.identity)?;
     let redirect_origins = parse_origins(v.redirect_origins.unwrap_or(""))?;
     Ok(Some(HttpVerbsConfig {
@@ -271,7 +268,6 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
         webhook: webhook.as_deref(),
         request_headers: request_headers.as_deref(),
         redirect_origins: redirect_origins.as_deref(),
-        trusted_headers: Vec::new(),
         identity: identity_headers,
         secrets_mount,
     })?;

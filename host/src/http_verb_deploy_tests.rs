@@ -15,7 +15,7 @@ use tower::ServiceExt;
 use crate::app_state::AppState;
 use crate::grants_tests::{backends, token, uniq};
 use crate::http_verb::{
-    config_from_values, fixed_deny, EnvValues, HttpDecl, HttpVerbsConfig, Redirects, ENV_HANDLERS,
+    config_from_values, fixed_deny, EnvValues, IdentityHeader, HttpDecl, HttpVerbsConfig, Redirects, ENV_HANDLERS,
     ENV_REDIRECT_ORIGINS, ENV_REQUEST_HEADERS, ENV_WEBHOOK,
 };
 use crate::management::{deploy_params, DEPLOY_PARAMS};
@@ -147,9 +147,11 @@ fn a_ceiling_naming_a_fixed_deny_field_refuses_boot() {
 
 #[test]
 fn the_configured_identity_headers_join_the_deny() {
-    let trusted: Vec<String> = ["X-Forwarded-User", "X-Roles", "X-Groups", "X-Scopes"].map(String::from).to_vec();
+    let trusted: Vec<IdentityHeader> = ["X-Forwarded-User", "X-Roles", "X-Groups", "X-Scopes"]
+        .map(|n| IdentityHeader { name: n.to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" })
+        .to_vec();
     for name in ["x-forwarded-user", "X-Roles", "x-GROUPS", "x-scopes"] {
-        let v = EnvValues { request_headers: Some(name), trusted_headers: trusted.clone(), ..on() };
+        let v = EnvValues { request_headers: Some(name), identity: trusted.clone(), ..on() };
         let e = config_from_values(&v).expect_err(&format!("{name} carries identity here"));
         assert!(e.contains(ENV_REQUEST_HEADERS), "{name}: {e}");
     }
@@ -160,7 +162,7 @@ fn the_configured_identity_headers_join_the_deny() {
 
 #[test]
 fn the_fixed_deny_holds_the_draft_list_the_configured_names_and_the_connection_fields() {
-    let d = fixed_deny(&["X-Auth-Subject".to_string()]);
+    let d = fixed_deny(&[IdentityHeader { name: "X-Auth-Subject".to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" }]);
     for n in [
         "authorization", "proxy-authorization", "cookie", "cookie2",
         "x-forwarded-access-token", "x-auth-request-access-token", "x-pomerium-jwt-assertion",
@@ -696,13 +698,13 @@ async fn a_profile_deployment_declares_http_again() {
 /// for that name still refuses boot.
 #[test]
 fn a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling() {
-    let trusted = vec!["Accept-Language".to_string()];
-    let c = cfg(&EnvValues { trusted_headers: trusted.clone(), ..on() });
+    let trusted = vec![IdentityHeader { name: "Accept-Language".to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" }];
+    let c = cfg(&EnvValues { identity: trusted.clone(), ..on() });
     assert!(!c.ceiling.iter().any(|n| n == "accept-language"), "now an identity field: {:?}", c.ceiling);
     assert!(!c.allows_header("accept-language"));
     assert!(c.allows_header("accept"), "the other defaults stay");
     assert!(c.allows_header("content-type"));
-    let e = config_from_values(&EnvValues { trusted_headers: trusted, request_headers: Some("accept-language"), ..on() })
+    let e = config_from_values(&EnvValues { identity: trusted, request_headers: Some("accept-language"), ..on() })
         .expect_err("a ceiling entry that names an identity header refuses boot");
     assert!(e.contains(ENV_REQUEST_HEADERS), "{e}");
 }
