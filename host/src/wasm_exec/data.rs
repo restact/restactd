@@ -7295,6 +7295,129 @@ mod tests {
         );
     }
 
+    /// Records bus events in arrival order. The first write event after arming starts `delete` on another
+    /// thread, then waits long enough for that delete to take the object's lock if the writer has released it.
+    /// A write event published inside the writer's critical section therefore lands BEFORE the `onDelete`.
+    struct OrderProbe {
+        armed: std::sync::atomic::AtomicBool,
+        delete: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+        order: std::sync::Mutex<Vec<String>>,
+        deleter: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+    impl crate::events::EventTransport for OrderProbe {
+        fn publish(&self, _topic: &str, name: &str, _data: &str) -> u64 {
+            if name != "onDelete" && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let d = self.delete.get().expect("deleter installed").clone();
+                *self.deleter.lock().unwrap() = Some(std::thread::spawn(move || d()));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let mut order = self.order.lock().unwrap();
+            order.push(name.to_string());
+            order.len() as u64
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+    }
+
+    /// An executor wired to an [`OrderProbe`] whose racing delete is `delete(exec)`. Not armed until [`arm`].
+    fn order_probe(exec: WasmtimeExecutor, delete: impl Fn(&WasmtimeExecutor) + Send + Sync + 'static) -> (Arc<WasmtimeExecutor>, Arc<OrderProbe>) {
+        let exec = Arc::new(exec);
+        let probe = Arc::new(OrderProbe {
+            armed: Default::default(),
+            delete: Default::default(),
+            order: Default::default(),
+            deleter: Default::default(),
+        });
+        let e = exec.clone();
+        assert!(probe.delete.set(Arc::new(move || delete(&e))).is_ok());
+        exec.event_bus().set_transport(probe.clone());
+        (exec, probe)
+    }
+
+    /// Drop the seeding events and arm the probe for the write under test.
+    fn arm(probe: &OrderProbe) {
+        probe.order.lock().unwrap().clear();
+        probe.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Join the racing delete and assert the write event was recorded before the `onDelete`: a write whose event
+    /// is published after its lock is released can land after a delete's boundary (restact#1020).
+    fn assert_write_event_precedes_delete(probe: &OrderProbe, write_event: &str) {
+        let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the probe started the racing delete");
+        h.join().expect("the racing delete thread");
+        let order = probe.order.lock().unwrap().clone();
+        assert_eq!(order, [write_event, "onDelete"], "a write event must be on the bus before a racing delete's boundary");
+    }
+
+    fn plain_delete(path: &'static str) -> impl Fn(&WasmtimeExecutor) + Send + Sync + 'static {
+        move |e| {
+            let _ = e.object_delete(path, &alice(), false, None);
+        }
+    }
+
+    fn one_attr() -> crate::store::Attrs {
+        BTreeMap::from([("k".to_string(), serde_json::Value::from("v".to_string()))])
+    }
+
+    #[test]
+    fn issue_1020_data_plane_create_event_precedes_a_racing_delete() {
+        let (exec, probe) = order_probe(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"), plain_delete("rooms/r1"));
+        arm(&probe);
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("create");
+        assert_write_event_precedes_delete(&probe, "onCreate");
+    }
+
+    #[test]
+    fn issue_1020_data_plane_update_event_precedes_a_racing_delete() {
+        let (exec, probe) = order_probe(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"), plain_delete("rooms/r1"));
+        exec.object_put("rooms/r1", &alice(), one_attr(), None).expect("seed");
+        arm(&probe);
+        let mut next = one_attr();
+        next.insert("k".into(), serde_json::Value::from("w".to_string()));
+        exec.object_put("rooms/r1", &alice(), next, None).expect("update");
+        assert_write_event_precedes_delete(&probe, "onChange");
+    }
+
+    #[test]
+    fn issue_1020_verb_commit_event_precedes_a_racing_delete() {
+        verb_commit_event_precedes_delete(false);
+    }
+
+    /// The atomic-invocation commit (ADR-0046, `persist_atomic`).
+    #[test]
+    fn issue_1020_atomic_commit_event_precedes_a_racing_delete() {
+        verb_commit_event_precedes_delete(true);
+    }
+
+    fn verb_commit_event_precedes_delete(atomic: bool) {
+        {
+            let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+            exec.set_atomic_invocation(atomic);
+            let (exec, probe) = order_probe(exec, plain_delete("m1/1"));
+            put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+            let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+            let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+            d.instance_attrs.insert("ip".into(), "i".into());
+            d.wrote_instance.insert("ip".into());
+            arm(&probe);
+            super::persist_object_data_checked(&exec.ctx, &d, &bob()).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
+            assert_write_event_precedes_delete(&probe, "onChange");
+        }
+    }
+
+    #[test]
+    fn issue_1020_secret_mount_put_event_precedes_a_racing_delete() {
+        let (exec, _backend) = exec_secrets();
+        let (exec, probe) = order_probe(exec, |e| {
+            let _ = e.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false);
+        });
+        arm(&probe);
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
+            .expect("create");
+        assert_write_event_precedes_delete(&probe, "onCreate");
+    }
+
     /// restact#983 round 2: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
     /// refused as a store fault and the object is untouched. (Not asserted: that no `onDelete` hook fired; the
     /// refusal returns before `on_object_delete`, and a deterministic hook probe needs a deployed guest.)

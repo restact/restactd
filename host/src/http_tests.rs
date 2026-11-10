@@ -30308,3 +30308,86 @@ mod issue_999_native_blob_read {
         assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
     }
 }
+
+// ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
+
+/// Records bus events in arrival order; the first event after arming starts `delete` on another thread and
+/// waits 100 ms, so an event published outside the writer's lock lands after that delete's `onDelete`.
+struct DeployOrderProbe {
+    armed: std::sync::atomic::AtomicBool,
+    delete: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    order: std::sync::Mutex<Vec<String>>,
+    deleter: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+impl crate::events::EventTransport for DeployOrderProbe {
+    fn publish(&self, _topic: &str, name: &str, _data: &str) -> u64 {
+        if name != "onDelete" && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let d = self.delete.get().expect("deleter installed").clone();
+            *self.deleter.lock().unwrap() = Some(std::thread::spawn(move || d()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut order = self.order.lock().unwrap();
+        order.push(name.to_string());
+        order.len() as u64
+    }
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+        (Vec::new(), 0)
+    }
+}
+
+/// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
+/// bus records into a [`DeployOrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
+fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, Arc<DeployOrderProbe>) {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let exec = Arc::new(
+        WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
+            .expect("exec"),
+    );
+    let probe = Arc::new(DeployOrderProbe {
+        armed: std::sync::atomic::AtomicBool::new(armed),
+        delete: Default::default(),
+        order: Default::default(),
+        deleter: Default::default(),
+    });
+    let e = exec.clone();
+    let del: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = e.object_delete("ws/notyet", &crate::auth::Principal::anonymous(), false, None);
+    });
+    assert!(probe.delete.set(del).is_ok());
+    exec.event_bus().set_transport(probe.clone());
+    let st = mk_state_bound(exec, None, Default::default(), crate::policy::ObjectBinding::AutoCreate);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.coordinator = coord;
+    (Arc::new(st), fs, probe)
+}
+
+#[tokio::test]
+async fn issue_1020_deploy_auto_create_event_precedes_a_racing_delete() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _fs, probe) = deploy_order_fx(true);
+    deploy_demo(&st, "verb=ws/notyet:squat&kind=action", &demo).await;
+    let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the auto-create published an event");
+    h.join().expect("the racing delete thread");
+    assert_eq!(
+        *probe.order.lock().unwrap(),
+        ["onCreate", "onDelete"],
+        "the auto-create's onCreate must be on the bus before a racing delete's boundary"
+    );
+}
+
+#[tokio::test]
+async fn issue_1020_failed_deploy_publishes_no_oncreate_for_the_object_it_removes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs, probe) = deploy_order_fx(false);
+    fs.fail_put_deployment();
+    let (s, body) = upload(&st, "verb=ws/notyet:squat&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
+    assert!(!s.is_success(), "the injected put_deployment fault must fail the deploy: {s} {body}");
+    assert_eq!(get(&st, "/v1/ws/notyet").await.0, StatusCode::NOT_FOUND, "the failed deploy removed the object it auto-created");
+    assert!(
+        !probe.order.lock().unwrap().iter().any(|n| n == "onCreate"),
+        "a discarded auto-create must leave no onCreate on the bus: {:?}",
+        probe.order.lock().unwrap()
+    );
+}
