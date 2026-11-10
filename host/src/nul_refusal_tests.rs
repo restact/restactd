@@ -634,7 +634,7 @@ fn with_pg_shared(st: &mut Arc<AppState>, backend: &str) {
     #[cfg(feature = "postgres")]
     if backend == "postgres" {
         let url = std::env::var("RESTACT_DATABASE_URL").expect("RESTACT_DATABASE_URL (the postgres backend is live)");
-        let pg = crate::pg::tests::connect_serialized(&url).expect("connect postgres");
+        let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
         Arc::get_mut(st).expect("state already shared").shared = pg.shared;
     }
 }

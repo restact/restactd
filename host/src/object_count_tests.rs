@@ -75,11 +75,7 @@ fn pg_url() -> Option<String> {
 
 #[cfg(feature = "postgres")]
 fn pg_store(url: &str, cap: Option<u64>) -> Arc<dyn Store> {
-    let backend = {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::PgBackend::connect(url).expect("connect the PostgreSQL test backend")
-    };
+    let backend = crate::pg::test_support::backend(url).expect("connect the PostgreSQL test backend");
     Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend, cap))
 }
 

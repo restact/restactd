@@ -1007,10 +1007,10 @@ async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
 // =========================================================================
 
 #[cfg(feature = "postgres")]
-fn second_pg_store() -> Option<Arc<dyn Store>> {
+fn second_pg_store(budget: crate::pg::test_support::Budget) -> Option<Arc<dyn Store>> {
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(url) if !url.is_empty() => Some(
-            crate::pg::tests::connect_serialized(&url)
+            crate::pg::test_support::connect_in(budget, &url)
                 .expect("second PostgreSQL connection")
                 .store,
         ),
@@ -1022,10 +1022,13 @@ fn second_pg_store() -> Option<Arc<dyn Store>> {
 /// PostgreSQL database. SKIPs (loudly) without `RESTACT_DATABASE_URL`.
 #[cfg(feature = "postgres")]
 fn two_nodes() -> Option<(crate::grants_tests::Backend, Arc<dyn Store>)> {
-    let pg = crate::grants_tests::backends_exclusive()
+    // Both nodes are reserved before either connects, so two-node tests cannot hold one each and wait on the other's.
+    use crate::pg::test_support as ts;
+    let mut hold = ts::reserve(2 * ts::POOLS_WEIGHT);
+    let pg = crate::grants_tests::backends_exclusive_in(hold.split(ts::POOLS_WEIGHT))
         .into_iter()
         .find(|b| b.name == "postgres")?;
-    let other = second_pg_store()?;
+    let other = second_pg_store(hold)?;
     Some((pg, other))
 }
 

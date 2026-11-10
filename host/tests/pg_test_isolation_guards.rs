@@ -5,12 +5,14 @@
 //! `host/src`. Production code is exempt. Comments and string literals are blanked first, so
 //! a doc line that mentions a call is not a call.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The ONE place allowed to write `RESTACT_PG_ALLOW_PLAINTEXT` to a value of its own choosing,
 /// and to open PostgreSQL backends for tests. The fix creates it (`pg::test_support`, cfg(test)
-/// + postgres): it sets the opt-out only when unset (via `crate::env_switch`) and takes the
+/// and postgres): it sets the opt-out only when unset (via `crate::env_switch`) and takes the
 /// process-wide connection permit before building a pool.
 const SHARED_TEST_HELPER: &str = "host/src/pg/test_support.rs";
 
@@ -106,7 +108,7 @@ fn blank(src: &str) -> String {
             }
             if j < n && b[j] == b'"' {
                 let mut close = vec![b'"'];
-                close.extend(std::iter::repeat(b'#').take(hashes));
+                close.extend(std::iter::repeat_n(b'#', hashes));
                 let s = j + 1;
                 let mut k = s;
                 while k + close.len() <= n && b[k..k + close.len()] != close[..] {

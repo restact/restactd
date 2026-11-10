@@ -567,20 +567,14 @@ mod tests {
             eprintln!("SKIP pg_cancelled_operation_error_is_the_full_problem_value: RESTACT_DATABASE_URL unset");
             return;
         };
-        let pg = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            crate::pg::connect(&url).expect("connect postgres")
-        };
+        let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
         crate::shared_state::tests::assert_cancelled_error_shape(pg.shared.as_ref());
     }
 
     /// The scratch connection the `op_list` tests drive directly: a `PgSharedState` over its
     /// own backend (migrated, no prune loop), so a test can also reach the pool.
     fn op_backend(url: &str) -> Arc<PgBackend> {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        PgBackend::connect(url).expect("connect postgres")
+        crate::pg::test_support::backend(url).expect("connect postgres")
     }
 
     fn op_url(what: &str) -> Option<String> {

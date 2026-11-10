@@ -67,16 +67,27 @@ enum PgGuard {
 pub(crate) static PG_SHARED: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub(crate) fn backends() -> Vec<Backend> {
-    backends_with(false)
+    backends_with(false, None)
 }
 
 /// As [`backends`], but the PostgreSQL backend is held exclusively (for a test
 /// that does something database-wide, such as an off-switch boot).
 pub(crate) fn backends_exclusive() -> Vec<Backend> {
-    backends_with(true)
+    backends_with(true, None)
 }
 
-fn backends_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool) -> Vec<Backend> {
+/// As [`backends_exclusive`], with the PostgreSQL backend built over units the test already reserved
+/// (a test that also opens a second node reserves both at once).
+#[cfg(feature = "postgres")]
+pub(crate) fn backends_exclusive_in(budget: crate::pg::test_support::Budget) -> Vec<Backend> {
+    backends_with(true, Some(budget))
+}
+
+fn backends_with(
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool,
+    #[cfg(feature = "postgres")] mut pg_budget: Option<crate::pg::test_support::Budget>,
+    #[cfg(not(feature = "postgres"))] _pg_budget: Option<()>,
+) -> Vec<Backend> {
     let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None, #[cfg(feature = "postgres")] _pg: None }];
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open(dir.path()).expect("open FsStore");
@@ -90,7 +101,11 @@ fn backends_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
                 } else {
                     PgGuard::Shared(PG_SHARED.read().unwrap_or_else(|e| e.into_inner()))
                 };
-                let pg = crate::pg::tests::connect_serialized(&url).expect("connect the PostgreSQL test backend");
+                let pg = match pg_budget.take() {
+                    Some(b) => crate::pg::test_support::connect_in(b, &url),
+                    None => crate::pg::test_support::connect(&url),
+                }
+                .expect("connect the PostgreSQL test backend");
                 v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard) });
             }
             _ => {

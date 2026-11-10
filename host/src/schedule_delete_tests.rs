@@ -327,7 +327,7 @@ fn legs() -> Vec<Leg> {
         Ok(url) if !url.is_empty() => {
             // Shared with the other suites' PostgreSQL legs: this test deletes only its own rows.
             let guard = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
-            let pg = crate::pg::tests::connect_serialized(&url).expect("connect the PostgreSQL test backend");
+            let pg = crate::pg::test_support::connect(&url).expect("connect the PostgreSQL test backend");
             v.push(Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: Some(guard) });
         }
         _ => {
@@ -753,7 +753,7 @@ fn second_node(leg: &Leg, runner: &str, keep: &str) -> Option<Fx> {
         return None;
     }
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty())?;
-    let pg = crate::pg::tests::connect_serialized(&url).expect("connect node B to the PostgreSQL test backend");
+    let pg = crate::pg::test_support::connect(&url).expect("connect node B to the PostgreSQL test backend");
     let leg_b = Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: None };
     let b = fx(&leg_b, runner);
     // B learns the shared deployments (the verb) and registrations the way a peer's reconcile does.
@@ -764,12 +764,20 @@ fn second_node(leg: &Leg, runner: &str, keep: &str) -> Option<Fx> {
     Some(b)
 }
 
+/// Reserve both nodes' connections before either connects, so two such tests cannot hold one each and wait on the other's.
+#[cfg(feature = "postgres")]
+fn reserve_two_nodes() -> Option<crate::pg::test_support::Scope> {
+    use crate::pg::test_support as ts;
+    std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()).map(|_| ts::scope(ts::reserve(2 * ts::POOLS_WEIGHT)))
+}
+
 /// A schedule that node B claimed, parked on B's wasm permit, is deleted (204) on node A. B must
 /// not start the firing: the check made just before the invoke reads the shared store.
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
     let Some(runner) = have_runner() else { return };
+    let _two_nodes = reserve_two_nodes();
     for leg in legs() {
         if leg.name != "postgres" {
             continue;
@@ -813,6 +821,7 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
 #[tokio::test]
 async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
     let Some(runner) = have_runner() else { return };
+    let _two_nodes = reserve_two_nodes();
     for leg in legs() {
         if leg.name != "postgres" {
             continue;
