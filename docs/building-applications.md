@@ -194,7 +194,9 @@ construction. `invoke`, `object_put` and `object_put_blob` can run guest code (a
 hook), so each takes the request's in-flight slot and a global permit first. A request over its
 per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a saturated host gets
 `unavailable` after waiting up to 5 s (answer `503` with `Retry-After: 1`). The slot is billed to
-the request's own caller, not to the `&Principal` the call runs as. `object_put_blob` refuses a content type that is not exactly one media type with
+the request's own caller, not to the `&Principal` the call runs as. The quotas follow the `&Principal` the call runs as, under the data plane's rules and with no operator exemption: `invoke`
+and a JSON `object_put` count against its `RESTACT_QUOTA_CALLS` (and fuel), and `object_put_blob` is also checked and debited
+against its `RESTACT_QUOTA_STORAGE_BYTES`. A route that wants the request's caller charged passes the caller's principal. A write that fires a lifecycle hook charges the hook to the hook's owner, as on the data plane. `object_put_blob` refuses a content type that is not exactly one media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns

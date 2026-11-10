@@ -828,9 +828,16 @@ impl RouteExecutor {
         check_addressable(path)?;
         // A write can fire a lifecycle hook, which is guest code.
         let _admitted = self.admit()?;
+        // The passed principal pays the call quota, as on the data plane (no operator exemption).
+        let tenant = principal.label();
+        if let Some(hit) = self.inner.quota_exceeded(tenant) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
+        let created = self.inner.object_put(path, principal, incoming, None).map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -855,7 +862,18 @@ impl RouteExecutor {
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
         let _admitted = self.admit()?;
-        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
+        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
+        // charged to the passed principal, with no operator exemption.
+        let tenant = principal.label();
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
+        let created = self
+            .inner
+            .object_put_blob_origin(path, principal, content_type, bytes, None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
