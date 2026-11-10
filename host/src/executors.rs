@@ -42,10 +42,11 @@ pub const DAMAGED_VALUE: &str = "the stored value is damaged";
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
 /// [`Executor::object_get_repr`] so the handler reads the attribute map once.
 pub enum ObjectRepr {
-    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)`.
-    Binary { content_type: String, bytes: Vec<u8> },
+    /// A content-addressed binary value (`$blob`) — `(content_type, bytes)` and its ADR-0148 tag.
+    Binary { content_type: String, bytes: Vec<u8>, etag: String },
     /// The caller-readable JSON properties (per-property ACL applied).
-    Json(crate::store::Attrs),
+    /// The properties and the ADR-0148 tag of the same snapshot.
+    Json(crate::store::Attrs, String),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
     /// The object store failed (own record unreadable, or the governing-policy
@@ -360,8 +361,8 @@ pub(crate) trait Executor: Send + Sync {
     /// **newly created** by this write (no prior stored data), decided under the
     /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
     /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair (ADR-0061,
-    /// feature `atomic-conditional`; restact#182), evaluated against the object's
-    /// caller-readable ETag INSIDE the write lock and AFTER the write authorization
+    /// feature `atomic-conditional`; restact#182), evaluated against the
+    /// object's tag (ADR-0148) INSIDE the write lock and AFTER the write authorization
     /// gate (RFC 9110 13.2.1: a caller who may not write gets `403`, never `412`), so
     /// two racing conditional writers resolve to exactly one success + one
     /// `PreconditionFailed` (412) and `If-None-Match: *` is a create-only write.
@@ -410,7 +411,7 @@ pub(crate) trait Executor: Send + Sync {
     /// reference (ADR-0053). Gated by the object-level write policy. Returns
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
-    /// the current ETag (a blob's is its content hash, as `GET` serves) under the
+    /// the object's current tag (ADR-0148, as `GET` serves) under the
     /// write lock after the write authorization gate.
     fn object_put_blob(
         &self,

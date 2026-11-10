@@ -431,9 +431,15 @@ mod tests {
         Some(crate::pg::connect(&url).expect("connect postgres"))
     }
 
-    fn unique_topic(tag: &str) -> String {
+    /// `<pid>x<nanos>x<seq>`: the counter keeps parallel tests apart, since macOS clocks tick in microseconds (restact#1209).
+    fn unique_suffix() -> String {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        format!("pgev{}x{n}/{tag}", std::process::id())
+        format!("{}x{n}x{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn unique_topic(tag: &str) -> String {
+        format!("pgev{}/{tag}", unique_suffix())
     }
 
     /// restact#983: an append that PostgreSQL rejects (a NUL byte is invalid in `text`) is reported as seq 0 and
@@ -530,7 +536,7 @@ mod tests {
         };
         let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
-        let name = format!("evlog{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let name = format!("evlog{}", unique_suffix());
         let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");

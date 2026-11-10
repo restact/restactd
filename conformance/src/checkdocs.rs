@@ -269,6 +269,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/COND-01" Core "Consistency";
     "OPT/COND-02" Core "Consistency";
     "OPT/COND-03" Core "Consistency";
+    "OPT/ETAG-POLICY-01" Core "Consistency";
+    "OPT/ETAG-POLICY-02" Core "Consistency";
+    "OPT/ETAG-POLICY-03" Core "Consistency";
+    "OPT/ETAG-POLICY-BIN" Core "Consistency";
     "OPT/DATAPLANE-01" Core "Object data (the noun)";
     "OPT/BINARY-01" Objects "Relationship to REST:ACT";
     "OPT/BINARY-02" Objects "Relationship to REST:ACT";

@@ -1793,6 +1793,134 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
 
+    // The object ETag covers the object's own `$policy` (ADR-0148, restactd#252): a policy write
+    // must change the tag, so an `If-Match` taken before it is refused and nothing is written.
+    // Each check uses its own path and deletes it.
+    fn etag_path(tag: &str) -> String {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("/v1/conf-etag/{tag}-{}-{uniq}", std::process::id())
+    }
+    const ETAG_POLICY_A: &[u8] = br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#;
+    const ETAG_POLICY_B: &[u8] = br#"{"$policy":{"read":["public"],"write":["public","role:conf-etag"],"delete":["public"]}}"#;
+    fn etag_get(c: &Client, path: &str) -> Result<(String, Resp), String> {
+        let got = c.send("GET", path, &[], None)?;
+        status(&got, 200)?;
+        let tag = got.etag.clone().ok_or("the GET carries no ETag")?;
+        Ok((tag, got))
+    }
+    if gate(r, "OPT/ETAG-POLICY-01", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-01", "object-policy") {
+        r.run("OPT/ETAG-POLICY-01", Optional("conditional-requests"), |c| {
+            let path = etag_path("m");
+            let j = &[("content-type", "application/json")];
+            let checked = (|| {
+                stored(&c.send("PUT", &path, j, Some(br#"{"a":"1"}"#))?)?;
+                let (t0, g0) = etag_get(c, &path)?;
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_A))?)?;
+                let (t1, g1) = etag_get(c, &path)?;
+                if g1.body != g0.body {
+                    return Err(format!("control: the policy write changed the body: {}", truncate(&g1.body)));
+                }
+                if t1 == t0 {
+                    return Err("a `$policy` write did not change the ETag".into());
+                }
+                // A member write conditional on the pre-policy tag is refused and writes nothing.
+                let h = &[("content-type", "application/json"), ("if-match", t0.as_str())];
+                status(&c.send("PUT", &path, h, Some(br#"{"a":"2"}"#))?, 412)?;
+                let after = c.send("GET", &path, &[], None)?;
+                status(&after, 200)?;
+                contains(&after.body, "\"a\":\"1\"")?;
+                // The current tag still writes.
+                let h = &[("content-type", "application/json"), ("if-match", t1.as_str())];
+                stored(&c.send("PUT", &path, h, Some(br#"{"a":"2"}"#))?)
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    if gate(r, "OPT/ETAG-POLICY-02", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-02", "object-policy") && gate(r, "OPT/ETAG-POLICY-02", "object-policy-read") {
+        r.run("OPT/ETAG-POLICY-02", Optional("conditional-requests"), |c| {
+            let path = etag_path("p");
+            let j = &[("content-type", "application/json")];
+            let checked = (|| {
+                stored(&c.send("PUT", &path, j, Some(br#"{"a":"1"}"#))?)?;
+                let (t0, _) = etag_get(c, &path)?;
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_A))?)?;
+                let raw_uri = format!("{path}?meta=policy&raw=1");
+                let before = c.send("GET", &raw_uri, &[], None)?;
+                status(&before, 200)?;
+                // A concurrent editor held the pre-policy tag: its `$policy` write is refused.
+                let h = &[("content-type", "application/json"), ("if-match", t0.as_str())];
+                status(&c.send("PUT", &path, h, Some(ETAG_POLICY_B))?, 412)?;
+                let after = c.send("GET", &raw_uri, &[], None)?;
+                status(&after, 200)?;
+                if after.body != before.body {
+                    return Err(format!("a refused `$policy` write changed the policy: {} -> {}", truncate(&before.body), truncate(&after.body)));
+                }
+                // The current tag writes it.
+                let (t1, _) = etag_get(c, &path)?;
+                let h = &[("content-type", "application/json"), ("if-match", t1.as_str())];
+                stored(&c.send("PUT", &path, h, Some(ETAG_POLICY_B))?)?;
+                let changed = c.send("GET", &raw_uri, &[], None)?;
+                status(&changed, 200)?;
+                contains(&changed.body, "role:conf-etag")
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    if gate(r, "OPT/ETAG-POLICY-03", "conditional-requests") && gate(r, "OPT/ETAG-POLICY-03", "object-policy") && gate(r, "OPT/ETAG-POLICY-03", "put-null-removes") {
+        r.run("OPT/ETAG-POLICY-03", Optional("conditional-requests"), |c| {
+            let path = etag_path("n");
+            let j = &[("content-type", "application/json")];
+            let checked = (|| {
+                stored(&c.send("PUT", &path, j, Some(br#"{"a":"1"}"#))?)?;
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_A))?)?;
+                let (t0, _) = etag_get(c, &path)?;
+                // Another editor changes the policy; a removal conditional on the earlier tag is refused.
+                stored(&c.send("PUT", &path, j, Some(ETAG_POLICY_B))?)?;
+                let (t1, _) = etag_get(c, &path)?;
+                if t1 == t0 {
+                    return Err("a `$policy` rewrite did not change the ETag".into());
+                }
+                let h = &[("content-type", "application/json"), ("if-match", t0.as_str())];
+                status(&c.send("PUT", &path, h, Some(br#"{"$policy":null}"#))?, 412)?;
+                // The removal with the current tag lands and changes the tag again.
+                let h = &[("content-type", "application/json"), ("if-match", t1.as_str())];
+                stored(&c.send("PUT", &path, h, Some(br#"{"$policy":null}"#))?)?;
+                let (t2, _) = etag_get(c, &path)?;
+                if t2 == t1 {
+                    return Err("a `$policy` removal did not change the ETag".into());
+                }
+                Ok(())
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+    if gate(r, "OPT/ETAG-POLICY-BIN", "binary-values") && gate(r, "OPT/ETAG-POLICY-BIN", "object-policy") {
+        r.run("OPT/ETAG-POLICY-BIN", Optional("conditional-requests"), |c| {
+            let path = etag_path("b");
+            let checked = (|| {
+                bin_put(c, &path, "image/png", BIN_A)?;
+                let (t0, _) = etag_get(c, &path)?;
+                stored(&c.send("PUT", &path, &[("content-type", "application/json")], Some(ETAG_POLICY_A))?)?;
+                let (t1, got) = etag_get(c, &path)?;
+                if got.body_bytes != BIN_A {
+                    return Err("the policy write on a binary object changed its bytes".into());
+                }
+                if t1 == t0 {
+                    return Err("a `$policy` write on a binary object did not change the tag its GET serves".into());
+                }
+                Ok(())
+            })();
+            let _ = c.send("DELETE", &path, &[], None);
+            checked
+        });
+    }
+
     // Binary object values (feature `binary-values`, registry feature-tokens.md): a non-JSON `PUT
     // /v1/<obj>` stores the body, and a `GET` serves the bytes with the stored content type and an
     // entity tag. The payload is deliberately not UTF-8 and not JSON. The tag-changes-on-overwrite
