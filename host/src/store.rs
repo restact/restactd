@@ -5748,7 +5748,7 @@ mod tests {
     //     (`pg/store.rs`'s `map_deployment_row_err`), which turns the same
     //     condition into `io::Error::other("invalid deployments record
     //     (schema mismatch)")` — no stored content, no position (`from_value`
-    //     has none) — which reaches HTTP as 500 `store-error` via
+    //     has none) — which reaches HTTP as 503 `unavailable` via
     //     `DeployError::Io` (`management.rs`'s deploy/rollback handlers).
     //
     // A sentinel value is planted inside the corrupt JSON's `fuel` field

@@ -425,16 +425,16 @@ async fn vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_th
     }
 }
 
-/// A count that cannot be read refuses the creation with the store-error response, never `quota`.
+/// A count that cannot be read refuses the creation as a store fault (503 `unavailable`), never `quota`.
 #[tokio::test(flavor = "multi_thread")]
-async fn vq_an_unreadable_count_is_a_store_error_not_a_quota_refusal() {
+async fn vq_an_unreadable_count_is_a_store_fault_not_a_quota_refusal() {
     let fs = crate::admin_reown_tests::FailStore::new(Arc::new(MemStore::new()));
     let st = state(fs.clone(), Some(5), None);
     assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, "setup");
     fs.fail_deployments(true);
     let r = deploy_wasm(&st, "alice", "q:a2", false, &[]).await;
-    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
-    assert_eq!(r.json["restact_code"], "store-error", "{}", r.text);
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert_eq!(r.json["restact_code"], "unavailable", "{}", r.text);
 }
 
 // ---- boot deploys are exempt ---------------------------------------------------------------

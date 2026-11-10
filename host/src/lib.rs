@@ -212,6 +212,15 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+/// Host faults answer `internal` / `unavailable`.
+#[cfg(test)]
+mod fault_codes_tests;
+/// Request content over a size cap answers `payload-too-large`.
+#[cfg(test)]
+mod payload_too_large_tests;
+/// The egress and llm refusals carry registered codes.
+#[cfg(test)]
+mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 mod dropped_write_tests;
@@ -1341,7 +1350,18 @@ fn configure_host() -> HostBuilder {
             }
             match rc.mediated_call(req) {
                 // D8: the feature does not exist on this host.
-                None => Ok(RouteResponse::status(404, EgressError::UNAVAILABLE)),
+                None => Ok(RouteResponse {
+                    status: 404,
+                    content_type: "application/problem+json".to_string(),
+                    body: serde_json::to_vec(&http_util::problem_value(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "no resource at /demo/egress".into(),
+                        "/demo/egress",
+                    ))
+                    .unwrap_or_default(),
+                    headers: Vec::new(),
+                }),
                 Some(Err(e)) => {
                     let body = serde_json::json!({
                         "restact_code": e.code,
@@ -2773,9 +2793,13 @@ pub(crate) fn build_router_rooted(
     } else {
         router.fallback(site::not_found)
     };
+    // axum's body-limit rejection is a bare text 413; answer it as the problem document every
+    // other request-size refusal is. Layered here, before the embedder routes and the MCP facet
+    // exist, so their own 413 bodies are never rewritten.
+    router = router.layer(axum::middleware::from_fn(body_limit_problem_middleware));
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
-    // before the body-limit layer + before state is baked in, so each sees the same
+    // before DefaultBodyLimit + before state is baked in, so each sees the same
     // limits and the shared `AppState`. The stock host registers none (empty vec → no
     // change). A path that collides with a built-in route panics at build time (an
     // embedder error, surfaced loudly).
@@ -2784,7 +2808,7 @@ pub(crate) fn build_router_rooted(
     }
     // The optional remote MCP facet (ADR-0093): a no-op when `state.mcp_enabled`
     // is false (the default) — added at the same point as the custom routes
-    // above, for the same reason (before the body-limit layer + before state is
+    // above, for the same reason (before DefaultBodyLimit + before state is
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
@@ -2821,6 +2845,29 @@ pub(crate) fn build_router_rooted(
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+fn body_too_large_problem() -> Response {
+    problem(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload-too-large",
+        "request body is over the size limit".into(),
+        "",
+    )
+}
+
+/// Rewrites a 413 that is not already a problem document (axum's `DefaultBodyLimit` rejection).
+async fn body_limit_problem_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let resp = next.run(req).await;
+    let is_problem = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/problem+json"));
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE && !is_problem {
+        return body_too_large_problem();
+    }
+    resp
 }
 
 tokio::task_local! {
@@ -3038,12 +3085,7 @@ fn custom_route_handler(
                     .await
                 {
                     Ok(b) => b,
-                    Err(_) => {
-                        return Response::builder()
-                            .status(StatusCode::PAYLOAD_TOO_LARGE)
-                            .body(Body::from("request body too large"))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
+                    Err(_) => return body_too_large_problem(),
                 };
                 let headers: Vec<(String, String)> = parts
                     .headers
@@ -3907,7 +3949,7 @@ async fn authenticate_request_inner(
                 Err(join) => {
                     return Err(problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("auth task failed: {join}"),
                         "",
                     ))
@@ -4028,7 +4070,7 @@ async fn delegated_principal(
         .map_err(|e| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("auth task failed: {e}"),
                 "",
             )
@@ -4036,8 +4078,8 @@ async fn delegated_principal(
         .map_err(|e| {
             tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
             problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 "grant store unavailable".into(),
                 "",
             )
@@ -4173,7 +4215,7 @@ async fn list_objects_handler_inner(
     .unwrap_or_else(|j| {
         problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("object-listing task failed: {j}"),
             "",
         )
@@ -4910,7 +4952,7 @@ async fn handle_v1_inner(
                     .unwrap_or_else(|j| {
                         problem(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "host-error",
+                            "internal",
                             format!("meta task failed: {j}"),
                             &path,
                         )
@@ -5071,7 +5113,7 @@ async fn handle_v1_inner(
             .unwrap_or_else(|j| {
                 problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("data-plane task failed: {j}"),
                     &path,
                 )
@@ -5221,7 +5263,7 @@ async fn handle_v1_inner(
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("management task failed: {j}"),
                         &route,
                     )

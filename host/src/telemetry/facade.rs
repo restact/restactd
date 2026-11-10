@@ -247,8 +247,8 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
-        // `"host-error"` sentinel now — every OTHER case this used to
-        // classify by `code` (a guest's own chosen code, an execute
+        // `"internal"` sentinel — every OTHER case
+        // classified by `code` (a guest's own chosen code, an execute
         // refusal, a busy loop) is tagged NATIVELY, in-process, on the
         // worker, via `invoke_outcome`/`wire_tag_for` and sent on the wire,
         // before it is ever flattened to this `code` string — so this arm
@@ -673,7 +673,7 @@ pub(crate) fn record_egress_connector(span: &tracing::Span, connector: &str) {
 /// is already a fixed `&'static str` constant `egress.rs` alone defines —
 /// this is a type layer over an already-closed taxonomy, never a new source
 /// of truth, and `Other` is a defensive catch-all (never expected to be
-/// hit; `egress.rs` mints no code outside this list) rather than a panic,
+/// hit; `egress.rs` mints no code outside this list, `llm.rs`'s kind-mismatch included) rather than a panic,
 /// the same reasoning behind `WireOutcomeTag`'s `Unknown` fallback variant: a
 /// `&'static str` origin can't be proven exhaustive at compile time the way
 /// a native Rust enum (`InvokeError`) can.
@@ -699,11 +699,11 @@ pub(crate) enum EgressOutcome {
     EgressBoundsExceeded,
     EgressUpstreamError,
     PlaceholderInCallerData,
-    EgressBusy,
-    EgressMethodRefused,
-    ConnectorTypedNotHttp,
     ConnectorBirthUngoverned,
-    EgressUnavailableInWorker,
+    Unavailable,
+    InvalidInput,
+    Internal,
+    ConnectorKindMismatch,
     /// Defensive catch-all — see the doc comment above.
     Other(&'static str),
 }
@@ -731,11 +731,11 @@ impl EgressOutcome {
             EgressOutcome::EgressBoundsExceeded => "egress-bounds-exceeded",
             EgressOutcome::EgressUpstreamError => "egress-upstream-error",
             EgressOutcome::PlaceholderInCallerData => "placeholder-in-caller-data",
-            EgressOutcome::EgressBusy => "egress-busy",
-            EgressOutcome::EgressMethodRefused => "egress-method-refused",
-            EgressOutcome::ConnectorTypedNotHttp => "connector-typed-not-http",
             EgressOutcome::ConnectorBirthUngoverned => "connector-birth-ungoverned",
-            EgressOutcome::EgressUnavailableInWorker => "egress-unavailable-in-worker",
+            EgressOutcome::Unavailable => "unavailable",
+            EgressOutcome::InvalidInput => "invalid-input",
+            EgressOutcome::Internal => "internal",
+            EgressOutcome::ConnectorKindMismatch => "connector-kind-mismatch",
             EgressOutcome::Other(code) => code,
         }
     }
@@ -761,11 +761,11 @@ impl EgressOutcome {
             "egress-bounds-exceeded" => EgressOutcome::EgressBoundsExceeded,
             "egress-upstream-error" => EgressOutcome::EgressUpstreamError,
             "placeholder-in-caller-data" => EgressOutcome::PlaceholderInCallerData,
-            "egress-busy" => EgressOutcome::EgressBusy,
-            "egress-method-refused" => EgressOutcome::EgressMethodRefused,
-            "connector-typed-not-http" => EgressOutcome::ConnectorTypedNotHttp,
             "connector-birth-ungoverned" => EgressOutcome::ConnectorBirthUngoverned,
-            "egress-unavailable-in-worker" => EgressOutcome::EgressUnavailableInWorker,
+            "unavailable" => EgressOutcome::Unavailable,
+            "invalid-input" => EgressOutcome::InvalidInput,
+            "internal" => EgressOutcome::Internal,
+            "connector-kind-mismatch" => EgressOutcome::ConnectorKindMismatch,
             other => EgressOutcome::Other(other),
         }
     }
@@ -1503,7 +1503,7 @@ pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// rule as every other diagnostic this crate emits (D1).
 pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// ADR-0100 B.6 cluster 1: `registrations.rs`'s schedule/subscription
-/// diagnostics (a quota-exceeded skip, a firing-task/claim-persist failure,
+/// diagnostics (a quota skip, a firing-task/claim-persist failure,
 /// a min-gap drop, a lagged subscription-delivery skip, and the `postgres`-
 /// feature reload failure) — a `tracing` event target rather than a raw
 /// `eprintln!`, so each is subject to the SAME export-filter admission rule
@@ -1957,7 +1957,7 @@ mod tests {
     /// is ever flattened to a `code` string — so the only `Remote` the
     /// parent's `invoke_outcome` ever sees (reached only for host-side
     /// failures that never got a worker to classify anything) is
-    /// `host_err`'s own `"host-error"` sentinel. An earlier design
+    /// `host_err`'s own `"internal"` sentinel. An earlier design
     /// re-derived a tag from `Remote`'s `code` (`"forbidden"` →
     /// policy-denied, `"cpu-budget"`/`"quota"` → fuel-exhausted) — retired,
     /// because `code` can be a guest's own chosen string, so classifying by
@@ -1967,11 +1967,12 @@ mod tests {
     /// that used to steer, now classifies `WorkerFailed`.
     #[test]
     fn remote_always_classifies_worker_failed_regardless_of_code() {
-        for code in ["forbidden", "cpu-budget", "quota", "host-error", "script-error", ""] {
+        for code in ["forbidden", "cpu-budget", "quota", "internal", "script-error", ""] {
             let err = InvokeError::Remote {
                 status: 500,
                 code: code.to_string(),
                 detail: String::new(),
+                over_limit: false,
             };
             assert_eq!(
                 invoke_outcome(&Err(err)),
@@ -2057,7 +2058,7 @@ mod tests {
         // one of these codes, regardless of which one the guest chose.
         let guest_reserved_codes = [
             "forbidden",
-            "host-error",
+            "internal",
             "cpu-budget",
             "quota",
             "timeout",

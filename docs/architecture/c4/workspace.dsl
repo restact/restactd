@@ -186,7 +186,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_bootstrap_store = restactd.host.bootstrap -> restactd.host.store "uses" "" "Minor"
         r_bootstrap_wasm_exec = restactd.host.bootstrap -> restactd.host.wasm_exec "uses" "" "Minor"
         r_budget_auth = restactd.host.budget -> restactd.host.auth "uses" "" "Minor"
-        r_budget_egress = restactd.host.budget -> restactd.host.egress "uses" "" "Minor"
         r_budget_store = restactd.host.budget -> restactd.host.store "uses" "" "Minor"
         r_budget_wasm_exec = restactd.host.budget -> restactd.host.wasm_exec "uses"
         r_checkpoint_app_state = restactd.host.checkpoint -> restactd.host.app_state "uses" "" "Minor"
@@ -304,7 +303,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_process_exec_telemetry = restactd.host.process_exec -> restactd.host.telemetry "uses"
         r_process_exec_wasm_exec = restactd.host.process_exec -> restactd.host.wasm_exec "uses"
         r_quota_sync = restactd.host.quota -> restactd.host.sync "uses" "" "Minor"
-        r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses" "" "Minor"
+        r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses"
         r_registrations_auth = restactd.host.registrations -> restactd.host.auth "uses" "" "Minor"
         r_registrations_http_util = restactd.host.registrations -> restactd.host.http_util "uses" "" "Minor"
         r_registrations_invoke = restactd.host.registrations -> restactd.host.invoke "uses" "" "Minor"
@@ -453,6 +452,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostComponents" {
             include restactd.host.ancestry_guard
+            include restactd.host.app_state
             include restactd.host.auth
             include restactd.host.budget
             include restactd.host.cli
@@ -521,7 +521,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasm_exec
             exclude r_ancestry_guard_store
-            exclude r_budget_egress
             exclude r_budget_store
             exclude r_egress_store
             exclude r_executors_policy

@@ -52,7 +52,7 @@ not accept deployment this way, and do not retry.
 | `403` | not the owner of the existing route/object; or a wasm import outside the allow-list or one the host does not provide (`disallowed-import` — no world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |
 | `409` | object-binding `strict`: the target object doesn't exist or isn't yours — `PUT /v1/<obj>` first |
-| `413` | module/source over the size cap |
+| `413` | module/source over the size cap (`payload-too-large`) |
 | `415` | `unsupported-language` — no runner registered for that `Content-Type` |
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
 | `503` | `unavailable` + `Retry-After` — the syntax check timed out (host busy / very large source); nothing stored, the source was not judged: retry the same upload |

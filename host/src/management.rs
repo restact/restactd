@@ -959,7 +959,7 @@ async fn upload_module_inner(
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "module-too-large",
+            "payload-too-large",
             format!("module is {} bytes; limit is {MAX_MODULE_BYTES}", body.len()),
             &p.verb,
         );
@@ -2497,7 +2497,7 @@ fn property_op_locked(
 }
 
 /// M-1: every `DeployError::Io` (a durable-store write
-/// refusal) becomes an HTTP 500 `store-error`, but the network body must
+/// refusal) becomes an HTTP 503 `unavailable`, but the network body must
 /// never repeat the refusal's own text — `read_manifest_or_refuse`'s message
 /// (`store.rs`) can carry an absolute data-dir path and an operator
 /// remediation ("restore … from a backup"), both written for the operator
@@ -2522,8 +2522,8 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> R
         "the durable store refused to {context} for '{route_esc}': {detail_esc}"
     );
     problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "store-error",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
         "the durable store refused the write (see server log)".into(),
         route,
     )
@@ -3045,7 +3045,7 @@ mod store_error_tests {
             &HeaderMap::new(),
             Bytes::new(),
         );
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let detail = json["detail"].as_str().unwrap_or_default();
@@ -3061,7 +3061,7 @@ mod store_error_tests {
             !detail.to_lowercase().contains("backup"),
             "the HTTP body must never contain the operator remediation text"
         );
-        assert_eq!(json["restact_code"].as_str(), Some("store-error"));
+        assert_eq!(json["restact_code"].as_str(), Some("unavailable"));
 
         let events = layer.events();
         let logged = events
