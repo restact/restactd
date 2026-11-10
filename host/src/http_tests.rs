@@ -1791,7 +1791,9 @@ async fn deploy_refuses_an_object_part_over_the_path_cap_whatever_the_route_boun
     let component = component_with_no_imports();
     let st = with_max_route_bytes(fresh_state(), 4096);
     let long = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1);
-    for q in [format!("verb={long}:v"), format!("verb={long}/%7Bid%7D:v")] {
+    // `{}` is stored as `{id}`: 1024 bytes as sent, 1026 as stored.
+    let edge = format!("{}/%7B%7D", "z".repeat(1021));
+    for q in [format!("verb={long}:v"), format!("verb={long}/%7Bid%7D:v"), format!("verb={edge}:v")] {
         let (s, body) = upload(&st, &q, Some("application/wasm"), &component).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("1024") && body.contains("invalid-input"), "{body}");

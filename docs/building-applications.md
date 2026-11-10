@@ -133,7 +133,7 @@ identical capability cores so native and wasm behavior match:
 | `NativeCtx` method | What it does |
 |---|---|
 | `input()` | the request payload bytes |
-| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000, or a path over 1024 bytes, is `invalid-input`; `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
+| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`, and so is a `set_at` path over 1024 bytes (`get_at` returns `Ok(None)` there; `get` and `set` take no path); `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
