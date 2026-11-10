@@ -53,7 +53,7 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `compose,event` | everything |
 
 With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
-`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and the paginated `query`), and
+`set_at`, `set_at_if`, `remove`, `remove_at`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at`, `set_bytes`, `set_bytes_at` and the paginated `query`), and
 `restact_sdk::caller` reads the caller's identity (`subject`, `is_anonymous`, `roles`, `scopes`,
 `groups`, `claim`). `invoker` and `actor` are reachable raw under
 `restact_sdk::bindings::rest_act::plugin::identity`.

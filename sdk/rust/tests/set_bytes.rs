@@ -23,6 +23,7 @@ fn set_bytes_at_takes_a_path_a_content_type_and_bytes() {
 }
 
 #[test]
+#[allow(clippy::type_complexity)]
 fn the_write_wrappers_mirror_the_read_wrappers() {
     // The value a verb reads is `(content_type, bytes)`; the pair it writes is the same two things.
     let read: fn() -> Option<(String, Vec<u8>)> = object::get_bytes;
