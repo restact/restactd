@@ -124,6 +124,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         secrets_mount: state.secrets_mount.as_deref(),
         updated_by: operator,
         lock_anchors: state.object_binding.is_coupled(),
+        mark: crate::replay_floor::MarkSource::Bus(&state.event_bus),
     };
     reown::run(&env, req, prog, &mut |_| Ok(()))
 }

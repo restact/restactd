@@ -43,6 +43,7 @@ pub(crate) use executors::Executor;
 mod admin;
 mod admin_reown;
 mod reown;
+mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
@@ -196,6 +197,10 @@ mod publish_integrity_tests;
 mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
+#[cfg(test)]
+mod replay_floor_tests;
+#[cfg(test)]
+mod replay_floor_bus_tests;
 #[cfg(test)]
 mod multi_node_mem_tests;
 #[cfg(test)]
@@ -2357,6 +2362,9 @@ async fn serve(
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Replay-floor tombstones that can no longer withhold anything (ADR-0158 D4): swept at boot, then hourly.
+    // Whether or not events are served, since a delete writes one either way.
+    replay_floor::spawn_sweeper(state.store.clone(), state.event_bus.clone(), state.coordinator.clone());
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
@@ -4674,6 +4682,18 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
+    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed, and
+    // the host's own floors (the deletion floor of ADR-0156 joins this call) are one `replay_start`. Read
+    // after the bus snapshot, so a change racing the subscribe can only withhold more.
+    let floor = match state.exec.replay_floor(topic) {
+        Ok(f) => f,
+        Err(_) => return data_plane::store_fault_problem(topic),
+    };
+    let start_seq = crate::replay_floor::replay_start(after, &[floor]);
+    // A resume the floor cut is told so, without a count: the number cannot be split at the floor, and it
+    // must not include events the subscriber may not have. A cursorless subscribe has nothing to repair.
+    let floor_withheld = after > 0 && start_seq > after && (missed > 0 || replay.iter().any(|e| e.seq <= start_seq));
+    let replay: Vec<crate::events::Event> = replay.into_iter().filter(|e| e.seq > start_seq).collect();
     // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
@@ -4695,10 +4715,10 @@ fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = (missed > 0 && !held_boundary).then(|| {
+    let gap_frame = ((floor_withheld || missed > 0) && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
-            .data(gap_data(missed)))
+            .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
     let replay_stream = tokio_stream::iter(
         // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
