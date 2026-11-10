@@ -211,11 +211,7 @@ impl NativeCtx {
                 cursor,
                 &self.inner.principal,
             )
-            .map_err(|e| match e {
-                crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
-                crate::PageTokenError::StoreUnavailable => ie("unavailable", e.to_string()),
-                _ => ie("internal", e.to_string()),
-            })
+            .map_err(page_token_ie)
     }
 
     // ---- binary object values (ADR-0053) -------------------------------
@@ -362,9 +358,26 @@ impl WasmtimeExecutor {
     }
 }
 
+/// The guest-visible form of a query's page-token fault.
+fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
+    match e {
+        crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
+        crate::PageTokenError::StoreUnavailable => ie("unavailable", e.to_string()),
+        crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_off_reactor;
+    use super::{page_token_ie, run_off_reactor};
+
+    #[test]
+    fn query_faults_map_to_registered_codes() {
+        use crate::PageTokenError::*;
+        assert_eq!(page_token_ie(Refused).code, "invalid-input");
+        assert_eq!(page_token_ie(StoreUnavailable).code, "unavailable");
+        assert_eq!(page_token_ie(SealFailed).code, "internal");
+    }
 
     #[test]
     fn run_off_reactor_runs_on_a_plain_thread() {

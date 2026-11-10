@@ -1991,7 +1991,7 @@ mod tests {
         );
     }
 
-    // ---- #1088: the host's own faults and the feature-off answer ---------------
+    // ---- the host's own faults and the feature-off answer ---------------
 
     /// A stored llm verb that runs after egress was switched off gets the core's answer for a
     /// feature the server does not have: 501 `unsupported-feature`. The 404 and its own code are gone.

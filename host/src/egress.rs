@@ -4551,7 +4551,7 @@ mod tests {
         }
     }
 
-    // ---- #1088 R3: the codes folded into registered ones -------------------
+    // ---- the codes folded into registered ones -------------------
 
     /// A method outside the six the surface admits is an invalid input, not a code of its own.
     #[test]
@@ -4601,8 +4601,8 @@ mod tests {
         assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
     }
 
-    /// The registered replacements carry the statuses the table gives them, and the retired names
-    /// are not reserved any more: nothing a verb or an embedder returns under one of them is
+    /// The registered replacements carry the statuses the table gives them, and the names the table
+    /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
     /// anything but the plain 422 of an unreserved code.
     #[test]
     fn the_folded_codes_are_gone_from_the_status_table() {

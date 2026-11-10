@@ -3761,7 +3761,7 @@ mod tests {
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
     }
 
-    /// The metering guard for the error-code consolidation (#1088): a worker whose reply is over the
+    /// The metering guard for the error-code table: a worker whose reply is over the
     /// stdout limit is charged the root verb's whole fuel limit, whatever code the refusal carries.
     /// This goes through `invoke` and the tenant's ledger, so it pins the charge and not the name
     /// of the code the over-limit refusal happens to use.

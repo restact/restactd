@@ -1002,8 +1002,8 @@ async fn vr_atomic_removals_count_toward_the_32_path_cap() {
     }
 }
 
-/// #1088: the 33-path cap is the same kind of limit as the per-object cap, so it carries the same
-/// code, `object-too-large`, and the 413 that goes with it. `too-large` is gone.
+/// The 33-path cap is the same kind of limit as the per-object cap, so it carries the same
+/// code, `object-too-large`, and the 413 that goes with it.
 #[tokio::test]
 async fn vr_atomic_path_cap_refusal_is_object_too_large() {
     for b in backends() {

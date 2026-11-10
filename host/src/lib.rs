@@ -199,15 +199,15 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
-/// restact_code consolidation (#1088): internal / unavailable.
+/// Host faults answer `internal` / `unavailable`.
 #[cfg(test)]
-mod error_codes_r1_tests;
-/// restact_code consolidation (#1088): payload-too-large.
+mod fault_codes_tests;
+/// Request content over a size cap answers `payload-too-large`.
 #[cfg(test)]
-mod error_codes_r2_tests;
-/// restact_code consolidation (#1088): egress and llm renames.
+mod payload_too_large_tests;
+/// The egress and llm refusals carry registered codes.
 #[cfg(test)]
-mod error_codes_r3_tests;
+mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 mod dropped_write_tests;
@@ -1266,7 +1266,18 @@ fn configure_host() -> HostBuilder {
             }
             match rc.mediated_call(req) {
                 // D8: the feature does not exist on this host.
-                None => Ok(RouteResponse::status(404, "not-found")),
+                None => Ok(RouteResponse {
+                    status: 404,
+                    content_type: "application/problem+json".to_string(),
+                    body: serde_json::to_vec(&http_util::problem_value(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "no resource at /demo/egress".into(),
+                        "/demo/egress",
+                    ))
+                    .unwrap_or_default(),
+                    headers: Vec::new(),
+                }),
                 Some(Err(e)) => {
                     let body = serde_json::json!({
                         "restact_code": e.code,

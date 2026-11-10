@@ -247,8 +247,8 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
-        // `"internal"` sentinel now — every OTHER case this used to
-        // classify by `code` (a guest's own chosen code, an execute
+        // `"internal"` sentinel — every OTHER case
+        // classified by `code` (a guest's own chosen code, an execute
         // refusal, a busy loop) is tagged NATIVELY, in-process, on the
         // worker, via `invoke_outcome`/`wire_tag_for` and sent on the wire,
         // before it is ever flattened to this `code` string — so this arm
@@ -673,7 +673,7 @@ pub(crate) fn record_egress_connector(span: &tracing::Span, connector: &str) {
 /// is already a fixed `&'static str` constant `egress.rs` alone defines —
 /// this is a type layer over an already-closed taxonomy, never a new source
 /// of truth, and `Other` is a defensive catch-all (never expected to be
-/// hit; `egress.rs` mints no code outside this list) rather than a panic,
+/// hit; `egress.rs` mints no code outside this list, `llm.rs`'s kind-mismatch included) rather than a panic,
 /// the same reasoning behind `WireOutcomeTag`'s `Unknown` fallback variant: a
 /// `&'static str` origin can't be proven exhaustive at compile time the way
 /// a native Rust enum (`InvokeError`) can.
@@ -700,6 +700,10 @@ pub(crate) enum EgressOutcome {
     EgressUpstreamError,
     PlaceholderInCallerData,
     ConnectorBirthUngoverned,
+    Unavailable,
+    InvalidInput,
+    Internal,
+    ConnectorKindMismatch,
     /// Defensive catch-all — see the doc comment above.
     Other(&'static str),
 }
@@ -728,6 +732,10 @@ impl EgressOutcome {
             EgressOutcome::EgressUpstreamError => "egress-upstream-error",
             EgressOutcome::PlaceholderInCallerData => "placeholder-in-caller-data",
             EgressOutcome::ConnectorBirthUngoverned => "connector-birth-ungoverned",
+            EgressOutcome::Unavailable => "unavailable",
+            EgressOutcome::InvalidInput => "invalid-input",
+            EgressOutcome::Internal => "internal",
+            EgressOutcome::ConnectorKindMismatch => "connector-kind-mismatch",
             EgressOutcome::Other(code) => code,
         }
     }
@@ -754,6 +762,10 @@ impl EgressOutcome {
             "egress-upstream-error" => EgressOutcome::EgressUpstreamError,
             "placeholder-in-caller-data" => EgressOutcome::PlaceholderInCallerData,
             "connector-birth-ungoverned" => EgressOutcome::ConnectorBirthUngoverned,
+            "unavailable" => EgressOutcome::Unavailable,
+            "invalid-input" => EgressOutcome::InvalidInput,
+            "internal" => EgressOutcome::Internal,
+            "connector-kind-mismatch" => EgressOutcome::ConnectorKindMismatch,
             other => EgressOutcome::Other(other),
         }
     }

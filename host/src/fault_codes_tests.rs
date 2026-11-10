@@ -1,11 +1,7 @@
-//! restact_code consolidation, R1: `host-error`, `store-error`, `budget-internal-error` and
-//! `too-large` collapse into `internal`, `unavailable` and `object-too-large`, and the two
-//! missing-issuer refusals become `501 unsupported-feature`.
-//!
-//! Written before the change. The status of a fault is the contract: a store or backend fault is
-//! 503 `unavailable`, a host fault is 500 `internal`, a standing gap in what the server was
-//! configured to do is 501. The old spellings are not kept as aliases, so a code the table no
-//! longer names falls back to the plain 422 a verb's own code gets.
+//! Host faults: a store or backend fault is 503 `unavailable`, a host fault is 500 `internal`, a
+//! standing gap in what the server is configured to do is 501 `unsupported-feature`, and the
+//! object cap is 413 `object-too-large`. A name the table does not carry falls back to the plain
+//! 422 a verb's own code gets.
 
 use std::sync::Arc;
 

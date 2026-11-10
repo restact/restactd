@@ -2498,7 +2498,7 @@ mod tests {
 
     // ---- ledger contention -------------------------------------------------
 
-    /// #1088: contention on the ledger is a capacity refusal with the same fallback as every other
+    /// Contention on the ledger is a capacity refusal with the same fallback as every other
     /// (retry later), so it answers the registered `unavailable`, not a code of its own. Spelled as
     /// a literal so the test does not move with the constant it replaces.
     #[test]
