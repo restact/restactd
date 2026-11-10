@@ -2664,6 +2664,11 @@ impl ExecCtx {
                 // restact#451: `inherited` also carries members only ANOTHER verb
                 // declares (resolved on first `get`, see `inherit_candidate`).
                 // restact#449: record the holder that supplied the value.
+                // An absent object (nothing stored or buffered) has no inherited value
+                // and no default (restact#539).
+                if p.scope != PropScope::Shared && p.inherit && instance_attrs.is_empty() {
+                    return None;
+                }
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
                     let held = inherited.get(name).cloned();
                     if let Some((holder, v)) = held {
@@ -9225,11 +9230,19 @@ mod tests {
         who: &Principal,
         name: &str,
     ) -> Option<String> {
+        // Resolve inheritance lazily once the invocation's own write makes the object
+        // exist, as `HostState::get_value` does.
+        let mut inherited = d.inherited.clone();
+        if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
+            if let Some(Some(hv)) = exec.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, who, name) {
+                inherited.insert(name.to_string(), hv);
+            }
+        }
         exec.ctx.buffered_prop_read(
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
-            &d.inherited,
+            &inherited,
             &d.def_path,
             who,
             name,

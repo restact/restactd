@@ -165,7 +165,10 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `get(name)` returns the property's value, or `None` if it is absent or the caller may not read
   it. A read-denied property is indistinguishable from an absent one.
   A declared `inherit` property the object does not store returns the nearest ancestor's value
-  that the caller could read on that ancestor directly, else the declared default.
+  that the caller could read on that ancestor directly, else the declared default. This applies
+  only to an object that exists, meaning one holding stored data of its own: on an absent object
+  `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
+  own `set` on the object in the same invocation, the object counts as existing.
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).

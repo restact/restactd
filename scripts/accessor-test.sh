@@ -326,10 +326,11 @@ suite_inherit_auth() {
   code "[$m] alice deploys ih/{id}:probe"          201 "${A[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/{id}:probe&kind=action&exec=public&$WALL"
   code "[$m] alice declares the probe's members"   204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/v1/ih/{id}:probe/props"
 
-  # A bound get on an absent child: bob is only its pending creator.
-  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/7:probe"
-  body  "[$m] bob: bound get pub on ih/7 (vacuity)"      'OPEN'   "${BOB[@]}" -X POST --data 'get pub' "$B/v1/ih/7:probe"
-  body  "[$m] alice: bound get sec on ih/7"              'S3CRET' "${A[@]}"   -X POST --data 'get sec' "$B/v1/ih/7:probe"
+  # A bound get on a child the verb itself creates first (an absent child inherits nothing):
+  # bob is only its creator.
+  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data $'multi\nset note x\nget sec' "$B/v1/ih/7:probe"
+  body  "[$m] bob: bound get pub on ih/7 (vacuity)"      'OPEN'   "${BOB[@]}" -X POST --data $'multi\nset note y\nget pub' "$B/v1/ih/12:probe"
+  body  "[$m] alice: bound get sec on ih/13"              'S3CRET' "${A[@]}"   -X POST --data $'multi\nset note z\nget sec' "$B/v1/ih/13:probe"
 
   # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.
   code  "[$m] bob PUT ih/8 (his own child)"              201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/v1/ih/8"

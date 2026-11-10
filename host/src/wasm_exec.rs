@@ -2317,7 +2317,7 @@ impl HostState {
         // snapshot did not seed, so repeated gets agree and do not re-walk.
         {
             let d = self.data.as_mut()?;
-            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+            if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
                     self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
                 {
@@ -4735,7 +4735,9 @@ fn load_object_snapshot(
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
     let mut inherit_checked = HashSet::new();
-    for p in &dv.data_properties {
+    // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
+    // once the verb's own write makes it exist (restact#539).
+    for p in dv.data_properties.iter().filter(|_| !pending_create) {
         if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
