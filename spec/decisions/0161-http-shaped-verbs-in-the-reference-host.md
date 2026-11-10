@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
-**Status.** Accepted 2026-11-10 by Chris Byrd; the questions the board left open are decided as
+**Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
 D17, D20, D21, D24 and Channel reach state them. **Feature tokens:** `verb-http-handler`,
 `webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
@@ -32,7 +32,7 @@ HTTP frame's deferred events).
 edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under ADR-0116 (the
 `request` and `response` interfaces and the four worlds of D24, which the draft's WIT text,
 stackumi/restact PR #90, names in place of its ten), the names below, replay identities that
-survive a restart (D21), and the sentences the board recommends for PR #90. The x-restact schema
+survive a restart (D21), and the sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The x-restact schema
 members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on
 a maintainer, and each readiness flip waits until PR #90 carries its token's sentences (D2).
 
@@ -44,8 +44,7 @@ and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`; this host's `RESTACT_WEBHOOK_MAX_BODY_
 ## Context
 
 The draft lets a verb set its status, four response header fields and its content type, and read
-the request header fields it declares. Under a second token, the server checks a signature before
-the verb runs.
+the request header fields it declares. Under a second token, the server checks a signature before the verb runs.
 
 Several of the draft's rules meet the engine as it stands:
 
@@ -144,8 +143,7 @@ Several of the draft's rules meet the engine as it stands:
     because every record carries its tokens (D4), and it takes the union of the stored tokens and
     those the record's shape implies, so a record written before the stamps is refused too.
     Discovery and `/openapi.json` leave such a verb out, keyed on the same predicate.
-  - A verify-gated verb also answers `501` when only webhook verification is off. It never runs
-    unverified.
+  - A verify-gated verb also answers `501` when only webhook verification is off. It never runs unverified.
   - The check runs before the entry gate (D18), so a missing token answers `501`, never `403`.
 
 ### Deployment
@@ -459,7 +457,7 @@ Several of the draft's rules meet the engine as it stands:
     - **A second resolve for one owner.** A delivery needing a resolve for another reference of an
       owner whose one resolve is in flight gets `503 unavailable` with `Retry-After: 1` at once,
       audited `rate-limited` (the approved PR #90 sentence scopes that reason's "verifies" to the
-      key the server holds; none is held). It holds no request permit, so an owner naming many
+      key the server holds; none is held). It holds no verb-run permit, so an owner naming many
       references can't fill the slots. It arises only on a cold cache, at most once per reference
       every 30 seconds; Stripe and Slack retry it, a `github` delivery needs a redelivery. Every
       step-5 `503` carries `Retry-After: 1` and one detail, so the header doesn't tell an anonymous
@@ -528,10 +526,10 @@ Several of the draft's rules meet the engine as it stands:
     approved PR #90 sentence says; a schedule paces costly work (Consequences).
   - **Limits.** The account has a principal's caps (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`),
     the draft's reference default. The draft requires every webhook account to be bounded, so a
-    dimension the operator leaves unset takes the account's own default, over a window of
+    calls or fuel cap the operator leaves unset takes the account's own default, over a window of
     `RESTACT_QUOTA_WINDOW_SECS` or else 86400 seconds (a lifetime cap would leave an account third
     parties spend refusing deliveries until a restart):
-    - **Calls:** 65536, the per-owner replay cap (D21), so a `github` receiver meets the guard's
+    - **Calls:** 65536, the per-owner replay cap's default (D21), so a `github` receiver meets the guard's
       cap first and a timestamped scheme gets about 2,700 deliveries an hour all day. The
       configuration guide's example of 10000 a day would refuse a busy GitHub organisation (364 to
       545 public events an hour before CI events), and GitHub never retries.
@@ -540,8 +538,8 @@ Several of the draft's rules meet the engine as it stands:
       (about 14,000,000 units), fewer than a hundred times a day.
     - The tallies are kept with no principal quota on, on every store (PostgreSQL takes the window
       per account), and boot logs the caps. Raising them means setting `RESTACT_QUOTA_*`, which caps
-      principals too. Storage and egress take no default: storage is not windowed (ADR-0057), and
-      each delivery's own limits, times the calls cap, bound them.
+      principals too. These limits bound calls, fuel and windowed egress only. Storage takes no
+      default, since it is not windowed (ADR-0057); see Residual risk.
   - **Concurrency.** A verified delivery takes its in-flight slot under the account's key, at the
     per-principal cap (ADR-0144). A flood to one owner then neither shares nor starves the anonymous
     bucket.
@@ -624,8 +622,8 @@ Several of the draft's rules meet the engine as it stands:
       - **The lease** is E + 30 seconds, where E = max(`RESTACT_MAX_VERB_WALL_MS` +
         `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`). E bounds the time from execution
         start to the accept at the commit: 65 seconds at the defaults, so the lease is 95 seconds.
-        The 30 seconds cover scheduling delay and the stamp's own round trip; the store call's
-        timeout is inside E, so no margin has to be sized to cover it.
+        The 30 seconds cover scheduling delay and a stamp round trip of normal length; a stalled
+        node is Residual risk.
     - No special case remains for a disabled request timeout, since no lapse reads it.
   - **One behaviour on every store.** One table of cap semantics (host cap, owner cap, full,
     retention) runs against Mem, Fs and PostgreSQL on an injected clock, so the stores can't drift
@@ -948,8 +946,10 @@ Several of the draft's rules meet the engine as it stands:
   worker, and uid, landlock or seccomp separation weighed.
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
   publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's
-  calls (D20). A subscription also drops deliveries inside its min-gap, after the sender has had
+  calls times the hooks each delivery fires (D20). A subscription also drops deliveries inside its min-gap, after the sender has had
   its `2xx`. The receiver pattern (Consequences) keeps costly work on a schedule the owner paces.
+- **Stored bytes.** A sender with a leaked secret can grow the owner's stored bytes until `RESTACT_QUOTA_STORAGE_BYTES`, the per-owner
+  residency cap (ADR-0152, no default), refuses the write. An operator enabling webhook verification should set it.
 - **Refused deliveries.** On a host with no quota, a receiver past 65536 deliveries in a day gets
   `429`, naming the owner's webhook account, for the rest of its window; a cold key for a busy owner
   gets `503` (D17). A sender that does not retry, as `github` does not, loses those deliveries until
@@ -988,7 +988,7 @@ Several of the draft's rules meet the engine as it stands:
 
 ## References
 
-- `draft-byrd-restact-http-verbs-00` (stackumi/restact), with the core extension points E11 and E12
+- `draft-byrd-restact-http-verbs-00` (stackumi/restact), with the core extension points E12 and E13
   and the webhook-scheme registry.
 - ADR-0024, ADR-0025, ADR-0036, ADR-0039, ADR-0044, ADR-0045, ADR-0046, ADR-0047, ADR-0048,
   ADR-0050, ADR-0052, ADR-0053, ADR-0057, ADR-0061, ADR-0087, ADR-0094, ADR-0095, ADR-0116,

@@ -108,7 +108,7 @@ section.
 ## 2. Lanes
 
 ```
-approvals ─┬─ T1 WIT ─┬─ T5a → T5b ─┬─ T6 commit ─┬─ T8 isolation ─┬─ T9 entries ─────────┐
+           ┌─ T1 WIT ─┬─ T5a → T5b ─┬─ T6 commit ─┬─ T8 isolation ─┬─ T9 entries ─────────┐
            │          │             ├─ T7 edge ───┤                 ├─ T15 request hdrs ─┐ │
            │          │             │             └─ T10 facet      │                    │ │
            │          ├─ T12 JS ────┤                               │                    │ │
@@ -617,7 +617,6 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 ### T17: the replay guard on every store
 - **Implements:** D21. Critical review F1 (owner cap), F4 (store artifact) and F10 (clocks). Board item 2 (the lapse: L-1 A, L-2 B, L-3 C, L-4 A, L-5), item 13 (rate) and A-engineer-4r (guard I/O).
 - **Owner:** host-engineer. **Depends on:** nothing; item 5 is approved, so the Fs half is unblocked. **Size:** 170, plus 5 for the rename below. Split it in two dispatches at the store boundary: Mem with the shared tests first, then Fs and PostgreSQL.
-- **Status.** In progress on `feat/975-t17` (failing tests for every store, then the Mem store). That branch still uses the old names `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER`; the next dispatch renames them in code, tests and boot lines first, with no other change in that commit.
 - **Scope:** `SharedState` gains `webhook_claim(id, owner, retention) -> Claimed(token) | Accepted | InFlight | Full(Owner | Host)`, and `webhook_accept(id, token)` and `webhook_release(id, token)`. The holder token is 128 random bits; accept and release act only for the holder. A start re-stamp, `webhook_start(id, token)`, is a no-op on Mem and Fs (the plan's name for the call; the implementer may fold it elsewhere).
   - **Arguments.** `owner` is the 16-byte tag of D21 (the first 16 bytes of the SHA-256 of the webhook account key). `retention` is `Until(unix secs)` for a timestamped scheme, which the caller computes as the signed timestamp plus 360 s, or `For(secs)` for `github` (72 h), which the store adds to its own clock.
   - **Caps.**
@@ -1006,7 +1005,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 - **Implementer:** about 3,100 turns across 33 or 34 dispatches (30 tasks; T17, T21 and T23 take
   two each, and T19 may). The board's additions are T23's growth to about 170 and T27's 90 to 100;
-  T5's split keeps its 150. The rulings add about 50 (T19's default 20, T23's envelope 10, T21a's
+  T5's split keeps its 150. The rulings add about 35 (T19's default 20, T23's envelope 10, T21a's
   `503` 5, T17's rename 5, T22's rows and cell 5, less 5 each on T1 and T14 for four worlds). The
   largest single dispatch is T21b (150).
 - **test-engineer:** about 1,000 turns. **Review and fix rounds:** about 1,300 turns, plus the
