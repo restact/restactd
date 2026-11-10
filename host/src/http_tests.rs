@@ -23947,14 +23947,15 @@ async fn hb_407_setup(st: &Arc<AppState>, alice: &str) {
         st,
         alice,
         "ih/{id}:rd",
-        r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+        r#"function invoke(i){ obj.set("note","x"); return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
         HB407_PROPS,
     )
     .await;
 }
 
 /// RED on 758ce3b, both modes: bob is only the pending creator of `ih/7`, yet the
-/// snapshot seeds alice's `read:[owner]` `sec` where he counts as the owner.
+/// snapshot seeds alice's `read:[owner]` `sec` where he counts as the owner. The probe
+/// writes first, since an absent object inherits nothing (restact#539).
 async fn hb_407_bound_get_absent_child(atomic: bool) {
     let Some(st) = hb_c1_state(atomic) else { return };
     let (alice, bob) = (tok("alice"), tok("bob"));
@@ -23963,7 +23964,7 @@ async fn hb_407_bound_get_absent_child(atomic: bool) {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("OPEN"), "vacuity: the public inherited value reads: {b}");
     assert!(!b.contains("S3CRET"), "bob must not read alice's owner-only value: {b}");
-    let (s, b) = post_as(&st, "/v1/ih/7:rd", &alice, b"").await;
+    let (s, b) = post_as(&st, "/v1/ih/9:rd", &alice, b"").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert!(b.contains("S3CRET"), "alice reads her own value: {b}");
 }
@@ -29612,7 +29613,7 @@ async fn issue_816_typed_default_is_admitted() {
         "verb=pt816/{id}:one&kind=action&exec=public&lang=text/javascript",
         &alice,
         "text/javascript",
-        r#"function invoke(i){ return "c=" + obj.get("c"); }"#,
+        r#"function invoke(i){ obj.set("n","1"); return "c=" + obj.get("c"); }"#,
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
