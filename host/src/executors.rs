@@ -452,6 +452,15 @@ pub(crate) trait Executor: Send + Sync {
     /// exactly like `object_get_blob_checked`.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
 
+    /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
+    /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
+    /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
+    fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError>;
+
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
     /// rather than from a policy decision? The handlers call this only on a denial,
@@ -497,7 +506,9 @@ pub(crate) trait Executor: Send + Sync {
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
-    fn object_owner(&self, object_path: &str) -> Option<String>;
+    ///
+    /// `Err` is a store fault (`Unavailable`): never read it as "absent" (restact#1082).
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
@@ -522,6 +533,19 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
+
+    /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
+    /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
+    /// what `caller` may see (manage authority over every object consulted), else `None`. Pure reads;
+    /// any fault or refused gate is `None`. `anonymous_only` is true on a host with no authentication.
+    /// Required, with no default: a default `None` would silently drop the advisory under an executor
+    /// that forgot to delegate.
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<AccessorAdvisory>;
 
     /// ADR-0109 D10: the provenance record of `object_path` for
     /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
@@ -659,5 +683,39 @@ pub(crate) struct ExecutorReaders<'a>(pub &'a dyn Executor);
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.0.readers_can_read(path, principal)
+    }
+}
+
+/// Which accessor a read-boundary advisory is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorVerb {
+    Get,
+    List,
+}
+
+/// What the advisory's object read was taken from: the object the accessor is deployed on, or the
+/// baseline of an instance created without its own `$policy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessorTarget {
+    Object,
+    Instance,
+}
+
+/// An accessor whose `execute` is narrower than the object read it fronts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessorAdvisory {
+    pub verb: AccessorVerb,
+    pub target: AccessorTarget,
+}
+
+impl AccessorAdvisory {
+    /// The `Restact-Warning` member. A fixed string per case: nothing request-derived reaches a header.
+    pub fn header_member(&self) -> &'static str {
+        match (self.verb, self.target) {
+            (AccessorVerb::Get, AccessorTarget::Object) => "accessor-read-boundary;verb=get;target=object",
+            (AccessorVerb::Get, AccessorTarget::Instance) => "accessor-read-boundary;verb=get;target=instance",
+            (AccessorVerb::List, AccessorTarget::Object) => "accessor-read-boundary;verb=list;target=object",
+            (AccessorVerb::List, AccessorTarget::Instance) => "accessor-read-boundary;verb=list;target=instance",
+        }
     }
 }
