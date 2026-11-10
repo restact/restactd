@@ -21,13 +21,13 @@ fn url(what: &str) -> Option<String> {
 }
 
 /// Hand `body` the URL of a scratch database, and drop it afterwards.
-async fn with_scratch<F, Fut>(what: &str, body: F)
+async fn with_scratch<F, Fut>(what: &str, nodes: u32, body: F)
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let Some(url) = url(what) else { return };
-    let _lockers = test_support::scope_for(0, 3);
+    let _lockers = test_support::scope_for(nodes, 3);
     let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
     let slash = base.rfind('/').expect("database url has a database name");
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -161,7 +161,7 @@ impl Rig for PgRig {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_cap_semantics_and_claim_table() {
-    with_scratch("pg_cap_semantics_and_claim_table", |u| async move {
+    with_scratch("pg_cap_semantics_and_claim_table", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         run_shared_cases(&PgRig(b));
     })
@@ -171,7 +171,7 @@ async fn pg_cap_semantics_and_claim_table() {
 /// Two connections race one identity and exactly one wins.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_two_nodes_race_one_claim_wins() {
-    with_scratch("pg_two_nodes_race_one_claim_wins", |u| async move {
+    with_scratch("pg_two_nodes_race_one_claim_wins", 2, |u| async move {
         let (b1, b2) = (test_support::backend(&u).expect("node 1"), test_support::backend(&u).expect("node 2"));
         let (a, c) = (node(&b1, 60, 0), node(&b2, 60, 0));
         let r = ret(&b1);
@@ -194,7 +194,7 @@ async fn pg_two_nodes_race_one_claim_wins() {
 /// A claim stamps `lapse_at` and the start re-stamps it, both as the database's now() plus the lease.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_claim_and_start_stamp_the_lease_in_database_time() {
-    with_scratch("pg_claim_and_start_stamp_the_lease_in_database_time", |u| async move {
+    with_scratch("pg_claim_and_start_stamp_the_lease_in_database_time", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 95, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
@@ -211,7 +211,7 @@ async fn pg_claim_and_start_stamp_the_lease_in_database_time() {
 /// A row whose `lapse_at` is moved back through SQL lapses; one that is not, does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_claim_lapses_when_its_row_says_so() {
-    with_scratch("pg_a_claim_lapses_when_its_row_says_so", |u| async move {
+    with_scratch("pg_a_claim_lapses_when_its_row_says_so", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 600, 0);
         let first = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
@@ -228,7 +228,7 @@ async fn pg_a_claim_lapses_when_its_row_says_so() {
 /// The lapse test is the row's `lapse_at` against the database's now(), never the reader's own lease.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_two_nodes_with_different_timeouts_agree_on_a_lapse() {
-    with_scratch("pg_two_nodes_with_different_timeouts_agree_on_a_lapse", |u| async move {
+    with_scratch("pg_two_nodes_with_different_timeouts_agree_on_a_lapse", 2, |u| async move {
         let (b1, b2) = (test_support::backend(&u).expect("node 1"), test_support::backend(&u).expect("node 2"));
         let (short, long) = (node(&b1, 5, 0), node(&b2, 3600, 0));
 
@@ -262,7 +262,7 @@ async fn pg_two_nodes_with_different_timeouts_agree_on_a_lapse() {
 /// as `webhook_claim` would.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_lost_start_does_not_run_and_answers_as_the_claim_would() {
-    with_scratch("pg_a_lost_start_does_not_run_and_answers_as_the_claim_would", |u| async move {
+    with_scratch("pg_a_lost_start_does_not_run_and_answers_as_the_claim_would", 2, |u| async move {
         let (b1, b2) = (test_support::backend(&u).expect("node 1"), test_support::backend(&u).expect("node 2"));
         let (a, c) = (node(&b1, 60, 0), node(&b2, 60, 0));
         let ta = won(a.webhook_claim(&id(1), &owner(0), ret(&b1)), "A claims");
@@ -283,7 +283,7 @@ async fn pg_a_lost_start_does_not_run_and_answers_as_the_claim_would() {
 /// A start whose row is still the holder's updates it even when the lease ran out and nobody re-claimed.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_start_by_the_still_current_holder_runs_after_the_lease() {
-    with_scratch("pg_a_start_by_the_still_current_holder_runs_after_the_lease", |u| async move {
+    with_scratch("pg_a_start_by_the_still_current_holder_runs_after_the_lease", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
@@ -297,7 +297,7 @@ async fn pg_a_start_by_the_still_current_holder_runs_after_the_lease() {
 /// A lost holder's accept and release change nothing and say so.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_lost_holders_accept_and_release_write_a_claim_lost_line() {
-    with_scratch("pg_a_lost_holders_accept_and_release_write_a_claim_lost_line", |u| async move {
+    with_scratch("pg_a_lost_holders_accept_and_release_write_a_claim_lost_line", 2, |u| async move {
         let (b1, b2) = (test_support::backend(&u).expect("node 1"), test_support::backend(&u).expect("node 2"));
         let (a, c) = (node(&b1, 60, 0), node(&b2, 60, 0));
         let ta = won(a.webhook_claim(&id(1), &owner(0), ret(&b1)), "A claims");
@@ -323,7 +323,7 @@ async fn pg_a_lost_holders_accept_and_release_write_a_claim_lost_line() {
 /// `github` retention is 72 hours of the database's clock, whatever the node's.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_github_row_is_retained_72_hours_from_the_database_now() {
-    with_scratch("pg_a_github_row_is_retained_72_hours_from_the_database_now", |u| async move {
+    with_scratch("pg_a_github_row_is_retained_72_hours_from_the_database_now", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), Retention::For(72 * 3600)), "claim");
@@ -337,7 +337,7 @@ async fn pg_a_github_row_is_retained_72_hours_from_the_database_now() {
 /// The guard prunes on its own test, whatever cutoff the leader passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff() {
-    with_scratch("pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff", |u| async move {
+    with_scratch("pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         for n in [1u8, 2] {
@@ -366,7 +366,7 @@ async fn pg_the_prune_removes_an_expired_row_whatever_the_leaders_cutoff() {
 /// The count a node caches is topped up by the claims it made itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_node_counts_its_own_claims_beside_a_cached_count() {
-    with_scratch("pg_a_node_counts_its_own_claims_beside_a_cached_count", |u| async move {
+    with_scratch("pg_a_node_counts_its_own_claims_beside_a_cached_count", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let mut c = cfg(1000, Some(3));
         c.count_refresh_secs = 3600;
@@ -383,7 +383,7 @@ async fn pg_a_node_counts_its_own_claims_beside_a_cached_count() {
 /// The operator reset leaves the table alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_reset_keeps_the_guard() {
-    with_scratch("pg_reset_keeps_the_guard", |u| async move {
+    with_scratch("pg_reset_keeps_the_guard", 1, |u| async move {
         let b = test_support::backend(&u).expect("connect");
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
