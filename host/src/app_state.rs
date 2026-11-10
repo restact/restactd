@@ -74,6 +74,44 @@ impl<V> BoundedMap<V> {
         }
         self.map.insert(k, v);
     }
+    /// `insert_evicting` for a table shared by many owners: at `cap` the victim is the oldest
+    /// evictable entry of the owner holding the MOST evictable entries (ties: the owner whose
+    /// oldest entry is older), so one owner's churn spends its own entries before anyone
+    /// else's, while a lone owner can still use the whole table. `owner` maps a key to its
+    /// owner. Nothing evictable drops the insert, as in `insert_evicting`. The count is a scan
+    /// under the caller's lock (the table is small and bounded) rather than a second structure
+    /// that every insert, remove and commit would have to keep in step with the map.
+    pub(crate) fn insert_evicting_fair(
+        &mut self,
+        k: String,
+        v: V,
+        can_evict: impl Fn(&V) -> bool,
+        owner: for<'a> fn(&'a str) -> &'a str,
+    ) {
+        if !self.map.contains_key(&k) {
+            if self.order.len() >= self.cap {
+                // owner -> (evictable count, position of its oldest evictable entry)
+                let mut held: HashMap<&str, (usize, usize)> = HashMap::new();
+                for (pos, kk) in self.order.iter().enumerate() {
+                    if self.map.get(kk).map(&can_evict).unwrap_or(true) {
+                        held.entry(owner(kk)).or_insert((0, pos)).0 += 1;
+                    }
+                }
+                let Some(pos) = held
+                    .values()
+                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+                    .map(|&(_, pos)| pos)
+                else {
+                    return;
+                };
+                if let Some(old) = self.order.remove(pos) {
+                    self.map.remove(&old);
+                }
+            }
+            self.order.push_back(k.clone());
+        }
+        self.map.insert(k, v);
+    }
     /// Count the entries `insert_evicting` may NOT drop (i.e. `can_evict` is false).
     /// `start_async` consults this to refuse new work once the table is already
     /// saturated with non-evictable (in-flight) operations, so a flood of slow async

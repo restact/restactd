@@ -803,6 +803,9 @@ A request whose client timed out or disconnected keeps its key claimed until its
 meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
 `quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
+A full table keeps stored results too: once it is full, a new result evicts the oldest stored result of the
+caller holding the most of them, so one caller's churn spends its own results before another's, and a lone
+caller can still use the whole table. A result is best-effort once evicted; a retry then runs again.
 
 ### Async operations
 

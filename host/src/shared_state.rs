@@ -176,6 +176,11 @@ impl InProcessSharedState {
     }
 }
 
+/// The principal label of an idempotency cache key: its first NUL-delimited field.
+fn idem_principal(ck: &str) -> &str {
+    ck.split('\0').next().unwrap_or(ck)
+}
+
 impl SharedState for InProcessSharedState {
     fn idem_claim(&self, ck: &str) -> IdemOutcome {
         // Single-flight under one lock: replay a completed result, refuse a
@@ -195,15 +200,15 @@ impl SharedState for InProcessSharedState {
                 // cannot fill the table and refuse everyone else's keyed requests.
                 // The label is the cache key's first NUL-delimited field; principal labels
                 // never hold a control character (auth.rs `classify` refuses one).
-                let principal = ck.split('\0').next().unwrap_or(ck);
+                let principal = idem_principal(ck);
                 let held = cache
                     .entries()
-                    .filter(|(k, e)| !is_done(e) && k.split('\0').next() == Some(principal))
+                    .filter(|(k, e)| !is_done(e) && idem_principal(k) == principal)
                     .count();
                 if held >= MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL {
                     return IdemOutcome::PrincipalSaturated;
                 }
-                cache.insert_evicting(ck.to_string(), IdemEntry::Pending, |e| matches!(e, IdemEntry::Done(_)));
+                cache.insert_evicting_fair(ck.to_string(), IdemEntry::Pending, is_done, idem_principal);
                 IdemOutcome::Claimed
             }
         }
@@ -214,7 +219,7 @@ impl SharedState for InProcessSharedState {
         // when dropping a full table's insert loses nothing a retry needs.
         self.idempotency
             .lock_safe()
-            .insert_evicting(ck.to_string(), IdemEntry::Done(result), |e| matches!(e, IdemEntry::Done(_)));
+            .insert_evicting_fair(ck.to_string(), IdemEntry::Done(result), |e| matches!(e, IdemEntry::Done(_)), idem_principal);
     }
 
     fn idem_release(&self, ck: &str) {
