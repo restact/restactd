@@ -505,6 +505,9 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), n, "a code appears twice in CODES");
         assert!(n > 60, "{n}");
+        // The cap answers the registered `quota`, so no host mints `quota-exceeded`.
+        assert!(!CODES.iter().any(|r| r.0 == "quota-exceeded"), "quota-exceeded has no row");
+        assert!(!HOST_SIDE_CODES.contains(&"quota-exceeded"), "quota-exceeded is not a host-side code");
     }
 
     /// Every code string the host mints (`problem(`, `ie(`, `Refused { code:`) has a row, so a code
@@ -778,11 +781,9 @@ mod tests {
                 "{code}"
             );
         }
-        for code in ["quota-exceeded", "route-error"] {
-            assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "internal", "{code}");
-        }
+        assert_eq!(registration_error_code(InvokeError::Guest { code: "route-error".into(), message: "m".into() }), "internal");
         // The retired names are no host's code any more, so a verb's use of one is its own.
-        for code in ["store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
+        for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
         }
         for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {

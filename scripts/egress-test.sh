@@ -201,10 +201,15 @@ for ISO in "" "process"; do
   disc=$(curl -s "http://$B/.well-known/restact")
   hasnt "$LABEL: the mount alone advertises no mediated-egress" "$disc" '"mediated-egress"'
   has   "$LABEL: ... while the mount itself is advertised" "$disc" '"secrets-management"'
-  # #1088 R3: with the egress feature off the demo route is one the server does not serve, so it
-  # answers the core's 404 `not-found`. The retired `mediated-egress-unavailable` is gone.
-  # The first assertion is the positive control: the route is mounted (RESTACT_DEMO_NATIVE=1) and
-  # reached the handler, so the 404 below is the handler's answer and not a missing route.
+  # With the egress feature off the demo route is one the server does not serve, so it answers the
+  # core's 404 `not-found`; `mediated-egress-unavailable` is not a code any host mints.
+  # The handler's own 404 equals the site fallback's, so the positive control is a request the
+  # handler answers differently: no `connector=` is its own 400 `route-error`, which proves the
+  # route is mounted (RESTACT_DEMO_NATIVE=1) and reached.
+  ctl_body=$(curl -s -X POST "http://$B/demo/egress")
+  ctl_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/demo/egress")
+  chk   "$LABEL: positive control: /demo/egress without connector= is 400" "$ctl_code" "400"
+  has   "$LABEL: ... named route-error" "$ctl_body" "route-error"
   off_body=$(curl -s -X POST "http://$B/demo/egress?connector=x&target=%2F")
   off_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$B/demo/egress?connector=x&target=%2F")
   chk   "$LABEL: /demo/egress with egress off is 404" "$off_code" "404"

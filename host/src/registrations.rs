@@ -1560,6 +1560,9 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
 }
 
 #[cfg(test)]
+mod cap_tests;
+
+#[cfg(test)]
 mod fairness_tests;
 
 #[cfg(test)]
