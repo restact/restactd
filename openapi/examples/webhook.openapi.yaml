@@ -8,6 +8,7 @@ info:
     discovery: /.well-known/restact
     features:
       - code-management
+      - secrets-management
       - verb-http-handler
       - webhook-verification
     httpVerbs:

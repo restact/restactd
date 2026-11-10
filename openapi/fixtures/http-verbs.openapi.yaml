@@ -9,6 +9,7 @@ info:
     discovery: /.well-known/restact
     features:
       - code-management
+      - secrets-management
       - verb-http-handler
       - webhook-verification
     httpVerbs:
@@ -58,6 +59,7 @@ components:
       capabilities:
         world: plugin-object-compose-event-http-handler
       httpVerb:
+        requestHeaders: []
         produces: [application/json]
         redirects: listed-origins
     assist:
@@ -65,4 +67,7 @@ components:
       kind: action
       capabilities:
         world: plugin-object-compose-event-llm-http-handler
-      httpVerb: {}
+      httpVerb:
+        requestHeaders: []
+        produces: [application/octet-stream]
+        redirects: none
