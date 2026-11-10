@@ -1,10 +1,10 @@
 ---
 status: accepted
 summary: >-
-  Guest-driven WASI calls are bounded before the host allocates for them. wasi:random returns at
-  most 64 KiB per call; a verb store holds at most 10,000 live component handles; a stream write
-  above 64 KiB, a blocking write above 4096 bytes and a poll list above 10,000 pollables are
-  refused before the list is lifted. Every breach traps. Defaults; #1235 makes them settings.
+  Guest-driven WASI calls are bounded before the host allocates for them: wasi:random per call,
+  live component handles per verb store, stream and blocking writes, and poll lists. Every breach
+  traps. Each cap, and the table-element cap, is a RESTACT_* setting; the defaults are 64 KiB,
+  10,000, 64 KiB, 4096 bytes and 10,000.
 ---
 # ADR-0154 - Bound guest-driven WASI allocations (restactd#1068, restactd#1094)
 
@@ -25,16 +25,17 @@ sees these, so a hostile upload could make the host allocate far more than its c
 
 Each cap is checked before the allocation and a breach is a trap, not a WASI error value, so the
 verb fails as any other trapping guest rather than learning a limit to
-probe. The values below are the defaults. In this PR they are constants beside `MAX_TABLE_ELEMENTS`;
-restactd#1235 makes each one, and the table-element cap, a `RESTACT_*` setting with that default.
+probe. Each cap, and the table-element cap, is a `RESTACT_*` setting parsed once at boot (restactd#1235); the
+values below are the defaults. A set but unusable value refuses boot, and an isolation worker is handed the
+resolved values by its parent.
 
 | Surface | Cap | Where |
 |---|---|---|
-| `wasi:random` `get-random-bytes`, `get-insecure-random-bytes` | 64 KiB per call | `max_random_size` on the verb `WasiCtx` (`clocks.rs`, `MAX_RANDOM_BYTES_PER_CALL`) |
-| Live component handles per verb store | 10,000, the runtime's own included | `Store::set_max_component_handles` and `ResourceTable` capacity in `instantiate_and_call` (`MAX_LIVE_HANDLES_PER_STORE`) |
-| `output-stream.write` | 64 KiB, the permit `check-write` advertises | shadowed in `clamp_output_stream_writes` (`MAX_OUTPUT_STREAM_WRITE_BYTES`) |
-| `blocking-write-and-flush` | 4096 bytes, the WASI-specified limit | same shadow (`MAX_BLOCKING_WRITE_BYTES`) |
-| `wasi:io/poll.poll` list | 10,000 pollables | shadowed in `clamp_poll` |
+| `wasi:random` `get-random-bytes`, `get-insecure-random-bytes` | 64 KiB per call | `max_random_size` on the verb `WasiCtx` (`clocks.rs`; `RESTACT_WASI_MAX_RANDOM_BYTES`) |
+| Live component handles per verb store | 10,000, the runtime's own included | `Store::set_max_component_handles` and `ResourceTable` capacity in `instantiate_and_call` (`RESTACT_WASI_MAX_HANDLES`) |
+| `output-stream.write` | 64 KiB, the permit `check-write` advertises | shadowed in `clamp_output_stream_writes` (`RESTACT_WASI_MAX_STREAM_WRITE_BYTES`, at most 65536) |
+| `blocking-write-and-flush` | 4096 bytes, the WASI-specified limit | same shadow (`RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES`, at most 4096) |
+| `wasi:io/poll.poll` list | 10,000 pollables | shadowed in `clamp_poll` (`RESTACT_WASI_MAX_POLL_LIST`) |
 
 Why these values: 64 KiB matches wasmtime-wasi's own read and permit size, and no verb needs more
 entropy or a larger single write per call (a larger payload is written in chunks). 4096 is the

@@ -60,6 +60,12 @@ tokens `401`).
 | `RESTACT_QUOTA_VERBS` | *(unset)* | Per-owner cap on deployed verbs (stored deployment records, wasm and script together). Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. A write that creates a new record for an owner at the cap (`POST /v1/modules` on a route with no stored record, `:code`/`:policy` at a new `{id}` instance path, charged to the definition's owner) → `429` `quota`, no `Retry-After`, nothing stored; replace, rollback, policy/props on an existing record and delete are never refused. Boot deploys and native verbs are never refused but boot verbs count toward `anonymous` (so do the example verbs with `RESTACT_EXAMPLES=1`). Soft cap: concurrent creates can overshoot. With no auth every caller is anonymous and shares one count. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
 | `RESTACT_MAX_ROUTE_BYTES` | `1024` | Max verb route length (decoded bytes) on deploy and `PUT :code`/`:policy`, and max length of each `calls` entry on deploy; `400` over either. Bad value = fatal boot. |
+| `RESTACT_WASI_MAX_RANDOM_BYTES` | `65536` | Max bytes one `wasi:random` call returns; larger traps. Integer >= 1; bad value = fatal boot. |
+| `RESTACT_WASI_MAX_HANDLES` | `10000` | Max live component handles per verb store; past it the call traps. Integer >= 2; bad value = fatal boot. |
+| `RESTACT_WASI_MAX_POLL_LIST` | `10000` | Max pollables in one `poll` call (independent of the handle cap). Integer >= 1; bad value = fatal boot. |
+| `RESTACT_WASI_MAX_STREAM_WRITE_BYTES` | `65536` | Max bytes one `output-stream.write` carries. 1..=65536; bad value = fatal boot. |
+| `RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES` | `4096` | Max bytes one `blocking-write-and-flush` carries. 1..=4096; bad value = fatal boot. |
+| `RESTACT_WASM_MAX_TABLE_ELEMENTS` | `100000` | Table elements one verb store's tables hold in total (also sizes the pool's table slots). Integer >= 1; bad value = fatal boot. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` | `64` | Per-principal share of that cap (a quarter, min 1); over it `429` `quota`. `0`/`off` disables. |

@@ -188,6 +188,8 @@ struct ScriptRuntime {
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     engine: Engine,
+    /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
+    wasi_limits: crate::wasi_limits::WasiLimits,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
@@ -1954,25 +1956,6 @@ impl WasiView for HostState {
     }
 }
 
-/// Max table elements one store's guest tables may hold in total (MOD-D2). Tables live in host
-/// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
-/// for legitimate verbs (function/element tables rarely exceed thousands).
-pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
-
-/// The most live component handles (WASI resources and the like) one verb store may hold. A guest can
-/// create handles without dropping them; past this the creating call traps. Applied in
-/// `instantiate_and_call` (the store's component-handle cap and the `ResourceTable` capacity).
-pub(crate) const MAX_LIVE_HANDLES_PER_STORE: usize = 10_000;
-
-/// The most bytes one `wasi:io/streams` `output-stream.write` may carry: the permit `check-write`
-/// advertises for the discarding sink a verb's stdio is bound to (wasmtime-wasi's
-/// `MAX_READ_SIZE_ALLOC`). The stock sink ignores the permit and copies whatever the guest lifted,
-/// so the shadow checks the length before the bytes are copied out of guest memory.
-pub(crate) const MAX_OUTPUT_STREAM_WRITE_BYTES: usize = 64 * 1024;
-
-/// The most bytes one `blocking-write-and-flush` may carry (the WASI-specified 4096).
-pub(crate) const MAX_BLOCKING_WRITE_BYTES: usize = 4096;
-
 /// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
 ///
 /// A component can hold many core instances, each with a memory and tables of its own, so comparing
@@ -2017,9 +2000,9 @@ impl wasmtime::ResourceLimiter for HostState {
     ) -> wasmtime::Result<bool> {
         // MOD-D2: bound table growth too. A table's elements live in host memory OUTSIDE the
         // linear-memory limiter, so the elements of ALL the store's tables together are held to
-        // `MAX_TABLE_ELEMENTS` (the on-demand allocator fallback has no pool cap).
+        // the table-element cap (the on-demand allocator fallback has no pool cap).
         let delta = desired.saturating_sub(current);
-        if self.tally.tables.saturating_add(delta) > MAX_TABLE_ELEMENTS {
+        if self.tally.tables.saturating_add(delta) > self.ctx.wasi_limits.table_elements {
             self.oom = true;
             Ok(false)
         } else {
@@ -3990,9 +3973,10 @@ fn instantiate_and_call(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
-    state.table.set_max_capacity(MAX_LIVE_HANDLES_PER_STORE);
+    let max_handles = state.ctx.wasi_limits.handles;
+    state.table.set_max_capacity(max_handles);
     let mut store = Store::new(engine, state);
-    store.set_max_component_handles(MAX_LIVE_HANDLES_PER_STORE);
+    store.set_max_component_handles(max_handles);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
@@ -4088,7 +4072,7 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
-/// Shadow `output-stream.write` and `.blocking-write-and-flush`: the stock functions copy the guest's
+/// Shadow `output-stream.write`, `.check-write` and `.blocking-write-and-flush`: the stock functions copy the guest's
 /// whole `list<u8>` into a host `Vec` before checking (or, for the sink, ignoring) the permit, so the
 /// length is checked first and an over-permit write traps. Same literal-version caveat as
 /// [`clamp_monotonic_clock`].
@@ -4103,11 +4087,9 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
     inst.func_wrap(
         "[method]output-stream.write",
         |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
-            if list.len() > MAX_OUTPUT_STREAM_WRITE_BYTES {
-                return Err(wasmtime::format_err!(
-                    "output-stream.write of {} bytes exceeds limit {MAX_OUTPUT_STREAM_WRITE_BYTES}",
-                    list.len()
-                ));
+            let max = c.data().ctx.wasi_limits.stream_write_bytes;
+            if list.len() > max {
+                return Err(wasmtime::format_err!("output-stream.write of {} bytes exceeds limit {max}", list.len()));
             }
             let bytes = list.as_le_slice(c.as_context()).to_vec();
             let t = &mut c.data_mut().table;
@@ -4117,12 +4099,25 @@ fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
             }
         },
     )?;
+    // The permit follows the write bound, so a guest that honours `check-write` never exceeds it.
+    inst.func_wrap(
+        "[method]output-stream.check-write",
+        |mut c: StoreContextMut<'_, HostState>, (s,): (Resource<OutputStream>,)| -> wasmtime::Result<(std::result::Result<u64, wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)> {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes as u64;
+            let t = &mut c.data_mut().table;
+            match t.check_write(s) {
+                Ok(n) => Ok((Ok(n.min(max)),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
     inst.func_wrap(
         "[method]output-stream.blocking-write-and-flush",
         |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
-            if list.len() > MAX_BLOCKING_WRITE_BYTES {
+            let max = c.data().ctx.wasi_limits.blocking_write_bytes;
+            if list.len() > max {
                 return Err(wasmtime::format_err!(
-                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {MAX_BLOCKING_WRITE_BYTES}",
+                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {max}",
                     list.len()
                 ));
             }
@@ -4152,11 +4147,9 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
     inst.func_wrap(
         "poll",
         |mut c: StoreContextMut<'_, HostState>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
-            if list.len() > MAX_LIVE_HANDLES_PER_STORE {
-                return Err(wasmtime::format_err!(
-                    "poll of {} pollables exceeds limit {MAX_LIVE_HANDLES_PER_STORE}",
-                    list.len()
-                ));
+            let max = c.data().ctx.wasi_limits.poll_list;
+            if list.len() > max {
+                return Err(wasmtime::format_err!("poll of {} pollables exceeds limit {max}", list.len()));
             }
             let mut v = Vec::with_capacity(list.len());
             for p in list.iter(c.as_context_mut())? {
@@ -4495,7 +4488,7 @@ fn invoke_core_resolved(
             };
             let state = HostState {
                 wall: WallGuard::default(),
-                wasi: clocks::verb_wasi_ctx(),
+                wasi: clocks::verb_wasi_ctx(&ctx.wasi_limits),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
                 tally: LimitTally::default(),
@@ -4913,6 +4906,11 @@ impl WasmtimeExecutor {
     /// Set the ancestor-creation guard (restact#292); `serve()` passes its once-computed value.
     pub fn set_ancestry_guard(&mut self, g: crate::ancestry_guard::AncestryGuard) {
         self.ctx.ancestry_guard = g;
+    }
+
+    /// The WASI and table caps this executor runs with (what a worker is handed).
+    pub(crate) fn wasi_limits(&self) -> crate::wasi_limits::WasiLimits {
+        self.ctx.wasi_limits
     }
 
     /// The guard this executor runs with (what a worker is handed).
