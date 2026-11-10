@@ -9,7 +9,7 @@ summary: >-
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0012`), so a resume's `missed` counts only events after the topic's last deletion.
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's `missed` counts only events after the topic's last deletion.
 
 
 ## Context

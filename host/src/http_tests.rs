@@ -4804,8 +4804,9 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
     }
 }
 
-/// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (no `onCreate`), then enough
-/// of mallory's events to evict the old incarnation and the `onDelete`. Resuming with alice's cursor, the `gap`
+/// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
+/// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
+/// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
 /// frame's `missed` is mallory's own evictions only, never alice's.
 #[tokio::test]
 async fn sse_gap_missed_excludes_the_earlier_incarnation() {
@@ -30703,33 +30704,9 @@ mod issue_999_native_blob_read {
 
 // ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
 
-/// Records bus events in arrival order; the first event after arming starts `delete` on another thread and
-/// waits 100 ms, so an event published outside the writer's lock lands after that delete's `onDelete`.
-struct DeployOrderProbe {
-    armed: std::sync::atomic::AtomicBool,
-    delete: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    order: std::sync::Mutex<Vec<String>>,
-    deleter: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-impl crate::events::EventTransport for DeployOrderProbe {
-    fn publish(&self, _topic: &str, name: &str, _data: &str) -> u64 {
-        if name != "onDelete" && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let d = self.delete.get().expect("deleter installed").clone();
-            *self.deleter.lock().unwrap() = Some(std::thread::spawn(move || d()));
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let mut order = self.order.lock().unwrap();
-        order.push(name.to_string());
-        order.len() as u64
-    }
-    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-        (Vec::new(), 0)
-    }
-}
-
 /// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
-/// bus records into a [`DeployOrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
-fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, Arc<DeployOrderProbe>) {
+/// bus records into a [`crate::test_support::OrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
+fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, Arc<crate::test_support::OrderProbe>) {
     let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn crate::store::Store> = fs.clone();
     let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
@@ -30737,7 +30714,7 @@ fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::fault_store_tests:
         WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
             .expect("exec"),
     );
-    let probe = Arc::new(DeployOrderProbe {
+    let probe = Arc::new(crate::test_support::OrderProbe {
         armed: std::sync::atomic::AtomicBool::new(armed),
         delete: Default::default(),
         order: Default::default(),

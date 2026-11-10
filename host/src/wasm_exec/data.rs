@@ -7685,30 +7685,7 @@ mod tests {
         );
     }
 
-    /// Records bus events in arrival order. The first write event after arming starts `delete` on another
-    /// thread, then waits long enough for that delete to take the object's lock if the writer has released it.
-    /// A write event published inside the writer's critical section therefore lands BEFORE the `onDelete`.
-    struct OrderProbe {
-        armed: std::sync::atomic::AtomicBool,
-        delete: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-        order: std::sync::Mutex<Vec<String>>,
-        deleter: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-    }
-    impl crate::events::EventTransport for OrderProbe {
-        fn publish(&self, _topic: &str, name: &str, _data: &str) -> u64 {
-            if name != "onDelete" && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                let d = self.delete.get().expect("deleter installed").clone();
-                *self.deleter.lock().unwrap() = Some(std::thread::spawn(move || d()));
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let mut order = self.order.lock().unwrap();
-            order.push(name.to_string());
-            order.len() as u64
-        }
-        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
-            (Vec::new(), 0)
-        }
-    }
+    use crate::test_support::OrderProbe;
 
     /// An executor wired to an [`OrderProbe`] whose racing delete is `delete(exec)`. Not armed until [`arm`].
     fn order_probe(exec: WasmtimeExecutor, delete: impl Fn(&WasmtimeExecutor) + Send + Sync + 'static) -> (Arc<WasmtimeExecutor>, Arc<OrderProbe>) {

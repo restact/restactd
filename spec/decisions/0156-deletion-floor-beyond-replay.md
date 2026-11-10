@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
+**Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) are pending, after #1286 (ADR-0158) and #1295 (ADR-0159). Until then, under `RESTACT_ISOLATION=process` a verb's onCreate/onChange is still republished by the parent after the worker returns, so D2's ordering holds there only once D8 lands.
+
 **Status.** Accepted 2026-11-09 by Nathan Byrd (proposed the same day), who approved the decisions and
 the trade-offs below, and the D7 skip-reason name `pre-delete`.
 Amends [ADR-0143](0143-sse-replay-stops-at-deletion.md) (D3: the in-process bus can fail; D1: replay
@@ -61,7 +63,7 @@ that was running when the boundary was recorded.
 
 - **D1 — A per-topic deletion floor.** Each topic in the event bus keeps `deleted_at`, the seq of the last
   onDelete it saw, and keeps it across ring eviction. `EventBus::deletion_floor(topic)` returns it (`0`
-  for an unknown topic). D5 to D8 read it. The onDelete itself sits at the floor and is delivered.
+  for an unknown topic). D5 to D8 read it. The onDelete itself sits at the floor: it is delivered live, but replay excludes it (`seq > floor`), so a subscriber of the re-created object never gets it.
 
 - **D2 — Write events are recorded inside the write's critical section** (amends ADR-0039, as ADR-0143
   D2 did for onDelete). onCreate and onChange are published after the store write succeeded and before
@@ -88,19 +90,19 @@ that was running when the boundary was recorded.
   reports whether it persisted, and `publish_delete_checked` returns an error when the bus is durable and
   the persist failed (an encode or store failure; worker capture mode still defers to the parent). The
   DELETE is refused `503 unavailable` and the object is kept. Every other publish stays best-effort
-  (ADR-0050). The fan-out order is unchanged (ring, live receivers, tap, then persist), so a failed
-  persist leaves the boundary live and in the ring for a delete that is then refused: the direction
-  ADR-0143 already accepts, which hides history and never reveals it. The boundary also stays in the
-  log's in-memory list, so the next successful append persists it.
+  (ADR-0050). On the filesystem backend the boundary is persisted first and fanned out (ring, live receivers, tap)
+  only on success, so a refused delete's onDelete never goes live; this is stricter than the trade-off
+  first recorded here. The boundary stays in the log's in-memory list, so the next successful append
+  persists it.
 
 - **D5 — Replay and the gap count stop at the floor** (refines ADR-0143 D1; amends ADR-0050's restact#669
   count). In-process, the ring replay also drops any event with a non-zero seq below the floor, because
   ADR-0143's cut is by position and a seq allocated before the boundary can be fanned out after it. A
   resume's `missed` counts only events evicted after the topic's last deletion: evictions at or below
-  the floor are not tracked, and the untracked overflow resets at a deletion. On PostgreSQL the replay
+  the floor are not tracked (the onDelete itself is not replayed either), and the untracked overflow resets at a deletion. On PostgreSQL the replay
   statement takes the floor as the larger of the topic's newest onDelete row still in the log and the
-  prune mark's `del_seq`, and counts only rows and trimmed marks after `max(cursor, floor)`. Migration
-  `0012` adds `event_prune_marks.del_seq` (default `0`), relaxes the mark's `CHECK (n > 0)` to `n >= 0`,
+  prune mark's `del_seq`, and counts only rows and trimmed marks after `max(cursor, floor)`; a row or count at or below the floor, the onDelete included, is ignored. Migration
+  `0015_event_prune_mark_deletion.sql` adds `event_prune_marks.del_seq` (default `0`), relaxes the mark's `CHECK (n > 0)` to `n >= 0`,
   makes `restact_event_append`'s trim fold a trimmed onDelete into the mark (the mark's count restarts at
   the rows of that batch after it, and `del_seq` rises), and adds a partial index on `event_log
   (topic_key, seq) WHERE name = 'onDelete'`. `CREATE OR REPLACE` keeps the function's signature. When the
@@ -168,7 +170,7 @@ row says otherwise.
 | D2 write events in the lock | yes | yes | yes (advisory lock held across the append) | parent writes on both; worker writes via D8 |
 | D3 boundary under the kill switch | no (nothing persists) | with `RESTACT_DURABLE_EVENTS` | yes | deletes run in the parent on both |
 | D4 durable boundary fails closed | no | with `RESTACT_DURABLE_EVENTS` | already (ADR-0143) | both |
-| D5 replay/count floor | ring | ring | SQL + migration 0012 | parent-side on both |
+| D5 replay/count floor | ring | ring | SQL + migration 0015 | parent-side on both |
 | D6 snapshot head | no | no | yes | parent-side on both |
 | D8 republish drop | n/a | yes | yes, plus the database check | process isolation only |
 
@@ -208,9 +210,8 @@ exact, so the in-process executor delivers a post-delete event that process isol
 - **Two new `503 unavailable` cases for DELETE**: a filesystem host with `RESTACT_DURABLE_EVENTS` whose data
   directory cannot be written, and a PostgreSQL host with events disabled whose `event_log` cannot record
   the boundary (usually the delete would have failed anyway: same database).
-- **On Fs a failed boundary write can let the onDelete go live before the delete is refused.** SSE
-  subscribers and subscriptions may see an onDelete for an object that still exists. The onDelete hook does
-  not fire (it fires only after a successful delete). Accepted by the maintainer.
+- **On Fs a failed boundary write does not let the onDelete go live** (persist first, fan out on success), so no subscriber sees an onDelete for an object the refused delete kept. This tightens the earlier accepted trade-off.
+- **On Fs, publishing inside the write lock moves the durable log's whole-log rewrite under the stripe lock.** With `RESTACT_DURABLE_EVENTS`, each write event's persist rewrites the log (up to `RESTACT_EVENT_RING_MAX_BYTES`) while the object's stripe lock is held, so same-object writers queue behind it. The same cost as the PostgreSQL note below.
 - **The kill switch now writes.** With `RESTACT_DISABLE_EVENTS` set and history persisted, each delete
   writes one boundary event. `docs/configuration.md` changes from "publishes nothing".
 - **On PostgreSQL every write holds its per-object advisory lock across the `event_log` append.** Writes
@@ -218,7 +219,7 @@ exact, so the in-process executor delivers a post-delete event that process isol
   the same cost for deletes.
 - **Process isolation drops a worker's own post-delete onCreate** (D8). Events are best-effort
   (ADR-0050); the hooks the worker fired are unaffected. Accepted by the maintainer.
-- **Migration 0012.** During a rolling upgrade, older nodes keep working (they read a mark's `n = 0` as
+- **Migration 0015 (`0015_event_prune_mark_deletion.sql`).** During a rolling upgrade, older nodes keep working (they read a mark's `n = 0` as
   nothing trimmed) but report the old, larger counts until upgraded.
 - **Costs.** Each delivered event per stream or subscription costs one rings-mutex lookup; each PostgreSQL
   cursored subscribe one indexed subquery plus a `max(seq)` on the primary key; each isolated invocation
