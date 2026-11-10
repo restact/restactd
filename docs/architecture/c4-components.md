@@ -10,9 +10,9 @@ The overview shows the most-connected modules, those joined to another by an arr
 
 ## HTTP surface
 
-The router and the handlers behind it: invocation, the management plane for deploying and configuring verbs, the object data plane, listing, schedules and subscriptions, and mediated outbound calls. This is where a request enters and where errors become problem documents.
+The router and the handlers behind it: invocation, the management plane for deploying and configuring verbs, the object data plane, listing, schedules and subscriptions, event streams and their replay, and mediated outbound calls. This is where a request enters and where errors become problem documents.
 
-<!-- c4:HostHttpSurface -->
+<!-- c4:HostHttpSurface* -->
 
 ## Execution engine
 
@@ -40,7 +40,7 @@ The discovery document and the generated OpenAPI description. Both are built fro
 
 ## Support
 
-Modules that serve several concerns: configuration of quotas and limits, telemetry, secrets, events, the compile cache and shared helpers.
+Modules that serve several concerns: configuration of quotas and limits, telemetry, secrets, the compile cache and shared helpers.
 
 <!-- c4:HostSupport* -->
 

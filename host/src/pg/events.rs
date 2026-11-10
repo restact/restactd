@@ -307,6 +307,10 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
     }
 }
 
+/// The epoch of the cluster's event sequence (ADR-0158 D2): constant, because the sequence never restarts
+/// (the clean reset truncates without `RESTART IDENTITY`).
+const SEQUENCE_EPOCH: &str = "pg";
+
 impl EventTransport for PgEventTransport {
     fn publish(&self, topic: &str, name: &str, data: &str) -> u64 {
         let pool = self.backend.pool();
@@ -341,6 +345,41 @@ impl EventTransport for PgEventTransport {
             );
             0
         })
+    }
+
+    fn epoch(&self) -> Option<String> {
+        Some(SEQUENCE_EPOCH.to_string())
+    }
+
+    fn replay_mark(&self) -> Option<(String, u64)> {
+        sequence_mark(&self.backend)
+    }
+
+    fn retains_under(&self, path: &str, up_to: u64) -> Option<bool> {
+        let pool = self.backend.pool();
+        // Byte-order ranges on the topic. `event_log_topic_c_seq` keys a 512-character prefix (`left` is monotone
+        // under C), so the prefix bounds use the index and the full-topic predicates recheck what it returns.
+        // `0` is `/` + 1. The mark counts seqs of appends not yet committed; the deletion's own committed `onDelete`
+        // row at the path keeps its tombstone until that row is trimmed, which covers them.
+        let (exact, from, to) = (path.to_string(), format!("{path}/"), format!("{path}0"));
+        let up_to = i64::try_from(up_to).unwrap_or(i64::MAX);
+        let r: io::Result<bool> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM event_log WHERE left(topic, 512) COLLATE \"C\" = left($1, 512) COLLATE \"C\" \
+                                  AND topic COLLATE \"C\" = $1 AND seq <= $4) \
+                     OR EXISTS (SELECT 1 FROM event_log WHERE left(topic, 512) COLLATE \"C\" >= left($2, 512) COLLATE \"C\" \
+                                  AND left(topic, 512) COLLATE \"C\" <= left($3, 512) COLLATE \"C\" \
+                                  AND topic COLLATE \"C\" >= $2 AND topic COLLATE \"C\" < $3 AND seq <= $4)",
+            )
+            .bind(exact)
+            .bind(from)
+            .bind(to)
+            .bind(up_to)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        r.ok()
     }
 
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
@@ -404,6 +443,27 @@ impl EventTransport for PgEventTransport {
             );
             (Vec::new(), if after > 0 { u64::MAX } else { 0 })
         })
+    }
+}
+
+/// The cluster's `(epoch, high-water)` mark (ADR-0158 D2), for the transport and for `restactd reown`, which
+/// reads it with no transport. `None` when the sequence cannot be read.
+pub(super) fn sequence_mark(backend: &PgBackend) -> Option<(String, u64)> {
+    let pool = backend.pool();
+    // The sequence's `last_value`, never `max(seq)`: an append still in flight holds a number above every
+    // committed row, and the mark must bound it (the same expression as migration 0010).
+    let r: io::Result<i64> = backend.block(async move {
+        sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM event_log_seq_seq")
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+    });
+    match r {
+        Ok(n) => Some((SEQUENCE_EPOCH.to_string(), n.max(0) as u64)),
+        Err(e) => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event sequence read failed: {e}");
+            None
+        }
     }
 }
 
@@ -1046,6 +1106,127 @@ mod tests {
             tx.commit().await.expect("release");
             let second = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
             assert!(second > first);
+        })
+        .await;
+    }
+
+    /// The sweep asks whether a retained row at or under a path has a seq within a bound: the exact topic and
+    /// the topics below it, never a sibling that shares the prefix.
+    /// Kills: a `LIKE 'path%'` match (`t/ab` under `t/a`); a bound ignored; a trimmed row still counted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_retains_under_matches_the_subtree_within_the_bound() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 3));
+            let t = pg.event_transport.clone();
+            let s1 = t.publish("ru/a/x", "n", "{}");
+            let s2 = t.publish("ru/ab", "n", "{}");
+            let ask = |p: &'static str, b: u64| {
+                let t = t.clone();
+                async move { tokio::task::spawn_blocking(move || t.retains_under(p, b)).await.expect("join") }
+            };
+            assert_eq!(ask("ru/a", s1).await, Some(true), "a row below the path within the bound");
+            assert_eq!(ask("ru/a", s1 - 1).await, Some(false), "past the bound");
+            assert_eq!(ask("ru/ab", s2).await, Some(true), "the exact topic");
+            assert_eq!(ask("ru/a", s2).await, Some(true), "ru/a/x is still within a larger bound");
+            assert_eq!(ask("ru/ab/c", u64::MAX).await, Some(false), "no row under a longer path");
+            assert_eq!(ask("ru", s2).await, Some(true), "any depth below");
+            assert_eq!(ask("r", u64::MAX).await, Some(false), "a bare prefix of the first segment is not a path");
+            // Trim ru/a/x out of the log (3 rows kept).
+            for i in 0..3 {
+                t.publish("ru/other", "n", &format!("{{\"i\":{i}}}"));
+            }
+            assert_eq!(ask("ru/a", u64::MAX).await, Some(false), "a trimmed row is not retained");
+        })
+        .await;
+    }
+
+    /// A topic far past the btree row limit still logs, and the range lookup tells paths apart that share the
+    /// whole 512-character index prefix. The segment is random, since a repetitive one compresses inline and fits
+    /// even a full-topic index. Kills: an index over the full topic (the append fails, seq 0); a lookup that stops
+    /// at the prefix.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_long_topics_log_and_are_told_apart_past_the_index_prefix() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 100));
+            let t = pg.event_transport.clone();
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            let alnum = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let seg: String = (0..2687)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    alnum[(x % 62) as usize] as char
+                })
+                .collect();
+            let base = format!("lt/{seg}");
+            let child = format!("{base}/x");
+            let sib = format!("{base}y");
+            let s1 = t.publish(&child, "n", "{}");
+            assert!(s1 > 0, "a topic of {} bytes is logged", child.len());
+            let s2 = t.publish(&sib, "n", "{}");
+            let ask = |p: String, b: u64| {
+                let t = t.clone();
+                async move { tokio::task::spawn_blocking(move || t.retains_under(&p, b)).await.expect("join") }
+            };
+            assert_eq!(ask(base.clone(), s1).await, Some(true), "the child is under the path");
+            assert_eq!(ask(base.clone(), s1 - 1).await, Some(false), "past the bound");
+            assert_eq!(ask(sib.clone(), s2).await, Some(true), "the exact topic");
+            assert_eq!(ask(format!("{base}z"), u64::MAX).await, Some(false), "a sibling that shares the prefix is not under it");
+            assert_eq!(ask(child.clone(), u64::MAX).await, Some(true));
+            assert_eq!(ask(format!("{child}/deeper"), u64::MAX).await, Some(false));
+        })
+        .await;
+    }
+
+    /// `sweep_once` over a PostgreSQL log: a tombstone stays while a retained row at or under its path is at or
+    /// below its mark, goes once the log trims that row, and a path with no row goes at once (a host with events
+    /// off, whose mark sits above rows other paths left). A tombstone of another epoch stays while any row is
+    /// under its path. Kills: a sweep that ignores the log's rows; one that removes by the ledger alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sweep_keeps_a_tombstone_while_a_row_under_its_path_is_retained() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 4));
+            let bus = Arc::new(EventBus::new());
+            bus.set_transport(pg.event_transport.clone());
+            let store = pg.store.clone();
+            let t = pg.event_transport.clone();
+            let epoch = bus.floor_basis().expect("basis").0;
+            let row = t.publish("sw/a/x", "n", "{}");
+            t.publish("sw/f/x", "n", "{}");
+            t.publish("sw/other", "n", "{}");
+            let head = t.publish("sw/other", "n", "{}");
+            let mark = |key: &str, e: &str, seq: u64| {
+                let mut a = crate::store::Attrs::new();
+                crate::replay_floor::stamp(&mut a, &(e.to_string(), seq));
+                store.put_attrs(key, &a).expect("seed");
+            };
+            let has = |key: &str| store.get_attrs(key).expect("read").contains_key(crate::replay_floor::ATTR);
+            mark("@replay-floor/sw/a", &epoch, head);
+            mark("@replay-floor/sw/off", &epoch, head);
+            mark("@replay-floor/sw/f", "other-epoch", 1);
+            mark("@replay-floor/sw/g", "other-epoch", 1);
+            let sweep = || {
+                let (store, bus) = (store.clone(), bus.clone());
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+                        crate::replay_floor::sweep_once(&*store, &bus, &coord);
+                    })
+                    .await
+                    .expect("join")
+                }
+            };
+            sweep().await;
+            assert!(has("@replay-floor/sw/a"), "a retained row {row} under it is at or below its mark");
+            assert!(!has("@replay-floor/sw/off"), "no row under the path: removed though the log holds rows");
+            assert!(has("@replay-floor/sw/f"), "another epoch's tombstone stays while any row is under its path");
+            assert!(!has("@replay-floor/sw/g"), "...and goes when none is");
+            for i in 0..4 {
+                t.publish("sw/other", "n", &format!("{{\"i\":{i}}}"));
+            }
+            sweep().await;
+            assert!(!has("@replay-floor/sw/a"), "the log trimmed the row, so nothing under the path remains");
         })
         .await;
     }
@@ -1920,6 +2101,33 @@ mod tests {
             assert!(missed > 0, "a failed replay with a cursor must report a gap, not silence");
             sqlx::query("ALTER TABLE event_log_renamed RENAME TO event_log").execute(&mut c).await.expect("restore");
             assert_eq!(t.replay("pgev/err", e1, 256, 1 << 20).0.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![e2]);
+        })
+        .await;
+    }
+
+    // ---- ADR-0158 D2: the authorization mark's high-water -------------------------------------------------
+
+    /// The bus mark on PostgreSQL is the `event_log` sequence's high-water (`last_value`, 0 when never called),
+    /// the same on every node, never `max(seq)` of the table: a number allocated by an append still in flight
+    /// sits above every committed row.
+    /// Kills: a mark read from `max(seq)`; a mark of 0 on a fresh sequence read as 1; a per-node epoch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_mark_is_the_sequence_high_water_with_a_constant_epoch() {
+        scratch_nodes(2, |url| async move {
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            let (bus_a, bus_b) = (EventBus::new(), EventBus::new());
+            bus_a.set_transport(a.event_transport.clone());
+            bus_b.set_transport(b.event_transport.clone());
+            let (epoch_a, fresh) = bus_a.replay_mark().expect("a transport-backed bus has a mark");
+            assert_eq!(fresh, 0, "the sequence has never been called");
+            assert_eq!(bus_b.replay_mark().map(|m| m.0), Some(epoch_a.clone()), "the epoch is the same on every node");
+            let published = bus_a.publish("pgev/mark", "e", "{}").seq;
+            assert_eq!(bus_a.replay_mark(), Some((epoch_a.clone(), published)));
+            assert_eq!(bus_b.replay_mark(), Some((epoch_a.clone(), published)), "another node reads the cluster's high-water, not its own counter");
+            // A number allocated and never committed (a rolled-back append) still bounds every later event.
+            let mut c = conn(&url).await;
+            let burned: i64 = sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("nextval");
+            assert_eq!(bus_a.replay_mark(), Some((epoch_a, burned as u64)), "the mark is an upper bound on every allocated seq, committed or not");
         })
         .await;
     }

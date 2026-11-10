@@ -454,6 +454,12 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError>;
 
+    /// The authorization floor of `topic`'s event replay (ADR-0158 D5): events at or below it were published
+    /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
+    /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
+    /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
+
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
     /// rather than from a policy decision? The handlers call this only on a denial,

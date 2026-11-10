@@ -307,6 +307,21 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   failed and the count is unknown, and a clean reset also gives a stale cursor a `gap`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
+- **Authorization floor:** an event published before the latest change to the authority that governs reads of
+  its object is never replayed, even to a subscriber who can read the object now. That change is any edit of
+  the object's `$policy` (set, changed, removed, or present at creation), a reown of the object, or either of
+  those on an ancestor whose policy governs it under inheritance. The host cannot tell a narrowing from a
+  widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame
+  without `missed` (the count would include events the subscriber never had), then the events after the
+  change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
+  a reserved `$replay-floor` attribute, which never appears in a representation and cannot be written.
+  Deleting an anchor whose policy governs its descendants (`inherit: true`) leaves a tombstone at its path
+  that cuts replay the same way, so deleting and re-creating the anchor never re-admits the descendants'
+  earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
+  internal store key that no request can address, list or write (`400`), and a delete that cannot record it
+  is refused `503`.
+  Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not
+  marked.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
@@ -964,7 +979,9 @@ What moves, and what does not:
 - A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.
-- A moved object changes only its owner. No hook fires and no event is published.
+- A moved object changes only its owner. No hook fires and no event is published. Its event replay
+  starts after the move, so a subscriber who could read the topic as the old owner's reader does not
+  replay what was published before it.
 - **Not moved:** schedules and subscriptions (they keep firing as their registrant), grants and
   sub-tokens (the subject's own credentials), and secret-mount slots (skipped and counted in
   `skipped.secretSlots`).
