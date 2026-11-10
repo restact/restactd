@@ -69,7 +69,7 @@ carrying `If-Match` or `If-None-Match` is `400 invalid-input` and the verb does 
 a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) compares the headers
 with the `ETag` of the verb's output (`412` / `304` / `400` when malformed).
 
-## Binary values (features `binary-values` / `object-binary`)
+## Binary values (features `binary-values` / `object-binary` / `object-binary-write`)
 
 A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes (on a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` `invalid-input`, like a missing one, nothing written, and more than one `Content-Type` line is refused whatever the body; an accessor receives the body unparsed); the object's
 representation *is* those bytes:
