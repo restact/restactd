@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0160 — Verb-tier binary write: set-bytes and set-bytes-at
 
-Accepted 2026-11-10 by Chris Byrd, with its open questions decided as D7 to D9. It records the
+Accepted 2026-11-10 by Chris Byrd; D7 to D9 record his rulings. It records the
 behaviour the host ships under the `object-binary-write` token and the Objects draft's "Object Data
 Access" and "Binary values" sections. Amends ADR-0053, which lists a
 verb's binary write as out of scope, and ADR-0126, which covers only the script tiers' reads. What a
@@ -95,7 +95,7 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   bind `get-bytes` and `get-bytes-at` (ADR-0126) and not the writes, and the public release ships
   that way; the script-verb contract says so and points at compiled verbs. ADR-0126 bounds a read at
   a quarter of the script heap because the runner copies the value into the heap. A write copies it
-  out, and nothing bounds that copy yet. A follow-up issue adds the script write after the release,
+  out, and nothing bounds that copy. Restactd#1326 adds the script write after the release,
   with a heap-derived cap like the read's, checked before the copy, and a catchable `memory-limit`.
 - **D8 — The SDK wraps both writes.** `restact-sdk`'s `object` module gains `object::set_bytes` and
   `object::set_bytes_at` beside the reads, with the error mapping of its other wrappers, so an SDK
@@ -127,7 +127,7 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   deletes. The durable tally gives the worker the same answer from its own store handle (D9).
 - **Let workers write unmetered under a storage cap.** Rejected: the two backends would differ in
   the unsafe direction.
-- **Script writes at the public release, uncapped or with a fixed cap.** Rejected for now: an
+- **Script writes at the public release, uncapped or with a fixed cap.** Rejected: an
   uncapped write lets a script exhaust its heap copying a value out, and a fixed cap would not
   follow the heap as the read's does (D7).
 
@@ -155,16 +155,17 @@ a binary value (D7), and the SDK wrappers (D8) reach the cheat-sheets with the c
 
 ## Residual risk
 
-- Until ADR-0152's tally is in the host, a verb's `set-bytes` and `set-bytes-at` under
+- On the per-node meter, a verb's `set-bytes` and `set-bytes-at` under
   `RESTACT_ISOLATION=process` with `RESTACT_QUOTA_STORAGE_BYTES` set answer `unavailable` (D9), while
   in-process the same call charges the quota. The backends differ in the safe direction. Data-plane
   binary `PUT`s run in the parent and are unaffected.
-- Until then the meter is per node, so on PostgreSQL the effective cap is the configured value times
+- The meter is per node, so on PostgreSQL the effective cap is the configured value times
   the node count, as ADR-0053 notes for the data plane, and a trapped invocation keeps its debit (D4).
-- Script verbs cannot write a binary value (D7); a script that produces media hands it to a compiled
-  verb or a client.
+- Script verbs cannot write a binary value (D7, restactd#1326); a script that produces media hands it
+  to a compiled verb or a client.
 
 ## References
 
-ADR-0023, ADR-0033, ADR-0036, ADR-0046, ADR-0053, ADR-0087, ADR-0126, ADR-0151, ADR-0152, ADR-0157; the Objects draft's
-"Object Data Access" and "Binary values" sections; `wit/object.wit`.
+ADR-0023, ADR-0033, ADR-0036, ADR-0046, ADR-0053, ADR-0087, ADR-0126, ADR-0151, ADR-0152,
+ADR-0157; the Objects draft's "Object Data Access" and "Binary values" sections;
+`wit/object.wit`.
