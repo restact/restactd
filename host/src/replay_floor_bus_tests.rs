@@ -1,7 +1,6 @@
 //! ADR-0158 D2: the event bus names its sequence space with an epoch and reports the pair
-//! `(epoch, high-water)` the authorization mark is taken from. These tests name the accessor the
-//! implementation adds, `EventBus::replay_mark() -> Option<(String, u64)>` (`None` in capture mode),
-//! so they fail to compile until it exists.
+//! `(epoch, high-water)` the authorization mark is taken from, `EventBus::replay_mark()` (`None` in
+//! capture mode).
 
 use std::sync::Arc;
 

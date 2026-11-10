@@ -18,7 +18,9 @@
 #   (5) a change the object does not depend on cuts nothing;
 #   (6) with RESTACT_DURABLE_EVENTS=1 a mark written before a restart still withholds the persisted
 #       events after it, an offline `restactd reown` on the stopped data directory does too, and a mark
-#       from before a non-durable restart (a new epoch, a counter back at 0) never withholds new events.
+#       from before a non-durable restart (a new epoch, a counter back at 0) never withholds new events;
+#   (7) durable, then a boot without the log that changes a policy, then durable again: the resumed
+#       log's earlier events are still withheld.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -193,6 +195,8 @@ matrix() {
     "$B/v1/modules?verb=$p/%7Bid%7D:inspect&kind=action&object=allow&lang=text/javascript&$WALL"
   out="$(curl -gs -H "$AH" -X POST -d x "$B/v1/$t:inspect")"
   lacks "[$p] a verb's get/shape reveal no mark" replay-floor "$out"
+  # The mark's value is "<epoch>:<seq>"; the name above would not appear in it.
+  case "$out" in *'"get":"'[0-9a-z]*:[0-9]*'"'*) bad "[$p] a verb's get returned a mark-shaped value: $out";; *) ok "[$p] a verb's get returns no mark value";; esac
   has "[$p] a verb's set of the mark is refused" REFUSED "$out"
 }
 
@@ -238,6 +242,28 @@ durable_cases() {
   out="$(sse "$BH" "$t" - hdr)"
   has "[$p] an event published after the restart is replayed (the old mark is another epoch)" N1-new "$out"
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap from a stale-epoch mark"
+
+  durable_toggle_cases "$p" "$env"
+}
+
+durable_toggle_cases() {
+  local p="$1" env="$2" t e1 out
+  say "[$p] (7) durable, then a boot without the log that widens read, then durable again"
+  start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  t="$p/tg1"
+  code "[$p] create $t readable by alice only" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  e1="$(pubid "$AH" "$t" G1)"; pub "$AH" "$t" G2-secret >/dev/null
+  KEEP_DATA=1 start_host $env || return
+  code "[$p] with the log off, alice widens read to bob" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$t"
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  pub "$AH" "$t" G3-after >/dev/null
+  out="$(sse "$BH" "$t" - hdr)"
+  has "[$p] a fresh subscribe gets the live tail" G3-after "$out"
+  lacks "[$p] ...and nothing the resumed log held from before the change" G2-secret "$out"
+  resume "[$p] after the toggle" "$(sse "$BH" "$t" "$e1" hdr)" G3-after G2-secret
 }
 
 say "Build host"

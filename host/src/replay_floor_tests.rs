@@ -654,3 +654,63 @@ async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
         assert!(s.text.contains("unavailable"), "[{n}] {}", s.text);
     }
 }
+
+/// A fault in the floor's own read, with the object readable, answers `503` and never opens a stream that
+/// replays without it. The sweep fails the `n`th read of the object, so some `n` lands on the floor's read
+/// after the gate's reads passed.
+#[tokio::test]
+async fn a_fault_in_the_floor_itself_answers_503() {
+    for b in backends() {
+        let n = b.name;
+        let faulty = FaultStore::new(b.store.clone());
+        let fx = Fx::on(faulty.clone(), false);
+        let o = fx.p("fl");
+        fx.must_put(&fx.alice, &o, &format!(r#"{{"k":"v",{}"#, &policy(&["owner", "sub:bob"], false)[1..])).await;
+        let e0 = fx.publish(&o, "L0");
+        fx.publish(&o, "L1");
+        let mut statuses = Vec::new();
+        for nth in 1..=8 {
+            let before = faulty.injected();
+            faulty.fail_get_attrs_nth(&o, nth);
+            let s = fx.sse(&fx.bob, &o, Cur::Header(e0), "").await;
+            if faulty.injected() > before {
+                statuses.push(s.status);
+            }
+            faulty.heal();
+        }
+        assert!(statuses.iter().all(|s| *s != StatusCode::OK), "[{n}] a faulted read opened a stream: {statuses:?}");
+        assert!(statuses.contains(&StatusCode::SERVICE_UNAVAILABLE), "[{n}] no read answered 503: {statuses:?}");
+    }
+}
+
+/// An event sequence that cannot be read refuses a subscribe and a `$policy` write with `503`, and the
+/// write changes nothing: the host never commits an authorization change it cannot mark.
+#[tokio::test]
+async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write() {
+    struct Broken;
+    impl crate::events::EventTransport for Broken {
+        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+            0
+        }
+        fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+            (Vec::new(), 0)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            None
+        }
+    }
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), false);
+        let o = fx.p("bk");
+        let wide = format!(r#"{{"k":"v",{}"#, &policy(&["owner", "sub:bob"], false)[1..]);
+        fx.must_put(&fx.alice, &o, &wide).await;
+        let before = fx.stored(&o);
+        fx.st.event_bus.set_transport(Arc::new(Broken));
+        let s = fx.sse(&fx.bob, &o, Cur::Header(1), "").await;
+        assert_eq!(s.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] subscribe: {}", s.text);
+        let r = fx.put(&fx.alice, &o, &policy(&["owner"], false)).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] policy write: {}", r.text());
+        assert_eq!(fx.stored(&o), before, "[{n}] the refused write changed nothing");
+    }
+}

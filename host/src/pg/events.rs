@@ -341,23 +341,12 @@ impl EventTransport for PgEventTransport {
         })
     }
 
+    fn epoch(&self) -> Option<String> {
+        Some(SEQUENCE_EPOCH.to_string())
+    }
+
     fn replay_mark(&self) -> Option<(String, u64)> {
-        let pool = self.backend.pool();
-        // The sequence's `last_value`, never `max(seq)`: an append still in flight holds a number above every
-        // committed row, and the mark must bound it (the same expression as migration 0010).
-        let r: io::Result<i64> = self.backend.block(async move {
-            sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM event_log_seq_seq")
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)
-        });
-        match r {
-            Ok(n) => Some((SEQUENCE_EPOCH.to_string(), n.max(0) as u64)),
-            Err(e) => {
-                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event sequence read failed: {e}");
-                None
-            }
-        }
+        sequence_mark(&self.backend)
     }
 
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
@@ -421,6 +410,27 @@ impl EventTransport for PgEventTransport {
             );
             (Vec::new(), if after > 0 { u64::MAX } else { 0 })
         })
+    }
+}
+
+/// The cluster's `(epoch, high-water)` mark (ADR-0158 D2), for the transport and for `restactd reown`, which
+/// reads it with no transport. `None` when the sequence cannot be read.
+pub(super) fn sequence_mark(backend: &PgBackend) -> Option<(String, u64)> {
+    let pool = backend.pool();
+    // The sequence's `last_value`, never `max(seq)`: an append still in flight holds a number above every
+    // committed row, and the mark must bound it (the same expression as migration 0010).
+    let r: io::Result<i64> = backend.block(async move {
+        sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM event_log_seq_seq")
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+    });
+    match r {
+        Ok(n) => Some((SEQUENCE_EPOCH.to_string(), n.max(0) as u64)),
+        Err(e) => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event sequence read failed: {e}");
+            None
+        }
     }
 }
 
@@ -1897,7 +1907,7 @@ mod tests {
 
     /// The bus mark on PostgreSQL is the `event_log` sequence's high-water (`last_value`, 0 when never called),
     /// the same on every node, never `max(seq)` of the table: a number allocated by an append still in flight
-    /// sits above every committed row. Fails to compile until `EventBus::replay_mark` exists.
+    /// sits above every committed row.
     /// Kills: a mark read from `max(seq)`; a mark of 0 on a fresh sequence read as 1; a per-node epoch.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_replay_mark_is_the_sequence_high_water_with_a_constant_epoch() {
@@ -1916,6 +1926,31 @@ mod tests {
             let mut c = conn(&url).await;
             let burned: i64 = sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&mut c).await.expect("nextval");
             assert_eq!(bus_a.replay_mark(), Some((epoch_a, burned as u64)), "the mark is an upper bound on every allocated seq, committed or not");
+        })
+        .await;
+    }
+
+    /// The offline `restactd reown` has no bus: its mark is the cluster's sequence high-water, read through
+    /// `connect_reown`, and it lands in the moved object's attrs with the owner change.
+    /// Kills: the command falling through to the durable-log source (no record on PostgreSQL, so no mark).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_offline_reown_records_the_sequence_high_water() {
+        scratch(|url| async move {
+            let pg = node(&url, big_bounds());
+            let published = pg.event_transport.publish("pgev/reown", "e", "{}");
+            assert!(published > 0);
+            let r = {
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+                crate::pg::connect_reown(&url).unwrap_or_else(|_| panic!("connect_reown"))
+            };
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert("$owner".to_string(), "bob".into());
+            r.store.put_attrs("pgev/reown", &attrs).expect("seed");
+            let mark = crate::replay_floor::MarkSource::Sequence(r.sequence.as_ref());
+            assert_eq!(crate::reown::move_object_owner(r.store.as_ref(), r.coordinator.as_ref(), "pgev/reown", "bob", "alice", "op", &mark), Ok(true));
+            let stored = r.store.get_attrs("pgev/reown").expect("attrs");
+            assert_eq!(crate::store::AttrsExt::str_of(&stored, "$replay-floor"), Some(format!("pg:{published}").as_str()));
         })
         .await;
     }

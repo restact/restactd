@@ -18,7 +18,7 @@
 //!   write-heavy).
 
 use std::collections::{HashMap, VecDeque};
-use crate::store::AttrsExt;
+use crate::store::{Attrs, AttrsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -569,6 +569,11 @@ pub trait EventTransport: Send + Sync {
     /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
     /// the caller treats as a refusal.
     fn replay_mark(&self) -> Option<(String, u64)>;
+    /// The epoch alone, for a caller that needs no high-water. A transport whose epoch is a constant answers
+    /// without I/O; the default reads the mark.
+    fn epoch(&self) -> Option<String> {
+        self.replay_mark().map(|(e, _)| e)
+    }
 }
 
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
@@ -576,6 +581,9 @@ pub struct EventBus {
     seq: AtomicU64,
     /// Names this bus's sequence space (ADR-0158 D2): a mark taken in another epoch is ignored.
     epoch: String,
+    /// The highest seq this bus resumed at boot, which only a durable bus has: the retained events at or below
+    /// it were published before this boot, so a mark of another epoch withholds up to it (ADR-0158 D2).
+    boot_seq: u64,
     /// Cross-node transport (ADR-0050), set once at startup on the PostgreSQL
     /// backend. When present, the cluster seq + fan-out flow through it + the LISTEN
     /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
@@ -632,6 +640,7 @@ impl EventBus {
         Self {
             seq: AtomicU64::new(0),
             epoch: mint_epoch(),
+            boot_seq: 0,
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(Rings::new()),
             ring_cap: 256,
@@ -667,11 +676,14 @@ impl EventBus {
         // Resume the seq counter past the highest persisted id (monotonic cursors).
         let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
         bus.seq = AtomicU64::new(max_seq);
+        bus.boot_seq = max_seq;
         // The epoch lives with the log (ADR-0158 D2): a log that survives keeps its marks valid; a missing one
-        // starts a new sequence space, so a mark from the old one is ignored.
-        match store.get_attrs(DURABLE_KEY).ok().and_then(|a| a.str_of("epoch").map(String::from)) {
-            Some(e) if !e.is_empty() => bus.epoch = e,
-            _ => persist_epoch(&*store, &bus.epoch),
+        // starts a new sequence space. A read that fails writes nothing, so it cannot wipe a log it could not see.
+        if let Ok(stored) = store.get_attrs(DURABLE_KEY) {
+            match stored.str_of("epoch") {
+                Some(e) if !e.is_empty() => bus.epoch = e.to_string(),
+                _ => persist_epoch(&*store, &bus.epoch, stored),
+            }
         }
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
         {
@@ -711,6 +723,19 @@ impl EventBus {
         match self.transport.get() {
             Some(t) => t.replay_mark(),
             None => Some((self.epoch.clone(), self.seq.load(Ordering::SeqCst))),
+        }
+    }
+
+    /// The `(epoch, boot high-water)` a replay floor is read against (ADR-0158 D2, D5): a mark of this epoch
+    /// withholds up to its own seq, a mark of any other up to the boot high-water. No I/O. `None` in capture
+    /// mode and when a transport cannot name its epoch.
+    pub fn floor_basis(&self) -> Option<(String, u64)> {
+        if self.is_capturing() {
+            return None;
+        }
+        match self.transport.get() {
+            Some(t) => t.epoch().map(|e| (e, 0)),
+            None => Some((self.epoch.clone(), self.boot_seq)),
         }
     }
 
@@ -1013,8 +1038,9 @@ impl EventBus {
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);
             let _ = d.store.delete_attrs(DURABLE_KEY);
-            // Marks live with the objects, which a reset leaves alone, so the epoch stays valid (ADR-0158 D2).
-            persist_epoch(&*d.store, &d.epoch);
+            // The executor reset wipes the objects and their marks; the epoch stays valid because the seq counter
+            // survives, so a mark written after the reset never meets a reused number (ADR-0158 D2).
+            persist_epoch(&*d.store, &d.epoch, Attrs::new());
         }
     }
 }
@@ -1073,10 +1099,10 @@ fn mint_epoch() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Record `epoch` beside the durable log. Best effort: a failure only makes the next boot mint a new epoch,
-/// which ignores older marks and so withholds more, never less.
-fn persist_epoch(store: &dyn Store, epoch: &str) {
-    let mut attrs = std::collections::BTreeMap::new();
+/// Record `epoch` into `attrs`, the record read from beside the durable log, and write it back, so a log
+/// already there survives. Best effort: a failure only makes the next boot mint a new epoch, which ignores
+/// older marks and so withholds more, never less.
+fn persist_epoch(store: &dyn Store, epoch: &str, mut attrs: Attrs) {
     attrs.insert("epoch".to_string(), epoch.to_string().into());
     if let Err(e) = store.put_attrs(DURABLE_KEY, &attrs) {
         tracing::warn!(target: crate::telemetry::facade::TARGET_EVENTS, "warning: durable event epoch persist failed: {e}");
@@ -1084,11 +1110,21 @@ fn persist_epoch(store: &dyn Store, epoch: &str) {
 }
 
 /// The `(epoch, high-water)` a durable log on `store` implies, for a command that runs with no bus (ADR-0158 D3):
-/// the stored epoch and the largest retained seq. `None` when there is no log, so no mark is recorded.
-pub fn durable_mark(store: &dyn Store) -> Option<(String, u64)> {
-    let epoch = store.get_attrs(DURABLE_KEY).ok()?.str_of("epoch").map(String::from).filter(|e| !e.is_empty())?;
-    let high = load_durable(store).iter().map(|e| e.seq).max().unwrap_or(0);
-    Some((epoch, high))
+/// the stored epoch and the largest retained seq, from one read. `Ok(None)` when there is no log, so nothing
+/// retained needs a mark; `Err` when the store cannot be read or the log cannot be parsed, so the write stops.
+pub fn durable_mark(store: &dyn Store) -> Result<Option<(String, u64)>, String> {
+    let attrs = store.get_attrs(DURABLE_KEY).map_err(|e| format!("the durable event log could not be read: {e}"))?;
+    let Some(epoch) = attrs.str_of("epoch").filter(|e| !e.is_empty()) else { return Ok(None) };
+    let high = match attrs.str_of("log") {
+        None => 0,
+        Some(log) => serde_json::from_str::<Vec<Event>>(log)
+            .map_err(|e| format!("the durable event log could not be parsed: {e}"))?
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0),
+    };
+    Ok(Some((epoch.to_string(), high)))
 }
 
 /// Load the persisted global log (opt-in durability), or empty on absence/error.
@@ -1734,5 +1770,72 @@ mod tests {
         let hex = |k: [u8; 32]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(hex(topic_key("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(hex(topic_key("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /// A durable bus resumes its epoch and the seqs of its log; a boot without the log between two durable
+    /// boots changes objects in a foreign epoch, which the resumed bus must treat as covering everything that
+    /// predates its boot (ADR-0158 D2).
+    #[test]
+    fn a_durable_boot_after_a_non_durable_one_withholds_what_predates_it() {
+        use crate::store::MemStore;
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        let a = EventBus::with_store(store.clone());
+        for _ in 0..5 {
+            a.publish("doc", "note", "{}");
+        }
+        let (epoch_a, _) = a.replay_mark().expect("mark");
+        // A boot without the durable log marks a change in its own epoch.
+        let b = EventBus::new();
+        let (epoch_b, k) = b.replay_mark().expect("mark");
+        assert_ne!(epoch_a, epoch_b);
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &(epoch_b, k));
+        let c = EventBus::with_store(store);
+        let (epoch_c, boot) = c.floor_basis().expect("basis");
+        assert_eq!(epoch_c, epoch_a, "the log's epoch resumes");
+        assert_eq!(boot, 5);
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &epoch_c, boot), 5, "the foreign mark withholds the retained history");
+        // A boot with nothing retained has nothing to withhold.
+        let d = EventBus::new();
+        let (e, boot) = d.floor_basis().expect("basis");
+        assert_eq!(crate::replay_floor::mark_seq(&attrs, &e, boot), 0);
+    }
+
+    #[test]
+    fn the_durable_mark_fails_closed() {
+        use crate::fault_store_tests::FaultStore;
+        use crate::store::MemStore;
+        let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        assert_eq!(durable_mark(&*inner), Ok(None), "no log, nothing retained to mark");
+        let bus = EventBus::with_store(inner.clone());
+        bus.publish("doc", "note", "{}");
+        bus.publish("doc", "note", "{}");
+        let (epoch, high) = durable_mark(&*inner).expect("readable").expect("a log");
+        assert_eq!((epoch.is_empty(), high), (false, 2));
+        let fs = FaultStore::new(inner.clone());
+        fs.fail_get_attrs(DURABLE_KEY);
+        assert!(durable_mark(&*fs).is_err(), "a read fault must not read as no log");
+        fs.heal();
+        let mut bad = inner.get_attrs(DURABLE_KEY).expect("attrs");
+        bad.insert("log".to_string(), "not json".into());
+        inner.put_attrs(DURABLE_KEY, &bad).expect("put");
+        assert!(durable_mark(&*inner).is_err(), "an unparseable log must not read as an empty one");
+    }
+
+    /// A boot whose read of the log record fails writes nothing, so a transient fault cannot wipe the log.
+    #[test]
+    fn a_failed_read_at_boot_does_not_overwrite_the_log() {
+        use crate::fault_store_tests::FaultStore;
+        use crate::store::MemStore;
+        let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
+        let first = EventBus::with_store(inner.clone());
+        first.publish("doc", "note", "{}");
+        let before = inner.get_attrs(DURABLE_KEY).expect("attrs");
+        assert!(before.contains_key("log"));
+        let fs = FaultStore::new(inner.clone());
+        fs.fail_get_attrs(DURABLE_KEY);
+        let _ = EventBus::with_store(fs.clone());
+        fs.heal();
+        assert_eq!(inner.get_attrs(DURABLE_KEY).expect("attrs"), before);
     }
 }

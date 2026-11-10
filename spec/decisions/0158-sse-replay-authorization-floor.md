@@ -101,8 +101,14 @@ write.
 - **PostgreSQL.** The epoch is a constant. The sequence never restarts, because the clean reset
   truncates without `RESTART IDENTITY`.
 
-The host ignores a mark from another epoch. Every event retained now was published in the current
-epoch, so after the boot that started it, and so after that change.
+A mark of the current epoch withholds up to its own `seq`. A mark of another epoch cannot be placed
+among the current seqs, so it withholds every event that predates this boot: up to the high-water the
+bus resumed at boot (Chris Byrd review pending). That high-water is the durable log's largest `seq`,
+and 0 for a bus that resumed nothing, which includes a non-durable bus and PostgreSQL. A durable
+boot can follow a boot without the log, which changes an object's authority in an epoch of its own
+and then resumes the old epoch over the old events; the foreign mark must keep those events away from
+the readers the change added. A bus that resumed nothing has no earlier event to withhold, so the rule
+costs nothing there.
 
 Marks are recorded whether or not events are enabled. A durable log written before
 `RESTACT_DISABLE_EVENTS` was set can still be replayed once events are back on.

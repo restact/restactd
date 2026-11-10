@@ -387,3 +387,23 @@ fn run_without_lock_anchors_takes_no_object_lock() {
     assert!(finished, "run must complete while the anchor lock is held (it takes no object lock)");
     assert_eq!((during.as_str(), after.as_str()), ("alice", "alice"));
 }
+
+/// The offline command on a filesystem store takes its mark from the durable log; a log it cannot read stops
+/// the move rather than commit it unmarked (ADR-0158 D3).
+#[test]
+fn move_object_owner_stops_when_the_durable_log_cannot_be_read() {
+    let inner: Arc<dyn Store> = Arc::new(MemStore::new());
+    let fault = FaultStore::new(inner);
+    let store: Arc<dyn Store> = fault.clone();
+    let co = InProcessCoordinator::new(store.clone());
+    put_obj(store.as_ref(), "a", Some("bob"));
+    let _log = crate::events::EventBus::with_store(store.clone());
+    fault.fail_get_attrs("@events/log");
+    let r = move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::Durable(store.as_ref()));
+    assert!(r.is_err(), "a faulting log must stop the move, got {r:?}");
+    fault.heal();
+    assert_eq!(owner(store.as_ref(), "a"), "bob");
+    // Healed, the move records the log's epoch.
+    assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::Durable(store.as_ref())), Ok(true));
+    assert!(store.get_attrs("a").unwrap().contains_key("$replay-floor"));
+}

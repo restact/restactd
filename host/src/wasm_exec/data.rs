@@ -1069,6 +1069,11 @@ filled: delete and recreate the slot as the anchor owner"
             // ADR-0109 D10: the mediated secrets-mount write is a committed
             // mutation too; stamped into the very map `put_attrs` writes.
             crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), crate::delegation::request_actor().as_deref(), was_created);
+            // A write that sets the slot's `$policy` changes who may read it, so it carries the replay mark
+            // (ADR-0158 D1).
+            if stamp_policy {
+                self.ctx.stamp_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
+            }
             if let Err(e) = self.ctx.store.put_attrs(object_path, &fresh) {
                 purge_new();
                 return Err(store_fault(object_path, "write", &e));
@@ -3594,16 +3599,16 @@ impl ExecCtx {
         if !is_addressable_object_path(topic) {
             return Ok(0);
         }
-        let epoch = match self.event_bus.replay_mark() {
-            Some((epoch, _)) => epoch,
+        let (epoch, boot_seq) = match self.event_bus.floor_basis() {
+            Some(b) => b,
             // A worker's bus has no mark and serves no subscriber.
             None if self.event_bus.is_capturing() => return Ok(0),
             None => return Err(InvokeError::Unavailable("the event sequence could not be read".to_string())),
         };
         let own = self.store.get_attrs(topic).map_err(|e| store_fault(topic, "read", &e))?;
-        let mut floor = crate::replay_floor::mark_seq(&own, &epoch);
+        let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
         if !own.contains_key("$policy") {
-            self.walk_governing_ancestors(topic, &mut |_, a| floor = floor.max(crate::replay_floor::mark_seq(a, &epoch)))
+            self.walk_governing_ancestors(topic, &mut |_, a| floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq)))
                 .map_err(|e| self.anchor_walk_refusal(topic, &e))?;
         }
         Ok(floor)

@@ -658,11 +658,8 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
-    // ADR-0158 (restactd#1278): replay stops at an authorization change. Events published before the
-    // latest change to the object's `$policy` are never replayed to a resuming subscriber, who gets one
-    // `gap` without `missed` instead. The principal stays able to read throughout, so the cut is the
-    // host's floor, not an access refusal. Needs the server to auto-publish `onChange`, so the targeted
-    // invalidation token gates it too.
+    // ADR-0158: a resume never replays events published before the latest change to the object's `$policy`;
+    // it gets one `gap` without `missed`. Needs the server's automatic `onChange`, so `targeted-invalidation` gates it too.
     if gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions")
         && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "object-policy")
         && gate(r, "OPT/EVENT-REPLAY-AUTHZ-FLOOR", "targeted-invalidation")

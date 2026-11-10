@@ -13,6 +13,9 @@ use crate::store::{Attrs, Store};
 /// The reserved attribute that holds the mark.
 pub(crate) const ATTR: &str = "$replay-floor";
 
+/// A reader of a cluster's `(epoch, high-water)`; `None` when it cannot be read.
+pub type SequenceMark = dyn Fn() -> Option<(String, u64)> + Send + Sync;
+
 /// The text of a mark.
 pub(crate) fn format_mark(epoch: &str, seq: u64) -> String {
     format!("{epoch}:{seq}")
@@ -23,14 +26,15 @@ pub(crate) fn stamp(attrs: &mut Attrs, mark: &(String, u64)) {
     attrs.insert(ATTR.to_string(), format_mark(&mark.0, mark.1).into());
 }
 
-/// The seq `attrs`' mark withholds up to, counting only a mark of `epoch`: a mark of another epoch names
-/// events that no longer exist, so it withholds nothing (ADR-0158 D2). A mark that cannot be read withholds
-/// every retained event, since the record is corrupt and the host cannot say what it covered.
-pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str) -> u64 {
+/// The seq `attrs`' mark withholds up to. A mark of `epoch` withholds up to its own seq; a mark of another
+/// epoch cannot be placed among this bus's seqs, so it withholds everything that predates the boot, `boot_seq`
+/// (ADR-0158 D2). A mark that cannot be read withholds every retained event, since the record is corrupt and
+/// the host cannot say what it covered.
+pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str, boot_seq: u64) -> u64 {
     let Some(v) = attrs.get(ATTR) else { return 0 };
     let Some((e, seq)) = v.as_str().and_then(|s| s.rsplit_once(':')) else { return u64::MAX };
     let Ok(seq) = seq.parse::<u64>() else { return u64::MAX };
-    if e == epoch { seq } else { 0 }
+    if e == epoch { seq } else { boot_seq }
 }
 
 /// Where a replay starts: after the cursor and after every floor term (ADR-0158 D8). The authorization
@@ -47,8 +51,8 @@ pub(crate) enum MarkSource<'a> {
     None,
     /// The running server's bus.
     Bus(&'a EventBus),
-    /// A cluster transport's high-water, for the PostgreSQL command (one more node, ADR-0131).
-    Transport(&'a dyn crate::events::EventTransport),
+    /// The cluster's sequence high-water, for the PostgreSQL command (one more node, ADR-0131).
+    Sequence(&'a SequenceMark),
     /// The durable log on a filesystem store.
     Durable(&'a dyn Store),
 }
@@ -66,8 +70,8 @@ impl MarkSource<'_> {
                 None if b.is_capturing() => Ok(None),
                 None => Err(unreadable()),
             },
-            MarkSource::Transport(t) => t.replay_mark().map(Some).ok_or_else(unreadable),
-            MarkSource::Durable(s) => Ok(crate::events::durable_mark(*s)),
+            MarkSource::Sequence(f) => f().map(Some).ok_or_else(unreadable),
+            MarkSource::Durable(s) => crate::events::durable_mark(*s),
         }
     }
 }
@@ -86,23 +90,28 @@ mod tests {
 
     #[test]
     fn a_mark_counts_in_its_own_epoch_only() {
-        assert_eq!(mark_seq(&attrs(Some("e1:7")), "e1"), 7);
-        assert_eq!(mark_seq(&attrs(Some("e1:7")), "e2"), 0);
-        assert_eq!(mark_seq(&attrs(None), "e1"), 0);
+        assert_eq!(mark_seq(&attrs(Some("e1:7")), "e1", 3), 7);
+        assert_eq!(mark_seq(&attrs(None), "e1", 3), 0);
+    }
+
+    #[test]
+    fn a_mark_of_another_epoch_withholds_what_predates_the_boot() {
+        assert_eq!(mark_seq(&attrs(Some("e1:7")), "e2", 5), 5);
+        assert_eq!(mark_seq(&attrs(Some("e1:7")), "e2", 0), 0);
     }
 
     #[test]
     fn the_epoch_is_split_at_the_last_colon() {
-        assert_eq!(mark_seq(&attrs(Some("a:b:9")), "a:b"), 9);
+        assert_eq!(mark_seq(&attrs(Some("a:b:9")), "a:b", 0), 9);
     }
 
     #[test]
     fn a_corrupt_mark_withholds_everything() {
-        assert_eq!(mark_seq(&attrs(Some("nocolon")), "e"), u64::MAX);
-        assert_eq!(mark_seq(&attrs(Some("e:x")), "e"), u64::MAX);
+        assert_eq!(mark_seq(&attrs(Some("nocolon")), "e", 0), u64::MAX);
+        assert_eq!(mark_seq(&attrs(Some("e:x")), "e", 0), u64::MAX);
         let mut a = Attrs::new();
         a.insert(ATTR.to_string(), serde_json::json!(5));
-        assert_eq!(mark_seq(&a, "e"), u64::MAX);
+        assert_eq!(mark_seq(&a, "e", 0), u64::MAX);
     }
 
     #[test]
