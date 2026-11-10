@@ -12,7 +12,7 @@
 
 **Coupled mode.** The binding modes `auto-create` and `strict`. In them an object and its verbs belong together: you must own an existing object to deploy a verb onto it, and deleting the object deletes its bound verbs.
 
-**Epoch.** The Wasmtime mechanism restactd uses for the wall-clock limit. The host advances a counter on a timer, and a verb that is still running when it passes the deadline stops with `408`.
+**Epoch.** The Wasmtime mechanism restactd uses for the wall-clock limit. The host advances a counter on a timer, and a verb that is still running when it passes the deadline stops with `504`.
 
 **Feature token.** A string in `service.features` of the discovery document that says an optional behaviour is present. See [Feature flags in discovery](features.md).
 
