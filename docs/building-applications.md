@@ -184,7 +184,7 @@ builder = builder.register_route(
 
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
-maps to an `application/problem+json` response, so `?` works for failures.
+maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
 [`RouteContext`](../host/src/lib.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, and a `RouteExecutor` (`rc.exec`), a narrowed
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/

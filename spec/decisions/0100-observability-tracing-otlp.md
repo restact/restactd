@@ -569,7 +569,7 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 
 **F-2.** A present but unparseable `deployments.json`/`registrations.json` makes `FsStore::open` refuse;
 under `RESTACT_DATA_DIR` that is a fatal boot (durability was asked for, so no silent fall-back to
-`MemStore`), and mid-life writes are refused with a generic 500 `store-error`, never the raw parse
+`MemStore`), and mid-life writes are refused with a generic 503 `unavailable` ([ADR-0150](0150-host-error-codes-registered-or-mapped.md)), never the raw parse
 failure.
 
 **Residuals.** The line carries the concrete path and subject in plain text on stderr, by design. The
