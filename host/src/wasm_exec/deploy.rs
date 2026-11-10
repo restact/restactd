@@ -77,7 +77,8 @@ fn validate_verb_name(route: &str) -> std::result::Result<(), DeployError> {
 /// schema enforces this), and the contradiction is caught fast at deploy rather
 /// than only at the runtime compose refusal in `invoke_core`. A callee declared
 /// before it exists, or one later redeployed as an action, is still caught at
-/// runtime; the full per-edge-kind call-graph model is M11.
+/// runtime; the full per-edge-kind call-graph model is M11. On a multi-node coordinator the
+/// registry may also lag a peer's deploy; the runtime refusal is the guarantee.
 fn validate_function_call_edges(
     registry: &Registry,
     kind: VerbKind,
@@ -457,7 +458,7 @@ impl WasmtimeExecutor {
             DeployError::DisallowedImport(unlinked_import(&text))
         })?;
         let pre = PluginObjectComposeEventLlmPre::new(ip)
-            .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
+            .map_err(|e| DeployError::invalid_component("the component does not implement the verb world: ", &e))?;
         Ok(Some(Arc::new(pre)))
     }
 
@@ -481,6 +482,7 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            requires,
             schemas,
             runs_as_owner,
             invoker_grant,
@@ -548,6 +550,7 @@ impl WasmtimeExecutor {
             granted_llm,
             produces: produces.clone(),
             description: description.clone(),
+            requires: requires.clone(),
             input_schema: schemas.input.as_deref().cloned(),
             output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
@@ -598,6 +601,7 @@ impl WasmtimeExecutor {
                 source_sha256: None,
                 produces,
                 description,
+                requires,
                 schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
@@ -626,12 +630,13 @@ impl WasmtimeExecutor {
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
         let pre = match self.ctx.pre_for_sha(runner_sha) {
             Ok(p) => p,
-            Err(e) => return (Err(e), 0),
+            // A missing runner blob / store read / link failure is the host's fault, not the source's.
+            Err(e) => return (Err(InvokeError::Internal(e.to_string())), 0),
         };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             wall: WallGuard::default(),
-            wasi: super::clocks::verb_wasi_ctx(),
+            wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
             table: ResourceTable::new(),
             max_memory: limits.memory_bytes,
             tally: LimitTally::default(),
@@ -757,10 +762,7 @@ impl WasmtimeExecutor {
             Ok(_) => {}
             // The operator's window elapsed: not a verdict on the source (restact#491).
             Err(InvokeError::Timeout) => return Err(DeployError::ValidationTimeout),
-            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
-            // A trap / limit hit while *parsing* means the source is rejected, not
-            // a clean syntax diagnostic — still 422, with the engine's detail.
-            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
+            Err(e) => return Err(validation_failure(e)),
         }
 
         Ok(PreparedDeploy(Prepared::Source { runtime }))
@@ -785,6 +787,7 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            requires,
             schemas,
             runs_as_owner,
             invoker_grant,
@@ -861,6 +864,7 @@ impl WasmtimeExecutor {
             granted_llm,
             produces: produces.clone(),
             description: description.clone(),
+            requires: requires.clone(),
             input_schema: schemas.input.as_deref().cloned(),
             output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
@@ -902,6 +906,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
+                requires,
                 schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
@@ -978,6 +983,22 @@ impl WasmtimeExecutor {
     }
 }
 
+/// Map a failed validate run to a deploy error (restact#1150). Validation never runs the script,
+/// so only a `syntax-error` describes the source (422); any other runner code (`internal`,
+/// an unknown one) or a host-side fault is the server's (500). A trap or limit
+/// hit while *parsing* still rejects the source, with the engine's detail.
+fn validation_failure(e: InvokeError) -> DeployError {
+    match e {
+        InvokeError::Guest { code, message } if code == "syntax-error" => DeployError::InvalidSource(message),
+        InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
+        InvokeError::Internal(m) => DeployError::Internal(m),
+        e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod runner_frame_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,6 +1017,7 @@ mod tests {
             grant_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1460,5 +1482,17 @@ mod tests {
             !source_granted_llm(VerbKind::Function, &[], true),
             "no llm import at all must never grant, regardless of kind"
         );
+    }
+
+    /// restact#1150: only a `syntax-error` is the source's fault; any other runner code is a 500.
+    #[test]
+    fn validation_failure_blames_the_source_only_for_syntax_errors() {
+        let g = |c: &str| InvokeError::Guest { code: c.into(), message: "m".into() };
+        assert!(matches!(validation_failure(g("syntax-error")), DeployError::InvalidSource(_)));
+        for c in ["internal", "never-heard-of-it"] {
+            assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
+        }
+        assert!(matches!(validation_failure(InvokeError::Internal("x".into())), DeployError::Internal(_)));
+        assert!(matches!(validation_failure(InvokeError::OutOfFuel), DeployError::InvalidSource(_)));
     }
 }

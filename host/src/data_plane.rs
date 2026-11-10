@@ -26,41 +26,35 @@ pub(crate) fn refuse_repeated_member(
     crate::strict_json::repeat_refusal(body, path)
 }
 
-/// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
-/// returns the object's stored representation as a JSON object (the properties
-/// the caller may read); `PUT` merges a JSON object of string-valued properties,
-/// honoring per-property write ACL and `final`. Values are strings until typed
-/// values land (ADR-0136 D8). Object-level ownership/policy is intentionally minimal in v1
-/// (reads filtered by per-property ACL; undeclared properties are public).
-/// A weak ETag over an object's representation: the sha256 of its RFC 8785
-/// canonical JSON. Stable for a given stored state + caller view, so it
-/// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
-/// concurrency on the data plane (ADR-0013 `conditional` level).
-pub(crate) fn object_etag(attrs: &crate::store::Attrs) -> String {
-    // RFC 8785 bytes (ADR-0136 D2): for an all-string map these equal serde_json's output.
-    // `canonical_json` is total (it never refuses a value), so every state gets its own hash.
-    let canonical = crate::canonical_json::canonical_json_map(attrs);
-    format!("\"{}\"", crate::store::sha256_hex(&canonical))
-}
-
-/// Does the `If-Match` header value `want` admit the object's `current` state?
+/// Does the `If-Match` header value `want` admit the object's current tag? `current` is
+/// `ExecCtx::current_etag`'s answer (`None` when absent or unreadable).
 /// MIN-7: accept `*` (any existing object) OR a COMMA-LIST of validators (RFC 9110
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
 pub(crate) fn if_match_satisfied(
-    current: &Option<crate::store::Attrs>,
+    current: &Option<String>,
     want: &str,
 ) -> bool {
     match current {
-        Some(attrs) => {
+        Some(tag) => {
             if want.trim() == "*" {
                 return true;
             }
-            let tag = object_etag(attrs);
             want.split(',').any(|t| t.trim() == tag)
         }
         None => false,
     }
+}
+
+/// The pre-write call-quota check for a blob write, shared by the data plane and the embedder's
+/// `RouteExecutor`. The stored-bytes cap is the store's, judged under the object lock (ADR-0152).
+pub(crate) fn blob_put_quota_hit(
+    exec: &dyn crate::executors::Executor,
+    tenant: &str,
+    bytes: u64,
+) -> Option<crate::quota::QuotaHit> {
+    let _ = bytes;
+    exec.quota_exceeded(tenant)
 }
 
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
@@ -109,8 +103,12 @@ pub(crate) fn data_plane_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     // ADR-0109 D12: the delegation paths are reserved on every server, so no
@@ -138,8 +136,7 @@ pub(crate) fn data_plane_op(
             // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
             match state.exec.object_get_repr(object_path, principal) {
-                ObjectRepr::Binary { content_type: ct, bytes } => {
-                    let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                ObjectRepr::Binary { content_type: ct, bytes, etag } => {
                     // Blob reads are ACL-gated per principal, so only a PRIVATE
                     // (browser) cache may hold them; the ETag revalidates after
                     // max-age. Without this a browser re-downloads every image on
@@ -195,10 +192,9 @@ pub(crate) fn data_plane_op(
                     }
                     resp
                 }
-                ObjectRepr::Json(attrs) => {
-                    // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
-                    // representation; an `If-None-Match` hit is a 304 (cache revalidation).
-                    let etag = object_etag(&attrs);
+                ObjectRepr::Json(attrs, etag) => {
+                    // Conditional GET (ADR-0013 `conditional`): the ADR-0148 tag; an
+                    // `If-None-Match` hit is a 304 (cache revalidation).
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {
@@ -301,6 +297,7 @@ pub(crate) fn data_plane_op(
                 if let Some(hit) = state.exec.quota_exceeded(tenant) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
+                // `object_put_blob_origin` debits the stored bytes itself, before the lifecycle reaction.
                 let ct = content_type.clone().unwrap_or_default();
                 return match state.exec.object_put_blob_origin(
                     object_path,
@@ -653,13 +650,18 @@ pub(crate) fn meta_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     match facet {
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
-            Some((owner, rec, source)) => {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
                     "owner": owner,
                     "read": rec.read,
@@ -680,10 +682,10 @@ pub(crate) fn meta_op(
                 }
                 json_response(StatusCode::OK, body)
             }
-            None if state.exec.object_governance_fault(object_path) => {
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no readable object policy at /v1/{object_path}"),
@@ -693,11 +695,12 @@ pub(crate) fn meta_op(
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
-            Some(body) => json_response(StatusCode::OK, body),
-            None if state.exec.object_governance_fault(object_path) => {
+            Err(_) => store_fault_problem(object_path),
+            Ok(Some(body)) => json_response(StatusCode::OK, body),
+            Ok(None) if state.exec.object_governance_fault(object_path) => {
                 store_fault_problem(object_path)
             }
-            None => problem(
+            Ok(None) => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
                 format!("no object data at /v1/{object_path}"),

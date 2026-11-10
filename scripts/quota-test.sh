@@ -31,11 +31,11 @@ code() { # code <desc> <want> <curl-args...>
 }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build + start host (RESTACT_QUOTA_CALLS=3)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
 RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
@@ -450,11 +450,11 @@ rm -f "$SIXTY_FILE"
 # --- WASI host calls end at the verb's wall limit (restact#976) ---------------------------
 # A verb parked in a WASI import (sleep(Duration::MAX) = subscribe-duration + a blocking poll) is
 # out of reach of fuel and epoch interruption. It must end at the verb's own wall limit with the
-# wall-limit status (408 timeout), well before the worker kill (RESTACT_WORKER_TIMEOUT_MS, left
+# wall-limit status (504 timeout), well before the worker kill (RESTACT_WORKER_TIMEOUT_MS, left
 # at 60 s here, so the kill cannot satisfy the cell), and must not hold the host's single wasm
 # in-flight permit (RESTACT_MAX_WASM_INFLIGHT=1): the next call runs.
 CLOCK=examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm
-( cd examples/clock-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "clock-probe-sdk build failed"; exit 2; }
+build_guest sdk clock-probe-sdk || { echo "clock-probe-sdk build failed"; exit 2; }
 under() { # under <desc> <max-seconds> <curl-args...>: the call answered within that many seconds
   local d="$1" max="$2"; shift 2
   local t; t="$(curl -gs -m 30 -o /dev/null -w '%{time_total}' "$@")"
@@ -471,7 +471,7 @@ wasi_wall_matrix() { # wasi_wall_matrix <label> [KEY=VAL env...]
   code "[$p] deploy the probe with a 1500 ms wall limit" 201 -X POST --data-binary @"$CLOCK" "$B/v1/modules?verb=wl:probe&kind=action&wall_ms=1500"
   body "[$p] control: a short sleep under the limit still answers" "slept:50" -X POST --data-binary 'sleep:50' "$B/v1/wl:probe"
   for mode in sleep:max poll:never; do
-    code "[$p] $mode -> 408 (the wall-limit status)" 408 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"
+    code "[$p] $mode -> 504 (the wall-limit status)" 504 -m 30 -X POST --data-binary "$mode" "$B/v1/wl:probe"
     under "[$p] $mode ended near the wall limit, not at the worker kill" 8 -X POST --data-binary "$mode" "$B/v1/wl:probe"
     body "[$p] the next call runs (the in-flight permit was released)" "slept:10" -m 10 -X POST --data-binary 'sleep:10' "$B/v1/wl:probe"
   done

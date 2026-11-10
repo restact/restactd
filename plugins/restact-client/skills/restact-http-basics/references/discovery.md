@@ -60,7 +60,7 @@ owner-only, `403` for others).
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
-| `binary-values` / `object-binary` | binary object values / verb `get-bytes` |
+| `binary-values` / `object-binary` / `object-binary-write` | binary object values / verb `get-bytes` / verb `set-bytes` |
 | `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
 | `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
@@ -83,6 +83,7 @@ owner-only, `403` for others).
 | `identity-actor` | verbs may read the delegation actor via `identity.actor()` |
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
+| `registration-outcomes` | schedule and subscription records carry `lastOutcome`, `lastError`, `consecutiveFailures` |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `admin-reown` | `POST /admin/reown` (operator ownership recovery; `RESTACT_ADMIN_REOWN`) |
 | `query-input` | function input via `?input=`; a core rule, so every function path takes it and the token is always advertised |

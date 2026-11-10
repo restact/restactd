@@ -83,7 +83,8 @@ the property locally falls back to the **nearest ancestor's stored value** (walk
 `docs/123 → docs`), then to the declared **`default`** (the base case of the `default` fallback
 ADR-0040 introduced). When false nothing inherits, so plain REST is unaffected; undeclared properties
 never inherit. `inherit` is meaningful only for `instance` scope and is rejected on a `shared`
-declaration. **An inherited value needs the caller's read on the ancestor that holds it**; an
+declaration. A declared `default` is never read for a non-`inherit` or `shared` member (ADR-0040
+amendment, 2026-11-08). **An inherited value needs the caller's read on the ancestor that holds it**; an
 unreadable ancestor reads as absent (ADR-0112).
 
 Inheritance is applied identically on both read paths through one store-aware helper
@@ -106,9 +107,13 @@ never-created path readable because some ancestor declares an `inherit` property
 `ExecCtx::read_object` enforces this with an early `attrs.is_empty() → None` guard *before* the
 inheritance merge, so `GET /v1/<phantom>` is `404` (and an SSE subscribe on it too). The same gate
 applies to the `object` capability for FOREIGN paths: `get-at` resolves an inherited value only when
-the target has its own stored data, and `shape`/`shape-at` derive from `read_object`. **Asymmetry by
-design:** a verb reading its OWN bound `this` via `object.get` still sees inherited defaults even on a
-never-stored path, because the snapshot is built for a deliberate invocation on that path.
+the target has its own stored data, and `shape`/`shape-at` derive from `read_object`. The bound `this`
+follows the same rule on every tier (Wasm, JS, Python, accessor dispatch, native): a verb's `object.get`
+on an object with no stored data reads absent, with no inherited value and no declared `default`.
+**Amendment (2026-11-09):** this replaces an earlier asymmetry that let the bound `get` of a never-stored
+path see inherited values and defaults. The invocation's own uncommitted writes count toward existence:
+once the verb has `set` a member on its bound object, its later reads of that object inherit and default
+as usual, resolved lazily because the snapshot cannot know the write is coming.
 
 ### 3. Accessor-verb dispatch — features `active-properties` + `bare-path-accessor-dispatch`
 

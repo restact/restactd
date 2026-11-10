@@ -334,7 +334,7 @@ fn register_native_probe(exec: &WasmtimeExecutor, route: &str) {
         let p = a["p"].as_str().unwrap().to_string();
         let out = match a["op"].as_str().unwrap() {
             "set" => ctx.set_at(&p, "k", "v").err().map(|e| e.code).unwrap_or_else(|| "ok".into()),
-            "get" => ctx.get_at(&p, "k").map(|_| "seen".to_string()).unwrap_or_else(|| "none".into()),
+            "get" => ctx.get_at(&p, "k").unwrap().map(|_| "seen".to_string()).unwrap_or_else(|| "none".into()),
             "query" => match ctx.query(&p, None, false, None, 10, None) {
                 Ok((objs, _)) => format!("n={}", objs.len()),
                 Err(e) => e.code,

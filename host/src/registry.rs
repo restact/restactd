@@ -70,6 +70,8 @@ pub struct DeployedVerb {
     /// `None` for a native (host-registered) verb (that ADR carries no
     /// native-verb description surface).
     pub description: Option<String>,
+    /// Feature tokens the verb requires (`requiresFeatures`); empty for a native verb.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137); none for a native verb.
     pub schemas: VerbSchemas,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
@@ -157,6 +159,8 @@ pub struct VerbInfo {
     /// `description`. `None` for a verb with none declared — the key is then
     /// OMITTED from the descriptor, never emitted as `null`/`""`.
     pub description: Option<String>,
+    /// Feature tokens the verb requires, surfaced as `requiresFeatures` when non-empty.
+    pub requires: Vec<String>,
     /// Declared input/output schemas (ADR-0137), surfaced as `inputSchema`/`outputSchema`.
     pub schemas: VerbSchemas,
     pub data_properties: Vec<PropertyDef>,
@@ -219,8 +223,9 @@ pub struct Registry {
     /// floor skips a key removed after it, so a read older than the removal cannot re-add the
     /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
     tombs: std::sync::Mutex<Vec<Tombstone>>,
-    /// Serializes reconciles (`reload_all` and `reload_route`): each takes its floor and reads
-    /// the store only while holding it, so a read is never older than an earlier reconcile's write.
+    /// Serializes reconciles (`reload_all`, `reload_route`, `refresh_route` and `refresh_definitions`): each takes its floor and reads
+    /// the RECORDS it applies only while holding it, so a read is never older than an earlier reconcile's
+    /// write. (`refresh_definitions` lists routes outside it, as candidates only, and re-reads each record under it.)
     reconcile: std::sync::Mutex<()>,
     /// Records that failed to index and were already logged (`route|sha`), so a record that stays
     /// unindexable is reported once, not at every reconcile.
@@ -299,8 +304,9 @@ impl Registry {
     /// resolves 404 until bootstrap / new deploys repopulate the index.
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
-    /// wipe, so no reconcile can read the store in between, and none runs after the wipe that
-    /// could still re-add a cleared verb.
+    /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
+    /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
+    /// next resync heals that.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }
@@ -310,16 +316,19 @@ impl Registry {
     /// object path). Returns `(property_name, conflicting_verb)` if any. Used to
     /// reject ambiguous declarations so property resolution (hence the ACL it
     /// drives) is deterministic and order-independent (ADR-0023 / review M-sec1).
+    /// `natives_only` restricts the scan to host-registered verbs (identical on every node, never
+    /// stored): a multi-node host checks uploads against the store instead (restact#1168).
     pub fn property_conflict(
         &self,
         object_path: &str,
         verb: &str,
         names: &[String],
+        natives_only: bool,
     ) -> Option<(String, String)> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
         for e in r.iter() {
-            if e.path == pattern && e.verb != verb {
+            if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
                 for p in &e.dv.data_properties {
                     if names.iter().any(|n| n == &p.name) {
                         return Some((p.name.clone(), e.verb.clone()));
@@ -656,6 +665,28 @@ impl Registry {
         r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native)
     }
 
+    /// The canonical routes of every UPLOADED entry of `verb` that could resolve for a prefix of
+    /// `object_path` (restact#1167), so a caller can re-read each from the store.
+    pub fn matching_routes(&self, object_path: &str, verb: &str) -> Vec<String> {
+        let concrete = split_segments(object_path);
+        let r = self.inner.read_safe();
+        r.iter()
+            .filter(|e| e.verb == verb && !e.is_native && pattern_could_resolve(&e.path, &concrete))
+            .map(|e| render_route(&e.path, &e.verb))
+            .collect()
+    }
+
+    /// Could any of the `failed` routes (definitions that could not be refreshed) be the one that
+    /// resolves for `object_path`'s `verb`, or does nothing resolve? A candidate ranks like
+    /// `resolve_def_route` walks: a longer pattern first, then `rank`; ties count as outranking.
+    pub(crate) fn failed_could_outrank<'a>(&self, object_path: &str, verb: &str, failed: impl Iterator<Item = &'a str>) -> bool {
+        let key = |p: &[Seg]| (p.len(), rank(p));
+        let Some((_, resolved, _)) = self.resolve_def_route(object_path, verb) else { return true };
+        let resolved = key(&parse_pattern(&resolved));
+        let mut failed = failed;
+        failed.any(|r| key(&parse_pattern(crate::wasm_exec::split_route(r).0)) >= resolved)
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern). Removes only the
@@ -704,6 +735,7 @@ impl Registry {
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    requires: e.dv.requires.clone(),
                     schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
@@ -750,6 +782,7 @@ impl Registry {
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    requires: e.dv.requires.clone(),
                     schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
@@ -830,6 +863,16 @@ fn parse_pattern(path: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// Could the definition `route` (`pattern:verb`) resolve for some ancestor prefix of the concrete
+/// `object_path` (root included)? The verb name is not compared. Same rule `resolve` walks.
+pub(crate) fn route_could_resolve(route: &str, object_path: &str) -> bool {
+    pattern_could_resolve(&parse_pattern(crate::wasm_exec::split_route(route).0), &split_segments(object_path))
+}
+
+fn pattern_could_resolve(pattern: &[Seg], concrete: &[&str]) -> bool {
+    pattern.len() <= concrete.len() && pattern_matches(pattern, &concrete[..pattern.len()])
+}
+
 fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
     pattern.len() == concrete.len()
         && pattern.iter().zip(concrete).all(|(p, c)| match p {
@@ -908,6 +951,31 @@ pub(crate) fn canonical_route(route: &str) -> String {
     render_route(&parse_pattern(object_path), verb)
 }
 
+/// Multi-node twin of `Registry::property_conflict` (restact#1168): the first of `names` that a
+/// DIFFERENT stored verb on the same object pattern already declares, read from the shared store
+/// (the registry may lag a peer). The caller holds `props:<pattern>`.
+pub(crate) fn stored_property_conflict(
+    store: &dyn crate::store::Store,
+    route: &str,
+    names: &[String],
+) -> std::io::Result<Option<(String, String)>> {
+    let own = canonical_route(route);
+    let (object_path, _) = crate::wasm_exec::split_route(route);
+    let path = render_path(&parse_pattern(object_path));
+    for r in store.deployment_routes(&format!("{path}:"), None)? {
+        // A `:` inside the object path lists under the same prefix; compare paths as `property_conflict` does.
+        if r == own || crate::wasm_exec::split_route(&r).0 != path {
+            continue;
+        }
+        if let Some(rec) = store.deployment(&r)? {
+            if let Some(p) = rec.data_properties.iter().find(|p| names.contains(&p.name)) {
+                return Ok(Some((p.name.clone(), crate::wasm_exec::split_route(&r).1.to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
 // MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 fn render_path(path: &[Seg]) -> String {
@@ -925,6 +993,23 @@ fn render_path(path: &[Seg]) -> String {
 mod tests {
     use super::*;
     use crate::wasm_exec::Limits;
+
+    /// `failed_could_outrank`: longer pattern first, then rank; a tie (or nothing resolving) counts.
+    #[test]
+    fn failed_could_outrank_cases() {
+        let r = Registry::new();
+        r.insert("a/{id}", "go", dv(VerbKind::Function));
+        // Same length, failed ranked higher (literal) -> true; lower (the resolved is `a/{id}` itself, wildcard) .
+        assert!(r.failed_could_outrank("a/x", "go", ["a/x:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", ["{id}/{id}:go"].into_iter()));
+        assert!(!r.failed_could_outrank("a/x", "go", [":go"].into_iter()), "shorter never outranks");
+        assert!(r.failed_could_outrank("a/x", "go", ["a/{id}:go"].into_iter()), "the same pattern ties");
+        assert!(r.failed_could_outrank("a/x/y", "other", ["a:other"].into_iter()), "nothing resolves");
+        let mut native = dv(VerbKind::Function);
+        native.native = Some(Arc::new(|_| Ok(Vec::new())));
+        r.insert("n/{id}", "go", native);
+        assert!(r.failed_could_outrank("n/x", "go", ["n/{id}:go"].into_iter()), "a native that resolves ties with the same pattern");
+    }
 
     /// `canonical_route` collapses exactly the spellings the registry treats as one route
     /// (a wildcard's name, empty segments) and nothing else.
@@ -967,6 +1052,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
@@ -986,6 +1072,18 @@ mod tests {
         assert!(pattern_matches(&parse_pattern("counters/{id}"), &["counters", "42"]));
         assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["counters"]));
         assert!(!pattern_matches(&parse_pattern("counters/{id}"), &["widgets", "42"]));
+    }
+
+    /// restact#1167: a definition could resolve for the path when its pattern matches a prefix of
+    /// the path at ANY level (root included), the verb name aside.
+    #[test]
+    fn route_could_resolve_covers_every_level() {
+        for r in [":go", "o:go", "o/{id}:go", "o/x/b/{id}:go", "{id}/{id}:go", "o/x/b/y:go", "{id}:go"] {
+            assert!(route_could_resolve(r, "o/x/b/y"), "{r} could resolve for o/x/b/y");
+        }
+        for r in ["ox:go", "o/y:go", "o/x/b/y/z:go", "p/{id}:go"] {
+            assert!(!route_could_resolve(r, "o/x/b/y"), "{r} cannot resolve for o/x/b/y");
+        }
     }
 
     #[test]

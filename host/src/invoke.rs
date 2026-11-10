@@ -63,6 +63,13 @@ pub(crate) async fn acquire_wasm_permit(
     Some(InflightPermit(permit))
 }
 
+/// Take an in-flight wasm permit without waiting; `None` means the host is saturated.
+pub(crate) fn try_acquire_wasm_permit(limiter: &Arc<tokio::sync::Semaphore>) -> Option<InflightPermit> {
+    let permit = limiter.clone().try_acquire_owned().ok()?;
+    crate::telemetry::facade::record_invoke_inflight(1);
+    Some(InflightPermit(Some(permit)))
+}
+
 pub(crate) async fn run_wasm_blocking<F, R>(
     limiter: &Arc<tokio::sync::Semaphore>,
     f: F,
@@ -230,7 +237,7 @@ pub(crate) async fn invoke_op(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("execution task failed: {join}"),
             route,
         ),
@@ -298,7 +305,7 @@ pub(crate) async fn invoke_action(
                     tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         "the stored result for this Idempotency-Key is unreadable".to_string(),
                         route,
                     )
@@ -365,7 +372,7 @@ pub(crate) async fn invoke_action(
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("execution task failed: {join}"),
             route,
         ),
@@ -449,7 +456,7 @@ pub(crate) fn start_async(
                 }
                 Err(join) => Err(problem_value(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("execution task failed: {join}"),
                     &route_s,
                 )),
@@ -658,6 +665,11 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
     parsed.map(|(ct, at)| (ct, stored[at..].to_vec()))
 }
 
+/// Response marker: no media type was declared, so `application/octet-stream` is the host's fallback and
+/// not the verb's word. The `/mcp` facet classifies such a body by content.
+#[derive(Clone, Copy)]
+pub(crate) struct UndeclaredMediaType;
+
 /// A successful invocation response carrying the chosen media type
 /// (the verb's negotiated type, else the `produces` of the definition that ran; ADR-0023), falling back to `application/octet-stream`
 /// when none is declared or the declared value is not a valid header.
@@ -678,6 +690,7 @@ fn produced_response_with_read_set(
 ) -> Response {
     // Classify the CHOSEN string itself, never a re-parse of the header, so no value can read as
     // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
+    let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
     let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
         Ok(hv) => (hv, chosen),
@@ -689,6 +702,9 @@ fn produced_response_with_read_set(
     let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
+    if undeclared {
+        resp.extensions_mut().insert(UndeclaredMediaType);
+    }
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, ct);
     // A verb's output is attacker-controlled (it may render uploaded object data)

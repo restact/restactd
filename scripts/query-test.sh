@@ -62,7 +62,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-query.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
@@ -307,9 +307,12 @@ Q_TYPED='function invoke(i){ var p=obj.query(JSON.parse(i)); return p.objects.ma
 typed_query_matrix() {
   local p="$1" g want J=(-H 'Content-Type: application/json')
   say "[$p] (13) typed rows and the D4 rank order"
-  ( cd examples/obj-probe && cargo component build --release >"${TMPDIR:-/tmp}/restact-probe-build.log" 2>&1 ) \
-    && ok "[$p] obj-probe builds against the typed WIT" \
-    || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+  if guests_prebuilt; then require_guest "$PROBE" || exit 2; ok "[$p] obj-probe prebuilt"
+  else
+    GUEST_BUILD_LOG="${TMPDIR:-/tmp}/restact-probe-build.log" build_guest component obj-probe \
+      && ok "[$p] obj-probe builds against the typed WIT" \
+      || bad "[$p] obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+  fi
   code "[$p] deploy tq:probe" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=tq:probe&kind=action&$WALL"
   code "[$p] deploy tq:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_TYPED" "$B/v1/modules?verb=tq:js&kind=function&lang=text/javascript&$WALL"
   # r9 has no `v` at all (absent sorts as "" in rank 1); r10 holds the STRING "10".

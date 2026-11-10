@@ -192,13 +192,52 @@ impl std::fmt::Display for RequestTimedOut {
 
 impl std::error::Error for RequestTimedOut {}
 
-/// The most body bytes `DiscoveryHttpFailure` keeps: enough for any real problem document,
-/// small enough that a proxy's error page cannot balloon an error.
-const DISCOVERY_FAILURE_BODY_CAP: usize = 64 * 1024;
+/// The most body bytes read from any non-success answer: enough for any real problem
+/// document, small enough that a proxy's error page cannot balloon an error.
+pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
+
+/// The most bytes a discovery document may have: 8 MiB, over 1500x the 5,379 bytes a host with
+/// the demo verbs, the site and both runners served when measured.
+pub const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
+
+/// Read a response body, stopping once `cap` bytes are held; the rest of the stream is never
+/// read, so a host that streams forever (or never closes) cannot make the client buffer or
+/// wait without bound. Returns at most `cap` bytes (exactly `cap` when the body is longer);
+/// callers that must tell "fits" from "over" ask for `cap + 1`.
+async fn read_capped(
+    response: &mut reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, reqwest::Error> {
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < cap {
+        let Some(chunk) = response.chunk().await? else { break };
+        let room = cap - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok(body);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// A discovery document longer than `DISCOVERY_BODY_CAP`.
+#[derive(Debug)]
+pub struct DiscoveryTooLarge {
+    pub cap: usize,
+}
+
+impl std::fmt::Display for DiscoveryTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "discovery document exceeds {} bytes", self.cap)
+    }
+}
+
+impl std::error::Error for DiscoveryTooLarge {}
 
 /// Discovery answered with a non-success HTTP status. A typed error (not message text) so a
 /// caller can tell "the host answered" from "no answer at all" and render the answer, e.g. as
-/// a problem tool error. `body` is the raw response, capped at `DISCOVERY_FAILURE_BODY_CAP`
+/// a problem tool error. `body` is the raw response, capped at `PROBLEM_BODY_CAP`
 /// bytes so a problem document can be parsed whole; only the display text is cut to
 /// `SYNTHESIZED_DETAIL_LIMIT` characters.
 #[derive(Debug)]
@@ -252,6 +291,12 @@ pub enum Invocation {
         /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
         /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
+        /// The `Restact-Warning` members this client knows.
+        warnings: Vec<crate::warning::AccessorReadBoundary>,
+        /// The response body exactly as received; `body`'s `$raw` fallback is lossy for non-UTF-8.
+        bytes: Vec<u8>,
+        /// The response's `Content-Type` header, verbatim, when the host sent one.
+        content_type: Option<String>,
     },
     Problem(Problem),
 }
@@ -351,7 +396,7 @@ impl HostClient {
             Some(token) => self.client.get(&url).bearer_auth(token),
             None => self.redirecting.get(&url),
         };
-        let response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
@@ -363,7 +408,6 @@ impl HostClient {
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
         if status.is_redirection() {
             let body = self.redirect_note(location.as_deref()).into_bytes();
             return Err(DiscoveryHttpFailure { status, content_type: None, body }.into());
@@ -371,8 +415,16 @@ impl HostClient {
         if !status.is_success() {
             // The raw body, size-capped: a problem document must parse whole (a long
             // `detail` must not cost it its `restact_code`); only the message text is cut.
-            let body = bytes[..bytes.len().min(DISCOVERY_FAILURE_BODY_CAP)].to_vec();
+            let body = read_capped(&mut response, PROBLEM_BODY_CAP)
+                .await
+                .map_err(|err| self.classify(err))?;
             return Err(DiscoveryHttpFailure { status, content_type, body }.into());
+        }
+        let bytes = read_capped(&mut response, DISCOVERY_BODY_CAP + 1)
+            .await
+            .map_err(|err| self.classify(err))?;
+        if bytes.len() > DISCOVERY_BODY_CAP {
+            return Err(DiscoveryTooLarge { cap: DISCOVERY_BODY_CAP }.into());
         }
         let doc: DiscoveryDoc = serde_json::from_slice(&bytes)?;
         Ok(doc)
@@ -703,12 +755,12 @@ impl HostClient {
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
-            bytes.extend_from_slice(&chunk);
-            if status.is_success() && bytes.len() > max_bytes {
-                return Ok(CodeReply::TooLarge { etag });
-            }
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let bytes = read_capped(&mut response, cap)
+            .await
+            .map_err(|err| self.classify(err))?;
+        if status.is_success() && bytes.len() > max_bytes {
+            return Ok(CodeReply::TooLarge { etag });
         }
         if status.is_redirection() {
             return Ok(CodeReply::Problem(Problem::redirect(
@@ -795,7 +847,7 @@ impl HostClient {
             request = request.header("Idempotency-Key", key);
         }
 
-        let response = request.send().await.map_err(|err| self.classify(err))?;
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
@@ -807,12 +859,26 @@ impl HostClient {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let warnings = crate::warning::parse_restact_warnings(
+            response
+                .headers()
+                .get_all("restact-warning")
+                .iter()
+                .filter_map(|v| v.to_str().ok()),
+        );
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
+        // A problem body is read bounded; a success body (verb output) is buffered whole.
+        let bytes = if status.is_success() {
+            Vec::from(response.bytes().await.map_err(|err| self.classify(err))?)
+        } else {
+            read_capped(&mut response, PROBLEM_BODY_CAP)
+                .await
+                .map_err(|err| self.classify(err))?
+        };
 
         if status.is_success() {
             // A 2xx body that isn't JSON is tolerated, not an error (draft doesn't
@@ -829,6 +895,9 @@ impl HostClient {
                 body,
                 is_json,
                 etag,
+                warnings,
+                bytes,
+                content_type,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(
@@ -956,6 +1025,10 @@ impl<'a> HostCall<'a> {
 }
 
 impl HostCall<'_> {
+    pub fn base_url(&self) -> &str {
+        self.host.base_url()
+    }
+
     /// The bearer this call sends: the per-request override, else the host's own.
     pub fn bearer(&self) -> Option<&str> {
         self.bearer
@@ -1191,17 +1264,12 @@ impl HostCall<'_> {
         {
             return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let cap = if status.is_success() { max_bytes.saturating_add(1) } else { PROBLEM_BODY_CAP };
+        let bytes = read_capped(&mut response, cap)
             .await
-            .map_err(|err| self.host.classify(err))?
-        {
-            // A problem body is small by contract; the cap guards the success body.
-            if status.is_success() && bytes.len() + chunk.len() > max_bytes {
-                return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
-            }
-            bytes.extend_from_slice(&chunk);
+            .map_err(|err| self.host.classify(err))?;
+        if status.is_success() && bytes.len() > max_bytes {
+            return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
         }
         if status.is_redirection() {
             return Ok(BlobFetch::Problem(Problem::redirect(
@@ -1368,9 +1436,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_xx_binary_body_keeps_its_exact_bytes_and_content_type() {
+        let body: &'static [u8] = b"\x89PNG\r\n\x1a\n\xff\xfe\x00";
+        let (url, _handle) = mock_once(200, "content-type: image/png\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = host
+            .with_bearer(None)
+            .invoke("docs:thumbnail", VerbKind::Function, None)
+            .await
+            .unwrap();
+        match result {
+            Invocation::Ok {
+                bytes,
+                content_type,
+                is_json,
+                ..
+            } => {
+                assert_eq!(bytes, body);
+                assert_eq!(content_type.as_deref(), Some("image/png"));
+                assert!(!is_json);
+            }
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
     async fn discovery_failure_body_is_capped_and_a_problem_under_the_cap_keeps_its_code() {
         // Over the cap: the kept bytes stop at the cap and the message stays short.
-        let huge = "x".repeat(DISCOVERY_FAILURE_BODY_CAP + 6 * 1024);
+        let huge = "x".repeat(PROBLEM_BODY_CAP + 6 * 1024);
         let (url, _handle) = mock_once(
             500,
             "content-type: text/plain\r\n",
@@ -1379,7 +1472,7 @@ mod tests {
         .await;
         let err = HostClient::new(&url, None).unwrap().with_bearer(None).discover().await.unwrap_err();
         let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
-        assert_eq!(failure.body.len(), DISCOVERY_FAILURE_BODY_CAP);
+        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
         assert_eq!(failure.body_text().chars().count(), SYNTHESIZED_DETAIL_LIMIT);
         assert!(err.to_string().len() < 2 * SYNTHESIZED_DETAIL_LIMIT);
 
@@ -2096,5 +2189,251 @@ mod tests {
             BlobFetch::Problem(p) => assert_eq!(p.status, Some(404)),
             BlobFetch::Ok(_) => panic!("a 404 must be a problem"),
         }
+    }
+
+    // ---- bounded body reads (restact#1062) ------------------------------------------------
+
+    /// The client's own request timeout in these tests; far above `PROMPT`, so a client that
+    /// keeps reading fails the test at `PROMPT` instead of at its own deadline.
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    /// A raw TCP host: answers one request with `status` and `content_type`, no Content-Length,
+    /// streams `body`, then holds the connection open without closing. A client that reads to
+    /// end-of-body never returns; one that stops at its cap does. Returns the base URL and the
+    /// server task (abort it when done), and an `Arc` flag set once the first request was read,
+    /// so a test can assert the server was reached rather than pass vacuously.
+    async fn hold_open_host(
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hit.clone();
+        let task = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let mut seen = Vec::new();
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let head = format!("HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n\r\n");
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            for piece in body.chunks(8 * 1024) {
+                if sock.write_all(piece).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sock.flush().await;
+            // Hold the connection open: no more bytes, no close.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        (url, task, hit)
+    }
+
+    /// A syntactically complete problem+json object a little longer than the cap, with the
+    /// code last so only an uncapped read can see it.
+    fn oversize_problem_json() -> Vec<u8> {
+        format!(
+            r#"{{"status":403,"detail":"{}","restact_code":"late_code"}}"#,
+            "y".repeat(PROBLEM_BODY_CAP + 4 * 1024)
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let body = vec![b'x'; PROBLEM_BODY_CAP + 32 * 1024];
+        let (url, server, hit) = hold_open_host(500, "text/plain", body).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        let err = outcome
+            .expect("discover() kept reading past the problem-body cap instead of returning")
+            .unwrap_err();
+        let failure = err.downcast_ref::<DiscoveryHttpFailure>().expect("typed failure");
+        assert_eq!(failure.status.as_u16(), 500);
+        assert_eq!(failure.body.len(), PROBLEM_BODY_CAP);
+    }
+
+    #[tokio::test]
+    async fn discovery_success_body_over_the_cap_is_a_too_large_error_not_an_unbounded_read() {
+        let mut body = br#"{"x":""#.to_vec();
+        body.resize(DISCOVERY_BODY_CAP + 64 * 1024, b'a');
+        let (url, server, hit) = hold_open_host(200, "application/json", body).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(PROMPT, host.with_bearer(None).discover()).await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        let err = outcome
+            .expect("discover() kept reading past the discovery-body cap instead of returning")
+            .unwrap_err();
+        assert!(err.downcast_ref::<RequestTimedOut>().is_none(), "not a timeout: {err}");
+        let too_large = err.downcast_ref::<DiscoveryTooLarge>().expect("typed DiscoveryTooLarge");
+        assert_eq!(too_large.cap, DISCOVERY_BODY_CAP);
+    }
+
+    #[tokio::test]
+    async fn code_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).verb_get_code("demo:fn", 1024 * 1024),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("verb_get_code kept reading a problem body past the cap").unwrap() {
+            CodeReply::Problem(p) => {
+                assert_eq!(p.status, Some(403));
+                // The capped prefix is not whole JSON, so the late code is never seen.
+                assert_eq!(p.restact_code, None);
+            }
+            _ => panic!("expected a problem reply"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(403, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).get_blob_bounded("art/logo", 1024 * 1024),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("get_blob_bounded kept reading a problem body past the cap").unwrap() {
+            BlobFetch::Problem(p) => {
+                assert_eq!(p.status, Some(403));
+                assert_eq!(p.restact_code, None);
+            }
+            BlobFetch::Ok(_) => panic!("a 403 must be a problem"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_problem_body_read_stops_at_the_cap_on_a_connection_that_never_closes() {
+        let (url, server, hit) =
+            hold_open_host(500, "application/problem+json", oversize_problem_json()).await;
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None).invoke("docs:summarize", VerbKind::Function, None),
+        )
+        .await;
+        server.abort();
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst), "the test host was never reached");
+        match outcome.expect("invoke kept reading a problem body past the cap").unwrap() {
+            Invocation::Problem(p) => {
+                assert_eq!(p.status, Some(500));
+                assert_eq!(p.restact_code, None);
+            }
+            _ => panic!("expected a problem reply"),
+        }
+    }
+
+    async fn raw_response(url: &str) -> reqwest::Response {
+        let host = HostClient::with_timeout(url, None, CLIENT_TIMEOUT).unwrap();
+        host.client.get(url).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_capped_keeps_exactly_the_cap_at_every_boundary() {
+        let cap = 5000;
+        for len in [cap, cap + 1, 3 * cap] {
+            let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; len]).await;
+            let mut response = raw_response(&url).await;
+            let got = tokio::time::timeout(PROMPT, read_capped(&mut response, cap)).await;
+            server.abort();
+            assert_eq!(got.expect("read_capped did not stop").unwrap().len(), cap, "len {len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_capped_waits_for_the_rest_of_a_body_shorter_than_the_cap() {
+        let cap = 5000;
+        let (url, server, _) = hold_open_host(200, "text/plain", vec![b'z'; cap - 1]).await;
+        let mut response = raw_response(&url).await;
+        let got = tokio::time::timeout(Duration::from_secs(1), read_capped(&mut response, cap)).await;
+        server.abort();
+        assert!(got.is_err(), "one byte short of the cap must keep reading");
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_a_body_one_short_of_the_cap_whole_when_the_stream_ends() {
+        let cap = 5000;
+        let host = crate::testing::mock_router(move |_| text_reply(cap - 1)).await;
+        let mut response = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut response, cap).await.unwrap().len(), cap - 1);
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_a_short_body_whole_when_the_stream_ends() {
+        let host = crate::testing::mock_router(|_| crate::testing::json_reply(200, &json!("ok")))
+            .await;
+        let mut response = raw_response(&host.url).await;
+        assert_eq!(read_capped(&mut response, 100).await.unwrap(), b"\"ok\"");
+    }
+
+    fn text_reply(len: usize) -> crate::testing::Reply {
+        (200, "content-type: text/plain\r\n".to_string(), vec![b'a'; len])
+    }
+
+    #[tokio::test]
+    async fn code_fetch_succeeds_at_exactly_max_bytes_and_is_too_large_one_over() {
+        for (len, fits) in [(1000, true), (1001, false)] {
+            let host = crate::testing::mock_router(move |_| text_reply(len)).await;
+            let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+            let reply = client.with_bearer(None).verb_get_code("demo:fn", 1000).await.unwrap();
+            match (fits, reply) {
+                (true, CodeReply::Text { text, .. }) => assert_eq!(text.len(), 1000),
+                (false, CodeReply::TooLarge { .. }) => {}
+                _ => panic!("len {len}: unexpected reply"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_fetch_succeeds_at_exactly_max_bytes() {
+        let host = crate::testing::mock_router(|_| text_reply(1000)).await;
+        let client = HostClient::with_timeout(&host.url, None, CLIENT_TIMEOUT).unwrap();
+        match client.with_bearer(None).get_blob_bounded("art/logo", 1000).await {
+            Ok(BlobFetch::Ok(blob)) => assert_eq!(blob.bytes.len(), 1000),
+            _ => panic!("a body of exactly max_bytes must succeed"),
+        }
+    }
+
+    /// No Content-Length (as a streaming host sends it), so the declared-length precheck cannot
+    /// refuse it: only the `max_bytes + 1` read does.
+    #[tokio::test]
+    async fn blob_fetch_one_byte_over_max_bytes_with_no_content_length_is_too_large() {
+        let (url, server, _) =
+            hold_open_host(200, "application/octet-stream", vec![b'a'; 1001]).await;
+        let client = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome =
+            tokio::time::timeout(PROMPT, client.with_bearer(None).get_blob_bounded("art/logo", 1000))
+                .await;
+        server.abort();
+        let err = outcome.expect("blob fetch kept reading past max_bytes").unwrap_err();
+        assert!(err.downcast_ref::<BlobTooLarge>().is_some(), "{err}");
     }
 }

@@ -207,6 +207,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/DISC-03" Core "Discovery";
     "CORE/DISC-04" Core "Discovery";
     "CORE/ERR-01" Core "Errors";
+    "CORE/FNCOND-01" Core "Verb invocation (the bare verb)";
     "CORE/LIM-01" Core "Resource Limits";
     "CORE/LIM-02" Core "Resource Limits";
     "CORE/LIM-04" Core "Resource Limits";
@@ -224,6 +225,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
+    "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
+    "CORE/RESERVED-READSET-01" Core "Extension specifications";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
     "DISCOVERY/BADTOKEN-401" Core "Discovery";
@@ -267,6 +270,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/COND-01" Core "Consistency";
     "OPT/COND-02" Core "Consistency";
     "OPT/COND-03" Core "Consistency";
+    "OPT/ETAG-POLICY-01" Core "Consistency";
+    "OPT/ETAG-POLICY-02" Core "Consistency";
+    "OPT/ETAG-POLICY-03" Core "Consistency";
+    "OPT/ETAG-POLICY-BIN" Core "Consistency";
     "OPT/DATAPLANE-01" Core "Object data (the noun)";
     "OPT/BINARY-01" Objects "Relationship to REST:ACT";
     "OPT/BINARY-02" Objects "Relationship to REST:ACT";
@@ -287,18 +294,24 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/DATAPROP-NARROW-01" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-02" Objects "Declared Data Properties";
     "OPT/DATAPROP-NARROW-03" Objects "Declared Data Properties";
+    "OPT/EVENT-BINARY" Objects "Binary values";
     "OPT/EVENT-GAP-FRAME" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-GAP-SIGNAL" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-NAME-RULE" Events "Publishing events";
+    "OPT/EVENT-ONDELETE-SUBTREE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-ONDELETE-TOPIC-GATE" Restactd "event-subscriptions";
     "OPT/EVENT-PAYLOAD-OBJECT" Events "Publishing events";
     "OPT/EVENT-PUBLISH" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-ESCAPE" Events "Publishing events";
     "OPT/EVENT-PUBLISHER-SSE" Events "Delivering events to clients (SSE)";
     "OPT/EVENT-PUBLISHER-VERB-SSE" Events "Delivering events to clients (SSE)";
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR" Restactd "event-subscriptions";
     "OPT/EVENT-PURE-PUBLISH" Events "Publishing events";
     "OPT/EVENT-RESERVED-NAMES" Core "Grammar";
     "OPT/EVENT-SSE-GATE" Events "Delivering events to clients (SSE)";
+    "OPT/FNCOND-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
     "OPT/HOOKNAME-01" Core "Addressing";
+    "OPT/HOOK-BINARY" Objects "Binary values";
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
@@ -329,6 +342,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
     "OPT/PROPDEF-01" Objects "Declared Data Properties";
     "OPT/PROPDEF-02" Objects "Declared Data Properties";
+    "OPT/PROPDEF-03" Objects "Declared Data Properties";
     "OPT/PUTNULL-01" Objects "Declared Data Properties";
     "OPT/PUTNULL-02" Objects "Declared Data Properties";
     "OPT/PUTNULL-03" Objects "Declared Data Properties";
@@ -338,6 +352,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/PY-COMPOSE-DENY" Core "Composition";
     "OPT/PY-OBJECT-DENY" Core "Capability Model";
     "OPT/QINPUT-ACCESSOR-01" Objects "Active Properties (Accessor Verbs)";
+    "OPT/REQUIRES-01" Core "Verb declaration (deployment profile)";
     "OPT/TYPED-01" Core "Native representation";
     "OPT/TYPED-02" Core "Native representation";
     "OPT/TYPED-03" Core "Native representation";
@@ -353,7 +368,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/VND-07" Objects "Active Properties (Accessor Verbs)";
     "OPT/VND-08" Core "Errors";
     "REC/IDEM-01" Core "HTTP Method Semantics";
+    "REG/OUTCOMES" Events "Firing outcomes";
     "REG/SCHEDULE-CRUD" Events "Events, Triggers, and Scheduling";
+    "REG/SCHEDULE-STRICT" Events "Registration resources";
     "REG/SUBSCRIPTION-FIRES" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER" Events "Verb subscriptions";
     "REG/SUBSCRIPTION-PUBLISHER-HOST" Events "Verb subscriptions";

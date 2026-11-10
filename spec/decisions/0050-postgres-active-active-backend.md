@@ -8,6 +8,7 @@ summary: >-
 
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
+Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
 
 
 ## Context
@@ -229,7 +230,11 @@ Rules that make a reconcile safe:
   reconcile holding it can have read the store before the removal; so a read older than the removal
   cannot re-add the verb. With the lock free no tombstone is kept, and tombstones are discarded at the start of the next reconcile. The
   operator reset holds the lock across the registry clear and the store wipe, so no reconcile
-  interleaves between them, and the clear records no tombstones.
+  interleaves between them, and the clear records no tombstones. *Amended 2026-11-07 (restact#1177,
+  approved by Nathan):* a management write inside its cluster-locked section refreshes its own held
+  key with a local write that takes no reconcile mutex (ADR-0108 D11, amended), so "no reconcile
+  interleaves" has one PostgreSQL exception: such a write can land between the reset's registry clear
+  and its store wipe. The next resync heals that window.
 - A verb that is in the store is never dropped: each drop candidate is re-checked against the
   store with an indexed single-row read. Native defaults are never candidates.
 - A record that stays unindexable is logged once, not at every tick.

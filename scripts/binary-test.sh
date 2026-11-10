@@ -14,7 +14,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-binary.log"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/restact-binary-tmp.XXXXXX")"
 
@@ -65,6 +65,27 @@ run_matrix() {  # run_matrix <label> [extra env...]
   ET="$(curl -gs -o /dev/null -D - -X GET "$B/v1/users/alice/avatar" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
   code "[$label] conditional GET (If-None-Match → 304)" 304 -X GET -H "If-None-Match: $ET" "$B/v1/users/alice/avatar"
   hdr  "[$label] 304 refreshes Cache-Control" "cache-control: private, max-age=3600" -X GET -H "If-None-Match: $ET" "$B/v1/users/alice/avatar"
+  # ADR-0148 cell 9 (restact#252): a binary object's ETag is an opaque keyed tag covering its
+  # `$policy` and content type, not the content hash.
+  local eo="etag/bin" e0 e1 e2 asha
+  asha="$(sha256sum "$TMP/avatar.png" | cut -d' ' -f1)"
+  code "[$label] ADR-0148: PUT $eo (image/png)" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
+  e0="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  if [ -n "$e0" ] && [ "$e0" != "\"$asha\"" ]; then ok "[$label] ADR-0148: the binary tag is not the content hash"; else bad "[$label] ADR-0148: the binary tag is the content hash ($e0)"; fi
+  code "[$label] ADR-0148: a 304 repeats the tag" 304 -H "If-None-Match: $e0" "$B/v1/$eo"
+  code "[$label] ADR-0148: a JSON \$policy PUT on a binary object" 204 -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$eo"
+  e1="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  if [ -n "$e1" ] && [ "$e1" != "$e0" ]; then ok "[$label] ADR-0148: a \$policy write changed the binary tag"; else bad "[$label] ADR-0148: binary tag unchanged by a \$policy write ($e0 -> $e1)"; fi
+  code "[$label] ADR-0148: binary PUT with the pre-policy tag -> 412" 412 -X PUT -H 'Content-Type: image/png' -H "If-Match: $e0" --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
+  code "[$label] ADR-0148: DELETE with the pre-policy tag -> 412" 412 -X DELETE -H "If-Match: $e0" "$B/v1/$eo"
+  code "[$label] ADR-0148: binary PUT with the current tag -> 204" 204 -X PUT -H 'Content-Type: image/png' -H "If-Match: $e1" --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
+  e2="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: DELETE with the current tag -> 204" 204 -X DELETE -H "If-Match: $e2" "$B/v1/$eo"
+  code "[$label] ADR-0148: PUT $eo again (image/png)" 201 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
+  e0="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  code "[$label] ADR-0148: the same bytes as image/jpeg" 204 -X PUT -H 'Content-Type: image/jpeg' --data-binary @"$TMP/avatar.png" "$B/v1/$eo"
+  e1="$(curl -gs -o /dev/null -D - "$B/v1/$eo" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  if [ -n "$e1" ] && [ "$e1" != "$e0" ]; then ok "[$label] ADR-0148: another content type changed the binary tag"; else bad "[$label] ADR-0148: binary tag unchanged by a content-type change ($e0 -> $e1)"; fi
   # Overwrite: a second binary PUT replaces the stored bytes.
   printf 'COMPLETELY-NEW-avatar-bytes' > "$TMP/avatar2.png"
   code "[$label] overwrite avatar" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/avatar"
@@ -119,7 +140,8 @@ cargo build -q -p restactd || { echo "build failed"; exit 1; }
 # Build obj-probe (cargo-component) for the verb-level get-bytes assertions; if it is
 # unavailable (fresh checkout without cargo-component), skip those assertions only.
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
-if ! ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ); then
+if ! build_guest component obj-probe; then
+  guests_prebuilt && exit 2
   say "obj-probe build unavailable — skipping verb-level get-bytes assertions"
   OP=
 fi
@@ -141,7 +163,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ))
   p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
-mkblob() { [ -f "$TMP/blob-$1" ] || head -c "$1" /dev/zero | tr '\0' '\253' > "$TMP/blob-$1"; }  # N bytes of 0xAB
+mkblob() { [ -f "$TMP/blob-$1" ] || head -c "$1" /dev/zero | LC_ALL=C tr '\0' '\253' > "$TMP/blob-$1"; }  # N bytes of 0xAB
 
 need_runner() {  # need_runner <wasm> <label> <REQUIRE_VAR>: 0 when the leg should run
   [ -f "$1" ] && return 0
@@ -296,11 +318,12 @@ write_matrix() {  # write_matrix <label> [extra env...]
   curl -gs "${ATT[@]}" "$B/v1/wr/home" -o "$TMP/wr-back.bin"
   if cmp -s "$TMP/want.bin" "$TMP/wr-back.bin"; then ok "$P the written bytes read back byte-identical"; else bad "$P the written bytes differ ($(wc -c < "$TMP/wr-back.bin") bytes read)"; fi
   hdr "$P GET serves the written type" 'content-type: image/png' "${ATT[@]}" "$B/v1/wr/home"
-  code "$P a binary PUT of the same bytes (reference)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/want.bin" "$B/v1/wr/ref"
   local e1 e2
   e1="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/v1/wr/home" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
-  e2="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/v1/wr/ref"  | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
-  if [ -n "$e1" ] && [ "$e1" = "$e2" ]; then ok "$P the verb-written ETag equals a PUT's"; else bad "$P ETag differs from a PUT's ($e1 vs $e2)"; fi
+  # ADR-0148: the tag is bound to the path, so compare ONE path's tag after the verb write and after a PUT of the same bytes and type.
+  code "$P a binary PUT of the same bytes and type over the verb's write" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/want.bin" "$B/v1/wr/home"
+  e2="$(curl -gs -o /dev/null -D - "${ATT[@]}" "$B/v1/wr/home" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')"
+  if [ -n "$e1" ] && [ "$e1" = "$e2" ]; then ok "$P the verb-written ETag equals a PUT's (same path)"; else bad "$P ETag differs from a PUT's ($e1 vs $e2)"; fi
   body "$P the JSON property survives a binary write" 'v' "${ATT[@]}" -X POST --data-binary 'getat wr/home k' "$B/v1/wr/shared:probe"
   # The empty type is stored as application/octet-stream.
   body "$P empty content type" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes - raw' "$B/v1/wr/home:probe"
@@ -325,7 +348,7 @@ write_matrix() {  # write_matrix <label> [extra env...]
   # The cap (RESTACT_MAX_BLOB_BYTES=1 MiB here): exactly the cap is stored, one byte over is 413.
   code "$P a write of exactly the cap" 200 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048576' "$B/v1/wr/shared:probe"
   curl -gs "${BOB[@]}" "$B/v1/wr/shared" -o "$TMP/wr-cap.bin"
-  [ "$(wc -c < "$TMP/wr-cap.bin" | tr -d " ")" = 1048576 ] && ok "$P exactly the cap reads back whole" || bad "$P the cap-sized write reads back $(wc -c < "$TMP/wr-cap.bin") bytes"
+  [ "$(wc -c < "$TMP/wr-cap.bin")" -eq 1048576 ] && ok "$P exactly the cap reads back whole" || bad "$P the cap-sized write reads back $(wc -c < "$TMP/wr-cap.bin") bytes"
   code "$P a write one byte over the cap → 413" 413 "${BOB[@]}" -X POST --data-binary 'setbytesn application/octet-stream 1048577' "$B/v1/wr/shared:probe"
   cmp -s <(head -c 1048576 "$TMP/wr-cap.bin") "$TMP/wr-cap.bin" && ok "$P ... and the stored value is the cap-sized one" || bad "$P the over-cap write replaced the value"
 
@@ -402,10 +425,8 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
   # weak representation ETag, never the blob's content hash.
   local bsha; bsha="$(sha256sum "$TMP/pre.png" | cut -d' ' -f1)"
   case "$h" in *"$bsha"*) bad "[$label] the slot GET carries a content-hash ETag";; *) ok "[$label] the slot GET carries no blob ETag";; esac
-  # The slot holds only reserved members, so its representation is empty: the ETag is that of a
-  # blob-less object with no readable members.
-  local want_etag; want_etag="etag: \"$(printf '{}' | sha256sum | cut -d' ' -f1)\""
-  case "$h" in *"$want_etag"*) ok "[$label] the slot ETag is a blob-less object's";; *) bad "[$label] the slot ETag differs from a blob-less object's ($h)";; esac
+  # ADR-0148: the slot ETag is an opaque keyed tag now, so only its presence and not-the-hash are pinned.
+  case "$h" in *'etag: "'*) ok "[$label] the slot GET carries an ETag";; *) bad "[$label] the slot GET carries no ETag ($h)";; esac
   body "[$label] guard: the non-mount blob is still served" 'PRE-MOUNT-PNG-BYTES' -H "Authorization: Bearer $tok" "$B/v1/$other"
   if [ -n "$OP" ]; then
     code "[$label] deploy $slot:probe" 201 -X POST -H "Authorization: Bearer $tok" --data-binary @"$OP" "$B/v1/modules?verb=$slot:probe&kind=action&$WALL"
@@ -585,7 +606,7 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
       code "$P G9 create the object" 201 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/gc/g9"
       ( for _ in $(seq 1 1000); do [ -f "$(blob_file "$ssha")" ] && { : > "$seen"; break; }; sleep 0.02; done ) &
       local wp=$!
-      code "$P G9 the spinning worker is killed at the deadline" 408 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/v1/gc/g9:probe"
+      code "$P G9 the spinning worker is killed at the deadline" 504 -X POST --data-binary "setbytes-spin text/plain $spin" "$B/v1/gc/g9:probe"
       kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
       [ -f "$seen" ] && ok "$P G9 the worker wrote its blob before the kill" || bad "$P G9 the worker never wrote before the kill (vacuous)"
       blob_is "$P G9 the killed worker's blob is gone" absent "$ssha"
@@ -640,6 +661,115 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
 gc_matrix "in-process"
 gc_matrix "in-process atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
 gc_matrix "process-isolation" RESTACT_ISOLATION=process
+
+# Binary writes publish the lifecycle event a JSON write does (ADR-0157), to an exact-topic and a
+# `?scope=subtree` subscriber; a verb's set-bytes and set-bytes-at too (the parent republishes a worker's).
+sse_start() {  # sse_start <outfile> <secs> <url> [curl args...]: a background event-stream reader
+  local out="$1" secs="$2" url="$3"; shift 3
+  curl -gsN -m "$secs" -H 'Accept: text/event-stream' "$@" "$url" >"$out" 2>/dev/null &
+  SSE_PID=$!
+}
+sse_has() {  # sse_has <desc> <file> <pattern>
+  grep -q -- "$3" "$2" && ok "$1" || bad "$1 — no '$3' in the stream ($(tr '\n' ' ' < "$2" | head -c 400))"
+}
+sse_lacks() {  # sse_lacks <desc> <file> <pattern>
+  grep -q -- "$3" "$2" && bad "$1 — '$3' in the stream ($(tr '\n' ' ' < "$2" | head -c 400))" || ok "$1"
+}
+sse_order() {  # sse_order <desc> <file>: the first onCreate frame precedes the first onChange frame
+  local c ch
+  c="$(grep -n '^event: onCreate' "$2" | head -1 | cut -d: -f1)"; ch="$(grep -n '^event: onChange' "$2" | head -1 | cut -d: -f1)"
+  if [ -n "$c" ] && [ -n "$ch" ] && [ "$c" -lt "$ch" ]; then ok "$1"; else bad "$1 — onCreate at line '${c:-none}', onChange at '${ch:-none}'"; fi
+}
+events_matrix() {  # events_matrix <label> [extra env...]
+  local label="$1"; shift
+  local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)") S1 S2 S3 S4
+  local POL='{"read":["public"],"write":["owner"],"delete":["owner"]}'
+  say "Binary writes publish lifecycle events (ADR-0157) — $label"
+  start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
+  S1="$TMP/ev1.sse"; S2="$TMP/ev2.sse"; S3="$TMP/ev3.sse"; S4="$TMP/ev4.sse"
+  printf '\x89PNG\r\n\x1a\nev-one-\x00' > "$TMP/ev1.png"; printf '\x89PNG\r\n\x1a\nev-two-\x00' > "$TMP/ev2.png"
+
+  # An exact-topic subscriber: the create is replayed from the start of the object's life, the overwrite is live.
+  code "$P binary PUT creates evb/one" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evb/one"
+  sse_start "$S1" 4 "$B/v1/evb/one" "${ATT[@]}" -H 'Last-Event-ID: 0'
+  sleep 1
+  code "$P binary PUT overwrites evb/one" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/v1/evb/one"
+  wait "$SSE_PID" 2>/dev/null
+  sse_has   "$P the binary create published onCreate" "$S1" '^event: onCreate'
+  sse_has   "$P the binary overwrite published onChange" "$S1" '^event: onChange'
+  sse_order "$P onCreate precedes onChange" "$S1"
+  sse_has   "$P the event names the object" "$S1" '"object":"evb/one"'
+  sse_has   "$P the event carries the writer" "$S1" '"subject":"alice"'
+  sse_has   "$P the event carries the host publisher stamp" "$S1" '"\$publisher"'
+  sse_lacks "$P the payload has no \$blob member" "$S1" '\$blob'
+
+  # A subtree subscriber on the parent sees the descendant's binary writes (ADR-0083).
+  code "$P PUT parent evs" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evs"
+  sse_start "$S2" 4 "$B/v1/evs?scope=subtree" "${ATT[@]}"
+  sleep 1
+  code "$P binary PUT creates evs/child" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evs/child"
+  code "$P binary PUT overwrites evs/child" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev2.png" "$B/v1/evs/child"
+  wait "$SSE_PID" 2>/dev/null
+  sse_has   "$P the subtree subscriber saw the descendant's onCreate" "$S2" '^event: onCreate'
+  sse_has   "$P ... and its onChange" "$S2" '^event: onChange'
+  sse_has   "$P ... naming the descendant" "$S2" '"object":"evs/child"'
+  sse_lacks "$P the subtree payload has no \$blob member" "$S2" '\$blob'
+
+  # A write refused before it commits publishes nothing: the stream stays at the control's frames.
+  code "$P PUT evr JSON (control object)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evr"
+  sse_start "$S3" 3 "$B/v1/evr" "${ATT[@]}"
+  sleep 1
+  head -c 2000000 /dev/zero > "$TMP/ev-big.bin"
+  code "$P over the blob cap is refused (413)" 413 "${ATT[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/ev-big.bin" "$B/v1/evr"
+  code "$P a body with no Content-Type is refused (415)" 415 "${ATT[@]}" -X PUT -H 'Content-Type:' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
+  code "$P a failed If-Match is refused (412)" 412 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' -H 'If-Match: "nope"' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
+  code "$P control: a binary PUT that is accepted" 204 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evr"
+  wait "$SSE_PID" 2>/dev/null
+  local nch; nch="$(grep -c '^event: onChange' "$S3")"
+  [ "$nch" = 1 ] && ok "$P exactly one onChange: the accepted write's, none from the three refusals" || bad "$P wanted exactly 1 onChange frame, got $nch ($(tr '\n' ' ' < "$S3" | head -c 300))"
+
+  # DELETE of a binary object is an ordinary delete.
+  code "$P binary PUT creates evd" 201 "${ATT[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/ev1.png" "$B/v1/evd"
+  sse_start "$S4" 3 "$B/v1/evd" "${ATT[@]}" -H 'Last-Event-ID: 0'
+  sleep 1
+  code "$P DELETE evd" 204 "${ATT[@]}" -X DELETE "$B/v1/evd"
+  wait "$SSE_PID" 2>/dev/null
+  sse_has   "$P pins: the delete of a binary object published onDelete" "$S4" '^event: onDelete'
+
+  # A verb's writes (obj-probe): set-bytes on the bound object, set-bytes-at on another.
+  if [ -n "$OP" ]; then
+    local V1="$TMP/ev5.sse" V2="$TMP/ev6.sse"
+    code "$P PUT evv/home" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evv/home"
+    code "$P PUT evv/foreign" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",\"\$policy\":$POL}" "$B/v1/evv/foreign"
+    code "$P deploy evv/home:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=evv/home:probe&kind=action&object=allow&exec=public&$WALL"
+    local P1 P2
+    sse_start "$V1" 4 "$B/v1/evv/home" "${ATT[@]}"; P1=$SSE_PID
+    sse_start "$V2" 4 "$B/v1/evv/foreign" "${ATT[@]}"; P2=$SSE_PID
+    sleep 1
+    body "$P the verb's set-bytes" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytes image/png via-verb' "$B/v1/evv/home:probe"
+    body "$P the verb's set-bytes-at" 'ok' "${ATT[@]}" -X POST --data-binary 'setbytesat evv/foreign image/png via-verb-at' "$B/v1/evv/home:probe"
+    wait "$P1" "$P2" 2>/dev/null
+    sse_has   "$P set-bytes published onChange on the bound object" "$V1" '^event: onChange'
+    sse_has   "$P ... naming it" "$V1" '"object":"evv/home"'
+    sse_has   "$P set-bytes-at published onChange on the other object" "$V2" '^event: onChange'
+    sse_has   "$P ... naming it" "$V2" '"object":"evv/foreign"'
+    sse_has   "$P ... as an event with a stream id (a parent-sequenced frame)" "$V2" '^id: '
+    sse_lacks "$P the verb's event payload has no \$blob member" "$V2" '\$blob'
+    # A function cannot write bytes, and the refusal publishes nothing: the replay's onChange count does not move.
+    local n0 n1
+    replay_changes() { curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "${ATT[@]}" "$B/v1/evv/home" 2>/dev/null | grep -c '^event: onChange'; }
+    code "$P deploy evv/home:fprobe (function)" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=evv/home:fprobe&kind=function&object=allow&exec=public&$WALL"
+    n0="$(replay_changes)"
+    [ "$n0" -ge 1 ] && ok "$P control: the bound object's replay holds the verb write's onChange ($n0)" || bad "$P control: no onChange in the bound object's replay"
+    code "$P a function's set-bytes is refused (403)" 403 "${ATT[@]}" -X GET --data-binary 'setbytes image/png nope' "$B/v1/evv/home:fprobe"
+    n1="$(replay_changes)"
+    [ "$n1" = "$n0" ] && ok "$P a refused verb write published nothing (onChange count stays $n1)" || bad "$P a refused verb write published ($n0 -> $n1 onChange events)"
+  fi
+  stop_host
+}
+events_matrix "in-process"
+events_matrix "in-process atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
+events_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # Per-owner STORAGE residency cap (ADR-0152, RESTACT_QUOTA_STORAGE_BYTES): the cap bounds the blob
 # bytes an owner holds NOW, so an overwrite replaces its own bytes, a delete frees them, and only

@@ -1,4 +1,4 @@
--- 0015: the bytes each owner's binary rows charge, beside the row count (restact#183, ADR-0152).
+-- 0018: the bytes each owner's binary rows charge, beside the row count (restact#183, ADR-0152).
 --
 -- The column goes on the existing `object_counts` table, not a new one: during a rolling upgrade an
 -- older node still runs `INSERT INTO object_counts (owner, n)`, which the column's default keeps

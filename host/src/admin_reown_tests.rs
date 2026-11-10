@@ -1407,10 +1407,11 @@ impl RecCoord {
 
 impl Coordinator for RecCoord {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> { self.inner.lock_for(key) }
+    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.inner.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool { self.inner.claim_subscription_fire(id, seq) }
@@ -1452,6 +1453,7 @@ impl Executor for ConflictExec {
     fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }
     fn object_fire_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_fire_created(p, who) }
     fn object_discard_created(&self, p: &str) { self.inner.object_discard_created(p) }
+    fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
     }
@@ -1464,6 +1466,7 @@ impl Executor for ConflictExec {
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) { self.inner.set_advertised_features(features) }
     fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
     fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
     fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
@@ -1486,6 +1489,8 @@ impl Executor for ConflictExec {
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
     fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_held(route) }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_definitions(route) }
     fn reload_all(&self) { self.inner.reload_all() }
     fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
@@ -1500,20 +1505,19 @@ impl Executor for ConflictExec {
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
-    fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes, pre) }
-    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }
+    fn object_put_blob_origin(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> { self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin) }
+    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<serde_json::Value>, InvokeError> { self.inner.object_provenance(p, who) }
     fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
+    fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
     fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
-    fn object_readable_from_snapshot(&self, p: &str, attrs: &crate::store::Attrs, who: &crate::auth::Principal) -> bool {
-        self.inner.object_readable_from_snapshot(p, attrs, who)
-    }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
-    fn object_owner(&self, p: &str) -> Option<String> { self.inner.object_owner(p) }
-    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
+    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
+    fn accessor_read_advisory(&self, r: &str, who: &crate::auth::Principal, anon: bool) -> Option<crate::executors::AccessorAdvisory> { self.inner.accessor_read_advisory(r, who, anon) }
     fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
         self.inner.object_delete(p, who, cascade, pre)
     }
@@ -1692,7 +1696,7 @@ async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
 }
 
 // 36 (m1)
-/// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 500 `store-error`: a
+/// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 503 `unavailable`: a
 /// reown that lands between the PUT's owner read and its write makes the executor answer
 /// `Conflict`. Driven through the handler's error arm with an executor that answers it.
 #[tokio::test]
@@ -2022,4 +2026,119 @@ async fn reown_audit_event_carries_the_request_span() {
         cur = sp.parent;
     }
     assert!(found, "the audit event descends from the `http.server` span of /admin/reown");
+}
+
+// ---- #1169: the HTTP door locks the coupled anchor only under a coupled binding ----
+
+/// `POST /admin/reown` (bob -> alice at `ws/a`, verb only) while another holder has the anchor's lock.
+/// Returns (the verb's owner 300 ms in, the call's status, whether the call had returned by then).
+async fn reown_with_anchor_held(binding: crate::policy::ObjectBinding) -> (String, StatusCode, bool, String) {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let coord = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let st = crate::anchored_definitions_tests::shared_coordinator_state_on(store.clone(), coord, None, binding);
+    let st = with_reown_policy(st, &["sub:op"]);
+    let mut rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+        "route": "ws/a:z", "kind": "action", "sha256": "", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1,
+    }))
+    .expect("record");
+    rec.owner = "bob".into();
+    let code = crate::link_at_deploy_tests::verb_component("");
+    rec.sha256 = crate::store::sha256_hex(&code);
+    store.put_blob(&rec.sha256, &code).expect("blob");
+    store.put_deployment(&rec).expect("deployment");
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let co = st.coordinator.clone();
+    let holder = std::thread::spawn(move || {
+        co.with_locks(&["ws/a"], &mut || {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            Ok(())
+        })
+        .expect("hold the anchor");
+    });
+    held_rx.recv().expect("the anchor is held");
+    let body = json!({"from": "bob", "to": "alice", "path": "ws/a", "subtree": true, "dryRun": false}).to_string();
+    let st2 = st.clone();
+    let call = tokio::spawn(async move { raw(&st2, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body).await });
+    if binding.is_coupled() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    } else {
+        // Uncoupled: wait (bounded) for the call to finish while the lock is still held, so a loaded runner can't flake it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !call.is_finished() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let during = store.deployment("ws/a:z").expect("read").expect("verb").owner;
+    let returned = call.is_finished();
+    release_tx.send(()).unwrap();
+    holder.join().expect("holder");
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), call).await.expect("the call finishes after the release").expect("join");
+    (during, r.status, returned, r.text)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_under_a_coupled_binding_waits_for_the_anchor_lock() {
+    let (during, status, returned, text) = reown_with_anchor_held(crate::policy::ObjectBinding::Strict).await;
+    assert_eq!(during, "bob", "reown moved the verb while the anchor lock was held (coupled binding)");
+    assert!(!returned, "the call returned while the anchor lock was held");
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_under_an_implicit_binding_takes_no_anchor_lock() {
+    let (during, status, returned, text) = reown_with_anchor_held(crate::policy::ObjectBinding::Implicit).await;
+    assert_eq!(during, "alice", "implicit binding: no anchor lock, so the move is not held up");
+    assert!(returned);
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+// ---- ADR-0148 cell 5 (restactd#252): the object ETag covers `$owner` ---------------------------
+
+/// Reassigning a public-read object's `$owner` from alice to carol moves bob's tag, and the new
+/// owner's `PUT` with the pre-move tag is `412`, then succeeds with a fresh tag. Fails today: the
+/// tag is over the readable map, which never holds `$owner`, so the move leaves it unchanged.
+#[tokio::test]
+async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
+    for b in backends() {
+        let n = b.name;
+        let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
+        let (alice, bob, carol, op) = (token("alice"), token("bob"), token("carol"), token("op"));
+        let path = format!("ws{}/c5", new_tag());
+        let r = raw(&st, "PUT", &format!("/v1/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let tag_of = |who: String| {
+            let (st, path) = (st.clone(), path.clone());
+            async move {
+                let resp = crate::grants_tests::send(crate::grants::test_router(&st), "GET", &format!("/v1/{path}"), Some(&who), None).await;
+                assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+                resp.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag").to_string()
+            }
+        };
+        let (bob_before, carol_before) = (tag_of(bob.clone()).await, tag_of(carol.clone()).await);
+        let body = json!({"from": "alice", "to": "carol", "path": path, "subtree": false}).to_string();
+        let r = raw(&st, "POST", "/admin/reown", Some(&op), Some("application/json"), &body).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the operator's reown: {}", r.text);
+        assert_eq!(st.store.get_attrs(&path).unwrap().get("$owner"), Some(&json!("carol")), "[{n}] control: moved");
+        assert_ne!(tag_of(bob.clone()).await, bob_before, "[{n}] ADR-0148 D1: bob's tag changes with `$owner`");
+        let put = |tag: String, v: &'static str| {
+            let (st, path, carol) = (st.clone(), path.clone(), carol.clone());
+            async move {
+                let rb = Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/{path}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {carol}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::IF_MATCH, tag);
+                crate::grants::test_router(&st).oneshot(rb.body(Body::from(v)).unwrap()).await.unwrap().status()
+            }
+        };
+        // The new owner's PUT with the pre-move tag: refused (members are unchanged since).
+        assert_eq!(put(carol_before, r#"{"k":"x"}"#).await, StatusCode::PRECONDITION_FAILED, "[{n}] ADR-0148: the pre-move tag is refused");
+        assert_eq!(st.store.get_attrs(&path).unwrap().get("k"), Some(&json!("v")), "[{n}] nothing written");
+        let fresh = tag_of(carol.clone()).await;
+        assert_eq!(put(fresh, r#"{"k":"x"}"#).await, StatusCode::NO_CONTENT, "[{n}] a fresh tag succeeds");
+    }
 }

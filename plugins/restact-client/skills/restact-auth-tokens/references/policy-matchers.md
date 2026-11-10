@@ -37,6 +37,9 @@ grants); a single matcher may be written as a bare string.
   publicly readable by default, so `readers:` pointing at it admits EVERY
   caller, anonymous included. Point it at an object with its own `$policy` or
   under a governing anchor.
+- A `get`/`list` accessor's `execute` is not a read boundary: it governs only that
+  method, and the object's other read paths stay under its `$policy`. A narrower
+  `execute` makes the host answer with a `Restact-Warning` header.
 - `PUT` sets the actions you send; omitted ones keep their value (ADR-0108
   D14), so `{"execute":"owner"}` leaves `read`/`write` alone → `204`;
   an unrecognized matcher or empty list →

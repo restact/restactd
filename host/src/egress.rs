@@ -92,8 +92,8 @@ pub(crate) const SECRET_TOO_SHORT: &str = "secret-too-short";
 /// (+) D4.5: a resolved value is not valid UTF-8, so it cannot be spliced into
 /// a header value or a JSON string verbatim — and "whole-value substitution,
 /// never interpretation" forbids mangling it into one. Refused by name rather
-/// than sent as a lossy copy (503, the `secret-unresolvable` class: the material
-/// exists but this host cannot carry it). Beyond D9's table, whose six
+/// than sent as a lossy copy (422: the value stays unusable until its owner
+/// rewrites it, so a retry cannot help). Beyond D9's table, whose six
 /// `secret-*` rows assume a value that can be spelled; the detail names the
 /// reference PATH only.
 pub(crate) const SECRET_NOT_UTF8: &str = "secret-not-utf8";
@@ -112,8 +112,8 @@ pub(crate) const SPLICE_BODY_NOT_JSON: &str = "splice-body-not-json";
 /// a path-scoped sub-token (D9, 403). The detail always names the rule.
 pub(crate) const EGRESS_DENIED: &str = "egress-denied";
 /// Required connector members absent/malformed, `tls` not `"required"`, an
-/// IP-literal host, `secretRefs` without `splice` (or `splice` without
-/// `secretRefs`), or a connector outside the declared prefix (D9, 422).
+/// IP-literal host, or `secretRefs` without `splice` (or `splice` without
+/// `secretRefs`) (D9, 422).
 pub(crate) const EGRESS_CONNECTOR_INVALID: &str = "egress-connector-invalid";
 /// The connector carries no `$policy` of its own, or its policy admits any
 /// other writer/deleter than `owner` (D1 rules 1 and 3 / A3; D9, 403).
@@ -140,14 +140,6 @@ pub(crate) const EGRESS_UPSTREAM_ERROR: &str = "egress-upstream-error";
 /// The literal `${secret:` appeared in caller-supplied headers or body — A2's
 /// scan-only examination, which can refuse but can never splice (D9, 403).
 pub(crate) const PLACEHOLDER_IN_CALLER_DATA: &str = "placeholder-in-caller-data";
-/// `RESTACT_EGRESS_MAX_INFLIGHT` exhausted; refuses rather than queues
-/// (D6/D9, 429).
-pub(crate) const EGRESS_BUSY: &str = "egress-busy";
-/// (+) The request method is not one of the six D2 admits (422).
-pub(crate) const EGRESS_METHOD_REFUSED: &str = "egress-method-refused";
-/// (+) The connector declares a typed `kind` (ADR-0095). Typed connectors are
-/// reached through their own typed interface, never this untyped surface (422).
-pub(crate) const CONNECTOR_TYPED_NOT_HTTP: &str = "connector-typed-not-http";
 /// (+) OQ5's creating-write refusal (the 2026-09-02 amendment, item 6): a write
 /// that CREATES an object under `RESTACT_EGRESS_CONNECTOR_PREFIX` carrying no
 /// `$policy` of its own, or one whose `write`/`delete` is not D1 rule 3's, is
@@ -159,13 +151,6 @@ pub(crate) const CONNECTOR_TYPED_NOT_HTTP: &str = "connector-typed-not-http";
 /// fallback. Reusing the name would also have forced one code to carry two
 /// statuses, which `http_util`'s single code→status table cannot express.
 pub(crate) const CONNECTOR_BIRTH_UNGOVERNED: &str = "connector-birth-ungoverned";
-/// (+) D2.2: a credentialed outbound call has exactly ONE execution locus, the
-/// server process. An isolation worker never resolves a secret value, so the
-/// surface refuses there rather than offering a weaker locus (503). Outside
-/// D9's table, like the three above: it stays as long as D2.2's rule does, and
-/// is retired the same way (producer AND table row) if the bidirectional
-/// worker↔parent channel ever admits workers.
-pub(crate) const EGRESS_UNAVAILABLE_IN_WORKER: &str = "egress-unavailable-in-worker";
 /// The six methods D2 admits. A mediated call is one request and one response:
 /// no streaming, no upgrade, no pipelining.
 pub(crate) const ALLOWED_METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
@@ -192,7 +177,7 @@ pub struct MediatedRequest {
     /// `ws/1/connectors/stripe`.
     pub connector: String,
     /// One of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`; anything else is
-    /// refused (`egress-method-refused`).
+    /// refused (`invalid-input`).
     pub method: String,
     /// The request target on the destination: a path beginning with `/`,
     /// optionally followed by `?<query>`. Carries no splice slots at all — it is
@@ -276,14 +261,6 @@ pub struct EgressError {
 }
 
 impl EgressError {
-    /// (+) The `restact_code` an embedder's own route answers with when
-    /// [`crate::RouteContext::mediated_call`] returns `None` — the feature does
-    /// not exist on this host (D8). The host never produces this itself; it is
-    /// registered in the code→status table so every embedder's 404 reads the
-    /// same. (Beyond D9's table, like the three `egress-*` codes `egress.rs`
-    /// marks (+).)
-    pub const UNAVAILABLE: &'static str = "mediated-egress-unavailable";
-
     pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
@@ -812,7 +789,7 @@ pub(crate) struct EgressConfig {
     pub(crate) connector_prefix: String,
     pub(crate) ceilings: EgressCeilings,
     /// D6's process-wide in-flight bound. Acquired before the send seam;
-    /// exhaustion refuses (`egress-busy`) rather than queueing.
+    /// exhaustion refuses (`unavailable`) rather than queueing.
     pub(crate) inflight: tokio::sync::Semaphore,
     /// TEST-ONLY seam. D5.5 binds two things together — an acknowledged
     /// loopback entry is both exempted from the blocked ranges AND served over
@@ -1261,7 +1238,7 @@ impl crate::RouteContext {
     ///
     /// `None` when the feature does not exist on this host (D8:
     /// `RESTACT_EGRESS_ALLOW` unset) — an embedder's route answers that with
-    /// `404 mediated-egress-unavailable`. Otherwise every `Err` carries a stable
+    /// `404 not-found`, as for any route the server does not serve. Otherwise every `Err` carries a stable
     /// `restact_code` (D9) and names the rule that refused.
     ///
     /// **The principal is not a parameter, and cannot be made one** (A1): it is
@@ -1336,17 +1313,16 @@ fn mediated_call_inner(
         // D2.2: ONE execution locus for every credentialed call. A worker is
         // re-exec'd per invocation with stdout as its response channel, and a
         // resolved secret value must never exist in that process — so the answer
-        // here is refusal, never a weaker locus. Unreachable in practice (custom
-        // routes are mounted only in the parent's router), which is exactly why
-        // it is stated structurally rather than assumed.
+        // here is refusal, never a weaker locus. Unreachable (custom routes are
+        // mounted only in the parent's router), so reaching it is a host bug:
+        // `internal`.
         return Some(Err(EgressError::new(
-            EGRESS_UNAVAILABLE_IN_WORKER,
+            "internal",
             "a mediated outbound call runs only in the server process; \
             an isolation worker never resolves a secret value",
         )));
     }
-    // D8: no allowlist, no feature — the embedder's route answers 404
-    // `mediated-egress-unavailable` (`EgressError::UNAVAILABLE`).
+    // D8: no allowlist, no feature — the embedder's route answers 404 `not-found`.
     let cfg = state.egress.clone()?;
     // A1: `principal` was resolved by the route wrapper from the REQUEST's own
     // headers, through the host's one identity chain, before the handler ran.
@@ -1420,7 +1396,7 @@ fn dispatch(
     // it (`+1` on `egress_calls`), so
     // an over-cap call is refused rather than performed and then billed.
     if let Some(hit) = state.exec.quota_egress_exceeded(principal.label()) {
-        // The reserved `quota` code (429), not `egress-busy`: a caller over its
+        // The reserved `quota` code (429), not `unavailable`: a caller over its
         // own budget and a host with every slot full are different fallbacks —
         // one waits for a window, the other retries now.
         let outcome = Err(EgressError::new(QUOTA, format!("{}; rule quota", hit.detail())));
@@ -1449,7 +1425,7 @@ fn dispatch(
         Some(slot) => slot,
         None => {
             let outcome = Err(EgressError::new(
-                EGRESS_BUSY,
+                "unavailable",
                 format!(
                     "all {} mediated-egress slots are in flight (RESTACT_EGRESS_MAX_INFLIGHT); \
                      rule in-flight",
@@ -2233,7 +2209,7 @@ fn validate(
     // case-sensitive tokens, so `get` is not `GET`.
     if !ALLOWED_METHODS.contains(&req.method.as_str()) {
         return Err(EgressError::new(
-            EGRESS_METHOD_REFUSED,
+            "invalid-input",
             format!(
                 "method {:?} is not one of {}; rule method",
                 req.method,
@@ -2409,7 +2385,7 @@ fn validate_record(
     if let Some(kind) = member("kind", "connector-kind")? {
         if kind != "http" {
             return Err(EgressError::new(
-                CONNECTOR_TYPED_NOT_HTTP,
+                crate::llm::CONNECTOR_KIND_MISMATCH,
                 format!(
                     "connector {connector:?} declares kind {kind:?}; the mediated outbound \
                      call serves untyped (`http`) connectors only — a typed connector is \
@@ -2800,7 +2776,7 @@ fn caller_data_placeholder(req: &MediatedRequest) -> Option<&'static str> {
 /// that would make it something other than one object path (a verb separator, a
 /// query/fragment, a percent-escape, a backslash, or any control character)?
 pub(crate) fn valid_object_path(p: &str) -> bool {
-    if p.is_empty() || p.starts_with('/') || p.ends_with('/') {
+    if p.is_empty() || p.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES || p.starts_with('/') || p.ends_with('/') {
         return false;
     }
     if p.bytes()
@@ -4006,21 +3982,12 @@ mod tests {
         let st = good_state();
         let out = mediated_call_inner(&st, &alice(), true, req());
         match out {
-            Some(Err(e)) => assert_eq!(e.code, EGRESS_UNAVAILABLE_IN_WORKER, "{e}"),
+            Some(Err(e)) => assert_eq!(e.code, "internal", "{e}"),
             other => panic!("expected the worker refusal, got {other:?}"),
         }
     }
 
     // ---- D2 / D1: the request shape ---------------------------------------
-
-    #[test]
-    fn a_method_outside_the_six_is_refused() {
-        let st = good_state();
-        for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
-            let r = MediatedRequest::new(CONN, m, "/v1/things");
-            refused(&st, &alice(), &r, EGRESS_METHOD_REFUSED);
-        }
-    }
 
     #[test]
     fn every_admitted_method_survives_to_the_send_seam() {
@@ -4380,7 +4347,7 @@ mod tests {
     fn a_typed_connector_is_refused_until_adr_0095_lands() {
         for kind in ["llm", "Http", "smtp"] {
             let st = state_with_connector(&[("kind", kind)]);
-            refused(&st, &alice(), &req(), CONNECTOR_TYPED_NOT_HTTP);
+            refused(&st, &alice(), &req(), "connector-kind-mismatch");
         }
         // `kind: "http"` is the untyped connector spelled explicitly.
         let st = state_with_connector(&[("kind", "http")]);
@@ -4549,7 +4516,7 @@ mod tests {
         let mut cfg = cfg();
         cfg.inflight = tokio::sync::Semaphore::new(1);
         let held = cfg.try_acquire_slot().expect("the only slot");
-        refused_with(&st, &cfg, &alice(), &req(), EGRESS_BUSY);
+        refused_with(&st, &cfg, &alice(), &req(), "unavailable");
         drop(held);
         // Released: the next call gets through to the seam again.
         match dispatch(&st, &cfg, &alice(), &req()) {
@@ -4568,23 +4535,94 @@ mod tests {
             (EGRESS_CONNECTOR_UNGOVERNED, 403),
             (EGRESS_NOT_ALLOWED, 403),
             (PLACEHOLDER_IN_CALLER_DATA, 403),
-            (EGRESS_BUSY, 429),
-            (EGRESS_METHOD_REFUSED, 422),
-            (CONNECTOR_TYPED_NOT_HTTP, 422),
             (EGRESS_BLOCKED_ADDRESS, 403),
             (EGRESS_REDIRECT_REFUSED, 502),
             (EGRESS_BOUNDS_EXCEEDED, 413),
             (EGRESS_UPSTREAM_ERROR, 502),
-            (SECRET_NOT_UTF8, 503),
+            (SECRET_NOT_UTF8, 422),
             (SECRET_TOO_SHORT, 403),
             (QUOTA, 429),
-            (EGRESS_UNAVAILABLE_IN_WORKER, 503),
-            (EgressError::UNAVAILABLE, 404),
         ] {
             assert_eq!(
                 EgressError::new(code, "x").status(),
                 status,
                 "{code} maps to the wrong status"
+            );
+        }
+    }
+
+    // ---- the refusals that answer registered codes -------------------
+
+    /// A method outside the six the surface admits is an invalid input, not a code of its own.
+    #[test]
+    fn a_method_outside_the_six_is_invalid_input() {
+        let st = good_state();
+        for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
+            let r = MediatedRequest::new(CONN, m, "/v1/things");
+            let e = refused(&st, &alice(), &r, "invalid-input");
+            assert_eq!(e.status(), 422, "{e}");
+        }
+    }
+
+    /// A connector whose `kind` does not fit this call is the registered `connector-kind-mismatch`:
+    /// the same fix (use the right kind of connector) as the llm path's.
+    #[test]
+    fn a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch() {
+        for kind in ["llm", "Http", "smtp"] {
+            let st = state_with_connector(&[("kind", kind)]);
+            let e = refused(&st, &alice(), &req(), "connector-kind-mismatch");
+            assert_eq!(e.status(), 422, "{kind}: {e}");
+        }
+    }
+
+    /// The in-flight bound refuses with the same answer every other capacity bound gives: 503
+    /// `unavailable`, retry later. The detail says which capacity it was.
+    #[test]
+    fn in_flight_exhaustion_is_unavailable_503() {
+        let st = good_state();
+        let mut cfg = cfg();
+        cfg.inflight = tokio::sync::Semaphore::new(1);
+        let held = cfg.try_acquire_slot().expect("the only slot");
+        let e = refused_with(&st, &cfg, &alice(), &req(), "unavailable");
+        assert_eq!(e.status(), 503, "{e}");
+        assert!(!e.detail.is_empty(), "the detail says which capacity: {e}");
+        drop(held);
+    }
+
+    /// A stored secret that is not UTF-8 stays unusable until its owner rewrites it, so it is a 422:
+    /// a 503 would invite a retry that cannot help. The code keeps its name.
+    #[test]
+    fn a_non_utf8_secret_is_422_not_a_retryable_503() {
+        let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
+        backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
+        let e = refused(&st, &alice(), &req(), "secret-not-utf8");
+        assert_eq!(e.status(), 422, "{e}");
+        assert_eq!(EgressError::new("secret-not-utf8", "x").status(), 422);
+        assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
+    }
+
+    /// The registered replacements carry the statuses the table gives them, and the names the table
+    /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
+    /// anything but the plain 422 of an unreserved code.
+    #[test]
+    fn the_folded_codes_are_gone_from_the_status_table() {
+        assert_eq!(EgressError::new("unavailable", "x").status(), 503);
+        assert_eq!(EgressError::new("invalid-input", "x").status(), 422);
+        assert_eq!(EgressError::new("connector-kind-mismatch", "x").status(), 422);
+        assert_eq!(EgressError::new("unsupported-feature", "x").status(), 501);
+        assert_eq!(EgressError::new("not-found", "x").status(), 404);
+        assert_eq!(EgressError::new("internal", "x").status(), 500);
+        for retired in [
+            "egress-busy",
+            "egress-method-refused",
+            "connector-typed-not-http",
+            "egress-unavailable-in-worker",
+            "mediated-egress-unavailable",
+        ] {
+            assert_eq!(
+                EgressError::new(retired, "x").status(),
+                422,
+                "`{retired}` is retired and must not keep a status of its own"
             );
         }
     }
@@ -4641,7 +4679,7 @@ mod tests {
             assert_eq!(exec.egress_usage_for_test("alice"), (0, 0, 0), "clean ledger");
             let audits_before = audits();
             let e = dispatch(&st, &c, &alice(), &req()).expect_err("refused");
-            assert_eq!(e.code, EGRESS_BUSY, "in-flight gate: {e}");
+            assert_eq!(e.code, "unavailable", "in-flight gate: {e}");
             assert_eq!(audits(), audits_before + 1, "in-flight gate: audit() must run");
             let (calls, _bytes, _wall) = exec.egress_usage_for_test("alice");
             assert_eq!(calls, 1, "in-flight gate: meter() must run");
@@ -5236,7 +5274,8 @@ mod tests {
 
     /// restact#1033: after the one-shot listener has served its last connection and its thread
     /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
     fn a_served_listener_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
@@ -5253,8 +5292,6 @@ mod tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(l);
-        crate::test_support::assert_port_released(addr);
     }
 
     enum Reply {
@@ -5760,7 +5797,7 @@ mod tests {
                 .collect();
             handles.into_iter().map(|h| h.join().expect("joined")).collect()
         });
-        let busy = outcomes.iter().filter(|o| **o == Err(EGRESS_BUSY)).count();
+        let busy = outcomes.iter().filter(|o| **o == Err("unavailable")).count();
         let ok = outcomes.iter().filter(|o| o.is_ok()).count();
         assert_eq!(busy, 1, "exactly one caller is refused: {outcomes:?}");
         assert_eq!(ok, 1, "and exactly one is served: {outcomes:?}");
@@ -5780,7 +5817,7 @@ mod tests {
             let _ = dispatch(&st, &cfg, &alice(), &req());
         }));
         assert!(panicked.is_err(), "the seam must actually unwind");
-        // The slot is back: the next call is served, not refused `egress-busy`.
+        // The slot is back: the next call is served, not refused `unavailable`.
         let resp = dispatch(&st, &cfg, &alice(), &req()).expect("the permit was released");
         assert_eq!(resp.status, 200);
     }

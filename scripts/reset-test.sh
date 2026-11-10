@@ -28,7 +28,7 @@ RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 
 test_host_preflight
 B=127.0.0.1:$RESTACT_TEST_PORT
 curl -sf "$B/healthz" >/dev/null 2>&1 && { echo "error: a host already answers on :$RESTACT_TEST_PORT; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 JS='Content-Type: text/javascript'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-reset.log"
@@ -104,6 +104,8 @@ start_host || exit 1
 nbody "discovery omits admin-reset when unconfigured" 'admin-reset' "$B/.well-known/restact"
 code "POST /admin/reset is 404 when unconfigured" 404 -X POST "$B/admin/reset"
 code "OPTIONS /admin/reset is 404 when unconfigured" 404 -X OPTIONS "$B/admin/reset"
+code "GET /admin/reset is 404 when unconfigured (route not revealed)" 404 "$B/admin/reset"
+code "PUT /admin/reset is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/reset"
 
 say "(2)+(3) open host, public matcher: the wipe matrix (in-process backend)"
 start_host RESTACT_ADMIN_RESET=public || exit 1

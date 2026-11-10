@@ -26,7 +26,8 @@
 //! The headings below were generated once from the split drafts at stackumi/restact-specs commit
 //! 255a0e9 (`~/code/restact-specs-wt/spec-split`): every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
-//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document.
+//! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
+//! later is added here with the check that maps to it.
 
 use crate::{check_doc, check_label, missing_core_tokens, parse_args, skips_for_token, Doc, Profile, CHECK_DOCS, CORE_TOKENS};
 use std::collections::HashSet;
@@ -88,6 +89,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Refusing a caller who may not read",
         "Active Properties (Accessor Verbs)",
         "Declared Data Properties",
+        "Binary values",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -99,6 +101,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The read set of an invocation",
         "Delivering events to clients (SSE)",
         "Verb subscriptions",
+        "Registration resources",
+        "Firing outcomes",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -235,6 +239,7 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/DISC-03",
     "CORE/DISC-04",
     "CORE/ERR-01",
+    "CORE/FNCOND-01",
     "CORE/LIM-01",
     "CORE/LIM-02",
     "CORE/LIM-04",
@@ -255,6 +260,8 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/RES-03",
     "CORE/RES-04",
     "CORE/RES-05",
+    "CORE/RESERVED-DELEG-AUD-01",
+    "CORE/RESERVED-READSET-01",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
     "DISCOVERY/BADTOKEN-401",
@@ -298,6 +305,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
+    "OPT/ETAG-POLICY-01",
+    "OPT/ETAG-POLICY-02",
+    "OPT/ETAG-POLICY-03",
+    "OPT/ETAG-POLICY-BIN",
     "OPT/BINARY-01",
     "OPT/BINARY-02",
     "OPT/BINARY-03",
@@ -318,16 +329,22 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/DATAPROP-NARROW-01",
     "OPT/DATAPROP-NARROW-02",
     "OPT/DATAPROP-NARROW-03",
+    "OPT/EVENT-BINARY",
     "OPT/EVENT-GAP-FRAME",
     "OPT/EVENT-GAP-SIGNAL",
     "OPT/EVENT-NAME-RULE",
+    "OPT/EVENT-ONDELETE-SUBTREE-GATE",
+    "OPT/EVENT-ONDELETE-TOPIC-GATE",
     "OPT/EVENT-PAYLOAD-OBJECT",
     "OPT/EVENT-PUBLISH",
     "OPT/EVENT-PUBLISHER-ESCAPE",
     "OPT/EVENT-PUBLISHER-SSE",
     "OPT/EVENT-PUBLISHER-VERB-SSE",
+    "OPT/EVENT-REPLAY-AUTHZ-FLOOR",
     "OPT/EVENT-RESERVED-NAMES",
     "OPT/EVENT-SSE-GATE",
+    "OPT/FNCOND-ACCESSOR-01",
+    "OPT/HOOK-BINARY",
     "OPT/HOOK-NO-FAIL-TRIGGER",
     "OPT/HOOK-ONCREATE",
     "OPT/HOOK-READ-GATE",
@@ -357,6 +374,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PRODUCES-01",
     "OPT/PROPDEF-01",
     "OPT/PROPDEF-02",
+    "OPT/PROPDEF-03",
     "OPT/PUTNULL-01",
     "OPT/PUTNULL-02",
     "OPT/PUTNULL-03",
@@ -366,6 +384,7 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/PY-COMPOSE-DENY",
     "OPT/PY-OBJECT-DENY",
     "OPT/QINPUT-ACCESSOR-01",
+    "OPT/REQUIRES-01",
     "OPT/TYPED-01",
     "OPT/TYPED-02",
     "OPT/TYPED-03",
@@ -381,7 +400,9 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/VND-07",
     "OPT/VND-08",
     "REC/IDEM-01",
+    "REG/OUTCOMES",
     "REG/SCHEDULE-CRUD",
+    "REG/SCHEDULE-STRICT",
     "REG/SUBSCRIPTION-FIRES",
     "REG/SUBSCRIPTION-PUBLISHER",
     "REG/SUBSCRIPTION-PUBLISHER-HOST",
@@ -693,6 +714,16 @@ fn the_query_input_checks_are_core() {
     }
 }
 
+/// The reserved Read-Set headers and delegated `aud` value are core rules (Extension specifications).
+#[test]
+fn the_reserved_name_checks_are_core() {
+    for id in ["CORE/RESERVED-READSET-01", "CORE/RESERVED-DELEG-AUD-01"] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, "Extension specifications"), "{id}");
+        assert!(Profile::Core.includes(id), "{id}");
+    }
+}
+
 /// The compute/fuel/memory/time checks are core and labelled Limits. (CORE/LIM-02 asserts a
 /// compute budget, `429 cpu-budget`, at SHOULD: the core requires the wall-clock and memory limits
 /// and recommends a compute limit in a deterministic unit.)
@@ -708,7 +739,12 @@ fn the_limit_checks_are_core_limits() {
 
 /// The only checks whose behaviour no draft defines. Adding one is a deliberate edit here.
 /// The section is the feature token the check is gated on in `main.rs`.
-const RESTACTD_ROWS: [(&str, &str); 2] = [("OPT/ADMIN-RESET-01", "admin-reset"), ("OPT/OPS-LIST-01", "operations-listing")];
+const RESTACTD_ROWS: [(&str, &str); 4] = [
+    ("OPT/ADMIN-RESET-01", "admin-reset"),
+    ("OPT/EVENT-ONDELETE-TOPIC-GATE", "event-subscriptions"),
+    ("OPT/EVENT-REPLAY-AUTHZ-FLOOR", "event-subscriptions"),
+    ("OPT/OPS-LIST-01", "operations-listing"),
+];
 
 #[test]
 fn the_restactd_document_has_the_slug_restactd() {

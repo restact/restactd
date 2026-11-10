@@ -74,8 +74,26 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
 pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
 pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
 
-/// Is `path` a client-addressable object path? Rejects the empty path, any path
-/// with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
+/// The longest object path the host stores or addresses, in bytes. An object's path is also its
+/// event topic, so this is the topic cap (`events::MAX_TOPIC_BYTES`); the store's index keys
+/// stay well inside their limits at this length.
+pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
+
+/// The `invalid-input` detail for a path over the cap. Names the cap, never the path.
+pub(crate) fn path_cap_detail() -> String {
+    format!("object path is longer than {MAX_OBJECT_PATH_BYTES} bytes")
+}
+
+/// `BadRequest` for a path over the cap, so every write path refuses it alike.
+pub(crate) fn refuse_over_cap(path: &str) -> std::result::Result<(), InvokeError> {
+    if path.len() > MAX_OBJECT_PATH_BYTES {
+        return Err(InvokeError::BadRequest(path_cap_detail()));
+    }
+    Ok(())
+}
+
+/// Is `path` a client-addressable object path? Rejects a path over [`MAX_OBJECT_PATH_BYTES`], the
+/// empty path, any path with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
 /// storage keys), and any path with an empty segment. This is the confinement
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL
@@ -83,6 +101,12 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// path like `foo/@bar` is rejected too; a path containing U+0000 is refused (#863) — matching the draft's "a segment beginning
 /// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
+    path.len() <= MAX_OBJECT_PATH_BYTES && has_addressable_shape(path)
+}
+
+/// [`is_addressable_object_path`] without the length cap: a listing prefix longer than any
+/// path simply matches nothing, so it is judged on shape alone.
+pub(crate) fn has_addressable_shape(path: &str) -> bool {
     !path.is_empty()
         && !path.contains('\0')
         && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@') || seg == "." || seg == "..")
@@ -192,6 +216,8 @@ pub enum DeployError {
     /// A property declaration conflicts with another verb's on the same object
     /// (ADR-0023 / review M-sec1) → 409.
     Conflict(String),
+    /// A check the write depends on could not be completed (a store read failed) → 503, nothing written.
+    Unavailable(String),
     /// The supplied source language has no registered runtime on this host
     /// (ADR-0010 / ADR-0024) → 415.
     UnsupportedLanguage(String),
@@ -202,6 +228,8 @@ pub enum DeployError {
     /// window. Not a verdict on the source → 503 `unavailable` + `Retry-After`,
     /// nothing stored (restact#491, ADR-0123).
     ValidationTimeout,
+    /// The runner failed in a way that does not describe the source (restact#1150): a server fault, 500 `internal`.
+    Internal(String),
     /// A reserved representation-accessor name (`get`/`list`/`create`/`update`/
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
@@ -219,6 +247,50 @@ pub enum DeployError {
     FunctionEffectfulImport(String),
 }
 
+/// The lead the management plane puts before an `invalid-component` detail.
+pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
+
+/// Cap, in characters, on the whole `invalid-component` problem `detail` (lead included).
+pub const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
+
+impl DeployError {
+    /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
+    /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
+    /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
+    /// file) and the engine's own limits (a memory ceiling), but never a host path: the
+    /// compiled-component cache reports its own faults separately. Control characters and the
+    /// line and paragraph separators become a space, and runs of spaces collapse to one;
+    /// invisible formatting characters (bidi controls, zero-width characters, tags) are
+    /// dropped. The result is cut on a character boundary, with an ellipsis, so the whole
+    /// problem detail (the management lead plus `context`) stays within
+    /// [`INVALID_COMPONENT_DETAIL_CAP`]. Callers: `compile_code` (a `Component::from_binary`
+    /// error) and the verb-world check at deploy.
+    pub(crate) fn invalid_component(context: &str, e: &dyn std::fmt::Display) -> Self {
+        // `{:#}` renders the whole chain on both anyhow and wasmtime errors.
+        let mut text = String::new();
+        for c in format!("{e:#}").chars() {
+            if crate::auth::is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
+                continue;
+            }
+            let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
+            if c == ' ' && text.ends_with(' ') {
+                continue;
+            }
+            text.push(c);
+        }
+        let budget = INVALID_COMPONENT_DETAIL_CAP
+            .saturating_sub(INVALID_COMPONENT_LEAD.chars().count() + context.chars().count());
+        let body = if text.chars().count() > budget {
+            let mut cut: String = text.chars().take(budget.saturating_sub(1)).collect();
+            cut.push('\u{2026}');
+            cut
+        } else {
+            text
+        };
+        DeployError::InvalidComponent(format!("{context}{body}"))
+    }
+}
+
 impl std::fmt::Display for DeployError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -226,9 +298,11 @@ impl std::fmt::Display for DeployError {
             DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
+            DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
+            DeployError::Internal(m) => write!(f, "internal: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
@@ -309,6 +383,9 @@ pub struct DeployOptions {
     /// (`upload_module`), so this is always either absent or already valid by
     /// the time it reaches `deploy`/`deploy_source`.
     pub description: Option<String>,
+    /// Feature tokens the verb needs, declared at deploy (`?requires=`); already validated
+    /// against the advertised features at the management plane.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137): documentation only, already
     /// validated at the management plane.
     pub schemas: crate::registry::VerbSchemas,
@@ -560,8 +637,9 @@ pub enum InvokeError {
     /// action") → 403 `forbidden-side-effect` (C2).
     FunctionSideEffect(String),
     /// A pre-mapped failure from an isolated worker process (carries the HTTP
-    /// status + restact_code + detail the worker already computed).
-    Remote { status: u16, code: String, detail: String },
+    /// status + restact_code + detail the worker already computed). `over_limit` is set only by
+    /// the parent, when it refused a worker reply for its size; nothing a worker sends reaches it.
+    Remote { status: u16, code: String, detail: String, over_limit: bool },
     /// The guest trapped, or instantiation failed.
     Trap(String),
     /// ADR-0087 R5: a mediated secrets-mount operation could not reach its
@@ -602,7 +680,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Quota(hit) => write!(f, "{}", hit.detail()),
             InvokeError::TooLarge(m) => write!(f, "object too large: {m}"),
             InvokeError::FunctionSideEffect(m) => write!(f, "function side effect forbidden: {m}"),
-            InvokeError::Remote { status, code, detail } => write!(f, "remote {status} {code}: {detail}"),
+            InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
@@ -615,6 +693,70 @@ impl std::fmt::Display for InvokeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// restact#1067 review I1: the detail drops every character that can reorder, hide or split
+    /// text in a log or a client, and keeps ordinary text including non-ASCII letters.
+    #[test]
+    fn invalid_component_detail_drops_format_and_control_characters() {
+        let mut hostile = String::new();
+        let ranges: [(u32, u32); 9] = [
+            (0x202A, 0x202E),
+            (0x2066, 0x2069),
+            (0x200B, 0x200F),
+            (0x2060, 0x2060),
+            (0xFEFF, 0xFEFF),
+            (0xE0000, 0xE007F),
+            (0x2028, 0x2029),
+            (0x00, 0x1F),
+            (0x7F, 0x9F),
+        ];
+        for (lo, hi) in ranges {
+            for cp in lo..=hi {
+                hostile.push('x');
+                hostile.push(char::from_u32(cp).unwrap());
+            }
+        }
+        let e = format!("import name `caf\u{e9} \u{65e5}\u{672c}{hostile}end`");
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("lead: ", &e) else {
+            panic!("not InvalidComponent")
+        };
+        for c in m.chars() {
+            let cp = c as u32;
+            let bad = c.is_control()
+                || matches!(cp, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200B..=0x200F | 0x2060 | 0xFEFF | 0xE0000..=0xE007F | 0x2028 | 0x2029);
+            assert!(!bad, "U+{cp:04X} survived: {m:?}");
+        }
+        assert!(m.contains("caf\u{e9} \u{65e5}\u{672c}"), "ordinary text lost: {m:?}");
+        assert!(m.starts_with("lead: ") && m.contains("end"), "{m:?}");
+    }
+
+    /// restact#1067 review I2: a cut that lands inside a multi-byte character is still a valid
+    /// string, ends with the ellipsis, and the whole detail respects the cap (counted in chars,
+    /// as the helper counts them).
+    #[test]
+    fn invalid_component_detail_cut_inside_a_multibyte_char() {
+        for ch in ['\u{20ac}', '\u{65e5}', '\u{1F600}'] {
+            let e: String = std::iter::repeat_n(ch, 2000).collect();
+            let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &e) else {
+                panic!("not InvalidComponent")
+            };
+            let total = INVALID_COMPONENT_LEAD.chars().count() + m.chars().count();
+            assert_eq!(total, INVALID_COMPONENT_DETAIL_CAP, "{ch:?}: a cut detail fills the cap exactly");
+            assert!(m.ends_with('\u{2026}'), "{ch:?}: no ellipsis");
+        }
+        // Text exactly at the budget is kept whole; one more character is cut.
+        let budget = INVALID_COMPONENT_DETAIL_CAP - INVALID_COMPONENT_LEAD.chars().count();
+        let fits: String = std::iter::repeat_n('\u{65e5}', budget).collect();
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &fits) else {
+            panic!("not InvalidComponent")
+        };
+        assert_eq!(m, fits, "text at the budget must not be cut");
+        let over = format!("{fits}x");
+        let DeployError::InvalidComponent(m) = DeployError::invalid_component("", &over) else {
+            panic!("not InvalidComponent")
+        };
+        assert!(m.ends_with('\u{2026}') && m.chars().count() == budget, "{m:?}");
+    }
 
     #[test]
     fn call_allowed_exact_and_wildcard() {

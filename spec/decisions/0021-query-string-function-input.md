@@ -25,9 +25,10 @@ a `GET`. The question is **how a `GET` function receives input** when the body c
 A function MAY receive its input from the **`input` query parameter**: `GET /v1/<obj>:<fn>?input=<v>`
 delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as a body would.
 
-- **Precedence.** A non-empty request body wins; the query is consulted only when the body is empty.
-  This keeps `curl -X GET --data …` and every GET-with-body call behaving identically, and makes
-  the query a pure superset.
+- **One input channel.** A request carrying both an `input` parameter (whatever its value) and a
+  non-empty body is refused `400 invalid-input` before the verb runs: a body-derived response would
+  otherwise sit under a URL whose cache key is the `input` value. Either channel alone is served unchanged,
+  so the query stays a superset of the body for a browser GET.
 - **Cacheability.** Because the input lives in the URL, it is part of the cache key — which is
   precisely correct for a safe, cacheable function: two different inputs are two different cache
   entries, and an intermediary can cache them independently. A GET body would not be (proxies
@@ -52,8 +53,8 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
   bytes* is a host-layer concern, invisible to the guest.
 - **Right cache semantics for free.** Encoding input in the URL aligns the function's cacheability
   claim ([ADR-0001](0001-url-verb-convention.md)) with HTTP's actual cache-keying.
-- **Backward-compatible.** Body-sourced input is unchanged and takes precedence; adding a query
-  parameter to a server that ignores it simply yields empty input.
+- **Backward-compatible.** Body-sourced input alone is unchanged; adding a query parameter to a
+  server that ignores it simply yields empty input.
 
 ## Consequences
 
@@ -65,7 +66,7 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
 
 The "Optional + advertised" rule above is superseded. The core draft's "Verb invocation (the bare
 verb)" now makes `?input=` a MUST: a server accepts a function's input there, MAY also accept it in
-the body, and the body wins when both are present. `query-input` stays registered and is one of the
-core tokens every conformant server advertises (the feature-token registry's "Core tokens" table), so
-a client can still check for it. [ADR-0141](0141-core-query-input-upload-and-wall-clock-bound.md)
-records the change. The reference host's behavior is unchanged.
+the body, and a request carrying both is refused `400 invalid-input` before the verb runs.
+`query-input` stays registered and is one of the core tokens every conformant server advertises
+(the feature-token registry's "Core tokens" table), so a client can still check for it. [ADR-0141](0141-core-query-input-upload-and-wall-clock-bound.md)
+records the change. The reference host refuses the pair.

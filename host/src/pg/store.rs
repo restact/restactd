@@ -241,7 +241,7 @@ pub struct PgStore {
 }
 
 /// The charge rule of `crate::store::row_charge` as a SQL expression over a column named `attrs`
-/// (ADR-0152 D1; migration 0015 seeds with the same text). S1 runs both over one vector table.
+/// (ADR-0152 D1; migration 0018 seeds with the same text). S1 runs both over one vector table.
 pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' \
       AND jsonb_typeof(attrs->'$blob') = 'string' \
       AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
@@ -611,7 +611,7 @@ impl Store for PgStore {
         self.backend.block(async move {
             // Writers wait, so the recount sees one state. Counts are rebuilt from the rows; the code
             // marks are only ever added to (a code blob stored by an older node has no deployment to
-            // derive its mark from). Rows are locked in sha order, as a concurrent release locks them.
+            // derive its mark from). Writers of `object_attrs` wait at the table lock, but a full-path writer already holding `blob_refs` rows, and every pin write and release, can still deadlock with these statements; PostgreSQL aborts one. Run it on a quiet database.
             // Nothing in production calls this; it is the repair path an operator or a test runs.
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("LOCK TABLE object_attrs, deployments IN SHARE ROW EXCLUSIVE MODE")
@@ -757,6 +757,47 @@ impl Store for PgStore {
                 out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
             }
             Ok(out)
+        })
+    }
+
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if prefix.is_empty() || has_nul(prefix) || verb.is_some_and(has_nul) {
+            return Ok(Vec::new());
+        }
+        // Index-only: the bytewise range over `deployments_route_pattern` (migration 0008) yields
+        // the routes without touching a record, and `USING ~<~` returns them in byte order straight
+        // from that index. A prefix of only U+10FFFF has no upper end: the range is open.
+        let hi = prefix_upper_bound(prefix);
+        let pool = self.backend.pool();
+        let prefix = prefix.to_string();
+        let verb = verb.map(str::to_string);
+        self.backend.block(async move {
+            let rows = match &hi {
+                Some(hi) => {
+                    sqlx::query_scalar(
+                        "SELECT route FROM deployments WHERE route ~>=~ $1 AND route ~<~ $2 \
+                         AND ($3::text IS NULL OR right(route, char_length($3) + 1) = ':' || $3) \
+                         ORDER BY route USING ~<~",
+                    )
+                    .bind(&prefix)
+                    .bind(hi)
+                    .bind(&verb)
+                    .fetch_all(&pool)
+                    .await
+                }
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT route FROM deployments WHERE route ~>=~ $1 \
+                         AND ($2::text IS NULL OR right(route, char_length($2) + 1) = ':' || $2) \
+                         ORDER BY route USING ~<~",
+                    )
+                    .bind(&prefix)
+                    .bind(&verb)
+                    .fetch_all(&pool)
+                    .await
+                }
+            };
+            rows.map_err(to_io)
         })
     }
 
@@ -1080,7 +1121,13 @@ impl Store for PgStore {
         // seconds / intervals are small positive values).
         let interval = rec.interval_seconds.map(|i| i as i64);
         let last_fired = rec.last_fired_unix as i64;
-        let record = serde_json::to_value(rec).map_err(to_io)?;
+        let mut record = serde_json::to_value(rec).map_err(to_io)?;
+        // The outcome lives in its own columns (migration 0012), written only by
+        // `record_registration_outcome`; the jsonb never carries it, so rewriting a record can
+        // neither stale nor reset it.
+        if let Some(m) = record.as_object_mut() {
+            m.remove("outcome");
+        }
         self.backend.block(async move {
             // A subscription's cursor starts at the log head in the same transaction as the registration, so
             // nothing published earlier is ever delivered; a rewrite keeps the cursor where it is.
@@ -1119,19 +1166,85 @@ impl Store for PgStore {
         })
     }
 
+    fn decides_outcomes(&self) -> bool {
+        true
+    }
+
+    fn record_registration_outcome(
+        &self,
+        rec: &RegistrationRecord,
+        started_at: u64,
+        outcome: &str,
+        code: Option<&str>,
+    ) -> io::Result<Option<crate::store::RegOutcome>> {
+        let pool = self.backend.pool();
+        let (id, outcome, code) = (rec.id.clone(), outcome.to_string(), code.map(str::to_string));
+        let at = started_at as i64;
+        type Row = (Option<String>, Option<String>, i64, i64, i64);
+        self.backend.block(async move {
+            // One atomic statement from the node that won the claim. The node's own copy of the
+            // record may be stale, so EVERY outcome comes here and the row decides: the streak is
+            // counted from the row, an outcome older than the newest applied is refused, an `ok`
+            // over an `ok` and a repeated identical skip change nothing (write on change), and a
+            // row deleted meanwhile matches nothing (no insert). An `ok` keeps the last error.
+            let won: Option<Row> = sqlx::query_as(
+                "UPDATE registrations SET \
+                   consecutive_failures = CASE $2::text WHEN 'ok' THEN 0 \
+                     WHEN 'error' THEN consecutive_failures + 1 ELSE consecutive_failures END, \
+                   last_error_code = CASE WHEN $2::text = 'ok' THEN last_error_code ELSE $3::text END, \
+                   last_error_at = CASE WHEN $2::text = 'ok' THEN last_error_at ELSE $4::bigint END, \
+                   last_outcome = $2::text, last_outcome_at = $4::bigint \
+                 WHERE id = $1 AND (last_outcome IS NULL OR last_outcome_at <= $4::bigint) \
+                   AND NOT ($2::text = 'ok' AND last_outcome IS NOT DISTINCT FROM 'ok') \
+                   AND NOT ($2::text = 'skipped' AND last_outcome IS NOT DISTINCT FROM 'skipped' \
+                            AND last_error_code IS NOT DISTINCT FROM $3::text) \
+                 RETURNING last_outcome, last_error_code, last_error_at, consecutive_failures, last_outcome_at",
+            )
+            .bind(&id)
+            .bind(&outcome)
+            .bind(&code)
+            .bind(at)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            let row = match won {
+                Some(r) => Some(r),
+                // Nothing changed (or the row is gone): read the row so the node's copy catches up.
+                None => sqlx::query_as(
+                    "SELECT last_outcome, last_error_code, last_error_at, consecutive_failures, \
+                     last_outcome_at FROM registrations WHERE id = $1",
+                )
+                .bind(&id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?,
+            };
+            Ok(row.map(|(last, code, err_at, fails, at)| crate::store::RegOutcome {
+                last,
+                error_code: code,
+                error_at: err_at.max(0) as u64,
+                consecutive_failures: fails.max(0) as u64,
+                at: at.max(0) as u64,
+            }))
+        })
+    }
+
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let pool = self.backend.pool();
         self.backend.block(async move {
             // Read the denormalized `last_fired_unix` column alongside the jsonb and let
             // it OVERRIDE the value embedded in the record: `claim_schedule` advances only
             // the column (review P-M6), so the column is authoritative on reload.
-            let rows: Vec<(serde_json::Value, i64)> =
-                sqlx::query_as("SELECT record, last_fired_unix FROM registrations ORDER BY id")
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(to_io)?;
+            type Row = (serde_json::Value, i64, Option<String>, Option<String>, i64, i64, i64);
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT record, last_fired_unix, last_outcome, last_error_code, last_error_at, \
+                 consecutive_failures, last_outcome_at FROM registrations ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
-            for (v, last_fired) in rows {
+            for (v, last_fired, last, code, err_at, fails, at) in rows {
                 // B-3/m-5, 2026-09-24: a registration record holds REGISTRANT-chosen
                 // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
                 // (kind "registration"), never `map_deployment_row_err` --
@@ -1140,6 +1253,13 @@ impl Store for PgStore {
                 let mut rec: RegistrationRecord =
                     serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "registration"))?;
                 rec.last_fired_unix = last_fired as u64;
+                rec.outcome = crate::store::RegOutcome {
+                    last,
+                    error_code: code,
+                    error_at: err_at.max(0) as u64,
+                    consecutive_failures: fails.max(0) as u64,
+                    at: at.max(0) as u64,
+                };
                 out.push(rec);
             }
             Ok(out)
@@ -2103,12 +2223,18 @@ mod tests {
         assert_eq!(none.binds.len(), highest_placeholder(&none.sql), "{}", none.sql);
     }
 
-    /// Connect with the plaintext opt-out set under the same lock `pg::tests` holds, so the
-    /// process-global env var never races its `connect_options` tests.
     fn lp_connect(url: &str) -> crate::pg::PgBackends {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::connect(url).expect("connect postgres")
+        crate::pg::test_support::connect(url).expect("connect postgres")
+    }
+
+    /// Reserve two backends up front for a two-node test.
+    fn two_nodes() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(2, 0)
+    }
+
+    /// Reserve a backend plus the locker allowance for a test that also opens raw connections.
+    fn with_lockers() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
     }
 
     /// Every node of a `FORMAT JSON` plan tree, depth first.
@@ -2182,7 +2308,6 @@ mod tests {
     /// key with a `Filter`.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_prefix_range_keeps_the_index_under_a_generic_plan() {
-        use sqlx::Connection;
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
         else {
             assert!(
@@ -2196,6 +2321,7 @@ mod tests {
             return;
         };
         // Run the migrations once (creates the table and its indexes).
+        let _lockers = with_lockers();
         let _pg = lp_connect(&url);
         let tag = format!(
             "lp{}x{}",
@@ -2225,7 +2351,7 @@ mod tests {
                 "({label}) LIMIT must be bound as $n, never inlined"
             );
         }
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let result = lp_plans(&mut conn, &tag, &[qa, qb, qc]).await;
         // Always roll back: the shared CI database must not keep these rows.
         let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
@@ -2572,14 +2698,15 @@ mod tests {
     /// `Index Cond`, both as a literal execution and under a generic plan.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_ancestry_plan_is_the_pattern_index_range() {
-        use sqlx::{Connection, Row};
+        use sqlx::Row;
         let Some(url) = ancestry_url("pg_a_ancestry_plan_is_the_pattern_index_range") else {
             return;
         };
+        let _lockers = with_lockers();
         let _pg = lp_connect(&url);
         let tag = ancestry_tag("anp");
         let x = format!("{tag}/ws");
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let run = async {
             sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
             // 2,000 rows inside the prefix and ~20k outside, with `$4 = 100`: the walk that stops
@@ -2657,11 +2784,7 @@ mod tests {
     }
 
     fn oc_store(url: &str, cap: Option<u64>) -> Arc<dyn crate::store::Store> {
-        let backend = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            super::PgBackend::connect(url).expect("connect postgres")
-        };
+        let backend = crate::pg::test_support::backend(url).expect("connect postgres");
         Arc::new(super::PgStore::from_backend_with_object_cap(backend, cap))
     }
 
@@ -2700,6 +2823,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s6_race_last_slot_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_last_slot_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 5, 4, &ancestry_tag("oc6a"));
     }
 
@@ -2707,12 +2831,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s6_race_new_owner_cap_one_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_new_owner_cap_one_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 1, 0, &ancestry_tag("oc6b"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s10_delete_race_two_nodes() {
         let Some(url) = oc_url("pg_oc_s10_delete_race_two_nodes") else { return };
+        let _two = two_nodes();
         oc::s10_delete_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), &ancestry_tag("oc10"));
     }
 
@@ -2725,8 +2851,9 @@ mod tests {
     /// A recount rebuilds the tally from the rows: drift in either direction is repaired.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_recount_repairs_drift() {
-        use sqlx::{Connection, Executor};
+        use sqlx::Executor;
         let Some(url) = oc_url("pg_oc_recount_repairs_drift") else { return };
+        let _lockers = with_lockers();
         let tag = ancestry_tag("oc13");
         let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
         let s = oc_store(&url, None);
@@ -2735,7 +2862,7 @@ mod tests {
         for p in &paths {
             s.put_attrs(p, &row(&alice)).unwrap();
         }
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::query("UPDATE object_counts SET n = 99 WHERE owner = $1").bind(&alice)).await.unwrap();
         conn.execute(sqlx::query("INSERT INTO object_counts (owner, n) VALUES ($1, 7)").bind(&ghost)).await.unwrap();
         s.recount_owner_objects().unwrap();
@@ -2751,7 +2878,7 @@ mod tests {
     /// it creates, not by its number, and run in a scratch schema over seeded rows.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_oc_s9_migration_seeds_counts_from_existing_rows() {
-        use sqlx::{Connection, Executor, Row};
+        use sqlx::{Executor, Row};
         let Some(url) = oc_url("pg_oc_s9_migration_seeds_counts_from_existing_rows") else { return };
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
         let migration = std::fs::read_dir(&dir)
@@ -2761,8 +2888,9 @@ mod tests {
             .map(|p| std::fs::read_to_string(p).unwrap())
             .find(|sql| sql.contains("CREATE TABLE IF NOT EXISTS object_counts"))
             .expect("a migration under src/pg/migrations creates and seeds object_counts");
+        let _lockers = with_lockers();
         let schema = format!("oc9_{}", ancestry_tag("s"));
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
             .await
             .unwrap();
@@ -2810,12 +2938,13 @@ mod tests {
     use crate::store::ownerbytes_scenarios as ob;
 
     fn ob_store(url: &str, objects: Option<u64>, storage: Option<u64>) -> Arc<dyn crate::store::Store> {
-        let backend = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            super::PgBackend::connect(url).expect("connect postgres")
-        };
+        let backend = crate::pg::test_support::backend(url).expect("connect postgres");
         Arc::new(super::PgStore::from_backend_with_caps(backend, objects, storage))
+    }
+
+    /// Reserve `n` raw connections up front for a test that opens no backend.
+    fn raw_units(n: u32) -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope(crate::pg::test_support::reserve(n))
     }
 
     macro_rules! pg_ob_cells {
@@ -2842,9 +2971,10 @@ mod tests {
     /// S1: the SQL expression gives the Rust rule's answer on every vector.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_ob_s1_row_charge_sql_matches_the_vectors() {
-        use sqlx::{Connection, Row};
+        use sqlx::Row;
         let Some(url) = oc_url("pg_ob_s1_row_charge_sql_matches_the_vectors") else { return };
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let _units = raw_units(1);
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let sql = format!("SELECT ({})::bigint FROM (SELECT $1::jsonb AS attrs) t", super::ROW_CHARGE_SQL);
         for (attrs, want) in ob::charge_vectors() {
             let got: i64 = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
@@ -2861,6 +2991,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_ob_s9_race_two_nodes() {
         let Some(url) = oc_url("pg_ob_s9_race_two_nodes") else { return };
+        let _nodes = two_nodes();
         ob::s9_race(&|o, b| (ob_store(&url, o, b), ob_store(&url, o, b)), 30, &ancestry_tag("ob9"));
     }
 
@@ -2872,13 +3003,13 @@ mod tests {
         let Some(url) = oc_url("pg_ob_s12_fast_path_leaves_the_counts_row_alone_until_the_charge_moves") else {
             return;
         };
+        let _units = crate::pg::test_support::scope_for(1, 4);
         let tag = ancestry_tag("ob12");
         let alice = format!("{tag}-alice");
         let path = format!("{tag}/p");
         let s = ob_store(&url, None, None);
         async fn xmin(url: &str, owner: &str) -> String {
-            use sqlx::Connection;
-            let mut c = sqlx::PgConnection::connect(url).await.expect("connect");
+            let mut c = crate::pg::test_support::raw_connect(url).await.expect("connect");
             sqlx::query_scalar::<_, String>("SELECT xmin::text FROM object_counts WHERE owner = $1")
                 .bind(owner)
                 .fetch_one(&mut c)
@@ -2906,21 +3037,23 @@ mod tests {
         let Some(url) = oc_url("pg_ob_s13_two_nodes_size_changing_writes_never_deadlock_and_keep_exact_bytes") else {
             return;
         };
+        let _nodes = two_nodes();
         ob::s13_stress(vec![ob_store(&url, None, None), ob_store(&url, None, None)], 4, 150, &ancestry_tag("ob13"));
     }
 
     /// A recount rebuilds the bytes from the rows: drift in either direction is repaired.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_ob_recount_repairs_bytes_drift() {
-        use sqlx::{Connection, Executor};
+        use sqlx::Executor;
         let Some(url) = oc_url("pg_ob_recount_repairs_bytes_drift") else { return };
+        let _units = with_lockers();
         let tag = ancestry_tag("ob14");
         let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
         let s = ob_store(&url, None, None);
         let path = format!("{tag}/a1");
         ob::put(&*s, &tag, &path, "b1", &alice, 60).unwrap();
         ob::assert_bytes(&*s, &alice, 60, "as written");
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::query("UPDATE object_counts SET bytes = 999 WHERE owner = $1").bind(&alice)).await.unwrap();
         conn.execute(sqlx::query("INSERT INTO object_counts (owner, n, bytes) VALUES ($1, 1, 500)").bind(&ghost))
             .await
@@ -2931,14 +3064,14 @@ mod tests {
         crate::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
     }
 
-    /// S11: migration 0015 seeds `bytes` from the rows already present (the 4.1 rule: string and number
+    /// S11: migration 0018 seeds `bytes` from the rows already present (the 4.1 rule: string and number
     /// sizes, ownerless and non-decimal rows excluded), refuses a negative `bytes`, and leaves an older
     /// node's `INSERT INTO object_counts (owner, n) ... ON CONFLICT` working during a rolling upgrade.
     /// Run in a scratch schema over the schema every earlier migration builds.
     #[tokio::test(flavor = "multi_thread")]
-    async fn pg_ob_s11_migration_0015_seeds_bytes_and_keeps_old_nodes_working() {
-        use sqlx::{Connection, Executor, Row};
-        let Some(url) = oc_url("pg_ob_s11_migration_0015_seeds_bytes_and_keeps_old_nodes_working") else { return };
+    async fn pg_ob_s11_migration_0018_seeds_bytes_and_keeps_old_nodes_working() {
+        use sqlx::{Executor, Row};
+        let Some(url) = oc_url("pg_ob_s11_migration_0018_seeds_bytes_and_keeps_old_nodes_working") else { return };
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
         let mut files: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(&dir)
             .unwrap()
@@ -2949,15 +3082,16 @@ mod tests {
         files.sort();
         let target = files
             .iter()
-            .find(|(n, _)| *n == 15)
+            .find(|(n, _)| *n == 18)
             .map(|(_, p)| std::fs::read_to_string(p).unwrap())
-            .expect("migration 0015_owner_bytes.sql exists");
+            .expect("migration 0018_owner_bytes.sql exists");
         let earlier: Vec<String> =
-            files.iter().filter(|(n, _)| *n < 15).map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
+            files.iter().filter(|(n, _)| *n < 18).map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
         let t = ancestry_tag("ob11");
         let (h1, h2) = (crate::blob_gc_tests::sc::blob(&t, "h1"), crate::blob_gc_tests::sc::blob(&t, "h2"));
         let schema = format!("ob11_{}", t.to_lowercase());
-        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let _units = raw_units(1);
+        let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
             .await
             .unwrap();
@@ -2986,7 +3120,7 @@ mod tests {
                 .map_err(|e| format!("pre-seeding alice: {e}"))?;
             conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(target.clone())))
                 .await
-                .map_err(|e| format!("the 0015 migration: {e}"))?;
+                .map_err(|e| format!("the 0018 migration: {e}"))?;
             let ns: Vec<(String, i64)> = sqlx::query("SELECT owner, n FROM object_counts ORDER BY owner")
                 .fetch_all(&mut conn)
                 .await
@@ -3002,7 +3136,7 @@ mod tests {
                 .await
                 .map_err(|e| format!("reading object_counts.bytes: {e}"))?;
             let got: Vec<(String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-            // An older node still runs the pre-0015 statement.
+            // An older node still runs the pre-0018 statement.
             let old_node = conn
                 .execute(sqlx::raw_sql(
                     "INSERT INTO object_counts (owner, n) VALUES ('alice', 1)
@@ -3029,24 +3163,26 @@ mod tests {
         assert_eq!(seeded(&got, "alice"), Some(150), "alice: 100 + \"50\"; \"1e3\" and the JSON row charge nothing: {got:?}");
         assert_eq!(seeded(&got, "bob"), Some(7), "bob: {got:?}");
         assert_eq!(got.len(), 2, "an ownerless row seeds no owner: {got:?}");
-        old_node.expect("an older node's INSERT (owner, n) ON CONFLICT must keep working after 0015");
+        old_node.expect("an older node's INSERT (owner, n) ON CONFLICT must keep working after 0018");
         assert_eq!(seeded(&after, "alice"), Some(150), "the older node's upsert does not disturb bytes: {after:?}");
         assert_eq!(seeded(&after, "carol"), Some(0), "a new owner from an older node starts at 0 bytes: {after:?}");
         assert!(negative_refused, "object_counts refuses a negative bytes");
     }
 
-    /// Migration 0015 must not deadlock with an older node's `write_rows` (it locks `object_attrs`
+    /// Migration 0018 must not deadlock with an older node's `write_rows` (it locks `object_attrs`
     /// rows `FOR UPDATE`, upserts `object_counts`, then upserts `object_attrs`). The writer holds
     /// its locks until the migration is seen waiting on a lock; both must then finish.
     #[tokio::test(flavor = "multi_thread")]
-    async fn pg_ob_s11b_migration_0015_does_not_deadlock_with_an_older_nodes_write() {
-        use sqlx::{Connection, Executor, Row};
-        let Some(url) = oc_url("pg_ob_s11b_migration_0015_does_not_deadlock_with_an_older_nodes_write") else { return };
+    async fn pg_ob_s11b_migration_0018_does_not_deadlock_with_an_older_nodes_write() {
+        use sqlx::{Executor, Row};
+        let Some(url) = oc_url("pg_ob_s11b_migration_0018_does_not_deadlock_with_an_older_nodes_write") else { return };
         let schema = format!("ob15_{}", ancestry_tag("r").to_lowercase());
         async fn on(c: &mut sqlx::PgConnection, sql: String) -> Result<(), String> {
             c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql))).await.map(|_| ()).map_err(|e| e.to_string())
         }
-        let mut w = sqlx::PgConnection::connect(&url).await.expect("connect writer");
+        let _units = raw_units(3);
+        let mut w = crate::pg::test_support::raw_connect(&url).await.expect("connect writer");
+        let mut mc = crate::pg::test_support::raw_connect(&url).await.expect("connect migrator");
         on(
             &mut w,
             format!(
@@ -3069,23 +3205,23 @@ mod tests {
                     .to_string(),
             )
             .await?;
-            let (murl, mschema) = (url.clone(), schema.clone());
+            let mschema = schema.clone();
             let m = tokio::spawn(async move {
-                let mut c = sqlx::PgConnection::connect(&murl).await.map_err(|e| e.to_string())?;
+                let c = &mut mc;
                 c.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET search_path TO {mschema}"))))
                     .await
                     .map_err(|e| e.to_string())?;
-                c.execute(sqlx::raw_sql(include_str!("migrations/0015_owner_bytes.sql")))
+                c.execute(sqlx::raw_sql(include_str!("migrations/0018_owner_bytes.sql")))
                     .await
                     .map(|_| ())
-                    .map_err(|e| format!("the 0015 migration: {e}"))
+                    .map_err(|e| format!("the 0018 migration: {e}"))
             });
-            let mut p = sqlx::PgConnection::connect(&url).await.map_err(|e| e.to_string())?;
+            let mut p = crate::pg::test_support::raw_connect(&url).await.map_err(|e| e.to_string())?;
             on(&mut p, format!("SET search_path TO {schema}")).await?;
             let mut waiting = false;
             for _ in 0..200 {
                 let n: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '-- 0015:%'",
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '-- 0018:%'",
                 )
                 .fetch_one(&mut p)
                 .await
@@ -3120,5 +3256,93 @@ mod tests {
         let _ = on(&mut w, format!("DROP SCHEMA {schema} CASCADE")).await;
         let (n, bytes) = outcome.expect("both the migration and the older node's write finish");
         assert_eq!((n, bytes), (2, 5), "the write's count and the seeded bytes both landed");
+    }
+
+    // ---- restact#1082 / #1011: a store READ error fails closed on PostgreSQL ----
+    //
+    // The deploy gate and the verb-side reads must answer 503 for a faulting PgStore, not read the
+    // error as "absent". The fault is injected by wrapping the real PgStore in a `FaultStore` (the
+    // read path under test is the same code the in-memory cells in `wasm_exec::store_read_fault_tests`
+    // cover; this leg proves it over the PostgreSQL implementation of the same trait). Paths are
+    // namespaced by a unique tag because the CI database is shared by parallel tests.
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_deploy_gate_store_fault_is_503_not_absent() {
+        use crate::management::{object_binding_gate, GateDecision};
+        use crate::policy::ObjectBinding;
+        use crate::store::Store as _;
+        use crate::wasm_exec::store_read_fault_tests::{principal, setup_on};
+        let Some(url) = oc_url("pg_sf_deploy_gate_store_fault_is_503_not_absent") else { return };
+        let tag = ancestry_tag("sfg");
+        let obj = format!("{tag}/one");
+        let route = format!("{obj}:v");
+        let (store, exec) = setup_on(oc_store(&url, None));
+        exec.object_put(&obj, &principal("alice"), [("k".to_string(), serde_json::json!("v"))].into_iter().collect(), None)
+            .expect("seed on postgres");
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            // Control: healthy, a non-owner is refused 403 and the owner proceeds.
+            match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
+                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
+                other => panic!("{binding:?} control: {other:?}"),
+            }
+            assert!(matches!(object_binding_gate(binding, &*exec, &principal("alice"), &route, true), GateDecision::Proceed));
+            store.fail_get_attrs(&obj);
+            let before = store.injected();
+            for who in ["bob", "alice"] {
+                match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
+                    GateDecision::Reject { status, detail, .. } => {
+                        assert_eq!(status.as_u16(), 503, "{binding:?} {who}: {detail}");
+                        assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
+                    }
+                    other => panic!("{binding:?} {who}: a store read error must refuse 503, got {other:?}"),
+                }
+            }
+            assert!(store.injected() > before, "{binding:?}: the injected get_attrs fault never fired");
+            store.heal();
+        }
+        let a = store.get_attrs(&obj).expect("healed read");
+        assert_eq!(a.get("$owner").and_then(|v| v.as_str()), Some("alice"), "ownership intact, nothing re-created");
+    }
+
+    /// restact#1117: a fault on a nearer ancestor of the inherited-value walk fails the read over the
+    /// PostgreSQL store too, never answering the farther holder's value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_inherited_walk_fault_on_a_nearer_ancestor_fails_503() {
+        use crate::wasm_exec::store_read_fault_tests::{inherit_exec_on, invoke_status, run};
+        let Some(url) = oc_url("pg_sf_inherited_walk_fault_on_a_nearer_ancestor_fails_503") else { return };
+        let family = ancestry_tag("sfi");
+        let (store, exec) = inherit_exec_on(oc_store(&url, None), &family, false);
+        let obj = format!("{family}/g1/o1");
+        assert_eq!(run(&exec, &obj).expect("control"), "red");
+        store.fail_get_attrs(&format!("{family}/g1"));
+        let before = store.injected();
+        match run(&exec, &obj) {
+            Err(e) => assert_eq!(invoke_status(e), 503),
+            Ok(out) => panic!("a store error on a nearer ancestor must fail the invocation, got {out:?}"),
+        }
+        assert!(store.injected() > before, "the injected ancestor fault never fired");
+        store.heal();
+        assert_eq!(run(&exec, &obj).expect("healed"), "red");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_bound_snapshot_store_fault_fails_the_invocation_503() {
+        use crate::wasm_exec::store_read_fault_tests::{invoke_status, run, snapshot_exec_on};
+        let Some(url) = oc_url("pg_sf_bound_snapshot_store_fault_fails_the_invocation_503") else { return };
+        let family = ancestry_tag("sfs");
+        let (store, exec, ran) = snapshot_exec_on(oc_store(&url, None), &family);
+        let obj = format!("{family}/o1");
+        assert_eq!(run(&exec, &obj).expect("control"), "hello|5");
+        let runs = ran.load(std::sync::atomic::Ordering::SeqCst);
+        store.fail_get_attrs(&obj);
+        let before = store.injected();
+        match run(&exec, &obj) {
+            Err(e) => assert_eq!(invoke_status(e), 503),
+            Ok(out) => panic!("a store error loading the bound object must fail the invocation, the verb saw {out:?}"),
+        }
+        assert!(store.injected() > before, "the injected get_attrs fault never fired");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), runs, "the verb must not run on a snapshot it could not load");
+        store.heal();
+        assert_eq!(run(&exec, &obj).expect("healed"), "hello|5");
     }
 }

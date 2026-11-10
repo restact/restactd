@@ -60,6 +60,7 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
+pub(crate) use lifecycle::refresh_failure_detail;
 pub use lifecycle::StoreRole;
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
@@ -83,6 +84,7 @@ pub(crate) use data::WritePrecondition;
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
+use data::{store_fault, store_fault_def_key};
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -113,13 +115,19 @@ wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
     path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
-    // through a typed host error. This import, and only it, is trappable.
+    // through a typed host error.
     // restact#999: `get-bytes`/`get-bytes-at` return an option, which cannot carry a store fault;
     // a fault traps the guest through a typed host error rather than reading as "no value".
     imports: {
         "rest-act:plugin/object.query": trappable,
         "rest-act:plugin/object.get-bytes": trappable,
         "rest-act:plugin/object.get-bytes-at": trappable,
+        // restact#1011: the same for the JSON reads that touch a record other than the
+        // snapshot: a store fault is an unavailable trap, never "no value" / an empty shape.
+        "rest-act:plugin/object.get": trappable,
+        "rest-act:plugin/object.get-at": trappable,
+        "rest-act:plugin/object.shape": trappable,
+        "rest-act:plugin/object.shape-at": trappable,
     },
 });
 
@@ -156,6 +164,9 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
     if path.is_some_and(|p| p.contains('\0')) {
         return Err(ie("invalid-input", "an object path contains U+0000, which is not allowed".into()));
     }
+    if path.is_some_and(|p| p.len() > MAX_OBJECT_PATH_BYTES) {
+        return Err(ie("invalid-input", path_cap_detail()));
+    }
     if name.contains('\0') {
         return Err(ie("invalid-input", "a property name contains U+0000, which is not allowed".into()));
     }
@@ -187,6 +198,8 @@ struct ScriptRuntime {
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     engine: Engine,
+    /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
+    wasi_limits: crate::wasi_limits::WasiLimits,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
@@ -256,6 +269,10 @@ pub(crate) struct ExecCtx {
     /// like `hooks_enabled`, so a `RESTACT_ISOLATION=process` worker (which
     /// inherits it and never revokes) agrees with its parent.
     delegation_enabled: bool,
+    /// The feature tokens the server advertises, set by the host once it is built (and again after
+    /// a reset). A verb that requires a token outside it is refused `501` before it runs, on every
+    /// path that invokes a deployed verb. Unset counts as advertising nothing, so it fails closed.
+    advertised: Arc<Mutex<Option<Arc<std::collections::BTreeSet<String>>>>>,
     /// Event auto-publish kill-switch (ADR-0039). When false
     /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
@@ -339,6 +356,13 @@ pub(crate) struct ExecCtx {
 }
 
 impl ExecCtx {
+    /// The first of `required` the server does not advertise, as the refusal's fixed sentence.
+    fn unadvertised_required(&self, required: &[String]) -> Option<String> {
+        let adv = self.advertised.lock_safe().clone();
+        let missing = required.iter().find(|t| !adv.as_ref().is_some_and(|a| a.contains(t.as_str())))?;
+        Some(format!("this server does not advertise the feature '{missing}' that this verb requires"))
+    }
+
     /// Get-or-create the lock guarding a storage key. Delegates to the injected
     /// `Coordinator` (ADR-0050) — `InProcessCoordinator` by default, so this stays
     /// the same per-process lock map every call site has always seen.
@@ -380,11 +404,17 @@ impl ExecCtx {
     /// `host::llm::complete` seam this accessor block exists for).
     ///
     /// [`resolve_budget`]: crate::budget::resolve_budget
-    pub(crate) fn object_owner(&self, object_path: &str) -> Option<String> {
-        match self.store.get_attrs(object_path).ok()?.get("$owner")? {
-            serde_json::Value::String(s) => Some(s.clone()),
-            _ => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
-        }
+    ///
+    /// `Err` is a store fault (`Unavailable`, 503), never "absent": a caller that reads the answer
+    /// as "the object does not exist" would admit a create over an object it cannot see
+    /// (restact#1082).
+    pub(crate) fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        Ok(match attrs.get("$owner") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => Some(crate::store::UNMATCHABLE_OWNER.to_string()),
+            None => None,
+        })
     }
 
     /// The per-tenant quota ledger (ADR-0057), shared with
@@ -861,14 +891,15 @@ pub(crate) const EVENT_LOG_REFUSAL: &str = "the event log could not record";
 /// subscribers and the subscription-delivery loop receive it, and even on success a subscription can run
 /// before the data is gone. Only the refusals decided before it (authority, preconditions) emit nothing.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin) is the object's own attrs the instant
-/// before removal; it rides only in-memory on the published event (`delete_pre_attrs`, `#[serde(skip)]`)
-/// so a subtree delivery's read-gate can evaluate the PRE-DELETE effective policy.
+/// `read_set` (ADR-0159) is the read policy the object had at this delete; it rides the event (in memory
+/// in process, in the `event_log` column on PostgreSQL) so every delivery gate decides without a store
+/// read. A set that would push the event past the per-event data cap is replaced by the empty set, which
+/// admits no one: the delete still succeeds and its notifications are withheld.
 fn publish_delete_boundary(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+    read_set: std::sync::Arc<crate::policy::PreDeleteRead>,
 ) -> std::result::Result<(), InvokeError> {
     if !ctx.events_enabled {
         return Ok(());
@@ -877,8 +908,20 @@ fn publish_delete_boundary(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
     let stamped = crate::events::with_host_publisher(payload);
+    let data = stamped.to_string();
+    let size = read_set.encode().len().saturating_add(data.len());
+    let read_set = if size > crate::events::max_event_data_bytes() {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[object {}] onDelete read set is {size} bytes with its event, over the event data cap; the event is withheld from every subscriber",
+            crate::egress::escape_field(object_path)
+        );
+        std::sync::Arc::new(crate::policy::PreDeleteRead::deny_all())
+    } else {
+        read_set
+    };
     ctx.event_bus
-        .publish_delete_checked(object_path, "onDelete", &stamped.to_string(), pre_delete_attrs)
+        .publish_delete_checked(object_path, "onDelete", &data, read_set)
         .map(|_| ())
         .map_err(|()| {
             InvokeError::Unavailable(format!(
@@ -1122,7 +1165,8 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// buffered removal names a reserved (`$`/`@`) property (restact#784), or when the store failed
 /// while committing (a reload, a write or a lock that could not be taken: `Unavailable`, restact#947).
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
-/// commit (`final`, `$policy`, the size caps) stay silent.
+/// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
+/// governing policy cannot be resolved fails the commit with `Unavailable`.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
@@ -1370,10 +1414,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         // ACL against the FRESH `$owner` (the pending creator when the
                         // object is still absent/empty). A concurrent create or
                         // narrowing makes the racing write drop rather than land.
+                        // An unresolvable policy is a store fault, not a narrowing: failing
+                        // visibly commits nothing, where a silent drop would hide the corruption.
+                        let stored = (!fresh.is_empty()).then(|| ctx.effective_object_policy(&d.object_path, &fresh));
+                        if let Some(s) = &stored {
+                            s.require_resolved()?;
+                        }
                         let object_vetoed = fresh.contains_key("$owner")
-                            && !ctx
-                                .effective_object_policy(&d.object_path, &fresh)
-                                .allows_write(principal);
+                            && stored.as_ref().is_some_and(|s| !s.allows_write(principal));
                         let acl_vetoed = match &prop {
                             Some((p, _, _)) if p.scope != PropScope::Shared => {
                                 let acl_owner = data::acl_owner_of(
@@ -1420,8 +1468,6 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if admitted.is_empty() {
                     return Ok(());
                 }
-                // A commit that changed only the binary reference fires no event (#227).
-                let blob_only = admitted.iter().all(|(n, _)| data::is_blob_ref_key(n));
                 for (n, v) in admitted {
                     match v {
                         Some(v) => {
@@ -1497,7 +1543,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         object_path_esc
                     );
                     claim = Some(commit_fault("write", &e));
-                } else if !blob_only {
+                } else {
                     instance_change = Some(created);
                 }
             }
@@ -1734,8 +1780,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                if let Err(e) = ctx
-                    .check_creation_gate(op, &merged, principal, incoming.contains_key("$policy"))
+                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, principal, &authz)
+                    .and_then(|()| ctx.check_creation_gate(op, &merged, principal, incoming.contains_key("$policy")))
+                    // An unresolvable policy is a store fault, answered before the grant rules in the
+                    // JSON core's order and returned as such rather than as a discarded write.
+                    .and_then(|()| if merged.is_empty() { Ok(()) } else { effective.require_resolved() })
                     .and_then(|()| {
                         data::check_object_write(
                             &ctx.registry,
@@ -1774,6 +1823,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     }
                     if matches!(&e, InvokeError::Quota(_)) {
                         log_object_cap_discard(&format!("creating {}", p.key), crate::store::QuotaDimension::Objects);
+                        return Err(e);
+                    }
+                    if matches!(&e, InvokeError::Unavailable(_)) {
                         return Err(e);
                     }
                     // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
@@ -1889,11 +1941,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             if !*effective {
                 continue;
             }
-            // A commit that changed only the binary reference fires no event, as a binary PUT
-            // fires none (#227; whether it should is #1099).
-            if p.written.iter().all(|n| data::is_blob_ref_key(n)) {
-                continue;
-            }
             if let Some(op) = p.object_path {
                 on_object_write(ctx, op, *created, principal.subject.as_deref());
             }
@@ -1946,11 +1993,6 @@ impl WasiView for HostState {
     }
 }
 
-/// Max table elements one store's guest tables may hold in total (MOD-D2). Tables live in host
-/// memory outside the linear-memory limiter; this caps a table-growth DoS. Generous
-/// for legitimate verbs (function/element tables rarely exceed thousands).
-pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
-
 /// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
 ///
 /// A component can hold many core instances, each with a memory and tables of its own, so comparing
@@ -1995,9 +2037,9 @@ impl wasmtime::ResourceLimiter for HostState {
     ) -> wasmtime::Result<bool> {
         // MOD-D2: bound table growth too. A table's elements live in host memory OUTSIDE the
         // linear-memory limiter, so the elements of ALL the store's tables together are held to
-        // `MAX_TABLE_ELEMENTS` (the on-demand allocator fallback has no pool cap).
+        // the table-element cap (the on-demand allocator fallback has no pool cap).
         let delta = desired.saturating_sub(current);
-        if self.tally.tables.saturating_add(delta) > MAX_TABLE_ELEMENTS {
+        if self.tally.tables.saturating_add(delta) > self.ctx.wasi_limits.table_elements {
             self.oom = true;
             Ok(false)
         } else {
@@ -2143,7 +2185,7 @@ impl HostState {
                 Err(BlobReadError::OverCap) => Ok(None),
             },
         };
-        capped.map_err(|e| wasmtime::Error::new(BlobReadTrap(e)))
+        capped.map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))
     }
 
     /// The invocation's view of `path` when it has a `set-bytes` staged for it: the bound object's
@@ -2286,18 +2328,18 @@ impl HostState {
 }
 
 impl HostState {
-    fn get_value(&mut self, name: String) -> Option<serde_json::Value> {
+    fn get_value(&mut self, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation: only reachable if `object` is in the effective set.
         if !self.effective.data {
-            return None;
+            return Ok(None);
         }
         // restact#451: resolve (and remember, a miss included) an inherited member the
         // snapshot did not seed, so repeated gets agree and do not re-walk.
         {
-            let d = self.data.as_mut()?;
-            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+            let Some(d) = self.data.as_mut() else { return Ok(None) };
+            if !d.instance_attrs.is_empty() && !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
                 if let Some(found) =
-                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)?
                 {
                     d.inherit_checked.insert(name.clone());
                     if let Some(hv) = found {
@@ -2306,8 +2348,8 @@ impl HostState {
                 }
             }
         }
-        let d = self.data.as_ref()?;
-        self.ctx.buffered_prop_read(
+        let Some(d) = self.data.as_ref() else { return Ok(None) };
+        self.ctx.buffered_prop_read_checked(
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
@@ -2403,13 +2445,13 @@ impl HostState {
         }
     }
 
-    fn get_at_value(&mut self, path: String, name: String) -> Option<serde_json::Value> {
+    fn get_at_value(&mut self, path: String, name: String) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         // Attenuation + deny-by-default, same as get/set. The read core (resolve +
         // ACL + scope + bounded inheritance) lives on `ExecCtx`, symmetric with
         // `object_set_at`, so it is the single source of truth shared with any other
         // caller and is unit-testable without a full `HostState`.
         if !self.effective.data {
-            return None;
+            return Ok(None);
         }
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
@@ -2421,7 +2463,7 @@ impl HostState {
                     .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
             }
         }
-        self.ctx.object_get_at(&path, &name, &self.principal)
+        self.ctx.object_get_at_checked(&path, &name, &self.principal)
     }
 
     fn set_at_value(
@@ -2663,7 +2705,7 @@ impl HostState {
         if !d.foreign.contains_key(path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
-                    "too-large",
+                    "object-too-large",
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
@@ -2793,7 +2835,7 @@ impl HostState {
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
-                    "too-large",
+                    "object-too-large",
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
@@ -2804,7 +2846,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(&path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -2950,7 +2992,7 @@ impl HostState {
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
-                    "too-large",
+                    "object-too-large",
                     format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
                 ));
             }
@@ -2959,7 +3001,7 @@ impl HostState {
                 let _held = lock.lock_safe();
                 match ctx.store.get_attrs(&path) {
                     Ok(m) => m,
-                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                    Err(e) => return Err(invoke_error_to_ie(store_fault(&path, "read", &e))),
                 }
             };
             d.foreign.insert(
@@ -3067,8 +3109,9 @@ impl rest_act::plugin::object::Host for HostState {
         Some(p.clone())
     }
 
-    fn get(&mut self, name: String) -> Option<PropertyValue> {
-        self.get_value(name).map(|v| value_out(&v))
+    fn get(&mut self, name: String) -> wasmtime::Result<Option<PropertyValue>> {
+        let v = self.get_value(name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(v.map(|v| value_out(&v)))
     }
 
     fn set(&mut self, name: String, value: PropertyValue) -> std::result::Result<(), InvocationError> {
@@ -3076,8 +3119,9 @@ impl rest_act::plugin::object::Host for HostState {
         self.set_value(name, value)
     }
 
-    fn get_at(&mut self, path: String, name: String) -> Option<PropertyValue> {
-        self.get_at_value(path, name).map(|v| value_out(&v))
+    fn get_at(&mut self, path: String, name: String) -> wasmtime::Result<Option<PropertyValue>> {
+        let v = self.get_at_value(path, name).map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(v.map(|v| value_out(&v)))
     }
 
     fn set_at(
@@ -3169,7 +3213,11 @@ impl rest_act::plugin::object::Host for HostState {
                         &name,
                         d.pending_create,
                     )
-                    .map_err(|_| Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
+                    .map_err(|e| match e {
+                        // A store fault is not a hidden object: it must stay visible.
+                        Deny::Refused { ref code, .. } if code == "unavailable" => e,
+                        _ => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+                    })
             } else {
                 self.ctx.buffered_prop_write_check(
                     &d.object_path,
@@ -3243,27 +3291,33 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(())
     }
 
-    fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
+    fn shape(&mut self) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
         if !self.effective.data {
-            return empty_object_shape();
+            return Ok(empty_object_shape());
         }
         // `this` is the concrete object the verb was invoked on — always present
         // once `effective.data` holds (the `None` arm is unreachable given that
         // invariant; defensive, mirroring `set`).
         let object_path = match self.data.as_ref() {
             Some(d) => d.object_path.clone(),
-            None => return empty_object_shape(),
+            None => return Ok(empty_object_shape()),
         };
-        let shape = self.ctx.object_shape(&object_path, &self.principal);
-        object_shape_to_wit(shape)
+        let shape = self
+            .ctx
+            .object_shape_checked(&object_path, &self.principal)
+            .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(object_shape_to_wit(shape))
     }
 
-    fn shape_at(&mut self, path: String) -> rest_act::plugin::object::ObjectShape {
+    fn shape_at(&mut self, path: String) -> wasmtime::Result<rest_act::plugin::object::ObjectShape> {
         if !self.effective.data || !is_addressable_object_path(&path) {
-            return empty_object_shape();
+            return Ok(empty_object_shape());
         }
-        let shape = self.ctx.object_shape(&path, &self.principal);
-        object_shape_to_wit(shape)
+        let shape = self
+            .ctx
+            .object_shape_checked(&path, &self.principal)
+            .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
+        Ok(object_shape_to_wit(shape))
     }
 
     fn get_bytes(&mut self) -> wasmtime::Result<Option<(String, Vec<u8>)>> {
@@ -3447,13 +3501,13 @@ impl rest_act::plugin::event::Host for HostState {
         let publisher = crate::events::verb_publisher(&self.route_pattern);
         // The payload plus the stamp it will carry is already a floor on the stored size, so an
         // oversized payload is refused before it is parsed or copied.
-        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("object-too-large", m))?;
+        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("payload-too-large", m))?;
         let data = crate::events::stamp_publisher(&data, &publisher)
             .map_err(|m| ie("invalid-input", m.to_string()))?;
         // The cap counts the data as stored, `$publisher` included.
-        crate::events::check_event_data_len(&data).map_err(|m| ie("object-too-large", m))?;
+        crate::events::check_event_data_len(&data).map_err(|m| ie("payload-too-large", m))?;
         // What one invocation publishes in total is bounded too.
-        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("object-too-large", m))?;
+        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("payload-too-large", m))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
@@ -3592,7 +3646,7 @@ impl rest_act::plugin::llm::Host for HostState {
         // which spawns a REAL worker with `RESTACT_WORKER` genuinely set —
         // verified by mutation: the same X3 mutation
         // (hardcode `false`) now fails that test with
-        // `mediated-egress-unavailable` instead of the expected
+        // `unsupported-feature` instead of the expected
         // `typed-call-unavailable-under-isolation`, because a real worker
         // process never configures the mediated-egress feature at all.
         // `egress::mediated_call`'s identical wrapper (`egress.rs:1241`)
@@ -3820,18 +3874,19 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     }
 }
 
-/// The host error a `get-bytes`/`get-bytes-at` store fault traps the guest with; carries the
-/// `InvokeError` the request is answered with (restact#999).
+/// The host error a store fault on an `object` read import (`get-at`, `shape`, `shape-at`,
+/// `get-bytes`, `get-bytes-at`) traps the guest with; carries the `InvokeError` the request is
+/// answered with (restact#999, restact#1011).
 #[derive(Debug)]
-struct BlobReadTrap(InvokeError);
+struct StoreFaultTrap(InvokeError);
 
-impl std::fmt::Display for BlobReadTrap {
+impl std::fmt::Display for StoreFaultTrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
 }
 
-impl std::error::Error for BlobReadTrap {}
+impl std::error::Error for StoreFaultTrap {}
 
 /// Map a trap (plus the limiter's `oom` flag) to an `InvokeError`. Takes the
 /// `oom` flag directly so it is independent of the concrete `Store` state type.
@@ -3840,8 +3895,8 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
         return InvokeError::OutOfMemory;
     }
     // restact#999: a binary read's store fault (503) or dangling/corrupt ref (500).
-    match err.downcast::<BlobReadTrap>() {
-        Ok(BlobReadTrap(e)) => return e,
+    match err.downcast::<StoreFaultTrap>() {
+        Ok(StoreFaultTrap(e)) => return e,
         Err(back) => err = back,
     }
     if let Some(e) = err.downcast_ref::<PageTokenError>() {
@@ -3876,6 +3931,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
     clamp_monotonic_clock(&mut linker)?;
+    clamp_output_stream_writes(&mut linker)?;
+    clamp_poll(&mut linker)?;
     // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
@@ -3958,7 +4015,10 @@ fn instantiate_and_call(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
+    let max_handles = state.ctx.wasi_limits.handles;
+    state.table.set_max_capacity(max_handles);
     let mut store = Store::new(engine, state);
+    store.set_max_component_handles(max_handles);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
@@ -4054,6 +4114,151 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
+/// Shadow `output-stream.write`, `.check-write`, `.blocking-write-and-flush` and the zero-fill and splice forms: the stock functions copy the guest's
+/// whole `list<u8>` into a host `Vec` before checking (or, for the sink, ignoring) the permit, so the
+/// length is checked first and an over-permit write traps. Same literal-version caveat as
+/// [`clamp_monotonic_clock`].
+fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::{Resource, WasmList};
+    use wasmtime::AsContext as _;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, InputStream, OutputStream};
+    type SpliceResult = wasmtime::Result<(std::result::Result<u64, wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
+    type WriteResult = wasmtime::Result<(std::result::Result<(), wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:io/streams@0.2.12")?;
+    inst.func_wrap(
+        "[method]output-stream.write",
+        |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes;
+            if list.len() > max {
+                return Err(wasmtime::format_err!("output-stream.write of {} bytes exceeds limit {max}", list.len()));
+            }
+            let bytes = list.as_le_slice(c.as_context()).to_vec();
+            let t = &mut c.data_mut().table;
+            match t.write(s, bytes) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    // The permit follows the write bound, so a guest that honours `check-write` never exceeds it.
+    inst.func_wrap(
+        "[method]output-stream.check-write",
+        |mut c: StoreContextMut<'_, HostState>, (s,): (Resource<OutputStream>,)| -> wasmtime::Result<(std::result::Result<u64, wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)> {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes as u64;
+            let t = &mut c.data_mut().table;
+            match t.check_write(s) {
+                Ok(n) => Ok((Ok(n.min(max)),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    // The zero-fill and splice forms reach the stock permit (64 KiB, 4096 blocking), not the configured
+    // bounds, so each is held to the same setting as its byte-list sibling.
+    inst.func_wrap(
+        "[method]output-stream.write-zeroes",
+        |mut c: StoreContextMut<'_, HostState>, (s, len): (Resource<OutputStream>, u64)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.stream_write_bytes;
+            if len > max as u64 {
+                return Err(wasmtime::format_err!("output-stream.write-zeroes of {len} bytes exceeds limit {max}"));
+            }
+            let t = &mut c.data_mut().table;
+            match t.write_zeroes(s, len) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-write-zeroes-and-flush",
+        |mut c: StoreContextMut<'_, HostState>, (s, len): (Resource<OutputStream>, u64)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.blocking_write_bytes;
+            if len > max as u64 {
+                return Err(wasmtime::format_err!(
+                    "output-stream.blocking-write-zeroes-and-flush of {len} bytes exceeds limit {max}"
+                ));
+            }
+            let t = &mut c.data_mut().table;
+            match t.blocking_write_zeroes_and_flush(s, len) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.splice",
+        |mut c: StoreContextMut<'_, HostState>, (d, src, len): (Resource<OutputStream>, Resource<InputStream>, u64)| -> SpliceResult {
+            let len = len.min(c.data().ctx.wasi_limits.stream_write_bytes as u64);
+            let t = &mut c.data_mut().table;
+            match t.splice(d, src, len) {
+                Ok(n) => Ok((Ok(n),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-splice",
+        |mut c: StoreContextMut<'_, HostState>, (d, src, len): (Resource<OutputStream>, Resource<InputStream>, u64)| -> SpliceResult {
+            let len = len.min(c.data().ctx.wasi_limits.blocking_write_bytes as u64);
+            let t = &mut c.data_mut().table;
+            match t.blocking_splice(d, src, len) {
+                Ok(n) => Ok((Ok(n),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-write-and-flush",
+        |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
+            let max = c.data().ctx.wasi_limits.blocking_write_bytes;
+            if list.len() > max {
+                return Err(wasmtime::format_err!(
+                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {max}",
+                    list.len()
+                ));
+            }
+            let bytes = list.as_le_slice(c.as_context()).to_vec();
+            let t = &mut c.data_mut().table;
+            match t.blocking_write_and_flush(s, bytes) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// Shadow `poll` so the guest's `list<borrow<pollable>>` is length-checked before it is lifted. Borrow
+/// slots are not charged against the store's handle cap, so the stock lift (`Vec::with_capacity(len)`
+/// plus per-element vectors) is bounded only by fuel; this shadow is the bound. A longer list could only
+/// repeat a pollable. Same literal-version caveat as [`clamp_monotonic_clock`].
+fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::{Resource, WasmList};
+    use wasmtime::AsContextMut as _;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::p2::bindings::sync::io::poll::{Host as _, Pollable};
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:io/poll@0.2.12")?;
+    inst.func_wrap(
+        "poll",
+        |mut c: StoreContextMut<'_, HostState>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
+            let max = c.data().ctx.wasi_limits.poll_list;
+            if list.len() > max {
+                return Err(wasmtime::format_err!("poll of {} pollables exceeds limit {max}", list.len()));
+            }
+            let mut v = Vec::with_capacity(list.len());
+            for p in list.iter(c.as_context_mut())? {
+                v.push(p?);
+            }
+            Ok((c.data_mut().table.poll(v)?,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
 /// What a calling frame contributes to a sub-invocation: its effective (attenuated)
 /// capability set — which flows DOWN the tree as an intersection so a descendant
 /// never exceeds an ancestor — and its kind. A `function` caller may not reach an
@@ -4113,7 +4318,7 @@ fn rewrite_not_deployed(e: InvokeError) -> InvokeError {
     match e {
         InvokeError::VerbNotDeployed => InvokeError::Guest { code: "not-found".into(), message: "no verb deployed".into() },
         InvokeError::Guest { code, message } if is_not_deployed_code(&code) => InvokeError::Guest { code: "not-found".into(), message },
-        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail },
+        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail, over_limit: false },
         InvokeError::Refused { code, detail } if is_not_deployed_code(&code) => InvokeError::Refused { code: "not-found".into(), detail },
         other => other,
     }
@@ -4225,6 +4430,17 @@ fn invoke_core_resolved(
         } else {
             InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
         });
+    }
+
+    // Required features (draft, Deployment profile): after the execute check, so a caller who may
+    // not run the verb learns nothing of it, and on this one path every invocation takes: a root,
+    // a composed call, a lifecycle hook and a schedule or subscription firing. The host attests the
+    // code, so a verb cannot forge it.
+    if !dv.requires.is_empty() {
+        if let Some(detail) = ctx.unadvertised_required(&dv.requires) {
+            delegation_refusal.lock_safe().record("unsupported-feature", &detail);
+            return Err(InvokeError::Refused { code: "unsupported-feature".to_string(), detail });
+        }
     }
 
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
@@ -4374,13 +4590,20 @@ fn invoke_core_resolved(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                Some(load_object_snapshot(ctx, object_path, &def_path, &dv, principal))
+                match try_load_object_snapshot(ctx, object_path, &def_path, &dv, principal) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        call_stack.lock_safe().pop();
+                        refund_fuel(pool, grant);
+                        return Err(e);
+                    }
+                }
             } else {
                 None
             };
             let state = HostState {
                 wall: WallGuard::default(),
-                wasi: clocks::verb_wasi_ctx(),
+                wasi: clocks::verb_wasi_ctx(&ctx.wasi_limits),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
                 tally: LimitTally::default(),
@@ -4418,15 +4641,17 @@ fn invoke_core_resolved(
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
                 let tree_at = tree_deadline.get();
-                if worker_deadline_passed() || std::time::Instant::now() >= tree_at {
+                if worker_deadline_passed() || tree_at.is_some_and(|at| std::time::Instant::now() >= at) {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store);
                 }
                 // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
-                let left_ms = tree_at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
-                let tree_ticks = left_ms.div_ceil(ctx.tick_ms.max(1)).max(1);
+                let tree_ticks = tree_at.map_or(u64::MAX, |at| {
+                    let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                    left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
+                });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
                 let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
@@ -4471,25 +4696,59 @@ fn invoke_core_resolved(
 
 /// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
 /// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
-/// it at entry) and shared by every frame.
+/// it at entry) and shared by every frame. A tree started inside another (a lifecycle hook fired by
+/// a write inside it) also ends by that tree's deadline, so a hook cannot outrun the request's wall.
 struct TreeDeadline {
     wall: std::time::Duration,
-    at: std::sync::OnceLock<std::time::Instant>,
+    /// The enclosing tree's deadline, if this tree runs inside one.
+    cap: Option<std::time::Instant>,
+    /// `None` once started means no deadline: the wall overflows an `Instant`.
+    at: std::sync::OnceLock<Option<std::time::Instant>>,
 }
 
 impl TreeDeadline {
     fn new(wall: std::time::Duration) -> Self {
-        Self { wall, at: std::sync::OnceLock::new() }
+        Self { wall, cap: None, at: std::sync::OnceLock::new() }
     }
 
     /// The deadline, starting the clock on first use (the root, before any child can run).
-    fn get(&self) -> std::time::Instant {
-        *self.at.get_or_init(|| std::time::Instant::now() + self.wall)
+    fn get(&self) -> Option<std::time::Instant> {
+        *self.at.get_or_init(|| {
+            let own = std::time::Instant::now().checked_add(self.wall);
+            match (own, self.cap) {
+                (Some(own), Some(cap)) => Some(own.min(cap)),
+                (own, cap) => own.or(cap),
+            }
+        })
     }
 
-    /// Has a started clock run out? Never starts it.
+    /// Has the deadline run out? Never starts the clock; before it starts, only the cap can pass.
     fn passed(&self) -> bool {
-        self.at.get().is_some_and(|at| std::time::Instant::now() >= *at)
+        let now = std::time::Instant::now();
+        match self.at.get() {
+            Some(at) => at.is_some_and(|at| now >= at),
+            None => self.cap.is_some_and(|cap| now >= cap),
+        }
+    }
+}
+
+thread_local! {
+    /// The deadline of the tree running on this thread; a tree started inside it is capped by it.
+    static CURRENT_DEADLINE: std::cell::RefCell<Option<Arc<TreeDeadline>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `deadline` the thread's current tree deadline, restoring the previous one on drop.
+struct DeadlineScope(Option<Arc<TreeDeadline>>);
+
+impl DeadlineScope {
+    fn enter(deadline: &Arc<TreeDeadline>) -> Self {
+        DeadlineScope(CURRENT_DEADLINE.with(|c| c.replace(Some(deadline.clone()))))
+    }
+}
+
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        CURRENT_DEADLINE.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 
@@ -4552,13 +4811,17 @@ mod worker_deadline_tests {
 /// applied. No lock is held across the guest run / a nested compose (deadlock-safe).
 /// Shared by the wasm path (`HostState`) and native verbs (`NativeCtx`) so both
 /// observe identical data.
-fn load_object_snapshot(
+///
+/// `Err` is a store fault on the bound record or the `@shared/<def>` record (`Unavailable`,
+/// 503): the invocation fails before the verb runs rather than seeing an empty object
+/// (restact#1011). A never-created object is `Ok` with empty attrs.
+fn try_load_object_snapshot(
     ctx: &ExecCtx,
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
     principal: &Principal,
-) -> ObjData {
+) -> std::result::Result<ObjData, InvokeError> {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
     // property — otherwise the second read + parse is pure waste (review M-perf2).
@@ -4574,11 +4837,11 @@ fn load_object_snapshot(
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let locks = ctx.coordinator.lock_set_for(&key_refs);
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+    let instance_attrs = ctx.store.get_attrs(&instance_key).map_err(|e| store_fault(&instance_key, "read", &e))?;
     // C1: the stored attrs only; inherited values are kept apart in `inherited`.
     let pending_create = instance_attrs.is_empty();
     let shared_attrs = if needs_shared {
-        ctx.store.get_attrs(&shared_key).unwrap_or_default()
+        ctx.store.get_attrs(&shared_key).map_err(|e| store_fault_def_key(&shared_key, "read", &e))?
     } else {
         BTreeMap::new()
     };
@@ -4589,21 +4852,23 @@ fn load_object_snapshot(
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
     let mut inherit_checked = HashSet::new();
+    // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
+    // once the verb's own write makes it exist (restact#539).
     for p in &dv.data_properties {
-        if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
             if resolved.inherit && resolved.scope != PropScope::Shared {
                 inherit_checked.insert(p.name.clone());
-                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal)? {
                     inherited.insert(p.name.clone(), (hv.0, hv.1));
                 }
             }
         }
     }
     drop(guards);
-    ObjData {
+    Ok(ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
         stored_instance: instance_attrs.clone(),
@@ -4617,7 +4882,19 @@ fn load_object_snapshot(
         ancestry_checked: None,
         inherited,
         inherit_checked,
-    }
+    })
+}
+
+/// [`try_load_object_snapshot`] for test fixtures, which seed a store that cannot fault.
+#[cfg(test)]
+fn load_object_snapshot(
+    ctx: &ExecCtx,
+    object_path: &str,
+    def_path: &str,
+    dv: &DeployedVerb,
+    principal: &Principal,
+) -> ObjData {
+    try_load_object_snapshot(ctx, object_path, def_path, dv, principal).expect("snapshot")
 }
 
 /// Dispatch a native (host-implemented) verb (ADR-0052). Mirrors the wasm path's
@@ -4661,7 +4938,7 @@ fn invoke_native(
             )));
         }
     }
-    if std::time::Instant::now() >= tree_deadline.get() {
+    if tree_deadline.get().is_some_and(|at| std::time::Instant::now() >= at) {
         return Err(InvokeError::Timeout);
     }
     // A drained shared pool means an ancestor wasm frame already spent the request's
@@ -4671,7 +4948,13 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        Some(load_object_snapshot(ctx, object_path, def_path, dv, principal))
+        match try_load_object_snapshot(ctx, object_path, def_path, dv, principal) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                call_stack.lock_safe().pop();
+                return Err(e);
+            }
+        }
     } else {
         None
     };
@@ -4806,6 +5089,11 @@ impl WasmtimeExecutor {
         self.ctx.ancestry_guard = g;
     }
 
+    /// The WASI and table caps this executor runs with (what a worker is handed).
+    pub(crate) fn wasi_limits(&self) -> crate::wasi_limits::WasiLimits {
+        self.ctx.wasi_limits
+    }
+
     /// The guard this executor runs with (what a worker is handed).
     pub(crate) fn ancestry_guard(&self) -> crate::ancestry_guard::AncestryGuard {
         self.ctx.ancestry_guard
@@ -4829,6 +5117,13 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_hooks_enabled(&mut self, enabled: bool) {
         self.ctx.hooks_enabled = enabled;
+    }
+
+    /// Override the event-bus publishing switch (`RESTACT_DISABLE_EVENTS`) without touching
+    /// process-global env.
+    #[cfg(test)]
+    pub fn set_events_enabled(&mut self, enabled: bool) {
+        self.ctx.events_enabled = enabled;
     }
 
     /// Override the consistency level (ADR-0046). Production derives it from
@@ -4960,7 +5255,8 @@ impl WasmtimeExecutor {
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
         // No reconcile may read the store between the registry clear and the wipe: it would
-        // re-add the verbs the wipe is about to remove.
+        // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
+        // and can, on PostgreSQL only; the next resync heals it.)
         let (_reconcile, _) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         self.ctx.quotas.reset();
@@ -5062,7 +5358,8 @@ impl WasmtimeExecutor {
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
-        if let Some(hit) = self.ctx.quotas.exceeded(&tenant) {
+        if let Some(mut hit) = self.ctx.quotas.exceeded(&tenant) {
+            hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             record_outcome(&result);
             return result;
@@ -5164,7 +5461,12 @@ fn run_tree(
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let tree_deadline = Arc::new(TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms)));
+    let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    let tree_deadline = Arc::new(TreeDeadline {
+        cap,
+        ..TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms))
+    });
+    let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
     let call_stack = Arc::new(CallStack::new());
@@ -5551,7 +5853,8 @@ mod llm_call_site_tests {
 
     /// restact#1033: after the one-shot listener has served its last connection and its thread
     /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
     fn a_served_listener_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
@@ -5568,8 +5871,6 @@ mod llm_call_site_tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(l);
-        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
@@ -6244,6 +6545,9 @@ mod script_blob_read_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod store_read_fault_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 
@@ -6282,13 +6586,13 @@ mod frame_boundary_tests {
         let c = "verb-not-deployed\u{1}x".to_string();
         let g = rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() });
         assert_eq!(code_of(&g), "not-found");
-        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into() });
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into(), over_limit: false });
         assert_eq!(code_of(&r), "not-found");
         assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
         let f = rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() });
         assert_eq!(code_of(&f), "not-found");
         // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
-        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into() });
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into(), over_limit: false });
         assert_eq!(code_of(&r), "not-found");
         let f = rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() });
         assert_eq!(code_of(&f), "not-found");
@@ -6314,6 +6618,21 @@ mod frame_boundary_tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn internal_is_the_hosts_only_when_attested_and_a_verb_cannot_raise_it() {
+        match gate("internal", &[]) {
+            InvokeError::Guest { code, message } => {
+                assert_eq!(code, "invalid-input");
+                assert!(message.contains("internal"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match gate("internal", &[("internal", "the runner's words")]) {
+            InvokeError::Guest { code, message } => assert_eq!((code.as_str(), message.as_str()), ("internal", "the runner's words")),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -6391,5 +6710,19 @@ mod tree_deadline_unit_tests {
         let first = d.get();
         assert!(d.at.get().is_some(), "get() starts the clock");
         assert_eq!(d.get(), first, "a later get() returns the same instant");
+    }
+
+    /// restact#1216: a wall too large to add to an `Instant` means no tree deadline, not a panic.
+    #[test]
+    fn an_overflowing_wall_is_no_deadline_and_does_not_panic() {
+        // The largest wall a verb can declare; whether it overflows depends on the platform's `Instant`.
+        let d = TreeDeadline::new(Duration::from_millis(u64::MAX));
+        let _ = d.get();
+        assert!(!d.passed(), "a huge wall has not passed");
+        let d = TreeDeadline::new(Duration::MAX);
+        let first: Option<std::time::Instant> = d.get();
+        assert!(first.is_none(), "an overflowing wall has no deadline");
+        assert!(d.get().is_none(), "and stays that way on a later get()");
+        assert!(!d.passed(), "no deadline never passes");
     }
 }

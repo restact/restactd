@@ -10,6 +10,9 @@
 #   RESTACT_LANES_TIMEOUT=N   per-entry timeout in seconds (default 1200: a cold debug build in warmup; only where `timeout` exists)
 #   RESTACT_GATE_MCP / RESTACT_GATE_PLUGINS_E2E (default: run)   `false` skips the gated entries
 #   RESTACT_LANES_MANIFEST    another manifest file (tests)
+#   RESTACT_GUESTS_PREBUILT=1 (exported to every entry, restact#1234) suites build no example or runner guest and fail with exit 2 if an
+#                     artifact is missing: a lane's rebuild would expose a core module to a lane reading the .wasm. Build them first
+#                     (scripts/build-examples.sh, build-js-runner.sh, build-py-runner.sh; `make suites` does).
 #
 # Each entry runs as `bash -c COMMAND` with RESTACT_TEST_PORT = its lane's base port (a lane owns P..P+3)
 # and TMPDIR = <base>/<lane>/tmp, where <base> is $RUNNER_TEMP/lanes, else a fresh mktemp -d under $TMPDIR (printed).
@@ -24,6 +27,7 @@ LANE_PORTS="${RESTACT_LANES_PORTS:-$LANE_PORTS}"   # override (the runner self-t
 
 cd "$(dirname "$0")/../.." || exit 2
 ROOT="$PWD"
+export RESTACT_GUESTS_PREBUILT=1
 MANIFEST="${RESTACT_LANES_MANIFEST:-scripts/ci/lanes.txt}"
 NLANES="${RESTACT_LANES:-1}"
 case "$NLANES" in 1|3) ;; *) echo "lanes: RESTACT_LANES must be 1 or 3, got '$NLANES'" >&2; exit 2 ;; esac
@@ -158,9 +162,9 @@ for ((i=0; i<N; i++)); do
     fl="$(grep -E 'FAIL' "$d/$lab.log" 2>/dev/null | tail -30)"; [ -n "$fl" ] || fl="$(tail -30 "$d/$lab.log" 2>/dev/null)"
     if [ "$GH" = 1 ]; then printf '::error title=%s::%s\n' "$lab" "$(printf '%s\n' "$fl" | sed 's/%/%25/g; s/\r/%0D/g' | awk 'BEGIN{ORS="%0A"}{print}')"
     else echo "--- $lab $res; last FAIL lines:"; printf '%s\n' "$fl"; fi
-    # A FAIL line naming 408 is the restact#342 CPU-starvation signature (body-deadline's expected 408 PASS lines don't count).
-    if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])408([^0-9]|$)'; then
-      echo "::warning title=$lab::possible CPU-starvation 408 (restact#342): see the FAIL lines and the throttling column"
+    # A FAIL line naming 408 or 504 is the restact#342 CPU-starvation signature.
+    if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])(408|504)([^0-9]|$)'; then
+      echo "::warning title=$lab::possible CPU-starvation 408/504 (restact#342): see the FAIL lines and the throttling column"
     fi
   fi
 done

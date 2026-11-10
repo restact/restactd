@@ -160,7 +160,7 @@ fn a_native_verbs_actor_matches_a_guests() {
     }
     let js = vec![("Authorization".to_string(), format!("Bearer {at}")), ("Content-Type".to_string(), "text/javascript".to_string())];
     let guest = r#"function invoke(i){ return (typeof caller.actor === "function" ? (caller.actor() || "none") : "NOAPI"); }"#;
-    // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+    // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
     let (s, b) = call("POST", &format!("/v1/modules?verb={GUEST_ROUTE}&lang=text/javascript&wall_ms=30000&kind=action&exec=public"), &js, guest);
     assert!(s == 200 || s == 201, "deploy guest verb: {s} {b}");
 

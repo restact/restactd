@@ -5,7 +5,7 @@ summary: >-
   RESTACT_QUOTA_STORAGE_BYTES caps the binary-value bytes each owner holds, replacing the per-node
   write meter. Each store keeps the bytes beside the ADR-0129 object count, moved by every write, so
   overwrite and delete free them. A verb's check adds its tree's net and superseded write-through
-  bytes. 429 quota; not advertised; PostgreSQL migration 0015.
+  bytes. 429 quota; not advertised; PostgreSQL migration 0018.
 ---
 # ADR-0152 — Per-owner storage residency quota (restactd#183)
 
@@ -25,7 +25,7 @@ credited) and [ADR-0044](0044-runs-as-owner.md) section 4, as ADR-0129 did for t
 
 No standard change: no feature token, and no change to `wit/`, the draft, the registries, the
 x-restact schema or discovery. The refusal is the registered `429 quota`. PostgreSQL gains
-migration 0015.
+migration 0018.
 
 ## Context
 
@@ -101,7 +101,7 @@ it is set.
 `object-counts.json`, whose value per owner becomes the pair, under `locks/object-index.lock`;
 rises before the state file and falls after it (ADR-0151 D6's order), so a crash leaves the bytes
 high, never low; the boot rebuild adds the bytes to its one walk of `state/`. A counts file that is missing beside rows is rebuilt under the lock by whichever process reads it first, as a torn one already is; this narrows ADR-0129's "workers never recount" to that repair. **PostgreSQL:** a
-`bytes` column on `object_counts` (migration 0015, seeded from the rows), moved by the same
+`bytes` column on `object_counts` (migration 0018, seeded from the rows), moved by the same
 conditional upsert as the count, in ascending owner order. The single-statement fast path also
 requires the row's charge to be unchanged, and `delete_attrs` credits the charge in its one
 statement.
@@ -272,7 +272,7 @@ The check only refuses, so the capability never exceeds the caller's authority.
 Store tests on all three stores: the charge table (Rust and SQL), create, overwrite, delete,
 dedup, the cap and its exact boundary, a shrinking write over the cap, whole-batch refusal, reown,
 the race at the cap (two Fs handles, two PostgreSQL connections), the Fs rebuild from a missing,
-tampered or old-format file, migration 0015's seed with an older node's insert, the fast path, and
+tampered or old-format file, migration 0018's seed with an older node's insert, the fast path, and
 ADR-0151's lock-order harness with size-changing writes. Host tests on both executor backends for
 each D3 and D4 case (including composition crediting a base once and a discarded frame), the
 configuration values, and the worker hand-over. `scripts/binary-test.sh`, `scripts/quota-test.sh`

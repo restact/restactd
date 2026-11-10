@@ -13,6 +13,8 @@ sources:
   - path: host/src/cron.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
+  - path: host/src/events.rs
+  - path: host/src/replay_floor.rs
   - path: host/src/http_util.rs
   - path: host/src/principal_inflight.rs
   - path: host/src/site.rs
@@ -35,14 +37,23 @@ before authentication. Handlers are split per concern over the shared `AppState`
 - `principal_inflight.rs` — the per-principal cap on concurrent wasm invocations: a non-waiting slot taken before the global permit at each site that can run guest code and held until the wasm finishes; over the cap the request is refused with `429` `quota`.
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
   operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
-- `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
+- `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane. A `get`/`list` accessor deploy or policy write carries a `Restact-Warning` advisory when its `execute` is narrower than the read it fronts (ADR-0149); the check is `Executor::accessor_read_advisory`.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
-  dispatch, lifecycle hooks under registrant authority. Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
+  dispatch, lifecycle hooks under registrant authority. A binary `PUT` runs the same lifecycle reaction as a JSON `PUT` (ADR-0157). Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
 - `cron.rs` — parses five-field UTC cron expressions and computes the next fire time (not yet used by schedules).
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops, which claim a firing and hand it to a shared pool (one in flight per owner, four host-wide, round-robin between owners).
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.
+
+- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization
+  floor of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's
+  `(epoch, high-water)`, in the same write; a subscribe replays only events after the cursor and after the
+  highest floor on the object and the ancestors its governance walk reads (`Executor::replay_floor`, which
+  shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a marked anchor writes a tombstone
+  key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads the tombstone at every path
+  the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained event at or under its path is one it withholds, in the rings, the
+  durable `@events/log` record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

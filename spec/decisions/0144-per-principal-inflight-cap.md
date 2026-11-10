@@ -39,7 +39,10 @@ make every other caller wait or get 503.
    `Retry-After: 1`. The slot is taken before the global permit and held until the wasm finishes, so
    a dropped HTTP future does not free it. Sites: invocation (including the idempotent path, after
    the replay check), asynchronous start (before the operation exists), data-plane PUT and DELETE,
-   source validation, module upload.
+   source validation, module upload, and the `RouteExecutor` methods that run guest code (`invoke`,
+   `object_put`, `object_put_blob`; the request's own principal is billed, never the identity the
+   route runs as). The embedder seam waits up to 5 s for the global permit, as source validation
+   does, and then answers `unavailable` (503); the slot refusal is `quota` (429).
 6. **Exempt.** Compose children and process-isolation workers run inside the root invocation and
    take no slot. Schedule and subscription firings are exempt too: the firing loops bound their own
    concurrency, so registrations hold at most a fixed number of global permits (four today,
@@ -65,6 +68,4 @@ LLM calls, slow storage), and needs a rate knob plus changes to the executor and
   coordinated set of them.
 - A delegate holds its grantor's bucket, so it can exhaust the grantor's slots; a delegate with
   grants from k subjects gets k times the cap.
-- `RouteExecutor::invoke` (embedder routes) takes neither a slot nor a global permit. Tracked
-  separately.
 - An open host is unprotected by design.

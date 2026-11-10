@@ -65,6 +65,10 @@ pub struct WireRequest {
     /// kill time less a margin ([`wasm_deadline_margin_ms`]). Absent: no worker-side clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    /// The feature tokens the parent advertises, so the worker refuses a verb that requires one
+    /// outside the set exactly as the parent would. Absent counts as none (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_features: Option<Vec<String>>,
     /// The blob-pin scope (`<node-instance>/w<n>`) the worker pins under. The parent releases it after
     /// reaping the worker, whatever the exit. Internal to this IPC; an older payload without it makes
     /// the worker use its own process scope.
@@ -291,6 +295,12 @@ impl ProcessExecutor {
             .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
+        // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
+        // here. Production never seeds here: `open_server` creates the seed at boot and workers only load it.
+        #[cfg(test)]
+        if let Some(dir) = &data_dir {
+            crate::coordinator::FileLockCoordinator::ensure_stripe_seed(std::path::Path::new(dir))?;
+        }
         Ok(Self {
             inner,
             data_dir,
@@ -361,6 +371,10 @@ impl ProcessExecutor {
         // handed explicitly below.
         #[cfg(test)]
         crate::test_support::scrub_inherited_env(&mut cmd);
+        // The WASI and table caps are handed over resolved, like the object cap below.
+        for (k, v) in self.inner.wasi_limits().as_env() {
+            cmd.env(k, v);
+        }
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
@@ -477,6 +491,7 @@ impl ProcessExecutor {
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
+            advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
@@ -653,7 +668,7 @@ impl ProcessExecutor {
         // limit (see `charged_fuel`).
         if out.len() > limit {
             return (
-                Err(host_err(format!("{OVER_LIMIT_DETAIL}{limit} bytes the host accepts"))),
+                Err(over_limit_err(limit)),
                 0,
                 WorkerExit::DecodeFailed,
                 None,
@@ -826,8 +841,9 @@ impl ProcessExecutor {
             (
                 Err(InvokeError::Remote {
                     status: resp.status.unwrap_or(500),
-                    code: resp.code.unwrap_or_else(|| "host-error".to_string()),
+                    code: resp.code.unwrap_or_else(|| "internal".to_string()),
                     detail: resp.detail.unwrap_or_default(),
+                    over_limit: false,
                 }),
                 consumed,
                 WorkerExit::Ok,
@@ -842,17 +858,10 @@ impl ProcessExecutor {
 fn charged_fuel(result: &Result<Vec<u8>, InvokeError>, measured: u64, limit: Option<u64>) -> u64 {
     match (result, limit) {
         (Err(InvokeError::Timeout), Some(l)) => l,
-        (Err(InvokeError::Remote { code, detail, .. }), Some(l))
-            if code == "host-error" && detail.starts_with(OVER_LIMIT_DETAIL) =>
-        {
-            l
-        }
+        (Err(InvokeError::Remote { over_limit: true, .. }), Some(l)) => l,
         _ => measured,
     }
 }
-
-/// The start of the failure detail for a worker reply the parent refused to read in full.
-const OVER_LIMIT_DETAIL: &str = "worker reply is over the ";
 
 /// The most of an error's `code` and `detail` a worker puts on the wire.
 pub(crate) const WORKER_CODE_MAX_BYTES: usize = 256;
@@ -871,7 +880,18 @@ pub(crate) fn truncate_to(mut s: String, max: usize) -> String {
 }
 
 fn host_err(detail: String) -> InvokeError {
-    InvokeError::Remote { status: 500, code: "host-error".to_string(), detail }
+    InvokeError::Remote { status: 500, code: "internal".to_string(), detail, over_limit: false }
+}
+
+/// A worker reply the parent refused to read in full. The marker is set here and nowhere a worker's
+/// bytes can reach, so the charge in `charged_fuel` never depends on a code or a detail string.
+fn over_limit_err(limit: usize) -> InvokeError {
+    InvokeError::Remote {
+        status: 500,
+        code: "internal".to_string(),
+        detail: format!("worker reply is over the {limit} bytes the host accepts"),
+        over_limit: true,
+    }
 }
 
 impl Executor for ProcessExecutor {
@@ -954,6 +974,9 @@ impl Executor for ProcessExecutor {
     }
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
+    }
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
+        self.inner.set_advertised_features(features)
     }
     fn verb_paused(&self, route: &str) -> bool {
         self.inner.verb_paused(route)
@@ -1051,6 +1074,12 @@ impl Executor for ProcessExecutor {
         // invocation), so cross-node reload targets `inner` (ADR-0050).
         self.inner.reload_route(route)
     }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_held(route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_definitions(route)
+    }
     fn reload_all(&self) {
         self.inner.reload_all()
     }
@@ -1146,18 +1175,6 @@ impl Executor for ProcessExecutor {
         self.inner
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        // Data plane runs in the parent (shared store), so delegate to the in-process
-        // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -1195,23 +1212,20 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
+    }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        // A stored-state read over committed shared-store state, not verb execution.
+        self.inner.replay_floor(topic)
     }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         self.inner.readers_can_read(object_path, principal)
     }
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        // A policy check over a caller-supplied snapshot, not verb execution — safe
-        // to answer in-process, exactly like `object_directly_readable` above.
-        self.inner.object_readable_from_snapshot(object_path, attrs, principal)
-    }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.inner.object_owner(object_path)
     }
     fn object_policy(
@@ -1219,11 +1233,23 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(object_path, principal, raw)
     }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         self.inner.object_provenance(object_path, principal)
+    }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        self.inner.accessor_read_advisory(route, caller, anonymous_only)
     }
     fn object_delete(
         &self,
@@ -1313,7 +1339,8 @@ impl Executor for ProcessExecutor {
         let _entered = span.as_ref().map(tracing::Span::enter);
         let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
-        if let Some(hit) = self.inner.quota_exceeded(&label) {
+        if let Some(mut hit) = self.inner.quota_exceeded(&label) {
+            hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             if let Some(span) = &span {
                 crate::telemetry::facade::record_invoke_outcome(
@@ -1348,7 +1375,7 @@ impl Executor for ProcessExecutor {
         // racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
         let result = match result {
             Err(InvokeError::Remote { code, detail, .. }) if crate::wasm_exec::is_not_deployed_code(&code) && info.is_some() => {
-                Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail })
+                Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail, over_limit: false })
             }
             other => other,
         };
@@ -1362,7 +1389,7 @@ impl Executor for ProcessExecutor {
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.
         let result = match result {
-            Err(InvokeError::Remote { status: 408, .. })
+            Err(InvokeError::Remote { .. })
                 if matches!(wire_outcome, Some(crate::telemetry::facade::InvokeOutcome::Timeout)) =>
             {
                 Err(InvokeError::Timeout)
@@ -1377,7 +1404,7 @@ impl Executor for ProcessExecutor {
             // one from `code` only for the host-side failure paths that never
             // reached a worker to classify anything (spawn/decode/timeout/…)
             // — `code` there is always a HOST-minted sentinel
-            // (`host_err`'s `"host-error"`, or none at all for `Timeout`),
+            // (`host_err`'s `"internal"`, or none at all for `Timeout`),
             // never one a guest chose: a guest-chosen `code` only ever
             // reaches THIS fallback through a `wire_outcome` that is already
             // `Some(..)`, which means it never reaches this fallback at all.
@@ -1430,6 +1457,7 @@ mod tests {
             compile_cache_key_b64: None,
             hook_allowance: None,
             deadline_unix_ms: None,
+            advertised_features: None,
             blob_scope: String::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -1452,7 +1480,7 @@ mod tests {
     /// `WorkerFailed` fallback an absent tag gets.
     #[test]
     fn wire_outcome_tag_unknown_string_decodes_to_the_fallback() {
-        let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"host-error",
+        let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"internal",
             "detail":"d","outcome":"a-tag-this-binary-never-sends"}"#;
         let resp: WireResponse = serde_json::from_str(json).expect(
             "an unrecognized outcome tag must decode via #[serde(other)], never fail the whole \
@@ -1530,6 +1558,7 @@ mod tests {
             grant_llm: true,
             produces: Some("text/plain".to_string()),
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1819,9 +1848,9 @@ mod tests {
     #[test]
     fn host_err_is_a_500_remote() {
         match host_err("boom".to_string()) {
-            InvokeError::Remote { status, code, detail } => {
+            InvokeError::Remote { status, code, detail, .. } => {
                 assert_eq!(status, 500);
-                assert_eq!(code, "host-error");
+                assert_eq!(code, "internal");
                 assert_eq!(detail, "boom");
             }
             other => unreachable!("expected Remote, got {other:?}"),
@@ -2074,6 +2103,29 @@ mod tests {
         Some((pe, dir))
     }
 
+    /// The worker refuses a verb whose required feature the parent does not advertise, exactly as
+    /// the parent would: the set rides the wire request.
+    #[test]
+    fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+            return;
+        };
+        let mut o = crate::link_at_deploy_tests::opts(VerbKind::Action, false, false);
+        o.requires = vec!["event-subscriptions".to_string()];
+        pe.deploy("pe:req", &crate::link_at_deploy_tests::verb_component(""), o).expect("deploy");
+        let who = Principal { subject: Some("alice".to_string()), ..Default::default() };
+
+        pe.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
+        let err = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new()).expect_err("refused");
+        assert!(format!("{err:?}").contains("unsupported-feature"), "{err:?}");
+
+        // Control: advertised, the worker does not refuse it for the feature.
+        pe.set_advertised_features(Arc::new(std::collections::BTreeSet::from(["event-subscriptions".to_string()])));
+        let r = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new());
+        assert!(!format!("{r:?}").contains("unsupported-feature"), "{r:?}");
+    }
+
     #[test]
     fn worker_invocation_round_trips_through_real_host_binary() {
         // Exercise the actual process-isolation path: deploy in-parent (shared
@@ -2168,10 +2220,10 @@ mod tests {
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
-    /// timeout (408) that consumed no fuel. Drives the real worker binary with a raw request, so
+    /// timeout (504) that consumed no fuel. Drives the real worker binary with a raw request, so
     /// it pins the call site in `invoke_core`, not only the deadline helper.
     #[test]
-    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_408_with_no_fuel() {
+    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
             crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
             return;
@@ -2197,7 +2249,7 @@ mod tests {
         req["deadline_unix_ms"] = serde_json::json!(1);
         let late = run(&req);
         assert!(!late.ok);
-        assert_eq!(late.status, Some(408), "{:?}", late.detail);
+        assert_eq!(late.status, Some(504), "{:?}", late.detail);
         assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
 
@@ -2332,7 +2384,7 @@ mod tests {
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
@@ -2343,6 +2395,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -2593,7 +2646,7 @@ mod tests {
         o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
         pe.deploy("pw/e5:spin", &probe, o).expect("deploy");
         let mut attrs = crate::store::Attrs::new();
-        attrs.insert("$policy".into(), serde_json::json!({"read":["public"],"write":["public"],"delete":["public"]}));
+        attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
         store.put_attrs("pw/e5", &attrs).expect("seed the bound object");
 
         let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
@@ -2789,7 +2842,7 @@ mod tests {
                 .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
                 .expect_err("garbage stdout must not decode as a WireResponse");
             assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
                 "got {err:?}"
             );
         });
@@ -2833,7 +2886,7 @@ mod tests {
                 .invoke("any:thing", None, &Principal::anonymous(), big_input)
                 .expect_err("garbage stdout must not decode as a WireResponse");
             assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
                 "got {err:?}"
             );
         });
@@ -2879,7 +2932,7 @@ mod tests {
                 .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
                 .expect_err("a nonexistent worker binary must not report success");
             assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
                 "got {err:?}"
             );
         });
@@ -2921,7 +2974,7 @@ mod tests {
                 .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
                 .expect_err("a signal-killed worker must not report success");
             assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
                 "got {err:?}"
             );
         });
@@ -3191,7 +3244,7 @@ mod tests {
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
@@ -3206,6 +3259,7 @@ mod tests {
             paused: false,
             deployed_by: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             stamp: Default::default(),
         }
@@ -3367,7 +3421,7 @@ mod tests {
     }
 
     /// B1 (confirming pin, not a defect): a genuine HOST-ERROR class remote
-    /// failure (`code:"host-error"`, produced here by swapping the worker
+    /// failure (`code:"internal"`, produced here by swapping the worker
     /// exe to `/bin/echo` AFTER a real deploy — `verb_info` still resolves
     /// locally so the invoke stays spanned, but the spawned "worker" emits
     /// unparseable stdout) is the one class `"worker-failed"` legitimately
@@ -3406,7 +3460,7 @@ mod tests {
         // parent's own store, so `verb_info` still resolves and the invoke
         // stays spanned, but the spawned process is now /bin/echo, which
         // ignores stdin and prints an unparseable line — a genuine
-        // decode/host-error, not a verb-level failure.
+        // decode/internal, not a verb-level failure.
         pe.set_exe(std::path::PathBuf::from("/bin/echo"));
 
         let invokes = capture_invoke_span(|| {
@@ -3414,7 +3468,7 @@ mod tests {
                 .invoke("wrk:hosterr", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
                 .expect_err("garbage stdout must not decode as a WireResponse");
             assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"),
+                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
                 "got {err:?}"
             );
         });
@@ -3604,6 +3658,20 @@ mod tests {
             pe.quota_exceeded("mallory").is_none(),
             "usage naming a principal who registered no hook must debit nothing"
         );
+    }
+
+    /// The parent-side root quota gate marks its refusal `pre_run`; the registration classifier relies on it.
+    #[test]
+    fn the_process_parent_root_quota_gate_marks_its_refusal_pre_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(None, Some(0));
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("a zero calls cap refuses before dispatch");
+        assert!(matches!(&err, InvokeError::Quota(h) if h.pre_run), "got {err:?}");
     }
 
     // ---- restact#1014: the response type is the ran definition's, carried back by the worker ----
@@ -3813,7 +3881,7 @@ mod tests {
         let err = pe
             .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
             .expect_err("an over-long reply is a worker failure");
-        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"), "got {err:?}");
+        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
         assert!(replay_names(&pe, "wk/lim").is_empty(), "nothing from the over-long reply is recorded");
     }
 
@@ -3833,17 +3901,68 @@ mod tests {
         let err = pe
             .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
             .expect_err("an endless reply is a worker failure");
-        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"), "got {err:?}");
+        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
         assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
     }
 
     #[test]
     fn a_refused_worker_reply_is_charged_the_fuel_limit_like_a_kill() {
-        let over = Err(host_err(format!("{OVER_LIMIT_DETAIL}10 bytes the host accepts")));
+        let over = Err(over_limit_err(10));
+        assert!(matches!(&over, Err(InvokeError::Remote { code, .. }) if code == "internal"));
         assert_eq!(charged_fuel(&over, 0, Some(777)), 777);
         assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 0, Some(777)), 777);
         assert_eq!(charged_fuel(&Err(host_err("worker wait: x".into())), 5, Some(777)), 5, "other failures keep what was measured");
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
+    }
+
+    /// The metering guard for the error-code table: a worker whose reply is over the
+    /// stdout limit is charged the root verb's whole fuel limit, whatever code the refusal carries.
+    /// This goes through `invoke` and the tenant's ledger, so it pins the charge and not the name
+    /// of the code the over-limit refusal happens to use.
+    #[test]
+    #[cfg(unix)]
+    fn an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger() {
+        let pad = "x".repeat(8 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stub-worker.sh");
+        let flood = format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{pad}'\n");
+        let quiet = "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{\"ok\":true,\"output_b64\":\"\",\"consumed_fuel\":0}'\n";
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(Some(500), None); // far below the verb's fuel limit
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script.clone());
+        pe.set_stdout_limit(4 * 1024);
+        let write_script = |body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let mut o = opts();
+        o.grant_compose = false;
+        o.grant_data = false;
+        o.grant_event = false;
+        o.grant_llm = false;
+        o.limits = Limits { fuel: 10_000_000, ..Limits::default() };
+        pe.deploy("charge:flood", &const_globals_component(0), o).expect("deploy");
+        let who = tenant("flooder");
+
+        // Control: a worker that answers within the limit and reports no fuel is charged nothing.
+        write_script(quiet);
+        let _ = pe.invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new());
+        assert!(pe.quota_exceeded("flooder").is_none(), "control: a reply within the limit is charged what it measured");
+
+        // A reply the parent refuses to read in full is a failure, and it is charged the whole limit.
+        write_script(&flood);
+        let err = pe
+            .invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new())
+            .expect_err("an over-long reply is a worker failure");
+        assert!(matches!(err, InvokeError::Remote { status: 500, .. }), "got {err:?}");
+        assert!(
+            pe.quota_exceeded("flooder").is_some(),
+            "an over-limit worker reply must debit the verb's whole fuel limit, or flooding is free"
+        );
     }
 
     #[test]

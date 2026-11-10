@@ -609,7 +609,7 @@ fn r947_unavailable_survives_the_worker_reply_encoding() {
     use crate::wasm_exec::InvokeError;
     let (status, code, detail) = invoke_error_parts(InvokeError::Unavailable("store down".into()));
     assert_eq!((status, code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
-    let (s2, c2, d2) = invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail });
+    let (s2, c2, d2) = invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail, over_limit: false });
     assert_eq!((s2, c2.as_str(), d2.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable", "store down"));
 }
 
@@ -622,6 +622,9 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
     fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
         self.0.lock_for(key)
     }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.0.stripe_of(key)
+    }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
         // Mode 0 delegates, 1 refuses every lock, 2 refuses only the verb's shared-scope key (so the
         // bound step before it succeeds).
@@ -631,7 +634,7 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
         }
         Err(crate::wasm_exec::InvokeError::Trap("advisory lock acquire failed: connection refused".into()))
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.0.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {

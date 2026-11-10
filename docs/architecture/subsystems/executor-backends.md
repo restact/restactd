@@ -29,7 +29,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
-  stdout. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
+  until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere.
 
@@ -37,9 +38,17 @@ Storage is the `Store` trait in `host/src/store.rs` (property values are typed `
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
-fixed striped array (`coordinator.rs`); Postgres keeps a striped array of its own for its
+fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`locks/stripe.key` under
+`RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
-locks). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
+verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+
+Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
+(no reconcile mutex, no floor), and resolves wildcard definitions before the section with
+`Executor::refresh_definitions` (internal traits, not part of the embedding API). The
+definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
+method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
@@ -68,7 +77,7 @@ Every `Store` wrapper must forward the four methods; the trait has no defaults f
 
 **Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
 beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
-file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0015).
+file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
 inside the worker, so the check at the call refuses with guest code `quota` before the commit.

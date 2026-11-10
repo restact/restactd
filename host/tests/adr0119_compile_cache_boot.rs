@@ -25,6 +25,17 @@ use std::time::{Duration, Instant};
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -319,6 +330,11 @@ fn a_worker_process_never_sweeps() {
     let pt = data.path().join("page-token.key");
     std::fs::write(&pt, key).unwrap();
     std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Likewise the lock-stripe seed: a worker only loads what the server creates.
+    std::fs::create_dir_all(data.path().join("locks")).unwrap();
+    let ss = data.path().join("locks/stripe.key");
+    std::fs::write(&ss, key).unwrap();
+    std::fs::set_permissions(&ss, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},
@@ -330,6 +346,7 @@ fn a_worker_process_never_sweeps() {
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
         .env_remove("RESTACT_COMPILE_CACHE_DIR")
         .stdin(Stdio::piped())
@@ -353,6 +370,61 @@ fn a_worker_process_never_sweeps() {
         .unwrap_or_else(|e| panic!("the worker answered with a response, proving it ran past parsing ({e}); stderr:\n{}", text(&stderr)));
     assert!(resp.get("ok").is_some(), "a WireResponse: {resp}");
     assert!(entry.exists(), "a worker leaves the cache alone");
+}
+
+#[test]
+fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
+    // The real worker binary only LOADS the lock-stripe seed. With none present it must refuse
+    // (a worker that minted its own would lock different files than the server), not answer.
+    use std::io::Write;
+    let tmp = private_tempdir::private_tempdir();
+    let root = tmp.path().join("cc");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data = private_tempdir::private_tempdir();
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
+    let pt = data.path().join("page-token.key");
+    std::fs::write(&pt, key).unwrap();
+    std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let req = serde_json::json!({
+        "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
+        "scopes": [], "roles": [], "groups": [], "claims": {},
+        "compile_cache_root": root.to_str().unwrap(),
+        "compile_cache_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key),
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
+        .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
+        .env("RESTACT_DATA_DIR", data.path())
+        .env_remove("RESTACT_COMPILE_CACHE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn worker");
+    child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+    let (stdout, r1) = drain(child.stdout.take().unwrap());
+    let (stderr, r2) = drain(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the worker did not exit; stderr:\n{}", text(&stderr));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = (r1.join(), r2.join());
+    assert!(!status.success(), "a worker with no stripe seed must exit non-zero");
+    assert!(text(&stdout).is_empty(), "worker stdout carries only a response; got: {}", text(&stdout));
+    assert!(text(&stderr).contains("stripe.key"), "stderr must name the seed file:\n{}", text(&stderr));
+    assert!(!data.path().join("locks/stripe.key").exists(), "a worker never creates the seed");
 }
 
 // ------------------------------------------- review findings (restact#323): links and FIFOs

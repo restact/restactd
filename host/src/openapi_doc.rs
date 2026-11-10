@@ -166,7 +166,7 @@ fn apply_schemas(
             let param = serde_json::json!({
                 "name": "input", "in": "query", "required": false,
                 "description": "The function's input as JSON text (feature query-input); a request \
-                                body wins when both are present.",
+                                carrying both this parameter and a body is refused (400).",
                 "content": {"application/json": {"schema": r}}
             });
             match op.get_mut("parameters").and_then(|p| p.as_array_mut()) {
@@ -389,8 +389,8 @@ pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value>
     }
 }
 
-/// A strong ETag over the serialized document body: `"<sha256-hex>"`. Mirrors the
-/// data plane's content-hash ETag (`data_plane.rs`), driving `If-None-Match` 304
+/// A strong ETag over the serialized document body: `"<sha256-hex>"`. Same shape as
+/// the data plane's quoted-hex ETag, driving `If-None-Match` 304
 /// revalidation. Deterministic for a given body.
 fn body_etag(body: &[u8]) -> String {
     format!("\"{}\"", store::sha256_hex(body))

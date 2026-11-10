@@ -10,6 +10,7 @@ use super::*;
 
 #[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
+use crate::wasi_limits::WasiLimits;
 
 /// Who is building the executor. Only the `Server` process, once at boot before it serves,
 /// checks the stored deployment key layout and refuses to boot on a non-canonical row; a
@@ -62,7 +63,16 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default())
+    }
+
+    /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
+    #[cfg(test)]
+    pub fn new_with_wasi_limits(store: Arc<dyn VerbStore>, limits: WasiLimits) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits)
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -74,7 +84,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default())
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -90,7 +100,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key)
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, WasiLimits::default())
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
@@ -102,8 +112,9 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        wasi_limits: WasiLimits,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, wasi_limits, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -116,7 +127,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true, false)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), true, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -126,7 +137,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,6 +148,7 @@ impl WasmtimeExecutor {
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
+        wasi_limits: WasiLimits,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
@@ -179,8 +191,8 @@ impl WasmtimeExecutor {
         pool.total_memories(256);
         pool.total_tables(256);
         // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
-        // caps dynamic growth at MAX_TABLE_ELEMENTS.
-        pool.table_elements(MAX_TABLE_ELEMENTS);
+        // caps dynamic growth at the same table-element cap.
+        pool.table_elements(wasi_limits.table_elements);
         #[cfg(test)]
         if single_slot {
             pool.total_component_instances(1);
@@ -217,9 +229,12 @@ impl WasmtimeExecutor {
 
         let tick_ms = 10;
         {
-            let engine = engine.clone();
+            // Weak, so dropping the executor frees the engine and its pool reservation, and the
+            // ticker ends (restact#828).
+            let engine = engine.weak();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                let Some(engine) = engine.upgrade() else { break };
                 engine.increment_epoch();
             });
         }
@@ -230,6 +245,7 @@ impl WasmtimeExecutor {
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         let ctx = ExecCtx {
             engine,
+            wasi_limits,
             compile_cache,
             page_token_key: Arc::new(page_token_key),
             linker,
@@ -238,6 +254,7 @@ impl WasmtimeExecutor {
             unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
             unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
+            advertised: Arc::new(Mutex::new(None)),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
             // ADR-0050: the injected coordinator (single-node by default; the
@@ -261,9 +278,11 @@ impl WasmtimeExecutor {
             // SSE replay survives a restart. Off by default — events are ephemeral
             // push notifications and per-publish persistence is write-heavy.
             event_bus: Arc::new(
-                if std::env::var("RESTACT_DURABLE_EVENTS")
-                    .map(|v| v == "1" || v == "true")
-                    .unwrap_or(false)
+                // A worker or a command never opens the durable log: only the serving parent writes its record.
+                if role == StoreRole::Server
+                    && std::env::var("RESTACT_DURABLE_EVENTS")
+                        .map(|v| v == "1" || v == "true")
+                        .unwrap_or(false)
                 {
                     crate::events::EventBus::with_store(store.clone())
                 } else {
@@ -408,29 +427,146 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
-        // Reconciles run one at a time; the floor is taken before the store read, so anything
-        // this node writes or removes after it is newer than the read.
-        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
-        // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
-        // scan `deployments` once per node per deploy.
-        let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
-            Ok(rec) => rec,
+        // ADR-0100 D10: `route` is a PEER's `pg_notify` payload, so every log site escapes it.
+        match self.refresh_route(route) {
+            Ok(()) => self.ctx.registry.warned_clear(&format!("reload:{route}")),
+            Err(e) if is_unloadable(&e) => {
+                // Permanent until repaired, so say it once per route (as `index_one` does), not on every NOTIFY.
+                if self.ctx.registry.warn_first(format!("reload:{route}")) {
+                    let route = crate::egress::escape_field(route);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: registry reload: the stored record for '{route}' could not be loaded: {e}"
+                    );
+                }
+            }
             Err(e) => {
-                // ADR-0100 D10:
-                // `route` is a PEER's `pg_notify` payload -- a deployer's own
-                // route, verbatim (`pg/events.rs`'s listener), so it carries
-                // the same forgery risk F-1 proved for the durable record.
                 let route = crate::egress::escape_field(route);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
                     "warning: registry reload of '{route}' failed to read store: {e}"
                 );
-                return;
             }
-        };
+        }
+    }
+
+    /// [`reload_route`](Self::reload_route) returning the store error (restact#204): re-read ONE
+    /// route under the reconcile mutex, with a floor. For a caller holding no cluster lock.
+    pub fn refresh_route(&self, route: &str) -> std::io::Result<()> {
+        // Reconciles run one at a time; the floor is taken before the store read, so anything
+        // this node writes or removes after it is newer than the read.
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        self.refresh_one(route, floor)
+    }
+
+    /// Re-read ONE route the caller holds the cluster lock on (`verb:K`, plus the anchor under a
+    /// coupled binding), WITHOUT the reconcile mutex or a floor (restact#1177). Sound because no
+    /// writer can change K's row while the caller holds the lock, so this read is the newest value
+    /// any concurrent reconcile can read: the stored row is applied unconditionally (a fresh
+    /// stamp), and a removal tombstones while a reconcile runs, so an older snapshot cannot undo
+    /// either. A floor here would be unsafe: a reconcile could insert K's stale record after our
+    /// mark and our insert would then skip.
+    pub fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        match self.store.deployment(&crate::registry::canonical_route(route))? {
+            Some(rec) => {
+                let mut blobs = BlobMemo::new();
+                if !self.index_one(&rec, &mut blobs) {
+                    return Err(Self::unloadable(&rec, &blobs));
+                }
+            }
+            None => {
+                let (object_path, verb) = split_route(route);
+                self.ctx.registry.remove_exact(object_path, verb);
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-read from the store EVERY definition of `route`'s verb that could resolve for the path
+    /// (the route itself, wildcard and root definitions), and drop each local match the store no
+    /// longer has, so an instance-path write decides against the definition the STORE resolves,
+    /// not this node's stale registry (restact#1167). For a caller holding NO cluster lock (it may
+    /// wait on the reconcile mutex behind `reload_all`, #1177). The caller skips it when the exact
+    /// key is stored, since that is the most specific definition.
+    ///
+    /// Cost: any authenticated caller can reach this before authorization. The range scans run
+    /// BEFORE this node's reconcile mutex is taken, so a slow scan never blocks LISTEN reloads; the
+    /// mutex is held only for the per-candidate single-row reads and applies. The first-segment scan
+    /// grows with that subtree's route count.
+    pub fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        let (object_path, verb) = split_route(route);
+        let first = crate::registry::split_segments(object_path).first().copied();
+        let mut routes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // Exact prefixes only (`c1/`, `c1:`, never the bare `c1`, which would list `c10:go`): the first
+        // segment, `{id}` for the leading-wildcard definitions, and `:` for the root verbs.
+        let mut prefixes = vec![":".to_string()];
+        for seg in first.into_iter().chain(first.map(|_| "{id}")) {
+            prefixes.extend([format!("{seg}/"), format!("{seg}:")]);
+        }
+        for prefix in prefixes {
+            routes.extend(
+                self.store
+                    .deployment_routes(&prefix, Some(verb))?
+                    .into_iter()
+                    .filter(|r| crate::registry::route_could_resolve(r, object_path)),
+            );
+        }
+        // The store scans above ran WITHOUT the reconcile mutex (restact#1197). Routes are only a
+        // candidate list; take the mutex and floor now, before the per-candidate store reads, so each
+        // applied record is still ordered against `reload_all`. The LOCAL candidates are sampled only
+        // after the mutex: a reconcile can insert a peer's definition that the peer has since deleted
+        // (absent from the scan), and it must be re-read here to be dropped. Only a route a peer ADDS
+        // between the scan and the mutex is missed, like a definition created during the lock wait (#1196).
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
+        routes.extend(self.ctx.registry.matching_routes(object_path, verb));
+        // Refresh every candidate; a failure only matters if that candidate could be the one that resolves.
+        let mut failed: Vec<(&String, std::io::Error)> = Vec::new();
+        for r in &routes {
+            if let Err(e) = self.refresh_one(r, floor) {
+                failed.push((r, e));
+            }
+        }
+        if failed.is_empty() || !self.ctx.registry.failed_could_outrank(object_path, verb, failed.iter().map(|(r, _)| r.as_str())) {
+            return Ok(());
+        }
+        // The error of a candidate that could be the resolved one, not merely the first in set order.
+        let at = failed.iter().position(|(r, _)| self.ctx.registry.failed_could_outrank(object_path, verb, std::iter::once(r.as_str())));
+        Err(failed.swap_remove(at.unwrap_or(0)).1)
+    }
+
+    /// The error for a present record this node could not turn into a registry entry. A blob READ
+    /// error is a plain error (a retry can heal it, like any store read); an absent blob or a record
+    /// that fails to index is [`UnloadableRecord`], permanent until an operator repairs it.
+    fn unloadable(rec: &DeploymentRecord, blobs: &BlobMemo) -> std::io::Error {
+        match blobs.0.get(&rec.sha256) {
+            Some(Err(e)) => std::io::Error::other(format!("blob read failed: {e}")),
+            _ => std::io::Error::other(UnloadableRecord("the stored deployment could not be loaded on this node".to_string())),
+        }
+    }
+
+    /// Test seam: index `rec` the way a reconcile that took `floor` would (a stale snapshot).
+    #[cfg(test)]
+    pub(crate) fn reconcile_insert_at_floor(&self, rec: &DeploymentRecord, floor: u64) -> bool {
+        self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut BlobMemo::new()))
+    }
+
+    /// Read, index and verify ONE route under an already-held reconcile guard and its `floor`.
+    fn refresh_one(&self, route: &str, floor: u64) -> std::io::Result<()> {
+        // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
+        // scan `deployments` once per node per deploy.
+        let rec = self.store.deployment(&crate::registry::canonical_route(route))?;
         match rec {
             Some(rec) => {
-                self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut BlobMemo::new()));
+                let mut blobs = BlobMemo::new();
+                let indexed = self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut blobs));
+                // A present record this node could not turn into a registry entry (blob read
+                // error, blob absent, unloadable or retired component) must not read as "no such
+                // route" or keep a stale entry: the caller would create-over it or let another
+                // principal own it. Fail closed (restact#204). `index_one` answers true on a
+                // legitimate floor skip (a newer local write), so that is not a failure.
+                if !indexed {
+                    return Err(Self::unloadable(&rec, &blobs));
+                }
             }
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
@@ -438,6 +574,7 @@ impl WasmtimeExecutor {
                 self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
             }
         }
+        Ok(())
     }
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every stored
@@ -677,6 +814,7 @@ impl WasmtimeExecutor {
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 description: rec.description.clone(),
+                requires: rec.requires.clone(),
                 schemas: crate::registry::VerbSchemas { input: rec.input_schema.clone().map(Into::into), output: rec.output_schema.clone().map(Into::into) },
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
@@ -722,7 +860,7 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
         let component = self
             .compile(bytes)
-            .map_err(|e| DeployError::InvalidComponent(e.to_string()))?;
+            .map_err(|e| DeployError::invalid_component("", &e))?;
         let imports = self.import_names(&component);
         Ok((component, imports))
     }
@@ -734,6 +872,32 @@ impl WasmtimeExecutor {
             .imports(&self.ctx.engine)
             .map(|(name, _item)| name.to_string())
             .collect()
+    }
+}
+
+/// A refresh failure caused by a PRESENT record this node cannot load (an absent code blob, a retired
+/// component): permanent until an operator repairs it, unlike a store read error.
+#[derive(Debug)]
+pub(crate) struct UnloadableRecord(pub String);
+
+impl std::fmt::Display for UnloadableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnloadableRecord {}
+
+pub(crate) fn is_unloadable(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<UnloadableRecord>())
+}
+
+/// The 503 detail for a failed registry refresh: no "retry" for a fault a retry cannot clear.
+pub(crate) fn refresh_failure_detail(e: &std::io::Error) -> String {
+    if is_unloadable(e) {
+        "the stored verb cannot be loaded on this node; an operator must repair it".to_string()
+    } else {
+        "the verb registry could not be refreshed from the store; retry".to_string()
     }
 }
 
@@ -765,5 +929,24 @@ impl BlobMemo {
         };
         self.0.insert(sha.to_string(), fresh.clone());
         fresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
+    /// reservation (restact#828).
+    #[test]
+    fn a_dropped_executor_frees_its_engine() {
+        let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+        let weak = exec.ctx.engine.weak();
+        drop(exec);
+        let start = std::time::Instant::now();
+        while weak.upgrade().is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "the engine outlived its executor");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

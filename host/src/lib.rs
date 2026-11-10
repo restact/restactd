@@ -43,6 +43,7 @@ pub(crate) use executors::Executor;
 mod admin;
 mod admin_reown;
 mod reown;
+mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
@@ -106,6 +107,13 @@ mod wasi_wall_tests;
 /// restact#244: one wall-clock deadline per composition tree.
 #[cfg(test)]
 mod tree_deadline_tests;
+/// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
+#[cfg(test)]
+mod tree_deadline_hook_tests;
+#[cfg(test)]
+mod wasi_alloc_tests;
+#[cfg(test)]
+mod wasi_limits_tests;
 #[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
@@ -160,6 +168,7 @@ pub mod cli;
 /// (D1): an embedder that prints its own boot diagnostics before calling
 /// [`run`] needs to install the subscriber first.
 pub mod telemetry;
+mod wasi_limits;
 mod wasm_exec;
 
 #[cfg(test)]
@@ -189,6 +198,12 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod replay_floor_tests;
+#[cfg(test)]
+mod replay_floor_bus_tests;
+#[cfg(test)]
+mod multi_node_mem_tests;
+#[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
 mod same_level_precedence_tests;
@@ -202,6 +217,15 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+/// Host faults answer `internal` / `unavailable`.
+#[cfg(test)]
+mod fault_codes_tests;
+/// Request content over a size cap answers `payload-too-large`.
+#[cfg(test)]
+mod payload_too_large_tests;
+/// The egress and llm refusals carry registered codes.
+#[cfg(test)]
+mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 mod dropped_write_tests;
@@ -210,6 +234,9 @@ mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 mod put_null_tests;
+// ADR-0148: the object ETag covers $owner and $policy (restactd#252).
+#[cfg(test)]
+mod etag_policy_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 mod object_remove_tests;
@@ -236,6 +263,9 @@ mod put_create_tests;
 mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
@@ -271,6 +301,15 @@ mod custom_route_credential_tests;
 // names, `?input=`). Written FIRST (TDD).
 #[cfg(test)]
 mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+mod strict_deploy_params_1153_tests;
+
+// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+mod requires_features_1159_tests;
+#[cfg(test)]
+mod requires_invoke_paths_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -284,8 +323,14 @@ mod blob_read_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 mod blob_write_tests;
+/// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
+#[cfg(test)]
+mod binary_reaction_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+mod verb_section_pg_tests;
 #[cfg(test)]
 mod wasm_threads_tests;
 /// restact#986: the memory cap bounds the invocation's total, not each memory.
@@ -344,7 +389,7 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
@@ -352,7 +397,7 @@ use wasm_exec::{
 use bootstrap::bootstrap_all;
 use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
-    octet_response, options_response, problem, problem_value,
+    not_allowed, octet_response, options_response, problem, problem_value,
 };
 use site::healthz;
 
@@ -522,7 +567,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
             Arc::new(MemStore::with_caps(object_cap, storage_cap))
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -635,6 +680,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// remedy is the file's, not the isolation setting (ADR-0072).
+fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cross-process object-write locks need their stripe seed: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one."
+    );
+    std::process::exit(1);
+}
+
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
 /// [`FileLockCoordinator`] when this process shares object writes with other processes
 /// over `fs_dir`, else today's [`InProcessCoordinator`], byte-identical (ADR-0072).
@@ -660,11 +719,20 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
 fn select_fs_coordinator(
     fs_dir: Option<&str>,
     wanted: bool,
+    is_worker: bool,
     store: Arc<dyn Store>,
 ) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
-            match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
+            let path = std::path::Path::new(dir);
+            // The worker only loads the server's stripe seed; the server creates it, at boot,
+            // before any worker can be spawned.
+            let opened = if is_worker {
+                FileLockCoordinator::open_worker(path, store.clone())
+            } else {
+                FileLockCoordinator::open_server(path, store.clone())
+            };
+            match opened {
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
@@ -672,6 +740,7 @@ fn select_fs_coordinator(
                     );
                     Arc::new(c)
                 }
+                Err(e) if coordinator::is_seed_error(&e) => fatal_stripe_seed(&e),
                 Err(e) => fatal_cross_process_locks(&e),
             }
         }
@@ -686,10 +755,18 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read).
+/// for a public read). The in-flight slot is billed to the request's caller; the quotas
+/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
+    // The in-flight limiters every guest-running method takes, so an embedder route is bounded
+    // like a built-in one.
+    state: Arc<AppState>,
+    // The request's own principal, which the per-principal slot is billed to (ADR-0144 D1);
+    // the `principal` a method takes is only the authority the work runs as.
+    requester: Principal,
 }
 
 /// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
@@ -706,12 +783,49 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
     } else {
         Err(InvocationError {
             code: "invalid-input".into(),
-            message: "object path is empty or uses the reserved '@' namespace".into(),
+            message: if path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
         })
     }
 }
 
 impl RouteExecutor {
+    pub(crate) fn new(state: &Arc<AppState>, requester: Principal) -> Self {
+        Self { inner: state.exec.clone(), state: state.clone(), requester }
+    }
+
+    /// The bounds a built-in request holds while guest code runs (ADR-0144 D1, D6): the
+    /// requester's slot, then the global permit, waited for up to 5 s like source validation.
+    /// The wait happens only on a multi-thread runtime (production, and where custom routes run on
+    /// the blocking pool); otherwise the permit is taken without waiting.
+    fn admit(&self) -> Result<(Option<principal_inflight::Slot>, invoke::InflightPermit), InvocationError> {
+        let slot = self.state.principal_inflight.try_slot(&self.state, &self.requester).map_err(|()| InvocationError {
+            code: "quota".into(),
+            message: principal_inflight::QUOTA_DETAIL.into(),
+        })?;
+        let limiter = &self.state.wasm_limiter;
+        let mut permit = invoke::try_acquire_wasm_permit(limiter);
+        if permit.is_none() {
+            // Custom routes run on the blocking pool under a multi-thread runtime, where
+            // `block_in_place` allows the wait; any other runtime gets the no-wait answer.
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    let wait = std::time::Duration::from_secs(5);
+                    permit = tokio::task::block_in_place(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait))));
+                }
+            }
+        }
+        match permit {
+            Some(p) => Ok((slot, p)),
+            None => Err(InvocationError {
+                code: "unavailable".into(),
+                message: http_util::WASM_SATURATED_DETAIL.into(),
+            }),
+        }
+    }
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
         &self,
@@ -720,8 +834,9 @@ impl RouteExecutor {
     ) -> Option<crate::store::Attrs> {
         self.inner.object_get(path, principal)
     }
-    /// Merge properties into an object's data, ACL/`final`-gated. Values must be strings until
-    /// typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
+    /// Merge properties into an object's data, ACL/`final`-gated. `principal` pays one call
+    /// against its `RESTACT_QUOTA_CALLS`, as a data-plane JSON `PUT` does; a refused write is not
+    /// charged. Values must be strings until typed values land (ADR-0136 D8 step 1); any other JSON type is refused `invalid-input`.
     pub fn object_put(
         &self,
         path: &str,
@@ -729,9 +844,18 @@ impl RouteExecutor {
         incoming: crate::store::Attrs,
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
+        // A write can fire a lifecycle hook, which is guest code.
+        let _admitted = self.admit()?;
+        // The passed principal pays the call quota, as on the data plane.
+        let tenant = principal.label();
+        if let Some(hit) = self.inner.quota_exceeded(tenant) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
-        self.inner.object_put(path, principal, incoming, None).map_err(route_error)
+        let created = self.inner.object_put(path, principal, incoming, None).map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// Read an object's binary value `(content_type, bytes)`, ACL-gated.
     /// A store fault (`unavailable`) or a dangling or corrupt `$blob` reference (`internal`) is an
@@ -744,6 +868,8 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
+    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
+    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -755,7 +881,19 @@ impl RouteExecutor {
         bytes: Vec<u8>,
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
-        self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
+        let _admitted = self.admit()?;
+        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
+        // charged to the passed principal; a request origin carries no creation exemption.
+        let tenant = principal.label();
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+            return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
+        }
+        let created = self
+            .inner
+            .object_put_blob_origin(path, principal, content_type, bytes, None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .map_err(route_error)?;
+        self.inner.quota_debit(tenant, 0);
+        Ok(created)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -774,6 +912,9 @@ impl RouteExecutor {
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     /// The route takes no leading slash (`"things/x:verb"`).
+    /// Bounded like a built-in invocation (ADR-0144): the requester at its slot cap is refused
+    /// `quota` at once; a host with no free permit after 5 s is refused `unavailable`. Map them
+    /// to 429 and 503, each with `Retry-After`. Object writes are bounded the same way.
     pub fn invoke(
         &self,
         route: &str,
@@ -781,6 +922,7 @@ impl RouteExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
+        let _admitted = self.admit()?;
         self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
@@ -836,6 +978,12 @@ pub struct RouteContext {
 }
 
 impl RouteContext {
+    /// The caller the host verified for this request: anonymous when no credential was presented
+    /// (a failing one never reaches the handler). Pass it to `RouteExecutor` to run, and be
+    /// charged, as the request's caller.
+    pub fn caller(&self) -> &Principal {
+        &self.principal
+    }
     /// A request header by (case-insensitive) name.
     pub fn header(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();
@@ -1198,7 +1346,7 @@ fn configure_host() -> HostBuilder {
         // write performed in an isolation worker persists to the SHARED store (the
         // parent's GET reads it back).
         let bump: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
-            let n: u64 = ctx.get("count").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let n: u64 = ctx.get("count")?.and_then(|s| s.parse().ok()).unwrap_or(0);
             ctx.set("count", &(n + 1).to_string())?;
             Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
         });
@@ -1273,7 +1421,18 @@ fn configure_host() -> HostBuilder {
             }
             match rc.mediated_call(req) {
                 // D8: the feature does not exist on this host.
-                None => Ok(RouteResponse::status(404, EgressError::UNAVAILABLE)),
+                None => Ok(RouteResponse {
+                    status: 404,
+                    content_type: "application/problem+json".to_string(),
+                    body: serde_json::to_vec(&http_util::problem_value(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "no resource at /demo/egress".into(),
+                        "/demo/egress",
+                    ))
+                    .unwrap_or_default(),
+                    headers: Vec::new(),
+                }),
                 Some(Err(e)) => {
                     let body = serde_json::json!({
                         "restact_code": e.code,
@@ -1522,6 +1681,14 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    // restact#1235: the WASI allocation caps and the table-element cap; a bad value refuses boot.
+    let wasi_limits = match wasi_limits::WasiLimits::from_env() {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
     // refuses boot, with the other env checks, before the store opens.
     let source_validate_wall_ms = match wasm_exec::resolve_source_validate_wall_ms(
@@ -1706,7 +1873,7 @@ async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
@@ -2206,6 +2373,9 @@ async fn serve(
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Replay-floor tombstones that can no longer withhold anything (ADR-0158 D4): swept at boot, then hourly.
+    // Whether or not events are served, since a delete writes one either way.
+    replay_floor::spawn_sweeper(state.store.clone(), state.event_bus.clone(), state.coordinator.clone());
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
@@ -2252,7 +2422,7 @@ async fn serve(
         // RESTACT_REQUEST_TIMEOUT_MS (a browser EventSource reconnects, but it
         // churns). The exemption is scoped to the actual subscribe path
         // (`is_sse_subscribe`, M2.1) so a verb invocation can't bypass the deadline
-        // by spoofing the Accept header. Everything else is bounded (408 on elapse).
+        // by spoofing the Accept header. Everything else is bounded (504 on elapse).
         let dur = std::time::Duration::from_millis(request_timeout_ms);
         // M2: only exempt the SSE subscribe path when eventing is actually ENABLED.
         // With `RESTACT_DISABLE_EVENTS` set, an `Accept: text/event-stream` GET falls
@@ -2286,20 +2456,27 @@ async fn serve(
                 // should get the real result; the body deadline above still applies.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
                     && req.uri().path() == "/admin/checkpoint";
+                let mut outer_elapsed = false;
                 let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
                         Ok(resp) => resp,
-                        Err(_) => problem(
-                            StatusCode::REQUEST_TIMEOUT,
-                            "timeout",
-                            "request exceeded the deadline".into(),
-                            "/v1",
-                        ),
+                        Err(_) => {
+                            outer_elapsed = true;
+                            problem(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "timeout",
+                                "request exceeded the deadline".into(),
+                                "/v1",
+                            )
+                        }
                     }
                 };
-                if body_cut.load(std::sync::atomic::Ordering::Relaxed) && resp.status().is_client_error() {
+                // A body still arriving when the outer deadline also elapsed is still a body cut.
+                if body_cut.load(std::sync::atomic::Ordering::Relaxed)
+                    && (outer_elapsed || resp.status().is_client_error())
+                {
                     // Keep the CORS headers the inner layer put on the replaced response, so a
                     // browser client can read the 408.
                     let mut cut = problem(
@@ -2506,12 +2683,22 @@ pub(crate) fn build_router_rooted(
     repo_root: Option<std::path::PathBuf>,
 ) -> axum::Router {
     let mut router = axum::Router::new()
-        .route("/healthz", get(healthz))
+        .route(
+            "/healthz",
+            get(healthz)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
         // HTTP listener is up; `/readyz` additionally probes the store (a `SELECT 1` on
         // PostgreSQL), so an orchestrator drains a node whose DB link is down instead of
         // routing to one that would fail-open. In-memory/filesystem stores are always ready.
-        .route("/readyz", get(readyz));
+        .route(
+            "/readyz",
+            get(readyz)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        );
     // ADR-0106 D1/D3/D7: the built-in static site (10 pages, the use-case
     // route, 3 assets, 6 example sources — `site::site_routes()`) is merged
     // ONLY when the switch is on, and BEFORE the custom-route loop below, so
@@ -2530,7 +2717,9 @@ pub(crate) fn build_router_rooted(
     if state.sub_tokens_enabled {
         router = router.route(
             "/v1/tokens/sub",
-            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
+            post(sub_tokens::mint_sub_token)
+                .options(sub_tokens::options_mint_sub_token)
+                .fallback(sub_tokens::mint_not_allowed),
         );
     } else {
         // Off: the path stays reserved. Every method answers 404 here instead of
@@ -2540,19 +2729,36 @@ pub(crate) fn build_router_rooted(
         router = router.route("/v1/tokens/sub", axum::routing::any(site::not_found));
     }
     router = router
-        .route("/.well-known/restact", get(discovery))
+        .route(
+            "/.well-known/restact",
+            get(discovery)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
         // advertised as `service.openapi`. Unauthenticated, like discovery.
-        .route("/openapi.json", get(openapi_doc::openapi_json))
+        .route(
+            "/openapi.json",
+            get(openapi_doc::openapi_json)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
         // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
         // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
         // so there's no route overlap.
         .route(
             "/v1",
-            get(list_objects_handler).options(options_object_collection),
+            get(list_objects_handler)
+                .options(|| async { options_response(COLLECTION_METHODS) })
+                .fallback(|| async { not_allowed(COLLECTION_METHODS) }),
         )
-        .route("/v1/modules", post(upload_module))
+        .route(
+            "/v1/modules",
+            post(upload_module)
+                .options(|| async { options_response(MODULES_METHODS) })
+                .fallback(|| async { not_allowed(MODULES_METHODS) }),
+        )
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
@@ -2568,37 +2774,58 @@ pub(crate) fn build_router_rooted(
         )
         // Asynchronous operation resources (AIP-151): poll with GET, cancel with DELETE.
         // Owner-scoped listing beside the item route (ADR-0049).
-        .route("/operations", get(invoke::list_operations))
+        .route(
+            "/operations",
+            get(invoke::list_operations)
+                .options(|| async { options_response(OPS_COLLECTION_METHODS) })
+                .fallback(|| async { not_allowed(OPS_COLLECTION_METHODS) }),
+        )
         .route(
             "/operations/{id}",
-            get(get_operation).delete(cancel_operation),
+            get(get_operation)
+                .delete(cancel_operation)
+                .options(|| async { options_response(OPS_ITEM_METHODS) })
+                .fallback(|| async { not_allowed(OPS_ITEM_METHODS) }),
         )
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
-        // handler 404s when unconfigured (deny-by-default — indistinguishable
-        // from no route, OPTIONS included).
-        .route(
+        // `off_gate` layer 404s every method when unconfigured (deny-by-default —
+        // indistinguishable from no route, OPTIONS included).
+        // The gate wraps the method router from outside (`route_service`): a layer inside it
+        // would let axum stamp `Allow` on the 404, leaking the route while it is off.
+        .route_service(
             "/admin/reset",
-            post(admin::admin_reset).options(admin::options_admin_reset),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), admin::off_gate),
+                post(admin::admin_reset)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    .with_state(state.clone()),
+            ),
         )
-        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the handler 404s
-        // (OPTIONS included) when unconfigured.
-        .route(
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; gated the same way.
+        .route_service(
             "/admin/reown",
-            post(admin_reown::admin_reown)
-                .options(admin_reown::options_admin_reown)
-                // The body cap applies only when the route is ON (the outer gate answers 404
-                // first when it is off), so an oversized body is never buffered for it.
-                .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
-                .layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    admin_reown::off_gate,
-                )),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), admin_reown::off_gate),
+                post(admin_reown::admin_reown)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    // The body cap applies only when the route is ON (the outer gate answers
+                    // 404 first when it is off), so an oversized body is never buffered.
+                    .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
+                    .with_state(state.clone()),
+            ),
         )
-        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
-        // the handler 404s (OPTIONS included) when unconfigured.
-        .route(
+        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT; gated the same way.
+        .route_service(
             "/admin/checkpoint",
-            post(checkpoint::admin_checkpoint).options(checkpoint::options_admin_checkpoint),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate),
+                post(checkpoint::admin_checkpoint)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    .with_state(state.clone()),
+            ),
         )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
@@ -2606,19 +2833,31 @@ pub(crate) fn build_router_rooted(
         // `modules` precedent).
         .route(
             "/v1/schedules",
-            post(registrations::create_schedule).get(registrations::list_schedules),
+            post(registrations::create_schedule)
+                .get(registrations::list_schedules)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/schedules/{id}",
-            get(registrations::schedule_item).delete(registrations::schedule_item),
+            get(registrations::schedule_item)
+                .delete(registrations::schedule_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         )
         .route(
             "/v1/subscriptions",
-            post(registrations::create_subscription).get(registrations::list_subscriptions),
+            post(registrations::create_subscription)
+                .get(registrations::list_subscriptions)
+                .options(registrations::options_collection)
+                .fallback(registrations::collection_not_allowed),
         )
         .route(
             "/v1/subscriptions/{id}",
-            get(registrations::subscription_item).delete(registrations::subscription_item),
+            get(registrations::subscription_item)
+                .delete(registrations::subscription_item)
+                .options(registrations::options_item)
+                .fallback(registrations::item_not_allowed),
         );
     // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
     // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an
@@ -2643,9 +2882,13 @@ pub(crate) fn build_router_rooted(
     } else {
         router.fallback(site::not_found)
     };
+    // axum's body-limit rejection is a bare text 413; answer it as the problem document every
+    // other request-size refusal is. Layered here, before the embedder routes and the MCP facet
+    // exist, so their own 413 bodies are never rewritten.
+    router = router.layer(axum::middleware::from_fn(body_limit_problem_middleware));
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
-    // before the body-limit layer + before state is baked in, so each sees the same
+    // before DefaultBodyLimit + before state is baked in, so each sees the same
     // limits and the shared `AppState`. The stock host registers none (empty vec → no
     // change). A path that collides with a built-in route panics at build time (an
     // embedder error, surfaced loudly).
@@ -2654,7 +2897,7 @@ pub(crate) fn build_router_rooted(
     }
     // The optional remote MCP facet (ADR-0093): a no-op when `state.mcp_enabled`
     // is false (the default) — added at the same point as the custom routes
-    // above, for the same reason (before the body-limit layer + before state is
+    // above, for the same reason (before DefaultBodyLimit + before state is
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
@@ -2691,6 +2934,29 @@ pub(crate) fn build_router_rooted(
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+fn body_too_large_problem() -> Response {
+    problem(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload-too-large",
+        "request body is over the size limit".into(),
+        "",
+    )
+}
+
+/// Rewrites a 413 that is not already a problem document (axum's `DefaultBodyLimit` rejection).
+async fn body_limit_problem_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let resp = next.run(req).await;
+    let is_problem = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/problem+json"));
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE && !is_problem {
+        return body_too_large_problem();
+    }
+    resp
 }
 
 tokio::task_local! {
@@ -2908,12 +3174,7 @@ fn custom_route_handler(
                     .await
                 {
                     Ok(b) => b,
-                    Err(_) => {
-                        return Response::builder()
-                            .status(StatusCode::PAYLOAD_TOO_LARGE)
-                            .body(Body::from("request body too large"))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
+                    Err(_) => return body_too_large_problem(),
                 };
                 let headers: Vec<(String, String)> = parts
                     .headers
@@ -2923,7 +3184,7 @@ fn custom_route_handler(
                     })
                     .collect();
                 let rc = RouteContext {
-                    exec: RouteExecutor { inner: state.exec.clone() },
+                    exec: RouteExecutor::new(&state, principal.clone()),
                     state: state.clone(),
                     principal,
                     method: parts.method.as_str().to_string(),
@@ -3117,6 +3378,7 @@ fn cors_layer(
             LOCATION,
             HeaderName::from_static("restact-read-set"),
             HeaderName::from_static("restact-read-set-coarse"),
+            HeaderName::from_static("restact-warning"),
         ]);
     // NB: no `.allow_credentials(true)` — see the call site in `run()`.
 
@@ -3396,6 +3658,7 @@ fn build_worker_executor(
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
     storage_cap: Option<u64>,
+    wasi_limits: wasi_limits::WasiLimits,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -3406,7 +3669,7 @@ fn build_worker_executor(
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -3415,11 +3678,12 @@ fn build_worker_executor(
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
+        true,
         store.clone(),
     );
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
 }
 
 /// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
@@ -3434,12 +3698,12 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
 }
 
 /// The auth switches the audit computes from its own environment, through the server's own
@@ -3485,6 +3749,13 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             anyhow::anyhow!(m)
         })?;
 
+    // The WASI and table caps come from the parent only, like the object cap: it always hands over all
+    // six, so a worker without a usable value is a broken spawn.
+    let wasi_limits = wasi_limits::WasiLimits::for_worker().map_err(|m| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+        anyhow::anyhow!(m)
+    })?;
+
     // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.
     let mut buf = zeroize::Zeroizing::new(Vec::new());
     std::io::stdin().read_to_end(&mut buf)?;
@@ -3511,8 +3782,11 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if !req.blob_scope.is_empty() {
             store::set_worker_blob_scope(&req.blob_scope);
         }
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap)?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
+        if let Some(f) = &req.advertised_features {
+            exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
+        }
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -3773,7 +4047,7 @@ async fn authenticate_request_inner(
                 Err(join) => {
                     return Err(problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("auth task failed: {join}"),
                         "",
                     ))
@@ -3894,7 +4168,7 @@ async fn delegated_principal(
         .map_err(|e| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("auth task failed: {e}"),
                 "",
             )
@@ -3902,8 +4176,8 @@ async fn delegated_principal(
         .map_err(|e| {
             tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
             problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 "grant store unavailable".into(),
                 "",
             )
@@ -4039,7 +4313,7 @@ async fn list_objects_handler_inner(
     .unwrap_or_else(|j| {
         problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("object-listing task failed: {j}"),
             "",
         )
@@ -4048,17 +4322,13 @@ async fn list_objects_handler_inner(
     resp
 }
 
-/// `OPTIONS /v1`: advertise the object-collection methods (read-only — the
-/// collection is enumerated with GET; objects are created/updated via the data
-/// plane `PUT /v1/<obj>`). Parity with the data plane's `OPTIONS` (review F5).
-async fn options_object_collection() -> Response {
-    let mut resp = empty_response(StatusCode::NO_CONTENT);
-    resp.headers_mut().insert(
-        axum::http::header::ALLOW,
-        HeaderValue::from_static("GET, OPTIONS"),
-    );
-    resp
-}
+// One method list per fixed route: OPTIONS and the 405 `Allow` both read it.
+const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const MODULES_METHODS: &[&str] = &["POST", "OPTIONS"];
+const ADMIN_METHODS: &[&str] = &["POST", "OPTIONS"];
+const PROBE_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const OPS_COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
+const OPS_ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
 
 /// Whether the optional access log is enabled (env `RESTACT_ACCESS_LOG=1`/`true`),
 /// read once. Off by default to avoid log volume.
@@ -4372,17 +4642,21 @@ fn sse_subscribe(
                 topic,
             );
         }
-    } else if state.exec.object_get(topic, principal).is_none() {
-        // restact#205: a store fault is a 503, not the denial's 404.
-        if state.exec.object_governance_fault(topic) {
-            return data_plane::store_fault_problem(topic);
+    } else {
+        // One read and one walk decide both the answer and whether it was a store fault, so a
+        // fault is a 503 and never the denial's 404.
+        match state.exec.object_directly_readable_checked(topic, principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{topic}'"),
+                    topic,
+                )
+            }
+            Err(_) => return data_plane::store_fault_problem(topic),
         }
-        return problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no readable topic at '{topic}'"),
-            topic,
-        );
     }
     // A stream has no entity-tag to compare, so a precondition is refused, after the
     // read gate above (a caller who can't read the topic is answered as without it).
@@ -4427,7 +4701,19 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
-    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed, and
+    // the host's own floors (the deletion floor of ADR-0156 joins this call) are one `replay_start`. Read
+    // after the bus snapshot, so a change racing the subscribe can only withhold more.
+    let floor = match state.exec.replay_floor(topic) {
+        Ok(f) => f,
+        Err(_) => return data_plane::store_fault_problem(topic),
+    };
+    let start_seq = crate::replay_floor::replay_start(after, &[floor]);
+    // A resume the floor cut is told so, without a count: the number cannot be split at the floor, and it
+    // must not include events the subscriber may not have. A cursorless subscribe has nothing to repair.
+    let floor_withheld = after > 0 && start_seq > after && (missed > 0 || replay.iter().any(|e| e.seq <= start_seq));
+    let replay: Vec<crate::events::Event> = replay.into_iter().filter(|e| e.seq > start_seq).collect();
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered non-delete event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
     let gate_exec = state.exec.clone();
@@ -4437,10 +4723,7 @@ fn sse_subscribe(
         gate_host_topic
             // The gap the bus signals itself says nothing about any object, so no read gate applies.
             || (ev.name == "gap" && ev.seq == 0)
-            || matches!(
-                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
-                Ok(()) | Err("no-pre-delete-snapshot")
-            )
+            || crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber).is_ok()
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
@@ -4448,10 +4731,10 @@ fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = (missed > 0 && !held_boundary).then(|| {
+    let gap_frame = ((floor_withheld || missed > 0) && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
-            .data(gap_data(missed)))
+            .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
     let replay_stream = tokio_stream::iter(
         // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
@@ -4471,11 +4754,9 @@ fn sse_subscribe(
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
-    // events. Host topics have no backing object and were decided at open. A topic-self
-    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
-    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
-    // today's behavior for its own object's deletion (orchestrator decision; recorded
-    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    // events. Host topics have no backing object and were decided at open. A topic's own
+    // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
+    // that carries none is withheld.
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
             if !sse_admits(&ev) {
@@ -4632,6 +4913,9 @@ async fn handle_v1_inner(
             "",
         );
     }
+    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
+    }
     if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
         return problem(
             StatusCode::BAD_REQUEST,
@@ -4780,7 +5064,7 @@ async fn handle_v1_inner(
                     .unwrap_or_else(|j| {
                         problem(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "host-error",
+                            "internal",
                             format!("meta task failed: {j}"),
                             &path,
                         )
@@ -4850,13 +5134,15 @@ async fn handle_v1_inner(
                         }
                         let resp = match kind {
                             VerbKind::Function => {
-                                // Mirror the verb GET input rule: body, else `?input=`.
-                                let input = if !body.is_empty() {
-                                    body
-                                } else if let Some(v) = params.get("input") {
-                                    Bytes::copy_from_slice(v.as_bytes())
-                                } else {
-                                    body
+                                // Mirror the verb GET input rule: the body, or `?input=`, never both.
+                                if params.contains_key("input") && !body.is_empty() {
+                                    let resp = both_inputs_refused(&route);
+                                    access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                    return resp;
+                                }
+                                let input = match params.get("input") {
+                                    Some(v) => Bytes::copy_from_slice(v.as_bytes()),
+                                    None => body,
                                 };
                                 let pre = Preconditions::from_headers_deferred(&headers);
                                 invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
@@ -4939,7 +5225,7 @@ async fn handle_v1_inner(
             .unwrap_or_else(|j| {
                 problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("data-plane task failed: {j}"),
                     &path,
                 )
@@ -5026,6 +5312,12 @@ async fn handle_v1_inner(
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
                 return resp;
             }
+            // `PUT :verb/code` takes no query parameter, so any is unknown.
+            if prop == "code" && method == Method::PUT {
+                if let Some(name) = params.keys().min() {
+                    return management::unknown_param_problem(&[name.as_str()], &[], &route);
+                }
+            }
             // The management plane can do CPU-bound wasm work (compile-only source
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).
@@ -5083,7 +5375,7 @@ async fn handle_v1_inner(
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("management task failed: {j}"),
                         &route,
                     )
@@ -5095,14 +5387,17 @@ async fn handle_v1_inner(
                 // cannot attach a body to a GET (the Fetch standard forbids it).
                 // The query `?input=…` carries it instead — and, being part of the
                 // URL, it participates in the cache key, which is exactly right for
-                // a safe/cacheable function (ADR-0021). A body still wins when one
-                // is present (e.g. a non-browser GET-with-body).
-                let input = if !body.is_empty() {
-                    body
-                } else if let Some(v) = params.get("input") {
-                    Bytes::copy_from_slice(v.as_bytes())
-                } else {
-                    body
+                // a safe/cacheable function (ADR-0021). A request carrying both is
+                // refused: a body-derived response must not sit under a URL keyed
+                // by `?input=`.
+                if params.contains_key("input") && !body.is_empty() {
+                    let resp = both_inputs_refused(&route);
+                    log_invocation_access("GET", &route, principal.label(), resp.status());
+                    return resp;
+                }
+                let input = match params.get("input") {
+                    Some(v) => Bytes::copy_from_slice(v.as_bytes()),
+                    None => body,
                 };
                 let pre = Preconditions::from_headers_deferred(&headers);
                 // ADR-0100 D10: capture the subject before `principal` moves
@@ -5178,6 +5473,17 @@ fn precondition_refused(route: &str, instance: &str) -> Response {
     )
 }
 
+/// `400 invalid-input` for a function request carrying both `?input=` and a body: a body-derived
+/// response must not sit under a URL whose cache key is the `?input=` value.
+fn both_inputs_refused(route: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        "a function request takes its input from the `input` query parameter or the request body, not both".to_string(),
+        route,
+    )
+}
+
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -5211,6 +5517,9 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
     resp
 }
 
+/// The accessor names a bare-object `GET` dispatches to, in preference order.
+pub(crate) const GET_ACCESSORS: &[&str] = &["get", "list"];
+
 /// The representation accessors a bare-object HTTP method may dispatch to, in
 /// **preference order**, plus the kind they share (ADR-0031 + ADR-0037, draft
 /// §Active Properties). The first candidate actually deployed handles the request:
@@ -5226,7 +5535,7 @@ fn accessor_undeployed_to_not_found(resp: Response, route: &str) -> Response {
 /// the returned `VerbKind`, so the caller's response handling is uniform.
 fn accessor_for_method(method: &Method) -> Option<(VerbKind, &'static [&'static str])> {
     match *method {
-        Method::GET => Some((VerbKind::Function, &["get", "list"])),
+        Method::GET => Some((VerbKind::Function, GET_ACCESSORS)),
         Method::PUT => Some((VerbKind::Action, &["update"])),
         Method::PATCH => Some((VerbKind::Action, &["set", "update"])),
         Method::POST => Some((VerbKind::Action, &["create"])),
@@ -5571,7 +5880,43 @@ mod cors_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("null")
         );
+    }
 
+    /// A browser client reads the accessor advisory off a deploy or policy write, so it
+    /// is listed in `Access-Control-Expose-Headers` beside the headers already exposed.
+    #[test]
+    fn expose_headers_list_the_accessor_advisory() {
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(Some("http://localhost:8090")),
+            None,
+            auth::TrustedHeaders::default(),
+        )
+        .expect("CORS on");
+        let app = axum::Router::new()
+            .route("/v1", get(|| async { "ok" }))
+            .layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let resp = rt.block_on(async {
+            app.oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1")
+                    .header(header::ORIGIN, "http://localhost:8090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        let exposed = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Control: the layer is exposing headers at all.
+        assert!(exposed.contains("etag") && exposed.contains("restact-read-set"), "{exposed}");
+        assert!(exposed.contains("restact-warning"), "restact-warning must be exposed: {exposed}");
     }
 }
 

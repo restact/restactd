@@ -77,10 +77,25 @@ impl Fx {
     }
 
     fn with_regs(regs: RegState) -> Self {
+        Self::build(regs, |st| st)
+    }
+
+    /// [`Fx::new`] with a claim-recording coordinator that can be told to lose claims.
+    fn with_recorder() -> (Self, Arc<crate::http_tests::ClaimRecorder>) {
+        let mut rec = None;
+        let fx = Self::build(RegState::new(Arc::new(MemStore::new()), true, 1, 1000, 1000, 0), |st| {
+            let (st, r) = crate::http_tests::with_claim_recorder(st);
+            rec = Some(r);
+            st
+        });
+        (fx, rec.expect("recorder"))
+    }
+
+    fn build(regs: RegState, wrap: impl FnOnce(Arc<AppState>) -> Arc<AppState>) -> Self {
         let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
         let st = crate::http_tests::mk_state(exec.clone(), None, Default::default());
         let regs = Arc::new(regs);
-        let st = crate::http_tests::with_regs(st, regs);
+        let st = wrap(crate::http_tests::with_regs(st, regs));
         Self { probe: Arc::new(Probe::default()), exec, st, n: 0 }
     }
 
@@ -130,6 +145,7 @@ impl Fx {
             created_at_unix: 0,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         };
         self.st.regs.store.put_registration(&rec).expect("persist");
         self.st.regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
@@ -340,6 +356,58 @@ async fn a_full_owner_queue_drops_the_new_firing_not_the_old() {
     let seqs: Vec<u64> = fx.probe.runs_of("alice").iter().map(|r| r.seq.unwrap()).collect();
     assert_eq!(seqs.len(), 65, "the first delivery runs and 64 wait; the other 5 are skipped: {seqs:?}");
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "the kept deliveries are the earliest, in order");
+}
+
+/// restact#691: with one slot of queue room left, a match whose claim a peer won gives its room
+/// back, and a later round claims the next match with it. Deliveries are reserved before one
+/// batched claim, so without the retry the lost reservation would have crowded the others out.
+/// Kills: a single claim round per event (nothing fires); a loser's room kept (no second round).
+#[tokio::test]
+async fn room_a_lost_claim_frees_goes_to_the_next_match() {
+    let (mut fx, rec) = Fx::with_recorder();
+    let held = fx.target("held", 0, true);
+    fx.subscription("alice", &held, "@host/fair-room-a");
+    // One running, 63 waiting: one slot of alice's 64-deep queue is left.
+    for seq in 1..=64u64 {
+        assert_eq!(fx.deliver("@host/fair-room-a", seq).await.unwrap(), 1);
+    }
+    let targets: Vec<String> = (0..3).map(|i| fx.target(&format!("b{i}"), 0, false)).collect();
+    for t in &targets {
+        fx.subscription("alice", t, "@host/fair-room-b");
+    }
+    rec.batches.lock().unwrap().clear();
+    *rec.lose_batches.lock().unwrap() = 1;
+    assert_eq!(fx.deliver("@host/fair-room-b", 100).await.unwrap(), 1, "the second round's claim fired");
+    let batches = rec.batches.lock().unwrap().clone();
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 1], "two one-id rounds: {batches:?}");
+    assert_ne!(batches[0], batches[1], "the second round claimed a different match");
+    fx.probe.gate_open.store(true, Ordering::SeqCst);
+    fx.st.regs.firings_idle().await;
+    let ran: usize = (0..3).map(|i| fx.probe.runs_of(&format!("b{i}")).len()).sum();
+    assert_eq!(ran, 1, "exactly one of the room-b subscriptions ran");
+}
+
+/// restact#691: at a queue room of one with a peer winning every claim, each round frees the slot
+/// it lost; the retry stops at `MAX_CLAIM_ROUNDS` claim calls instead of one per subscription.
+/// Kills: unbounded retry rounds (five calls, one per subscription).
+#[tokio::test]
+async fn claim_rounds_per_event_are_capped() {
+    let (mut fx, rec) = Fx::with_recorder();
+    let held = fx.target("held", 0, true);
+    fx.subscription("alice", &held, "@host/fair-cap-a");
+    for seq in 1..=64u64 {
+        assert_eq!(fx.deliver("@host/fair-cap-a", seq).await.unwrap(), 1);
+    }
+    for i in 0..5 {
+        let t = fx.target(&format!("c{i}"), 0, false);
+        fx.subscription("alice", &t, "@host/fair-cap-b");
+    }
+    rec.batches.lock().unwrap().clear();
+    *rec.lose_batches.lock().unwrap() = 100;
+    assert_eq!(fx.deliver("@host/fair-cap-b", 100).await.unwrap(), 0, "every claim was lost");
+    assert_eq!(rec.batches.lock().unwrap().len(), super::MAX_CLAIM_ROUNDS, "claim calls for the event");
+    fx.probe.gate_open.store(true, Ordering::SeqCst);
+    fx.st.regs.firings_idle().await;
 }
 
 /// A firing queued behind a held one whose registration is deleted before its turn does not

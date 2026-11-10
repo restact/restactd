@@ -24,7 +24,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-accessor.log"
 
@@ -114,19 +114,31 @@ suite() {
   body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
   # A never-created instance is ABSENT even though `theme`/`lang` would inherit:
   # existence == own stored data; inheritance only ENRICHES an existing object
-  # (ADR-0031), consistent with GET /v1. (The verb snapshot below differs — a verb
-  # invoked on a path is a deliberate act, not a data-plane existence probe.)
+  # (ADR-0031), consistent with GET /v1, a verb's bound `get` and `get-at` (restact#539).
   code "[$m] phantom cfg/1 (no data) -> 404"    404 -X GET "$B/v1/cfg/1"
   code "[$m] PUT cfg/1 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/cfg/1"
   body "[$m] REST: existing cfg/1 inherits theme" 'blue' -X GET "$B/v1/cfg/1"
   body "[$m] REST: existing cfg/1 default lang" 'en'   -X GET "$B/v1/cfg/1"
   code "[$m] PUT cfg/2 local theme=red -> 201"  201 -X PUT -H "$JA" -d '{"theme":"red"}' "$B/v1/cfg/2"
   body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/v1/cfg/2"
-  # Via a verb's object capability: the inherited value is seeded in the snapshot —
-  # under process isolation this happens in the worker, proving backend parity.
+  # Via a verb's object capability: an existing object's inherited value is seeded in the
+  # snapshot — under process isolation this happens in the worker, proving backend parity.
   code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg/{id}:probe&kind=action&$WALL"
   code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/cfg/{id}:probe/props"
-  body "[$m] VERB: object.get inherits theme"   'blue' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
+  # Never-created cfg/5 (its child cfg/5/sub is seeded further down; cfg/5 itself stays empty):
+  # no inherited value and no declared default on any surface (restact#539).
+  body "[$m] VERB: bound get on absent cfg/5 inherits nothing" '<none>' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: bound get on absent cfg/5 has no default"   '<none>' -X POST --data-binary 'get lang' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: get-at on absent cfg/6 inherits nothing"    '<none>' -X POST --data-binary 'getat cfg/6 theme' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: get-at on absent cfg/6 has no default"      '<none>' -X POST --data-binary 'getat cfg/6 lang' "$B/v1/cfg/5:probe"
+  body "[$m] VERB: bound get on absent cfg/6 inherits nothing" '<none>' -X POST --data-binary 'get theme' "$B/v1/cfg/6:probe"
+  # The reads above must not have created the objects.
+  code "[$m] cfg/6 still absent on the data plane -> 404" 404 -X GET "$B/v1/cfg/6"
+  # Read-your-writes: the invocation's own buffered set makes cfg/7 exist, so it inherits.
+  body "[$m] VERB: after its own set, bound get inherits theme" 'blue' -X POST --data-binary $'multi\nset note x\nget theme' "$B/v1/cfg/7:probe"
+  body "[$m] VERB: after its own set, bound get has the default lang" 'en' -X POST --data-binary $'multi\nset note y\nget lang' "$B/v1/cfg/8:probe"
+  body "[$m] REST: committed cfg/7 shows the inherited theme" 'blue' -X GET "$B/v1/cfg/7"
+  body "[$m] REST: committed cfg/7 holds its own member"      '"note":"x"' -X GET "$B/v1/cfg/7"
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/v1/cfg/2:probe"
   code "[$m] inherit on shared scope -> 400"    400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/cfg:init/props"
 
@@ -144,6 +156,15 @@ suite() {
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/v1/acc/1"
   code "[$m] deploy acc/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function&$WALL"
   body "[$m] GET acc/1 dispatches to :get"      '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
+  # An accessor `:get` dispatched for an absent object sees the same absence (restact#539).
+  code "[$m] deploy ag:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ag:init&kind=action&$WALL"
+  code "[$m] declare theme inherit on ag:init"  204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/ag:init/props"
+  body "[$m] verb sets theme on the ag holder"  "ok" -X POST --data-binary 'set theme green' "$B/v1/ag:init"
+  code "[$m] deploy ag/{id}:get (function)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ag/{id}:get&kind=function&$WALL"
+  code "[$m] declare theme inherit on ag :get"  204 -X PUT -H "$JA" -H 'Content-Type: application/json' -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/ag/{id}:get/props"
+  code "[$m] PUT ag/10 local data -> 201"       201 -X PUT -H "$JA" -d '{"own":"x"}' "$B/v1/ag/10"
+  body "[$m] :get accessor on existing ag/10 inherits theme" 'green' -X GET "$B/v1/ag/10?input=get%20theme"
+  body "[$m] :get accessor on absent ag/9 sees nothing inherited" '<none>' -X GET "$B/v1/ag/9?input=get%20theme"
   code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action&$WALL"
   body "[$m] POST acc/1 dispatches to :create"  'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
   hdr  "[$m] OPTIONS acc/1 Allow has POST"      'POST' -X OPTIONS "$B/v1/acc/1"
@@ -177,8 +198,8 @@ suite() {
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
-( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
+build_guest component word-count || { echo "word-count build failed"; exit 2; }
 
 say "Backend: in-process"
 start_host && suite "in-process"
@@ -305,10 +326,11 @@ suite_inherit_auth() {
   code "[$m] alice deploys ih/{id}:probe"          201 "${A[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/{id}:probe&kind=action&exec=public&$WALL"
   code "[$m] alice declares the probe's members"   204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/v1/ih/{id}:probe/props"
 
-  # A bound get on an absent child: bob is only its pending creator.
-  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/7:probe"
-  body  "[$m] bob: bound get pub on ih/7 (vacuity)"      'OPEN'   "${BOB[@]}" -X POST --data 'get pub' "$B/v1/ih/7:probe"
-  body  "[$m] alice: bound get sec on ih/7"              'S3CRET' "${A[@]}"   -X POST --data 'get sec' "$B/v1/ih/7:probe"
+  # A bound get on a child the verb itself creates first (an absent child inherits nothing):
+  # bob is only its creator.
+  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data $'multi\nset note x\nget sec\nget pub' "$B/v1/ih/7:probe"
+  body  "[$m] bob: bound get pub on ih/7 (vacuity: same probe sees pub)" 'OPEN' "${BOB[@]}" -X POST --data $'multi\nset note y\nget sec\nget pub' "$B/v1/ih/7:probe"
+  body  "[$m] alice: bound get sec on ih/13"              'S3CRET' "${A[@]}"   -X POST --data $'multi\nset note z\nget sec' "$B/v1/ih/13:probe"
 
   # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.
   code  "[$m] bob PUT ih/8 (his own child)"              201 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/v1/ih/8"
@@ -339,6 +361,108 @@ if command -v openssl >/dev/null 2>&1; then
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
 else
   echo "skip: inherit-gate legs need openssl to mint JWTs"
+fi
+
+# ---- accessor read-boundary advisory ----------------------------------------------------
+# A get/list accessor's execute policy is not a read boundary; the deploy `201` and the policy
+# `204` carry a Restact-Warning header when the accessor admits fewer callers than the object
+# read it fronts. The status is asserted on every cell, so a vanished route cannot pass as quiet.
+WARN_HDR=restact-warning
+WARN_INSTANCE_GET='accessor-read-boundary;verb=get;target=instance'
+WARN_OBJECT_GET='accessor-read-boundary;verb=get;target=object'
+# call_warn <args...> -> "STATUS=<code>" then the advisory header values, one per line.
+call_warn() {
+  curl -gs -o /dev/null -D - -w 'STATUS=%{http_code}\n' "$@" | tr -d '\r' \
+    | awk -v h="$WARN_HDR" 'BEGIN{IGNORECASE=1} /^STATUS=/ {print; next} { i=index($0,":"); if (i>0 && tolower(substr($0,1,i-1))==h) { v=substr($0,i+1); sub(/^ +/,"",v); print "W=" v } }'
+}
+# warns <desc> <want-status> <want-warning> <curl args...>
+warns() {
+  local d="$1" st="$2" want="$3"; shift 3; local out; out="$(call_warn "$@")"
+  case "$out" in *"STATUS=$st"*) ;; *) bad "$d — wanted HTTP $st, got: $out"; return;; esac
+  [ "$(printf '%s\n' "$out" | grep -c '^W=')" = 1 ] || { bad "$d — wanted exactly one $WARN_HDR, got: $out"; return; }
+  case "$out" in *"W=$want"*) ok "$d";; *) bad "$d — wanted $WARN_HDR: $want, got: $out";; esac
+}
+# nowarn <desc> <want-status> <curl args...>
+nowarn() {
+  local d="$1" st="$2"; shift 2; local out; out="$(call_warn "$@")"
+  case "$out" in *"STATUS=$st"*) ;; *) bad "$d — wanted HTTP $st, got: $out"; return;; esac
+  case "$out" in *"W="*) bad "$d — unexpected $WARN_HDR: $out";; *) ok "$d (HTTP $st, no $WARN_HDR)";; esac
+}
+
+# suite_advisory <label>: HS256, binding implicit so bob can own an object alice deploys on.
+suite_advisory() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local MOD="$B/v1/modules"
+
+  say "[$m] Accessor read-boundary advisory (Restact-Warning)"
+  warns  "[$m] born-private get over a default read warns"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:get&kind=function&$WALL"
+  nowarn "[$m] exec=public get is quiet"                    201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advp/{id}:get&kind=function&exec=public&$WALL"
+  warns  "[$m] list accessor names its verb"                201 'accessor-read-boundary;verb=list;target=instance' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advl/{id}:list&kind=function&$WALL"
+  nowarn "[$m] a non-accessor verb name is quiet"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv/{id}:summarize&kind=function&$WALL"
+  nbody  "[$m] the 201 body carries no warning text"        'accessor-read-boundary' "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advb2/{id}:get&kind=function&$WALL"
+
+  # A concrete route fronting a default (public) object.
+  code   "[$m] alice PUT advc/c1"                           201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/advc/c1"
+  warns  "[$m] concrete get over a default object warns"    201 "$WARN_OBJECT_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c1:get&kind=function&$WALL"
+  code   "[$m] alice PUT advc/c2 read=[owner]"              201 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/advc/c2"
+  nowarn "[$m] owner-only get over an owner-only read"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=advc/c2:get&kind=function&$WALL"
+
+  # The policy write is where an author narrows execute after exec=public.
+  nowarn "[$m] deploy adv2 public"                          201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adv2/{id}:get&kind=function&exec=public&$WALL"
+  warns  "[$m] narrowing execute warns on the 204"          204 "$WARN_INSTANCE_GET" "${A[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/v1/adv2/{id}:get/policy"
+  nowarn "[$m] widening execute is quiet"                   204 "${A[@]}" -X PUT -H "$JA" -d '{"execute":"public"}' "$B/v1/adv2/{id}:get/policy"
+
+  # A caller who does not manage the object learns nothing; absent and refused look alike.
+  code   "[$m] bob PUT bobx/1 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/bobx/1"
+  code   "[$m] bob PUT bobx/2 (public read)"                201 "${BOB[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/bobx/2"
+  warns  "[$m] the object's owner is warned (control)"      201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/2:get&kind=function&$WALL"
+  nowarn "[$m] a non-manager gets no advisory"              201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobx/1:get&kind=function&$WALL"
+  # A code-grantee without verb read learns nothing; with read it is told.
+  code   "[$m] bob PUT bobw/1 (read=[sub:carol])"          201 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":{"read":["sub:carol"],"write":["owner"],"delete":["owner"]}}' "$B/v1/bobw/1"
+  nowarn "[$m] alice deploys bobw/1:get (not its manager)"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  code   "[$m] alice grants bob verb write only"            204 "${A[@]}" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"]}' "$B/v1/bobw/1:get/policy"
+  code   "[$m] bob cannot read the verb policy (control)"    403 "${BOB[@]}" "$B/v1/bobw/1:get/policy"
+  nowarn "[$m] bob's redeploy without verb read is quiet"   201 "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  code   "[$m] alice grants bob verb read"                  204 "${A[@]}" -X PUT -H "$JA" -d '{"read":["owner","sub:bob"]}' "$B/v1/bobw/1:get/policy"
+  warns  "[$m] bob's redeploy with verb read is told"       201 "$WARN_OBJECT_GET" "${BOB[@]}" -X POST --data-binary @"$WC" "$MOD?verb=bobw/1:get&kind=function&$WALL"
+  nowarn "[$m] an absent object gets no advisory"           201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=nobodyx/1:get&kind=function&$WALL"
+}
+
+# suite_advisory_inherit <label>: the baseline of a pattern route is its marked anchor's read.
+suite_advisory_inherit() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local MOD="$B/v1/modules"
+  say "[$m] Accessor read-boundary advisory, prefix-policy inheritance"
+  code   "[$m] alice PUT anchor adx"                        201 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner","role:staff"],"write":["owner"],"delete":["owner"]}}' "$B/v1/adx"
+  warns  "[$m] role:staff read is uncovered by owner exec"  201 "$WARN_INSTANCE_GET" "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adx/{id}:get&kind=function&$WALL"
+  code   "[$m] alice PUT anchor ady (owner only)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ady"
+  nowarn "[$m] owner-only anchor, owner-only accessor"      201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=ady/{id}:get&kind=function&$WALL"
+  nowarn "[$m] wildcard before the last segment is silent"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adz/{w}/pages/{p}:get&kind=function&$WALL"
+}
+
+if command -v openssl >/dev/null 2>&1; then
+  say "Accessor advisory, in-process (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_advisory "in-process+advisory"
+  say "Accessor advisory, process isolation (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_advisory "process+advisory"
+  say "Accessor advisory, inheritance on (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_advisory_inherit "inherit+advisory"
+  say "Accessor advisory, RESTACT_ACCESSOR_DISPATCH=off (HS256)"
+  if start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ACCESSOR_DISPATCH=off; then
+    AOFF=(-H "Authorization: Bearer $(mint alice)")
+    nowarn "[dispatch-off] born-private get deploys quiet"  201 "${AOFF[@]}" -X POST --data-binary @"$WC" "$B/v1/modules?verb=adoff/{id}:get&kind=function&$WALL"
+    nowarn "[dispatch-off] policy write is quiet"           204 "${AOFF[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/v1/adoff/{id}:get/policy"
+  fi
+else
+  echo "skip: advisory legs need openssl to mint JWTs"
+fi
+say "Accessor advisory, open host (no auth)"
+if start_host; then
+  nowarn "[open] a born-owner accessor is not a boundary"   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=adopen/{id}:get&kind=function&$WALL"
+  warns  "[open] a matcher no anonymous caller meets warns"  204 "$WARN_INSTANCE_GET" -X PUT -H "$JA" -d '{"execute":"role:x"}' "$B/v1/adopen/{id}:get/policy"
 fi
 
 say "Preconditions on accessor/verb routes, in-process (restact#576, #659)"

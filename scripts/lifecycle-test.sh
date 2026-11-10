@@ -30,7 +30,7 @@ HOOK=examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 SECRET="lifecycle-hs256-secret-0123456789abcdef-0123456789"
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-lifecycle.log"
 
@@ -79,15 +79,60 @@ firing_checks() {
   body "[$p] onDelete fired on delete"    "onDelete" -X GET "$B/v1/hooklog"
 }
 
+# binary_checks <label> — a binary write is an object write (ADR-0157, restactd#1099): the data-plane PUT and a verb's
+# set-bytes / set-bytes-at fire the same hooks a JSON write does, with the plain payload. The hooklog keeps only
+# the LAST event, so each step is checked straight after its write against the previous step's different event.
+# Needs firing_checks' hooks (deployed) on the same host.
+binary_checks() {
+  local p="$1" HL="$B/v1/hooklog" before n
+  code "[$p] deploy widget/{id}:probe (obj-probe)" 201 -X POST --data-binary @"$PROBE" "$B/v1/modules?verb=widget/%7Bid%7D:probe&kind=action&exec=public&object=allow&$WALL"
+  code "[$p] binary PUT widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-one' "$B/v1/widget/bin"
+  body "[$p] a binary create fires onCreate" '\"event\":\"onCreate\"' "$HL"
+  body "[$p] ... for the object" 'widget/bin' "$HL"
+  nbody "[$p] the hook input has no \$blob member" '$blob' "$HL"
+  code "[$p] binary re-PUT (different bytes) -> 204" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-two' "$B/v1/widget/bin"
+  body "[$p] a binary overwrite fires onChange" '\"event\":\"onChange\"' "$HL"
+  body "[$p] ... for the object" 'widget/bin' "$HL"
+  # An identical overwrite still fires: the previous write was a different object's onCreate, so only a firing changes the log.
+  code "[$p] binary PUT widget/same -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-same' "$B/v1/widget/same"
+  body "[$p] control: widget/same's create is the log's last event" 'widget/same' "$HL"
+  code "[$p] identical binary re-PUT widget/same -> 204" 204 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-same' "$B/v1/widget/same"
+  body "[$p] an identical overwrite fires onChange" '\"event\":\"onChange\",\"object\":\"widget/same' "$HL"
+  code "[$p] DELETE widget/bin -> 204" 204 -X DELETE "$B/v1/widget/bin"
+  body "[$p] pins: deleting a binary object fires onDelete" '\"event\":\"onDelete\",\"object\":\"widget/bin' "$HL"
+  code "[$p] binary re-create widget/bin -> 201" 201 -X PUT -H 'Content-Type: image/png' --data-binary 'PNGDATA-three' "$B/v1/widget/bin"
+  body "[$p] a binary re-creation fires onCreate again" '\"event\":\"onCreate\",\"object\":\"widget/bin' "$HL"
+
+  # A write refused before it commits fires nothing: the log's last event does not move.
+  before="$(curl -gs "$HL")"
+  code "[$p] a body with no Content-Type is refused (415)" 415 -X PUT -H 'Content-Type:' --data-binary 'PNGDATA-x' "$B/v1/widget/bin"
+  code "[$p] a null \$blob member is refused (400)" 400 -X PUT -H "$JA" -d '{"$blob":null}' "$B/v1/widget/bin"
+  [ "$(curl -gs "$HL")" = "$before" ] && ok "[$p] refused writes fired no hook" || bad "[$p] a refused write moved the hooklog"
+
+  # A verb frame doing set + set-bytes on its bound object: one reaction (the stream has exactly one onChange).
+  code "[$p] PUT widget/vb (JSON) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/widget/vb"
+  body "[$p] the verb frame" 'ok' -X POST --data-binary $'multi\nset k v\nsetbytes image/png via-verb' "$B/v1/widget/vb:probe"
+  body "[$p] a verb's set + set-bytes fires the onChange hook" '\"event\":\"onChange\",\"object\":\"widget/vb' "$HL"
+  n="$(curl -gsN -m 2 -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/widget/vb" 2>/dev/null | grep -c '^event: onChange')"
+  [ "$n" = 1 ] && ok "[$p] the frame's whole write set published exactly one onChange" || bad "[$p] the frame published $n onChange events (wanted 1)"
+
+  # set-bytes-at on another object.
+  code "[$p] PUT widget/vf (JSON) -> 201" 201 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/widget/vf"
+  body "[$p] control: widget/vf's create is the log's last event" 'widget/vf' "$HL"
+  body "[$p] the verb's set-bytes-at" 'ok' -X POST --data-binary 'setbytesat widget/vf image/png via-verb-at' "$B/v1/widget/vb:probe"
+  body "[$p] a verb's set-bytes-at fires the onChange hook" '\"event\":\"onChange\",\"object\":\"widget/vf' "$HL"
+}
+
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/lifecycle-hook && cargo component build --release >/dev/null 2>&1 ) || { echo "lifecycle-hook build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component lifecycle-hook || { echo "lifecycle-hook build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 
 say "In-process backend: firing + deploy gate + best-effort + discovery"
 start_host || exit 1
 firing_checks "in-proc"
+binary_checks "in-proc"
 
 # Deploy-time kind gate: a hook deployed as a function is refused.
 code "[gate] onChange as function -> 400" 400 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function&$WALL"
@@ -131,6 +176,7 @@ say "Parity: firing matrix under process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process || exit 1
 grep -q 'per-request worker process' "$LOG" && ok "[iso] worker isolation enabled" || bad "[iso] isolation not enabled (see $LOG)"
 firing_checks "iso"   # the hook invoke runs in a worker subprocess
+binary_checks "iso"
 
 # --- A hook its registrant cannot read is skipped (hook read gate) ---------------
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -208,8 +254,8 @@ sse_replay_checks() {
     case "$out" in *"event: onDelete"*) bad "[$p] ($cur): alice's onDelete reached mallory's replay";; *) ok "[$p] ($cur): no onDelete in mallory's replay";; esac
     case "$out" in *"event: onChange"*) bad "[$p] ($cur): alice's onChange reached mallory's replay";; *) ok "[$p] ($cur): no onChange in mallory's replay";; esac
   done
-  # Binary re-create: a non-JSON PUT publishes no onCreate, so alice's onDelete boundary alone separates the two
-  # objects. The stream must open (200, the control) and carry nothing of alice and no onDelete.
+  # Binary re-create: the non-JSON PUT publishes mallory's own onCreate, and alice's onDelete boundary separates
+  # the two objects. The stream must open (200) and carry nothing of alice and no onDelete.
   code "[$p] alice creates rooms983/b (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
   code "[$p] alice re-PUTs rooms983/b" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v2\",\"\$policy\":$pol}" "${B_URL}/v1/rooms983/b"
   code "[$p] alice deletes rooms983/b" 204 -X DELETE -H "$A" "${B_URL}/v1/rooms983/b"
@@ -218,6 +264,7 @@ sse_replay_checks() {
   sf="$(mktemp "${TMPDIR:-/tmp}/sse983.XXXXXX")"
   hc="$(curl -gsN -m 3 -o "$sf" -w '%{http_code}' -H "$M" -H 'Accept: text/event-stream' "${B_URL}/v1/rooms983/b" 2>/dev/null || true)"
   out="$(cat "$sf")"; rm -f "$sf"
+  case "$out" in *"event: onCreate"*) ok "[$p] binary re-create: mallory's own onCreate opens her replay";; *) bad "[$p] binary re-create: no onCreate for the new incarnation (got: $out)";; esac
   [ "$hc" = 200 ] && ok "[$p] binary re-create: mallory's stream opens (200)" || bad "[$p] binary re-create: stream answered '$hc' (want 200)"
   case "$out" in *alice*) bad "[$p] binary re-create: alice's subject crossed the deletion (got: $out)";; *) ok "[$p] binary re-create: nothing of alice's in the replay";; esac
   case "$out" in *"event: onDelete"*|*"event: onChange"*) bad "[$p] binary re-create: alice's lifecycle events reached the replay (got: $out)";; *) ok "[$p] binary re-create: no onDelete/onChange in the replay";; esac

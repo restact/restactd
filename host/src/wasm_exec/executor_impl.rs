@@ -102,6 +102,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }
+    fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
+        WasmtimeExecutor::set_advertised_features(self, features)
+    }
     fn verb_paused(&self, route: &str) -> bool {
         WasmtimeExecutor::verb_paused(self, route)
     }
@@ -197,6 +200,12 @@ impl Executor for WasmtimeExecutor {
     fn reload_route(&self, route: &str) {
         WasmtimeExecutor::reload_route(self, route)
     }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_held(self, route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        WasmtimeExecutor::refresh_definitions(self, route)
+    }
     fn reload_all(&self) {
         WasmtimeExecutor::reload_all(self)
     }
@@ -255,16 +264,6 @@ impl Executor for WasmtimeExecutor {
             self, prefix, order_by, descending, predicate, limit, token, principal,
         )
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -286,19 +285,17 @@ impl Executor for WasmtimeExecutor {
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        self.ctx.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
-    }
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_egress_exceeded(self, tenant)
@@ -309,7 +306,7 @@ impl Executor for WasmtimeExecutor {
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_owner(self, object_path)
     }
     fn object_policy(
@@ -317,11 +314,23 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
     }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         WasmtimeExecutor::object_provenance(self, object_path, principal)
+    }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        WasmtimeExecutor::accessor_read_advisory(self, route, caller, anonymous_only)
     }
     fn object_delete(
         &self,

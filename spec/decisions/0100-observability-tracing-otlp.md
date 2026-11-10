@@ -573,7 +573,7 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 
 **F-2.** A present but unparseable `deployments.json`/`registrations.json` makes `FsStore::open` refuse;
 under `RESTACT_DATA_DIR` that is a fatal boot (durability was asked for, so no silent fall-back to
-`MemStore`), and mid-life writes are refused with a generic 500 `store-error`, never the raw parse
+`MemStore`), and mid-life writes are refused with a generic 503 `unavailable` ([ADR-0150](0150-host-error-codes-registered-or-mapped.md)), never the raw parse
 failure.
 
 **Residuals.** The line carries the concrete path and subject in plain text on stderr, by design. The
@@ -737,3 +737,7 @@ the source of truth for the per-decision pins.
   [ADR-0109](0109-delegated-tokens.md): `caller.kind=delegated` and the actor/grant attributes.
 - External: OTLP/HTTP and the OTel SDK environment-variable and `TRACEPARENT` carrier conventions;
   W3C Trace Context (Level 2 draft, `Server-Timing` `trace`); the stable HTTP semantic conventions.
+
+## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+
+The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

@@ -143,6 +143,9 @@ pub struct DeploymentRecord {
     // `wasm_exec/deploy.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    // Feature tokens the verb requires; absent means none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
     // ADR-0137: declared input/output JSON Schemas; absent = none (legacy records reload as none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<serde_json::Value>,
@@ -1635,6 +1638,21 @@ pub trait Store: Send + Sync {
         self.deployments_where(&|route| route.starts_with(&colon) || route.starts_with(&slash))
     }
 
+    /// Stored routes beginning with `prefix` (bytewise), optionally only those ending `:<verb>`;
+    /// routes only, sorted bytewise (restact#1167). An empty prefix or one holding a NUL lists
+    /// nothing. The default filters `deployments()` (Mem/Fs hold every record in memory);
+    /// PostgreSQL overrides it with an index-only range scan of the route index. Cost: the scan
+    /// grows with the routes under `prefix`, and `refresh_definitions` runs it, for a caller who
+    /// is not yet authorized, while holding the reconcile mutex.
+    fn deployment_routes(&self, prefix: &str, verb: Option<&str>) -> io::Result<Vec<String>> {
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let suffix = verb.map(|v| format!(":{v}"));
+        let recs = self.deployments_where(&|r| r.starts_with(prefix) && suffix.as_deref().is_none_or(|s| r.ends_with(s)))?;
+        Ok(recs.into_iter().map(|r| r.route).collect())
+    }
+
     /// The registrants of every stored lifecycle hook (`onCreate`/`onChange`/`onDelete`): the
     /// same source the hooks themselves load from, so a hook a peer node stored counts before
     /// this node's registry has it. PostgreSQL reads a partial index of the hook routes.
@@ -1827,6 +1845,26 @@ pub trait Store: Send + Sync {
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
     /// keyed by id. Backed by `registrations.json` on the durable store.
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()>;
+    /// Whether this store, shared by several nodes, decides each outcome itself (see
+    /// [`Store::record_registration_outcome`]), because a node's copy of a record can be stale.
+    fn decides_outcomes(&self) -> bool {
+        false
+    }
+    /// Persist one firing's outcome (restact#1002) for `rec`, whose `outcome` already has it
+    /// applied. A single-node store rewrites the record and returns `None`. A store that
+    /// `decides_outcomes` ignores `rec.outcome`: it applies the outcome to the stored row in one
+    /// atomic statement, guarded by `started_at`, never inserts a row, and returns the row's
+    /// outcome as it now stands (`None` when the row is gone).
+    fn record_registration_outcome(
+        &self,
+        rec: &RegistrationRecord,
+        _started_at: u64,
+        _outcome: &str,
+        _code: Option<&str>,
+    ) -> io::Result<Option<RegOutcome>> {
+        self.put_registration(rec)?;
+        Ok(None)
+    }
     /// All registration records, sorted by id (to rebuild the in-memory
     /// registries on startup).
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>>;
@@ -2026,6 +2064,73 @@ pub struct RegistrationRecord {
     /// action). Absent for an ordinary registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// The last firing outcome (restact#1002). Host-written only; a caller can never set it.
+    #[serde(default, skip_serializing_if = "RegOutcome::is_empty")]
+    pub outcome: RegOutcome,
+}
+
+/// What a registration's last firing did: the host-written, read-only record behind
+/// `lastOutcome` / `lastError` / `consecutiveFailures`. Holds the reserved code only, never a
+/// message. `at` is the start (claim) time of the newest firing applied, so a firing that finishes
+/// out of order never overwrites a newer one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegOutcome {
+    /// `"ok"`, `"error"` or `"skipped"`; `None` until the first firing is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    /// The reserved code of the last `error` or `skipped` outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Start time (unix seconds) of the firing behind `error_code`.
+    #[serde(default)]
+    pub error_at: u64,
+    /// Consecutive `error` outcomes; `ok` resets it and `skipped` leaves it.
+    #[serde(default)]
+    pub consecutive_failures: u64,
+    /// Start time (unix seconds) of the newest firing applied.
+    #[serde(default)]
+    pub at: u64,
+}
+
+impl RegOutcome {
+    pub fn is_empty(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Apply one firing's outcome. Returns whether the PERSISTED record must change: the first
+    /// firing, any `error`, a `skipped` that differs from the stored one, and the first `ok` after
+    /// a non-`ok` (an `ok` streak and a repeated identical skip write nothing).
+    /// A firing older than the newest applied one is ignored entirely. The start time always
+    /// advances in memory, so a later stale firing is still refused after an unwritten `ok`.
+    pub fn apply(&mut self, started_at: u64, outcome: &str, code: Option<&str>) -> bool {
+        if self.last.is_some() && started_at < self.at {
+            return false;
+        }
+        // A repeated identical skip is not a change: the streak keeps its first `error_at`.
+        let repeat_skip = outcome == "skipped"
+            && self.last.as_deref() == Some("skipped")
+            && self.error_code.as_deref() == code;
+        let write = match outcome {
+            "ok" => self.last.as_deref() != Some("ok"),
+            "skipped" => !repeat_skip,
+            _ => true,
+        };
+        self.at = started_at;
+        if repeat_skip {
+            return false;
+        }
+        match outcome {
+            "ok" => self.consecutive_failures = 0,
+            "error" => self.consecutive_failures = self.consecutive_failures.saturating_add(1),
+            _ => {}
+        }
+        if outcome != "ok" {
+            self.error_code = code.map(str::to_string);
+            self.error_at = started_at;
+        }
+        self.last = Some(outcome.to_string());
+        write
+    }
 }
 
 /// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
@@ -5737,6 +5842,7 @@ mod tests {
             granted_llm: true,
             produces: Some("text/html".to_string()),
             description: None,
+            requires: Vec::new(),
             input_schema: None,
             output_schema: None,
             source_sha256: None,
@@ -5821,7 +5927,7 @@ mod tests {
     //     (`pg/store.rs`'s `map_deployment_row_err`), which turns the same
     //     condition into `io::Error::other("invalid deployments record
     //     (schema mismatch)")` — no stored content, no position (`from_value`
-    //     has none) — which reaches HTTP as 500 `store-error` via
+    //     has none) — which reaches HTTP as 503 `unavailable` via
     //     `DeployError::Io` (`management.rs`'s deploy/rollback handlers).
     //
     // A sentinel value is planted inside the corrupt JSON's `fuel` field
@@ -6749,6 +6855,7 @@ mod tests {
             created_at_unix: 0,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         }
     }
 
