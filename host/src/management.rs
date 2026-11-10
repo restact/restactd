@@ -53,7 +53,7 @@ pub(crate) struct UploadParams {
     /// invocation. Deny-by-default (absent = not granted). Mirrors `runs_as`'s
     /// deploy-time-only idiom exactly; anything but `1` → 400.
     invoker: Option<String>,
-    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137) are
+    // NOTE: `description` (ADR-0102), `input_schema` and `output_schema` (ADR-0137), and `requires` are
     // deliberately NOT fields here. Axum's
     // typed `Query<UploadParams>` extractor decodes every string field via
     // `serde_urlencoded`, which falls back to LOSSY UTF-8 on invalid bytes
@@ -69,7 +69,7 @@ pub(crate) struct UploadParams {
 /// lacks (a newer protocol's) cannot be silently ignored.
 pub(crate) const DEPLOY_PARAMS: &[&str] = &[
     "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb",
-    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema",
+    "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
 ];
 
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
@@ -215,6 +215,51 @@ fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<Str
         return Ok(if decoded.is_empty() { None } else { Some(decoded.into_owned()) });
     }
     Ok(None)
+}
+
+/// A feature-token name: lowercase kebab-case.
+fn is_feature_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.split('-').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The `requires` deploy parameter (draft, Deployment profile): a comma-separated list of feature
+/// tokens the verb needs. An empty value declares none; a malformed list is `400 invalid-input`
+/// and the first token the server does not advertise is `501 unsupported-feature`.
+fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Vec<String>, Box<Response>> {
+    let raw = match strict_decode_param(raw_query, "requires") {
+        Err(()) => {
+            return Err(Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", "requires is not valid UTF-8".to_string(), verb)))
+        }
+        Ok(None) => return Ok(Vec::new()),
+        Ok(Some(v)) => v,
+    };
+    let mut toks: Vec<String> = Vec::new();
+    for t in raw.split(',') {
+        if !is_feature_token(t) {
+            return Err(Box::new(problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "requires must be a comma-separated list of feature-token names (lowercase kebab-case)".to_string(),
+                verb,
+            )));
+        }
+        if !toks.iter().any(|x| x == t) {
+            toks.push(t.to_string());
+        }
+    }
+    let advertised = crate::discovery::service_config_json(state);
+    let have: Vec<&str> =
+        advertised["features"].as_array().map(|a| a.iter().filter_map(|f| f.as_str()).collect()).unwrap_or_default();
+    if let Some(missing) = toks.iter().find(|t| !have.contains(&t.as_str())) {
+        return Err(Box::new(problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported-feature",
+            format!("this server does not advertise the required feature '{missing}'"),
+            verb,
+        )));
+    }
+    Ok(toks)
 }
 
 /// Parse the `kind` upload param; defaults to `action`.
@@ -1034,6 +1079,12 @@ async fn upload_module_inner(
         }
     };
 
+    // `requires`: refused before any deploy side effect, malformed (400) before unadvertised (501).
+    let requires = match parse_requires(raw_query.as_deref(), &state, &p.verb) {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
@@ -1080,6 +1131,7 @@ async fn upload_module_inner(
         grant_llm,
         produces: p.produces.clone(),
         description,
+        requires,
         schemas,
         runs_as_owner,
         invoker_grant,
@@ -2906,6 +2958,7 @@ mod store_error_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

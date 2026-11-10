@@ -101,6 +101,7 @@ impl BootVerb {
             grant_llm: true,
             produces: self.produces.map(String::from),
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -152,6 +153,7 @@ impl BootVerb {
             granted_llm,
             produces,
             description,
+            requires,
             input_schema,
             output_schema,
             source_sha256,
@@ -187,6 +189,7 @@ impl BootVerb {
             && (*granted_llm == llm || (source && !*granted_llm))
             && *produces == o.produces
             && *description == o.description
+            && *requires == o.requires
             && input_schema.as_ref() == o.schemas.input.as_deref()
             && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner

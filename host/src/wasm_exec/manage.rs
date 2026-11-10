@@ -57,6 +57,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.info(op, v)
     }
 
+    /// The feature tokens the resolved verb requires (empty when none or it does not exist).
+    pub fn verb_requires(&self, route: &str) -> Vec<String> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve(op, v).map(|dv| dv.requires.clone()).unwrap_or_default()
+    }
+
     /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
     pub fn verb_paused(&self, route: &str) -> bool {
         let (op, v) = split_route(route);
@@ -83,6 +89,7 @@ impl WasmtimeExecutor {
             grant_llm: dv.granted_llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
+            requires: dv.requires.clone(),
             schemas: dv.schemas.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
@@ -233,6 +240,7 @@ impl WasmtimeExecutor {
                         grant_llm: dv.granted_llm,
                         produces: dv.produces.clone(),
                         description: dv.description.clone(),
+                        requires: dv.requires.clone(),
                         schemas: dv.schemas.clone(),
                         runs_as_owner: dv.runs_as_owner,
                         invoker_grant: dv.invoker_grant,
@@ -265,6 +273,7 @@ impl WasmtimeExecutor {
                     grant_llm: dv.granted_llm,
                     produces: dv.produces.clone(),
                     description: dv.description.clone(),
+                    requires: dv.requires.clone(),
                     schemas: dv.schemas.clone(),
                     runs_as_owner: dv.runs_as_owner,
                     invoker_grant: dv.invoker_grant,
@@ -743,6 +752,7 @@ mod remove_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -842,6 +852,7 @@ mod ownership_fixed_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

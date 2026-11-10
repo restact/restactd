@@ -102,6 +102,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }
+    fn verb_requires(&self, route: &str) -> Vec<String> {
+        WasmtimeExecutor::verb_requires(self, route)
+    }
     fn verb_paused(&self, route: &str) -> bool {
         WasmtimeExecutor::verb_paused(self, route)
     }

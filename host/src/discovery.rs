@@ -706,6 +706,10 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
     }
+    // Feature tokens the verb requires: public like `description`, omitted when none.
+    if !vi.requires.is_empty() {
+        desc["requiresFeatures"] = serde_json::json!(vi.requires);
+    }
     // Declared schemas (ADR-0137): public documentation like `description`, so
     // emitted in BOTH the full and the redacted form, never gated on `redact`.
     if let Some(v) = &vi.schemas.input {
@@ -864,6 +868,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            requires: Vec::new(),
             schemas: crate::registry::VerbSchemas {
                 input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
                 output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
@@ -983,6 +988,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1087,6 +1093,7 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,

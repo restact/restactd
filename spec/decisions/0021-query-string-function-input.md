@@ -25,9 +25,10 @@ a `GET`. The question is **how a `GET` function receives input** when the body c
 A function MAY receive its input from the **`input` query parameter**: `GET /v1/<obj>:<fn>?input=<v>`
 delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as a body would.
 
-- **Precedence.** A non-empty request body wins; the query is consulted only when the body is empty.
-  This keeps `curl -X GET --data …` and every GET-with-body call behaving identically, and makes
-  the query a pure superset.
+- **One input channel.** A request carrying both an `input` parameter (whatever its value) and a
+  non-empty body is refused `400 invalid-input` before the verb runs: a body-derived response would
+  otherwise sit under a URL whose cache key is the `input` value. Either channel alone is served unchanged,
+  so the query stays a superset of the body for a browser GET.
 - **Cacheability.** Because the input lives in the URL, it is part of the cache key — which is
   precisely correct for a safe, cacheable function: two different inputs are two different cache
   entries, and an intermediary can cache them independently. A GET body would not be (proxies

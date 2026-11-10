@@ -930,6 +930,9 @@ impl Executor for ProcessExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }
+    fn verb_requires(&self, route: &str) -> Vec<String> {
+        self.inner.verb_requires(route)
+    }
     fn verb_paused(&self, route: &str) -> bool {
         self.inner.verb_paused(route)
     }
@@ -1518,6 +1521,7 @@ mod tests {
             grant_llm: true,
             produces: Some("text/plain".to_string()),
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -2331,6 +2335,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -3125,6 +3130,7 @@ mod tests {
             paused: false,
             deployed_by: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             stamp: Default::default(),
         }

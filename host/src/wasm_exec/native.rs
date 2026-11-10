@@ -356,6 +356,7 @@ impl WasmtimeExecutor {
             // the ADR's declared-at-deploy surface is `?description=` on
             // `POST /v1/modules`, which a native verb never goes through.
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,

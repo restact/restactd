@@ -210,6 +210,11 @@ pub(crate) trait Executor: Send + Sync {
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
+    /// The feature tokens the resolved verb declared it requires (`requiresFeatures`); empty when
+    /// none or no verb resolves.
+    fn verb_requires(&self, _route: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
     /// Meta-only; never in `VerbInfo` or discovery.
     fn verb_paused(&self, route: &str) -> bool;
