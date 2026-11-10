@@ -203,14 +203,14 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   or corrupt blob reference with `500`; neither reads as `None`.
 - `set-bytes(content-type, data)` and `set-bytes-at(path, content-type, data)` write an object's binary
   value (feature `object-binary-write`; compiled verbs only, the script tiers can read but not write).
-  Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be. The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
+  Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
+  The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
   As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
   fails `invalid-input`, a value over the size cap `object-too-large`, a write over the storage quota
   `quota`, and a refused write `forbidden`; a `function` verb gets `forbidden-side-effect`. The
   object's properties are left as they are. `set-bytes` commits with the verb's own writes, and
   `set-bytes-at` commits as `set-at` does. A later `get-bytes` in the same invocation sees the staged
-  value. The SDK's `object` module does not wrap them; an SDK verb calls
-  `restact_sdk::bindings::rest_act::plugin::object::set_bytes` and `set_bytes_at` directly. The full rules are in the
+  value. The full rules are in the
   [HTTP API](http-api.md#binary-object-values).
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be

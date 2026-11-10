@@ -354,8 +354,10 @@ pub mod object {
         raw::get_bytes_at(path)
     }
     /// Store `data` as the binary representation of the bound object `this`, with media type
-    /// `content_type`. Subject to the caller's write authority and `$policy`, the host's blob size
-    /// cap and the storage quota (ADR-0160).
+    /// `content_type`. Authorized as a binary `PUT` by the principal the verb runs as, and subject to
+    /// `$policy`, the host's blob size cap and the storage quota (ADR-0160). A component that calls it
+    /// links only on a host with the `object-binary-write` feature, and a `function` verb gets
+    /// `forbidden-side-effect`.
     pub fn set_bytes(content_type: &str, data: &[u8]) -> Result<(), Error> {
         raw::set_bytes(content_type, data)
     }

@@ -809,6 +809,7 @@ sdk_write_matrix() {  # sdk_write_matrix <label> <quota|closed> [extra env...]
   # Thumbnail: read one value, write a derived one.
   body "$P thumb reads one object and writes the bound one" 'len=8' "${BOB[@]}" -X POST --data-binary 'thumb sdkw/home' "$B/v1/sdkw/shared:w"
   body "$P ... the thumbnail is the first 8 bytes" 'sdk-byte' "${BOB[@]}" "$B/v1/sdkw/shared"
+  hdr "$P ... with the source's type" 'content-type: image/png' "${BOB[@]}" "$B/v1/sdkw/shared"
   nbody "$P ... and only those" 'sdk-bytes-1' "${BOB[@]}" "$B/v1/sdkw/shared"
 
   # Authority: bob's verb may not write alice's object, by either wrapper; the refusal stores nothing.
