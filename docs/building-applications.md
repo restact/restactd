@@ -270,8 +270,8 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 
 Because a verb's output is already binary, the canonical pattern is a read-time transform: an
 `avatar:get` accessor that reads the stored image, transforms it by caller/time/locale, and returns
-the new bytes, with no second stored copy and no write capability needed. (Verb-persisted binary,
-`set-bytes`, and streaming are not available.)
+the new bytes, with no second stored copy and no write capability needed. (A compiled verb can also persist binary with
+`set-bytes`, see [Acting on object data](authoring-verbs.md#acting-on-object-data); streaming is not available.)
 
 ### Representation negotiation
 

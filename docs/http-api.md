@@ -210,8 +210,21 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
-  the script heap) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) is
-  not available.
+  the script heap) — the read-time media-transform pattern.
+- A compiled verb can also write a binary value with `set-bytes(content-type, data)` and
+  `set-bytes-at(path, content-type, data)` (feature `object-binary-write`); the script tiers can only
+  read. A verb's write is authorized as a binary `PUT` of that object by the verb's caller would be:
+  the object's `write` policy decides, and `set-bytes-at` also has to pass the same cross-object
+  write-policy check as `set-at`. A caller who may not read an existing object gets the answer a free
+  path would give. Property ACLs do not apply, and the object's properties are left as they are.
+  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+    stores `application/octet-stream`. A JSON media type (`application/json`, `+json`) is refused
+    `invalid-input` too, because that would be a property write and a client could not overwrite it.
+  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the
+    caller past the storage quota is refused `quota`.
+  - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
+  - A `function` verb that calls either gets `forbidden-side-effect`. Under process isolation with
+    `RESTACT_QUOTA_STORAGE_BYTES` set, the write is refused `unavailable` rather than written unmetered.
 
 ### Object collection (`GET /v1`) and queries
 
