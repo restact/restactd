@@ -50,8 +50,11 @@ pub(crate) struct EnvValues<'a> {
     pub(crate) webhook: Option<&'a str>,
     pub(crate) request_headers: Option<&'a str>,
     pub(crate) redirect_origins: Option<&'a str>,
-    /// Every configured `RESTACT_TRUSTED_*_HEADER` name.
+    /// Extra names the server reads identity from, by name only.
     pub(crate) trusted_headers: Vec<String>,
+    /// Every header authentication reads, with the variable that names it, as [`identity_headers`]
+    /// resolved them; it joins the deny and labels the boot line for a dropped default.
+    pub(crate) identity: Vec<IdentityHeader>,
     /// A secrets mount is configured.
     pub(crate) secrets_mount: bool,
 }
@@ -133,13 +136,14 @@ fn is_field_name(s: &str) -> bool {
 }
 
 /// The defaults, less any a configured identity header now names, then the operator's names.
-fn parse_ceiling(raw: &str, deny: &BTreeSet<String>) -> Result<Vec<String>, String> {
+fn parse_ceiling(raw: &str, deny: &BTreeSet<String>, identity: &[IdentityHeader]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for d in DEFAULT_CEILING {
         if deny.contains(d) {
+            let var = identity.iter().find(|i| i.name.trim().eq_ignore_ascii_case(d)).map_or("the authentication configuration", |i| i.source);
             tracing::info!(
                 target: crate::telemetry::facade::TARGET_BOOT,
-                "'{d}' leaves the default request-header ceiling: the server reads identity from it (authentication configuration)"
+                "'{d}' leaves the default request-header ceiling: {var} names it as a header the server reads identity from"
             );
         } else {
             out.push(d.to_string());
@@ -209,8 +213,9 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     if !handlers {
         return Ok(None);
     }
-    let deny = fixed_deny(&v.trusted_headers);
-    let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny)?;
+    let names: Vec<String> = v.trusted_headers.iter().cloned().chain(v.identity.iter().map(|i| i.name.clone())).collect();
+    let deny = fixed_deny(&names);
+    let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny, &v.identity)?;
     let redirect_origins = parse_origins(v.redirect_origins.unwrap_or(""))?;
     Ok(Some(HttpVerbsConfig {
         ceiling,
@@ -227,19 +232,29 @@ impl HttpVerbsConfig {
     }
 }
 
-/// The header names the server reads the caller's identity from, taken from the resolved
+/// A header the server reads identity from, with the variable that names it.
+#[derive(Clone, Debug)]
+pub(crate) struct IdentityHeader {
+    pub(crate) name: String,
+    pub(crate) source: &'static str,
+}
+
+/// The headers the server reads the caller's identity from, taken from the resolved
 /// authentication configuration. Both destructurings are exhaustive, so a header that auth
 /// starts reading fails to compile here until it is classed (ADR-0161 D12).
-pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Option<&crate::oidc::OidcConfig>) -> Vec<String> {
+pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Option<&crate::oidc::OidcConfig>) -> Vec<IdentityHeader> {
     let crate::auth::TrustedHeaders { subject_header, roles_header, scopes_header, groups_header } = trusted;
-    let mut out: Vec<String> = [subject_header, roles_header, scopes_header, groups_header]
-        .into_iter()
-        .flatten()
-        .filter(|h| !h.trim().is_empty())
-        .cloned()
-        .collect();
+    let mut out: Vec<IdentityHeader> = [
+        (subject_header, "RESTACT_TRUSTED_IDENTITY_HEADER"),
+        (roles_header, "RESTACT_TRUSTED_ROLES_HEADER"),
+        (scopes_header, "RESTACT_TRUSTED_SCOPES_HEADER"),
+        (groups_header, "RESTACT_TRUSTED_GROUPS_HEADER"),
+    ]
+    .into_iter()
+    .filter_map(|(h, source)| h.as_ref().filter(|h| !h.trim().is_empty()).map(|h| IdentityHeader { name: h.clone(), source }))
+    .collect();
     if let Some(crate::oidc::OidcConfig { header, issuer: _, jwks_url: _, audience: _, subject_claim: _, ttl_secs: _ }) = oidc {
-        out.push(header.clone());
+        out.push(IdentityHeader { name: header.clone(), source: "RESTACT_OIDC_JWT_HEADER" });
     }
     out
 }
@@ -247,7 +262,7 @@ pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Opti
 /// Read the switches and lists from the environment. A bad value is a boot refusal naming the
 /// variable. `secrets_mount` is whether the boot-verified secrets backend is open, and
 /// `identity_headers` the names [`identity_headers`] resolved.
-pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<String>) -> Result<Option<HttpVerbsConfig>, String> {
+pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<IdentityHeader>) -> Result<Option<HttpVerbsConfig>, String> {
     let get = |k: &str| crate::env_set(k);
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
@@ -256,7 +271,8 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<String>
         webhook: webhook.as_deref(),
         request_headers: request_headers.as_deref(),
         redirect_origins: redirect_origins.as_deref(),
-        trusted_headers: identity_headers,
+        trusted_headers: Vec::new(),
+        identity: identity_headers,
         secrets_mount,
     })?;
     // Not an error: the token is simply not offered (ADR-0161 D1).

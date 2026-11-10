@@ -31,8 +31,11 @@ as it was: the parameters are unknown and no config exists.
   boot. A default that a configured identity header also names leaves the ceiling, so the operator
   is never refused for a name they did not write.
 - **The fixed deny** is the draft's credential and proxy-assertion fields, the connection-specific
-  fields and every header the host reads identity from: the four `RESTACT_TRUSTED_*_HEADER` names and
-  `RESTACT_OIDC_JWT_HEADER`. A ceiling entry the operator writes that names one refuses boot.
+  fields and every header the host reads identity from. `serve()` passes its resolved
+  `TrustedHeaders` and `OidcConfig` to `identity_headers`, which lists each header with the variable
+  that names it. It destructures both types field by field with no `..`, so a header that
+  authentication starts reading fails to compile until it is added to the deny. A ceiling entry the
+  operator writes that names one refuses boot.
 - **Redirect origins** (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`) are `https` origins with no path,
   query, fragment or credentials, stored as the `url` crate serializes them (a default port is
   dropped), so the edge compares them by equality.

@@ -761,8 +761,17 @@ fn the_identity_headers_come_from_the_resolved_auth_configuration() {
     use crate::http_verb::identity_headers;
     assert!(identity_headers(&crate::auth::TrustedHeaders::default(), None).is_empty(), "no auth, no names");
     for (cell, trusted, oidc) in auth_cells() {
-        let got: Vec<String> = identity_headers(&trusted, oidc.as_ref()).iter().map(|n| n.to_ascii_lowercase()).collect();
+        let ids = identity_headers(&trusted, oidc.as_ref());
+        let got: Vec<String> = ids.iter().map(|n| n.name.to_ascii_lowercase()).collect();
         assert_eq!(got, ["x-from-auth"], "{cell}");
+        let want = match cell {
+            "subject_header" => "RESTACT_TRUSTED_IDENTITY_HEADER",
+            "roles_header" => "RESTACT_TRUSTED_ROLES_HEADER",
+            "scopes_header" => "RESTACT_TRUSTED_SCOPES_HEADER",
+            "groups_header" => "RESTACT_TRUSTED_GROUPS_HEADER",
+            _ => "RESTACT_OIDC_JWT_HEADER",
+        };
+        assert_eq!(ids[0].source, want, "{cell}: the variable that names it");
     }
     let all = crate::auth::TrustedHeaders {
         subject_header: Some("X-S".into()),
@@ -771,7 +780,7 @@ fn the_identity_headers_come_from_the_resolved_auth_configuration() {
         groups_header: Some("X-G".into()),
     };
     let oidc = auth_cells().pop().and_then(|c| c.2);
-    let mut got: Vec<String> = identity_headers(&all, oidc.as_ref()).iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut got: Vec<String> = identity_headers(&all, oidc.as_ref()).iter().map(|n| n.name.to_ascii_lowercase()).collect();
     got.sort();
     assert_eq!(got, ["x-c", "x-from-auth", "x-g", "x-r", "x-s"]);
 }
@@ -787,10 +796,10 @@ fn every_resolved_identity_header_reaches_the_fixed_deny_at_boot() {
     assert!(ok.expect("parses").is_some(), "control");
     for (cell, trusted, oidc) in auth_cells() {
         let ids = identity_headers(&trusted, oidc.as_ref());
-        let e = config_from_values(&EnvValues { request_headers: Some(name), trusted_headers: ids.clone(), ..on() })
+        let e = config_from_values(&EnvValues { request_headers: Some(name), identity: ids.clone(), ..on() })
             .expect_err(&format!("{cell} names the header, so a ceiling holding it must refuse boot"));
         assert!(e.contains(ENV_REQUEST_HEADERS), "{cell}: {e}");
-        let c = cfg(&EnvValues { trusted_headers: ids, ..on() });
+        let c = cfg(&EnvValues { identity: ids, ..on() });
         assert!(c.deny.contains(name), "{cell}: the deny holds the configured header: {:?}", c.deny);
         assert!(!c.allows_header(name), "{cell}: no deployment may declare it");
     }
@@ -819,7 +828,7 @@ fn the_switches_and_lists_are_read_from_their_own_variables() {
 async fn a_declared_oidc_token_header_is_refused_like_an_unlisted_name() {
     let (_, trusted, oidc) = auth_cells().pop().expect("the oidc cell");
     let ids = crate::http_verb::identity_headers(&trusted, oidc.as_ref());
-    let cfg = config_from_values(&EnvValues { request_headers: Some("x-a"), trusted_headers: ids, ..on() })
+    let cfg = config_from_values(&EnvValues { request_headers: Some("x-a"), identity: ids, ..on() })
         .expect("parses")
         .expect("on");
     let st = http_state(Some(cfg));
