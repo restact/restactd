@@ -63,6 +63,13 @@ pub(crate) async fn acquire_wasm_permit(
     Some(InflightPermit(permit))
 }
 
+/// Take an in-flight wasm permit without waiting; `None` means the host is saturated.
+pub(crate) fn try_acquire_wasm_permit(limiter: &Arc<tokio::sync::Semaphore>) -> Option<InflightPermit> {
+    let permit = limiter.clone().try_acquire_owned().ok()?;
+    crate::telemetry::facade::record_invoke_inflight(1);
+    Some(InflightPermit(Some(permit)))
+}
+
 pub(crate) async fn run_wasm_blocking<F, R>(
     limiter: &Arc<tokio::sync::Semaphore>,
     f: F,
