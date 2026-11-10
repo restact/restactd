@@ -445,6 +445,10 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
                     out.push('#');
                     out.push_str(f);
                 }
+                // A dot segment can leave a leading `//`, which a client reads as another host.
+                if out.starts_with("//") {
+                    return refuse("Location is a network-path reference (second character is /)");
+                }
                 serialized_within_limit(out)
             }
             _ => refuse("Location does not resolve to the server's origin"),

@@ -86,14 +86,16 @@ detail names the rule and the field, never the value the verb supplied.
   fixed placeholder origin `https://origin.invalid`, because the text check alone misses what a
   browser's parser does and the resolution alone misses other clients. The absolute form needs the
   `listed-origins` grant and an exact origin match. The value sent is the `url` crate's serialization
-  (path, query and fragment for the path form, the whole URL for a listed origin), never the verb's
-  text, and a serialization over 2048 bytes is refused.
+  (path, query and fragment for the path form, the whole URL for a listed origin), not the verb's
+  text. A serialization over 2048 bytes is refused, and so is a path form whose serialization begins
+  `//` (a dot segment can leave one).
 - **One setter entry.** `validate_header` runs the allowlist, the value characters and the field's
   own rule, and returns the exact value to store. `check_response` returns the stored fields. The
   8192-byte total is checked twice: on the verb's raw values first, before any field is parsed,
   then on the stored values. Every path that emits a header (the engine, the edge, the isolation
-  parent) emits the stored value: for `Content-Disposition`, the host's own build; for the others,
-  the verb's validated text (`Cache-Control` trimmed; `Location` serialized).
+  parent) emits the stored value: for `Content-Disposition`, the host's own build; for `Cache-Control`
+  and `Content-Language`, the validated text (`Cache-Control` trimmed); for `Location`, the checked
+  serialization. The stored value is the one sent.
 - **Assembled checks.** `check_response` runs every field rule and the cross-field ones: a `204`
   has no body, `Location` comes only with `201`, `302` or `303`, and a `302` or `303` needs both a
   `Location` and a grant.
