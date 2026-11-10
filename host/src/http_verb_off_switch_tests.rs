@@ -14,7 +14,7 @@
 //!
 //! Expected to fail until the stamp, the advertised token and the union check exist. Notes for the
 //! implementer: discovery advertises `verb-http-handler` exactly when `http_verbs` is `Some`; the
-//! stamp is not shown as `requiresFeatures` on discovery or `/openapi.json`.
+//! stamp is listed in `requiresFeatures`, merged with the declared tokens.
 
 use std::sync::Arc;
 
@@ -426,10 +426,10 @@ async fn discovery_and_openapi_leave_the_verb_out_while_the_switch_is_off_and_li
     }
 }
 
-/// The stamp is the server's, so discovery and `/openapi.json` show only the tokens the deployer
-/// declared as `requiresFeatures`.
+/// The stamp is the server's addition, and it is shown: `requiresFeatures` on discovery and
+/// `/openapi.json` holds the derived token, merged with the deployer's own without a duplicate.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_stamp_is_not_shown_as_a_declared_requirement() {
+async fn the_stamp_appears_in_requires_features_merged_with_the_declared_tokens() {
     for be in backends() {
         let st = open(be.store.clone(), true);
         let tok = token("alice");
@@ -447,10 +447,16 @@ async fn the_stamp_is_not_shown_as_a_declared_requirement() {
                 .map(|o| o["x-restact-verb"].clone())
                 .expect("documented")
         };
-        assert!(entry(&bare)["verb"].get("requiresFeatures").is_none(), "[{}] discovery: {}", be.name, entry(&bare));
-        assert!(op(&bare).get("requiresFeatures").is_none(), "[{}] /openapi.json: {}", be.name, op(&bare));
-        assert_eq!(entry(&declared)["verb"]["requiresFeatures"], json!(["data-plane"]), "[{}]", be.name);
-        assert_eq!(op(&declared)["requiresFeatures"], json!(["data-plane"]), "[{}]", be.name);
+        let set = |v: &Value| {
+            let mut t: Vec<String> = v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            t.sort();
+            t
+        };
+        assert_eq!(set(&entry(&bare)["verb"]["requiresFeatures"]), [HTTP_TOKEN], "[{}] discovery: {}", be.name, entry(&bare));
+        assert_eq!(set(&op(&bare)["requiresFeatures"]), [HTTP_TOKEN], "[{}] /openapi.json: {}", be.name, op(&bare));
+        let want = ["data-plane", HTTP_TOKEN];
+        assert_eq!(set(&entry(&declared)["verb"]["requiresFeatures"]), want, "[{}] discovery, merged", be.name);
+        assert_eq!(set(&op(&declared)["requiresFeatures"]), want, "[{}] /openapi.json, merged", be.name);
     }
 }
 
