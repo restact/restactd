@@ -114,6 +114,7 @@ Boundaries:
   the anonymous-open default, where everyone is `anonymous`) and readable by anyone. Declare a property
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
+- **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /v1` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
@@ -194,9 +195,17 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   attributes or the bytes is `503` (`unavailable`, the fixed message "the object store could not be
   read"). A `$blob` reference whose bytes the store does not have, or whose bytes fail the content-hash
   check, is `500` (`internal`, "the stored value is damaged"); the hash and the store error are logged
-  with the escaped path, never sent. Absent and unreadable objects are `404`; the one exception is a
+  with the escaped path, never sent. A read that loses the race with an overwrite of the same object
+  (the old bytes were reclaimed between reading the attributes and the bytes) reads the object again;
+  after three lost races it answers `503` (`unavailable`, with the fixed read message above; a
+  verb's `get-bytes` fails with "the object changed while it was being read; retry"). Absent and unreadable objects are `404`; the one exception is a
   governing policy that cannot be resolved, which is `503`. A verb's `get-bytes` / `get-bytes-at` fail the invocation
   with the same status instead of returning no value.
+  A verb's `get`, `get-at`, `shape` and `shape-at`, and the load of its bound object before it runs, do the same
+  for a store fault: the invocation fails `503`, and absent or unreadable still reads as no value.
+- Bytes are deleted once no object references them (see [Binary values and reclamation](operate/storage.md#binary-values-and-reclamation)). A binary write whose bytes were
+  reclaimed before it committed, which needs a pin that expired or a node racing the reclaim, answers
+  `503` (`unavailable`, "the object store could not be written: the binary value was reclaimed before it committed; retry") and commits nothing.
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
@@ -359,6 +368,14 @@ since it never has the grant `deny` would withhold.
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
 `201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
+
+**`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
+
+```
+Restact-Warning: accessor-read-boundary;verb=get;target=object
+```
+
+`verb` is `get` or `list`. `target` is `object` for a concrete route, where the check reads the object the verb is deployed on, and `instance` for a pattern route whose only `{…}` is the last segment, where it reads the policy a new instance gets without its own (the default, or the nearest governing anchor). The header appears only when the caller manages what it needs to look at, and never for any other route shape, a refused read or a store fault. Both `201` and `204` carry it; a code-only `PUT` or a rollback keeps the policy and sends nothing. The check follows `readers:` matchers one level when the caller manages the object they name, at most 8 of them, each costing a read of that object and its ancestors. It does not see a `$policy` widened afterwards, an instance created with its own wider policy, or descendants served through the ancestry walk, so silence is not a guarantee. The header is advisory, is not advertised in discovery and does not change the status or body; a client ignores members it does not know. A browser client reads it when [`RESTACT_CORS_ALLOW_ORIGIN`](configuration.md) is set. The `restact` command line prints it and the [`restact mcp` bridge](../cli/docs/mcp/README.md) returns it. The rule behind it is in the data plane's boundaries above.
 
 **Born private (feature `verb-private-default`).** A new verb's policy admits only its
 owner (the deployer) for `read`, `execute` and `write`: other principals see it in discovery but
