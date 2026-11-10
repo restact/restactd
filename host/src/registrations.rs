@@ -1650,6 +1650,7 @@ mod r3_i1_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

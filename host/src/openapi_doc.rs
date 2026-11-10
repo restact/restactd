@@ -166,7 +166,7 @@ fn apply_schemas(
             let param = serde_json::json!({
                 "name": "input", "in": "query", "required": false,
                 "description": "The function's input as JSON text (feature query-input); a request \
-                                body wins when both are present.",
+                                carrying both this parameter and a body is refused (400).",
                 "content": {"application/json": {"schema": r}}
             });
             match op.get_mut("parameters").and_then(|p| p.as_array_mut()) {

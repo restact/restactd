@@ -359,6 +359,9 @@ pub struct DeployOptions {
     /// (`upload_module`), so this is always either absent or already valid by
     /// the time it reaches `deploy`/`deploy_source`.
     pub description: Option<String>,
+    /// Feature tokens the verb needs, declared at deploy (`?requires=`); already validated
+    /// against the advertised features at the management plane.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137): documentation only, already
     /// validated at the management plane.
     pub schemas: crate::registry::VerbSchemas,

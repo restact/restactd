@@ -36,6 +36,8 @@ mod coordinator;
 mod events;
 mod shared;
 mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use coordinator::PgCoordinator;
 pub use events::PgEventTransport;
@@ -97,6 +99,33 @@ pub(crate) struct PgBackend {
     /// for a query (review SEC-H2/P-H5): even with a server `statement_timeout`, a wedged
     /// dedicated runtime could otherwise pin a blocking-pool thread forever.
     op_timeout: Duration,
+    /// The test connection budget this backend holds until it drops (restact#1166).
+    #[cfg(test)]
+    budget: std::sync::OnceLock<test_support::Budget>,
+}
+
+/// The per-pool connection caps of one backend.
+#[derive(Clone, Copy)]
+struct PoolSizes {
+    query: u32,
+    lock: u32,
+    listener: u32,
+}
+
+impl PoolSizes {
+    /// What a server uses: the env-tunable query and lock pools and a small listener pool.
+    fn from_env() -> Self {
+        Self {
+            query: env_u64("RESTACT_PG_POOL_SIZE", 16).max(1) as u32,
+            lock: env_u64("RESTACT_PG_LOCK_POOL_SIZE", 16).max(1) as u32,
+            listener: 4,
+        }
+    }
+
+    /// The isolation worker's: one lazy connection each for queries and locks.
+    fn worker() -> Self {
+        Self { query: 1, lock: 1, listener: 4 }
+    }
 }
 
 impl Drop for PgBackend {
@@ -113,16 +142,14 @@ impl PgBackend {
     /// Connect to `url`, build the dedicated runtime, and run migrations. Safe to
     /// call from an async context: it bridges via [`run_blocking`] (never `block_on`
     /// on the caller), and on failure shuts the runtime down non-blocking.
-    pub(crate) fn connect(url: &str) -> io::Result<Arc<Self>> {
+    fn connect_sized(url: &str, sizes: PoolSizes) -> io::Result<Arc<Self>> {
         // Headroom for the concurrent load the parent drives: each object write runs
         // an advisory-lock holder + its query tasks, and every publish adds an
         // INSERT/NOTIFY + the LISTEN loop's catch-up SELECT (ADR-0050). Pool sizes are
         // env-tunable (review P-C2/SEC-M5: the lock pool bounds concurrent object
         // writes, so a low fixed cap is a silent write-throughput ceiling).
         let threads = env_u64("RESTACT_PG_RUNTIME_THREADS", 4).max(1) as usize;
-        let query_conns = env_u64("RESTACT_PG_POOL_SIZE", 16).max(1) as u32;
-        let lock_conns = env_u64("RESTACT_PG_LOCK_POOL_SIZE", 16).max(1) as u32;
-        Self::connect_inner(url, threads, query_conns, lock_conns, true, false)
+        Self::connect_inner(url, threads, sizes, true, false)
     }
 
     /// Connect a MINIMAL backend for the process-isolation worker (ADR-0050 Phase 8):
@@ -134,7 +161,7 @@ impl PgBackend {
     /// opens none. (The worker sets no event transport — it captures events and the
     /// parent republishes — so [`connect_worker`] builds only the store + coordinator.)
     pub(crate) fn connect_worker(url: &str) -> io::Result<Arc<Self>> {
-        Self::connect_inner(url, 1, 1, 1, false, true)
+        Self::connect_inner(url, 1, PoolSizes::worker(), false, true)
     }
 
     /// Shared connect path: build the dedicated runtime, connect the query + lock pools,
@@ -146,8 +173,7 @@ impl PgBackend {
     fn connect_inner(
         url: &str,
         worker_threads: usize,
-        query_conns: u32,
-        lock_conns: u32,
+        sizes: PoolSizes,
         migrate: bool,
         lazy: bool,
     ) -> io::Result<Arc<Self>> {
@@ -182,27 +208,36 @@ impl PgBackend {
                 PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire)
             };
             let pool = if lazy {
-                mk(query_conns).connect_lazy_with(opts.clone())
+                mk(sizes.query).connect_lazy_with(opts.clone())
             } else {
-                connect_pool_with_retry(mk(query_conns), opts.clone(), "query").await?
+                connect_pool_with_retry(mk(sizes.query), opts.clone(), "query").await?
             };
             if migrate {
                 MIGRATOR.run(&pool).await.map_err(to_io)?;
             }
             let lock_pool = if lazy {
-                mk(lock_conns).connect_lazy_with(opts.clone())
+                mk(sizes.lock).connect_lazy_with(opts.clone())
             } else {
-                connect_pool_with_retry(mk(lock_conns), opts.clone(), "lock").await?
+                connect_pool_with_retry(mk(sizes.lock), opts.clone(), "lock").await?
             };
             // LISTEN connections live on their own LAZY pool (review P-M2): a slot opens
             // only when a listener connects, never pinning a query slot. Lazy even on the
             // parent so it can't fail the eager connect; the LISTEN loops retry anyway.
-            let listener_pool = mk(4).connect_lazy_with(opts);
+            let listener_pool = mk(sizes.listener).connect_lazy_with(opts);
             Ok((pool, lock_pool, listener_pool))
         });
         match result {
             Ok((pool, lock_pool, listener_pool)) => {
-                Ok(Arc::new(Self { rt: Some(rt), handle, pool, lock_pool, listener_pool, op_timeout }))
+                Ok(Arc::new(Self {
+                    rt: Some(rt),
+                    handle,
+                    pool,
+                    lock_pool,
+                    listener_pool,
+                    op_timeout,
+                    #[cfg(test)]
+                    budget: std::sync::OnceLock::new(),
+                }))
             }
             Err(e) => {
                 // Don't block-drop `rt` in this async context (it would panic).
@@ -210,6 +245,18 @@ impl PgBackend {
                 Err(e)
             }
         }
+    }
+
+    /// Hold `budget` for this backend's life; the first call wins.
+    #[cfg(test)]
+    pub(crate) fn attach_budget(&self, budget: test_support::Budget) {
+        let _ = self.budget.set(budget);
+    }
+
+    /// Units this backend holds.
+    #[cfg(test)]
+    pub(crate) fn budget_units(&self) -> u32 {
+        self.budget.get().map_or(0, |b| b.units())
     }
 
     /// A cloneable handle to the query pool (cheap — `PgPool` is an `Arc` inside).
@@ -272,27 +319,16 @@ pub struct PgBackends {
 }
 
 /// Connect the PostgreSQL backend (running migrations once) and build all the backends
-/// over the shared connection backend. Also starts the background prune loop.
-#[cfg(test)]
-pub fn connect(url: &str) -> io::Result<PgBackends> {
-    connect_with_object_cap(url, None)
-}
-
-/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap). The event log's
-/// bounds come from the environment; a bad value is an error, so the host does not start.
+/// over the shared connection backend, with the per-owner object cap the store enforces
+/// (`None`: no cap). Also starts the background prune loop. The event log's bounds come
+/// from the environment; a bad value is an error, so the host does not start.
 pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
-    connect_inner(url, object_cap, event_log_bounds_from_env()?)
+    connect_inner(url, object_cap, event_log_bounds_from_env()?, PoolSizes::from_env())
 }
 
-/// [`connect`] with explicit event-log bounds (the test seam: several calls on one URL are several nodes).
-#[cfg(test)]
-pub(crate) fn connect_with_event_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
-    connect_inner(url, None, bounds)
-}
-
-fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> io::Result<PgBackends> {
+fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds, sizes: PoolSizes) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
-    let backend = PgBackend::connect(url)?;
+    let backend = PgBackend::connect_sized(url, sizes)?;
     spawn_prune_loop(&backend);
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
     // connected. A failed read fails the connect.
@@ -798,6 +834,11 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     Ok(opts)
 }
 
+// The contract compares the budget's constants, which clippy reads as constant assertions.
+#[cfg(test)]
+#[allow(clippy::assertions_on_constants)]
+mod budget_tests;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{connect_audit, connect_options, parse_resync_interval, run_blocking};
@@ -834,13 +875,6 @@ pub(crate) mod tests {
                 None => std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT"),
             }
         }
-    }
-
-    /// Connect a test backend under `ENV_LOCK`, so the connect never reads
-    /// `RESTACT_PG_ALLOW_PLAINTEXT` while a `connect_options` test is editing it.
-    pub(crate) fn connect_serialized(url: &str) -> io::Result<super::PgBackends> {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        super::connect(url)
     }
 
     /// SEC-H1 regression guard: without the opt-out, the downgradeable TLS modes are

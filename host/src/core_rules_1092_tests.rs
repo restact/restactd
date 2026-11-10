@@ -634,13 +634,14 @@ async fn c1092_input_query_feeds_the_accessor_get_paths() {
     }
 }
 
-/// Already holds - pins it: a body still wins over `?input=` on both paths ("the body form stays as it is").
+/// A GET carrying both `?input=` and a body is refused 400 on both paths, never served from either.
 #[tokio::test]
-async fn c1092_a_get_body_still_wins_over_input_query() {
+async fn c1092_a_get_with_both_input_query_and_body_is_refused() {
     let st = echo_state();
     for uri in ["/v1/qi:echo?input=query", "/v1/qa?input=query"] {
         let (s, _, b) = get(&st, uri, "body").await;
-        assert_eq!((s, b.as_str()), (StatusCode::OK, "body"), "{uri}");
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}: {b}");
+        assert!(b.contains("invalid-input"), "{uri}: {b}");
     }
 }
 

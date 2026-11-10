@@ -70,6 +70,8 @@ pub struct DeployedVerb {
     /// `None` for a native (host-registered) verb (that ADR carries no
     /// native-verb description surface).
     pub description: Option<String>,
+    /// Feature tokens the verb requires (`requiresFeatures`); empty for a native verb.
+    pub requires: Vec<String>,
     /// Declared input/output JSON Schemas (ADR-0137); none for a native verb.
     pub schemas: VerbSchemas,
     /// Declared data properties on this verb's object (ADR-0020). Empty = none.
@@ -157,6 +159,8 @@ pub struct VerbInfo {
     /// `description`. `None` for a verb with none declared — the key is then
     /// OMITTED from the descriptor, never emitted as `null`/`""`.
     pub description: Option<String>,
+    /// Feature tokens the verb requires, surfaced as `requiresFeatures` when non-empty.
+    pub requires: Vec<String>,
     /// Declared input/output schemas (ADR-0137), surfaced as `inputSchema`/`outputSchema`.
     pub schemas: VerbSchemas,
     pub data_properties: Vec<PropertyDef>,
@@ -731,6 +735,7 @@ impl Registry {
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    requires: e.dv.requires.clone(),
                     schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
@@ -777,6 +782,7 @@ impl Registry {
                     granted_llm: e.dv.granted_llm,
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
+                    requires: e.dv.requires.clone(),
                     schemas: e.dv.schemas.clone(),
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
@@ -1046,6 +1052,7 @@ mod tests {
             source_sha256: None,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,

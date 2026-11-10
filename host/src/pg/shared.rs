@@ -581,38 +581,18 @@ mod tests {
             eprintln!("SKIP pg_cancelled_operation_error_is_the_full_problem_value: RESTACT_DATABASE_URL unset");
             return;
         };
-        let pg = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            crate::pg::connect(&url).expect("connect postgres")
-        };
+        let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
         crate::shared_state::tests::assert_cancelled_error_shape(pg.shared.as_ref());
     }
 
     /// The scratch connection the `op_list` tests drive directly: a `PgSharedState` over its
     /// own backend (migrated, no prune loop), so a test can also reach the pool.
     fn op_backend(url: &str) -> Arc<PgBackend> {
-        lock_test_backend(url)
+        crate::pg::test_support::backend(url).expect("connect postgres")
     }
 
-    /// A migrated scratch backend that never overwrites a foreign value of the plaintext opt-out:
-    /// `the_connect_audit_test_restores_the_plaintext_optout` parks a sentinel there between its own lock
-    /// holds, and a concurrent write turns that test red. Writes `1` only when the variable is unset,
-    /// accepts any value the host reads as "on", and waits out anything else (bounded).
-    fn lock_test_backend(url: &str) -> Arc<PgBackend> {
-        for _ in 0..500 {
-            {
-                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                if std::env::var_os("RESTACT_PG_ALLOW_PLAINTEXT").is_none() {
-                    std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-                }
-                if matches!(crate::env_switch("RESTACT_PG_ALLOW_PLAINTEXT"), Ok(true)) {
-                    return PgBackend::connect(url).expect("connect postgres");
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        panic!("RESTACT_PG_ALLOW_PLAINTEXT held a foreign value for 10s");
+    fn with_lockers() -> crate::pg::test_support::Scope {
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
     }
 
     fn op_url(what: &str) -> Option<String> {
@@ -836,15 +816,15 @@ mod tests {
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        use sqlx::Connection as _;
         let Some(url) = op_url(what) else { return };
+        let _lockers = with_lockers();
         let (base, query) =
             url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let name = format!("pglk{}x{nanos}", std::process::id());
         let scratch_url = format!("{}/{name}{query}", &base[..slash]);
-        let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
+        let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut admin)
             .await
@@ -880,7 +860,7 @@ mod tests {
             "pg_connections_pin_read_committed_on_a_repeatable_read_database",
             Some("default_transaction_isolation = 'repeatable read'"),
             |url| async move {
-                let backend = lock_test_backend(&url);
+                let backend = op_backend(&url);
                 let pool = backend.pool();
                 let level: String = backend
                     .block(async move {
@@ -906,7 +886,8 @@ mod tests {
     async fn pg_op_create_eviction_does_not_wait_on_locked_rows() {
         use sqlx::Connection as _;
         let Some(url) = op_url("pg_op_create_eviction_does_not_wait_on_locked_rows") else { return };
-        let backend = lock_test_backend(&url);
+        let _lockers = with_lockers();
+        let backend = op_backend(&url);
         let s = Arc::new(PgSharedState::new(backend.clone()));
         let tag = random_op_suffix();
         let owner = format!("evict-lock-{tag}");
@@ -920,7 +901,7 @@ mod tests {
         let unlocked: Vec<String> = (3..=EXTRA).map(id).collect();
 
         // The prune, mid-flight: another connection holds the two oldest rows.
-        let mut other = sqlx::PgConnection::connect(&url).await.expect("locker connection");
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("locker connection");
         let mut held = other.begin().await.expect("begin");
         let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = ANY($1) FOR UPDATE")
             .bind(&locked)
@@ -943,7 +924,7 @@ mod tests {
         };
         assert!(!timed_out, "op_create waited more than 2s on rows another transaction holds");
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed, not answer Saturated");
-        let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         assert_eq!(count_ids(&mut c, &unlocked).await, 0, "the unlocked targets are evicted");
     }
 
@@ -956,7 +937,8 @@ mod tests {
     async fn pg_op_create_eviction_ranks_held_rows_and_locks_only_targets() {
         use sqlx::Connection as _;
         let Some(url) = op_url("pg_op_create_eviction_ranks_held_rows_and_locks_only_targets") else { return };
-        let backend = lock_test_backend(&url);
+        let _lockers = with_lockers();
+        let backend = op_backend(&url);
         let s = Arc::new(PgSharedState::new(backend.clone()));
         let tag = random_op_suffix();
         let owner = format!("evict-rank-{tag}");
@@ -966,7 +948,7 @@ mod tests {
         seed_ops(&backend, &owner, &prefix, MAX_OPERATIONS + EXTRA, true, base);
         let newest = format!("{prefix}{}", MAX_OPERATIONS + EXTRA);
 
-        let mut other = sqlx::PgConnection::connect(&url).await.expect("locker connection");
+        let mut other = crate::pg::test_support::raw_connect(&url).await.expect("locker connection");
         let mut held = other.begin().await.expect("begin");
         let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = $1 FOR UPDATE")
             .bind(&newest)
@@ -988,7 +970,7 @@ mod tests {
         };
         assert!(!timed_out, "op_create waited on a row it does not delete");
         assert!(matches!(created, OpCreate::Created(_)), "op_create must succeed");
-        let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let targets: Vec<String> = (1..=EXTRA).map(|i| format!("{prefix}{i}")).collect();
         assert_eq!(count_ids(&mut c, &targets).await, 0, "every unheld row past the newest MAX_OPERATIONS is evicted");
         let settled: i64 = sqlx::query_scalar("SELECT count(*) FROM operations WHERE owner = $1 AND done")
@@ -1006,7 +988,7 @@ mod tests {
     async fn pg_prune_does_not_wait_on_locked_rows() {
         use sqlx::Connection as _;
         with_scratch("pg_prune_does_not_wait_on_locked_rows", None, |url| async move {
-            let backend = lock_test_backend(&url);
+            let backend = op_backend(&url);
             let tag = random_op_suffix();
             let owner = format!("prune-lock-{tag}");
             let old = format!("pol-{tag}-");
@@ -1020,7 +1002,7 @@ mod tests {
             let free: Vec<String> = (3..=6).map(id).collect();
             let keep = vec![format!("pof-{tag}-1"), format!("por-{tag}-1")];
 
-            let mut other = sqlx::PgConnection::connect(&url).await.expect("locker connection");
+            let mut other = crate::pg::test_support::raw_connect(&url).await.expect("locker connection");
             let mut held = other.begin().await.expect("begin");
             let got: Vec<String> = sqlx::query_scalar("SELECT id FROM operations WHERE id = ANY($1) FOR UPDATE")
                 .bind(&locked)
@@ -1029,7 +1011,7 @@ mod tests {
                 .expect("lock the rows");
             assert_eq!(got.len(), locked.len(), "the fixture must hold both rows");
 
-            let mut pc = sqlx::PgConnection::connect(&url).await.expect("prune connection");
+            let mut pc = crate::pg::test_support::raw_connect(&url).await.expect("prune connection");
             let mut prune = tokio::spawn(async move { crate::pg::prune_tick(&mut pc, now - 1_000).await });
             let waited = tokio::time::timeout(std::time::Duration::from_secs(2), &mut prune).await;
             held.rollback().await.expect("release the held rows");
@@ -1038,7 +1020,7 @@ mod tests {
                 prune.await.expect("prune task");
             }
             assert!(!timed_out, "prune_tick waited more than 2s on rows another transaction holds");
-            let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+            let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connect");
             assert_eq!(count_ids(&mut c, &free).await, 0, "the old settled rows that were free are deleted");
             assert_eq!(count_ids(&mut c, &keep).await, 2, "an in-flight row and a recent row survive");
         })
@@ -1055,8 +1037,7 @@ mod tests {
         seed: &'static str,
         keys: &'static str,
     ) -> (Vec<i64>, Vec<String>) {
-        use sqlx::Connection as _;
-        let mut c = sqlx::PgConnection::connect(url).await.expect("connect");
+        let mut c = crate::pg::test_support::raw_connect(url).await.expect("connect");
         sqlx::query("CREATE TABLE delete_log (n bigint NOT NULL)").execute(&mut c).await.expect("log table");
         sqlx::query(
             "CREATE FUNCTION log_delete() RETURNS trigger LANGUAGE plpgsql AS \
@@ -1089,7 +1070,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_prune_operations_deletes_in_bounded_batches() {
         with_scratch("pg_prune_operations_deletes_in_bounded_batches", None, |url| async move {
-            drop(lock_test_backend(&url));
+            drop(op_backend(&url));
             // 3000 old settled rows, one old in-flight row, one recent settled row.
             let (sizes, left) = prune_logging_statements(
                 &url,
@@ -1115,7 +1096,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_prune_idempotency_deletes_in_bounded_batches() {
         with_scratch("pg_prune_idempotency_deletes_in_bounded_batches", None, |url| async move {
-            drop(lock_test_backend(&url));
+            drop(op_backend(&url));
             let (sizes, left) = prune_logging_statements(
                 &url,
                 "idempotency",

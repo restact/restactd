@@ -109,6 +109,20 @@ pub(crate) fn targeted_invalidation_advertised(state: &AppState) -> bool {
     state.events_enabled && !state.process_isolation
 }
 
+/// The feature tokens `service.features` carries.
+pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSet<String> {
+    service_config_json(state)["features"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Give the executor the set discovery advertises now, so its invocation refusal and the
+/// document cannot disagree. Called after boot and after a reset.
+pub(crate) fn refresh_advertised_features(state: &AppState) {
+    state.exec.set_advertised_features(std::sync::Arc::new(advertised_features(state)));
+}
+
 /// The `service` object of the discovery document — the machine-readable
 /// serviceConfig (draft §Discovery + the companion OpenAPI extension). Factored
 /// out (ADR-0054) so it is the SINGLE source shared by the discovery handler and
@@ -710,6 +724,10 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
     }
+    // Feature tokens the verb requires: public like `description`, omitted when none.
+    if !vi.requires.is_empty() {
+        desc["requiresFeatures"] = serde_json::json!(vi.requires);
+    }
     // Declared schemas (ADR-0137): public documentation like `description`, so
     // emitted in BOTH the full and the redacted form, never gated on `redact`.
     if let Some(v) = &vi.schemas.input {
@@ -868,6 +886,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            requires: Vec::new(),
             schemas: crate::registry::VerbSchemas {
                 input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
                 output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
@@ -987,6 +1006,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1091,6 +1111,7 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
