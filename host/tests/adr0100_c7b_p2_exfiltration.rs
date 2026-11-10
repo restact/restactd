@@ -11,7 +11,7 @@
 //!   sentinel drives `restact.access` events (the access line interpolates
 //!   the concrete path, D4's never-list) and a `restact.wasm` event emitted
 //!   on the `run_wasm_blocking` `spawn_blocking` hop (the B.5 context carry:
-//!   the `@shared/<def>` object-data persist-skipped line, driven by a
+//!   the `@shared/<def>` snapshot-load fault line, driven by a
 //!   non-JSON state file for the verb's shared key — the store-layer event a
 //!   request can reach; `restact.store`'s own three sites are boot-time
 //!   only at 3b78013). ABSENCE: the sentinel, in plain / percent / base64 /
@@ -160,8 +160,9 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
         ],
     );
 
-    // Fixture: a shared-scope verb whose `@shared/<def>` key cannot be
-    // reloaded, so its post-invocation persist logs on the blocking hop.
+    // Fixture: a shared-scope verb whose `@shared/<def>` key is unreadable. The
+    // invocation fails closed (503) before the verb runs, and the snapshot-load
+    // fault is the `restact.wasm` record emitted on the blocking hop.
     assert_eq!(host.deploy_js("c7bdef/{id}:touch", "action", SHARED_TOUCH_JS), 201, "deploy fixture verb");
     let props = host.put("/v1/c7bdef/{id}:touch/props", r#"[{"name":"count","scope":"shared"}]"#);
     assert_eq!(props, 204, "declare the shared property on the fixture verb");
@@ -173,9 +174,9 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     assert!((200..300).contains(&host.put(&obj, r#"{"k":"v"}"#)), "PUT {obj}");
     assert_eq!(host.get(&obj), 200, "GET {obj}");
     let inv = format!("/v1/c7bdef/{SENTINEL}:touch");
-    assert_eq!(host.post(&inv, ""), 503, "POST {inv}: the unreadable shared scope fails the commit");
+    assert_eq!(host.post(&inv, ""), 503, "POST {inv}: the unreadable shared scope fails the invocation closed");
 
-    let persist_marker = "object-data persist skipped for '@shared/c7bdef/";
+    let persist_marker = "object store read failed for '@shared/c7bdef/";
     let stderr = stderr_when(&host, |t| {
         t.contains(persist_marker)
             && json_lines(t)
@@ -210,7 +211,7 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
         .find(|j| s(j, "target") == "restact.wasm" && s(j, "message").contains(persist_marker))
         .unwrap_or_else(|| {
             panic!(
-                "control: the blocking-hop `restact.wasm` persist-skipped line must be on stderr; stderr:\n{stderr_final}"
+                "control: the blocking-hop `restact.wasm` snapshot-fault line must be on stderr; stderr:\n{stderr_final}"
             )
         });
     let lifecycle_line = lines

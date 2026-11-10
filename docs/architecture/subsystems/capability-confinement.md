@@ -30,7 +30,7 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 `host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller.
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
-`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read` / `buffered_prop_write_check` / `object_get_at` in
+`get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
 (`object_read_allowed` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's

@@ -519,7 +519,7 @@ fn js_runner() -> Option<PathBuf> {
 /// A verb whose commit-time store access fails answers 503 `unavailable` (restact#947); the
 /// failure is still logged, and these cells assert the log lines.
 fn assert_unavailable((status, body): (u16, String)) {
-    assert_eq!(status, 503, "a store failure at commit fails the call: {body}");
+    assert_eq!(status, 503, "a store fault fails the call closed: {body}");
     assert!(body.contains("unavailable"), "the problem code is `unavailable`: {body}");
 }
 
@@ -969,35 +969,35 @@ fn write_state_file(data_dir: &Path, path: &str, content: &[u8]) {
 
 const NOT_JSON: &[u8] = b"c7s-not-json";
 
-/// `wasm_exec.rs:834` -- the reload under the lock failed for the caller's
-/// path (a non-JSON state file: `{e}` is serde's position-only text here).
+/// The snapshot load of the caller's path failed (a non-JSON state file: `{e}` is serde's
+/// position-only text here), so the invocation fails closed with one store-fault record.
 #[test]
-fn sec_p1_persist_skipped_reload_failed_is_one_escaped_record() {
+fn sec_p1_snapshot_read_fault_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
     assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
-        "warning: object-data persist skipped for 'things/x",
+        "object store read failed for 'things/x",
     ));
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: object-data persist skipped for '{FORGED_PATH_ESC}' (reload failed: expected value at line 1 column 1)"
+            "object store read failed for '{FORGED_PATH_ESC}': expected value at line 1 column 1"
         ),
         true,
     );
 }
 
 #[test]
-fn sec_p1_persist_skipped_ordinary_path_byte_identical() {
+fn sec_p1_snapshot_read_fault_ordinary_path_byte_identical() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
     assert_unavailable(host.post("things/plain:touch", ""));
-    let expected = "warning: object-data persist skipped for 'things/plain' (reload failed: expected value at line 1 column 1)";
+    let expected = "object store read failed for 'things/plain': expected value at line 1 column 1";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         has_line(&stderr, expected),
@@ -1005,10 +1005,10 @@ fn sec_p1_persist_skipped_ordinary_path_byte_identical() {
     );
 }
 
-/// `wasm_exec.rs:931` -- under `RESTACT_CONSISTENCY=atomic-invocation`, the
-/// commit's reload of the caller's path failed.
+/// The same snapshot fault under `RESTACT_CONSISTENCY=atomic-invocation`; the commit never
+/// runs. The commit-path lines' targets are pinned by a lib test.
 #[test]
-fn sec_p1_atomic_commit_discarded_is_one_escaped_record() {
+fn sec_p1_snapshot_read_fault_atomic_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
@@ -1018,19 +1018,19 @@ fn sec_p1_atomic_commit_discarded_is_one_escaped_record() {
     write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
     assert_unavailable(host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""));
     let stderr = host.stderr_when(record_seen(
-        "warning: atomic-invocation commit DISCARDED (reload of 'things/x",
+        "object store read failed for 'things/x",
     ));
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: atomic-invocation commit DISCARDED (reload of '{FORGED_PATH_ESC}' failed: expected value at line 1 column 1)"
+            "object store read failed for '{FORGED_PATH_ESC}': expected value at line 1 column 1"
         ),
         true,
     );
 }
 
 #[test]
-fn sec_p1_atomic_commit_discarded_ordinary_path_byte_identical() {
+fn sec_p1_snapshot_read_fault_atomic_ordinary_path_byte_identical() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
@@ -1040,7 +1040,7 @@ fn sec_p1_atomic_commit_discarded_ordinary_path_byte_identical() {
     write_state_file(&host.data_dir, "things/plain", NOT_JSON);
     assert_unavailable(host.post("things/plain:touch", ""));
     let expected =
-        "warning: atomic-invocation commit DISCARDED (reload of 'things/plain' failed: expected value at line 1 column 1)";
+        "object store read failed for 'things/plain': expected value at line 1 column 1";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         has_line(&stderr, expected),
@@ -2796,9 +2796,9 @@ fn sec_f2_verb_query_store_error_never_echoes_a_stored_number() {
     verb_query_store_error(STORED_NUMBER, STORED_NUMBER_SENTINEL);
 }
 
-/// The verb WRITE path's reload (`wasm_exec.rs:834`, and `:931` under
-/// atomic-invocation) prints the same `{e}`.
-fn verb_write_reload_failed(content: &[u8], sentinel: &str, atomic: bool, json: bool) {
+/// A verb bound to an unreadable object fails closed at the snapshot load (also under
+/// atomic-invocation); the store-fault record prints position-only `{e}`.
+fn verb_snapshot_read_fault(content: &[u8], sentinel: &str, atomic: bool, json: bool) {
     let Some(runner) = js_runner() else { return };
     let mut env = vec![("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))];
     if atomic {
@@ -2811,43 +2811,41 @@ fn verb_write_reload_failed(content: &[u8], sentinel: &str, atomic: bool, json: 
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     write_state_file(&host.data_dir, "things/f2", content);
     let (status, body) = host.post("things/f2:touch", "");
-    assert_eq!(status, 503, "a store failure at commit fails the call: {body}");
+    assert_eq!(status, 503, "an unreadable bound object fails the call closed: {body}");
     assert!(
         !body.contains(sentinel),
         "the HTTP body never carries the stored value: {body}"
     );
-    let prefix = if atomic {
-        "warning: atomic-invocation commit DISCARDED (reload of 'things/f2' failed: "
-    } else {
-        "warning: object-data persist skipped for 'things/f2' (reload failed: "
-    };
-    let stderr = host.stderr_when(|s| s.contains("reload"));
+    // The unreadable bound instance fails the invocation closed at the snapshot load, so
+    // the store-fault record is the line that carries the path.
+    let prefix = "object store read failed for 'things/f2': ";
+    let stderr = host.stderr_when(|s| s.contains(prefix));
     assert_absent_with_presence(&stderr, sentinel, prefix, json);
 }
 
 #[test]
-fn sec_f2_verb_write_reload_failed_never_echoes_a_stored_string() {
-    verb_write_reload_failed(STORED_STRING, STORED_STRING_SENTINEL, false, false);
+fn sec_f2_verb_snapshot_read_fault_never_echoes_a_stored_string() {
+    verb_snapshot_read_fault(STORED_STRING, STORED_STRING_SENTINEL, false, false);
 }
 
 #[test]
-fn sec_f2_json_format_verb_write_reload_failed_never_echoes_a_stored_string() {
-    verb_write_reload_failed(STORED_STRING, STORED_STRING_SENTINEL, false, true);
+fn sec_f2_json_format_verb_snapshot_read_fault_never_echoes_a_stored_string() {
+    verb_snapshot_read_fault(STORED_STRING, STORED_STRING_SENTINEL, false, true);
 }
 
 #[test]
-fn sec_f2_verb_write_reload_failed_never_echoes_a_stored_number() {
-    verb_write_reload_failed(STORED_NUMBER, STORED_NUMBER_SENTINEL, false, false);
+fn sec_f2_verb_snapshot_read_fault_never_echoes_a_stored_number() {
+    verb_snapshot_read_fault(STORED_NUMBER, STORED_NUMBER_SENTINEL, false, false);
 }
 
 #[test]
-fn sec_f2_atomic_commit_reload_failed_never_echoes_a_stored_string() {
-    verb_write_reload_failed(STORED_STRING, STORED_STRING_SENTINEL, true, false);
+fn sec_f2_atomic_commit_snapshot_read_fault_never_echoes_a_stored_string() {
+    verb_snapshot_read_fault(STORED_STRING, STORED_STRING_SENTINEL, true, false);
 }
 
 #[test]
-fn sec_f2_atomic_commit_reload_failed_never_echoes_a_stored_number() {
-    verb_write_reload_failed(STORED_NUMBER, STORED_NUMBER_SENTINEL, true, false);
+fn sec_f2_atomic_commit_snapshot_read_fault_never_echoes_a_stored_number() {
+    verb_snapshot_read_fault(STORED_NUMBER, STORED_NUMBER_SENTINEL, true, false);
 }
 
 /// GREEN now and after (a regression guard): a direct `GET` of the corrupt
@@ -2934,7 +2932,7 @@ fn hook_body_store_fault_fixture_logs_outside_the_auto_create_capture() {
 }
 
 /// restact#947 under process isolation: the worker's commit-time store failure reaches the caller
-/// as 503 `unavailable` across the worker reply, for a write the store refuses and for a reload
+/// as 503 `unavailable` across the worker reply, for a write the store refuses and for a record
 /// it cannot parse.
 #[test]
 fn sec_947_isolation_commit_store_failure_answers_unavailable() {

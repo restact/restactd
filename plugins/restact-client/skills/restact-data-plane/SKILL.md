@@ -64,7 +64,8 @@ Anonymous writes are `401` once auth is configured.
 - **POST/DELETE on a plain data object** are `405` unless an accessor verb
   (`:create`/`:delete`) is deployed and `accessorDispatch` is on.
 - A computed-looking `GET`? Accessor dispatch — an accessor verb (`:get`) is
-  shadowing the stored data (references/objects.md § accessor dispatch).
+  shadowing the stored data (references/objects.md § accessor dispatch). An accessor is not a read
+  boundary: set `$policy` to keep the data private.
 
 ## Binary values
 

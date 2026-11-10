@@ -1203,6 +1203,9 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
@@ -1219,7 +1222,7 @@ impl Executor for ProcessExecutor {
         // to answer in-process, exactly like `object_directly_readable` above.
         self.inner.object_readable_from_snapshot(object_path, attrs, principal)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         self.inner.object_owner(object_path)
     }
     fn object_policy(
@@ -1229,6 +1232,14 @@ impl Executor for ProcessExecutor {
         raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         self.inner.object_policy(object_path, principal, raw)
+    }
+    fn accessor_read_advisory(
+        &self,
+        route: &str,
+        caller: &Principal,
+        anonymous_only: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        self.inner.accessor_read_advisory(route, caller, anonymous_only)
     }
     fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
         self.inner.object_provenance(object_path, principal)
