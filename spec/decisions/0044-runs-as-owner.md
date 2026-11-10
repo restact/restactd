@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0044 — Runs-as-owner verbs (`?runs_as=owner`)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): a verified delivery bills the owner's webhook account, and clearing `verify` from a verb that runs as its owner needs an explicit `runs_as`.
+
 
 ## Context
 

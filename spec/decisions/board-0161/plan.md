@@ -1,25 +1,47 @@
 # #975 HTTP-shaped verbs: implementation plan
 
-**Board outcome (2026-11-10, `975-board/board-report.md`):** consensus with dissents; every motion
-6/6 (M10 5/6 if rst's condition is read strictly); maintainer queue: WIT item 1, ADR-0137 D8, the
-PR #90 sentences, the names.
+**Board outcome (2026-11-10, `spec/decisions/board-0161/board-report.md`):** consensus with
+dissents; every motion 6/6 (M10 5/6 if rst's condition is read strictly).
 
-Written 2026-11-10 by the architect for the release coordinator. Design: ADR-0161 (proposed, on
+**Maintainer rulings (Chris, 2026-11-10).** ADR-0161 is `accepted`. The board's open questions are
+decided, and ADR-0161 states each as current design:
+- WIT item 1: the four curated worlds (W-1 A). This is also the `wit/` approval under ADR-0116 (T1).
+- Bridge result shape: the envelope (A-ai-2r), amending ADR-0137 D8 (T23).
+- A second same-owner key resolve: `503` with `Retry-After: 1`, no queue (D17, T21a).
+- The PostgreSQL lease: E + 30 s, 95 s at the defaults (D21, T17).
+- A host with no quota: the webhook account gets a finite default (S-2 A; D20, T19). T22 no longer
+  waits on PR #90 item 7.
+- Reaction billing: R-1 A plus rst's R-2 sentence; hooks a delivery fires bill their registrant
+  (D20).
+- Names: `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER`.
+- PR #90: every sentence the board recommends, item 2 (the names) and item 5 (replay identities
+  survive a restart) are approved.
+
+Written 2026-11-10 by the architect for the release coordinator. Design: ADR-0161 (accepted, on
 `feat/975-http-verbs` in `.claude/worktrees/fix-975`). Normative text: stackumi/restact PR #90,
-`draft-byrd-restact-http-verbs-00` (items 3, 4 and 6 to 10 approved; 1, 2 and 5 open). The
-2026-11-05 maintainer decisions on the security review (restactd#975 comments) are in force.
+`draft-byrd-restact-http-verbs-00` (every decision item approved: 3, 4 and 6 to 10 earlier, 1, 2
+and 5 on 2026-11-10; the approved sentences still have to be written into the PR, and section 7
+item 7 says which one changes under S-2 A). The 2026-11-05 maintainer decisions on the security review (restactd#975
+comments) are in force.
 
-Amended 2026-11-10 for the coordinator's critical review (`975-critical-review.md`, F1 to F10),
-Chris's rulings of 2026-11-10 on F5 and F6, and the T3 review (`975-t3-review.md`, C1, I1, m7).
-New tasks: T4a (normalized `Location`), T7a (the off-switch `501`, early) and T26 (the release gate).
-Follow-ups filed: restactd#1302 (discovery describes imports as a set, after the release; F7) and
-restactd#1303 (a host-wide byte budget for buffered request bodies; F9).
+Amended 2026-11-10 for the coordinator's critical review
+(`spec/decisions/board-0161/critical-review.md`, F1 to F10), Chris's rulings of 2026-11-10 on F5
+and F6, and the T3 review (`975-t3-review.md`, C1, I1, m7). New tasks: T4a (normalized
+`Location`), T7a (the off-switch `501`, early) and T26 (the release gate). Follow-ups filed:
+restactd#1302 (discovery describes imports as a set, after the release; F7) and restactd#1303 (a
+host-wide byte budget for buffered request bodies; F9).
 
-Amended again 2026-11-10 for the expert board's adopted amendments (`975-board/board-report.md`,
-"Plan:" sections; ADR-0161 revised to match on `feat/975-http-verbs`). T5 splits into T5a and T5b,
-T21's two dispatches are named T21a and T21b, T23 splits into an HTTP half and a webhook half, and
-a new T27 adds the `restact` CLI. Where this plan says "board item N", N is a consolidated text in
-`975-board/debate/r2-ballot.md` (a); a bare "item N" is still a PR #90 item.
+Amended again 2026-11-10 for the expert board's adopted amendments
+(`spec/decisions/board-0161/board-report.md`, "Plan:" sections). T5 splits into T5a and T5b, T21's
+two dispatches are named T21a and T21b, T23 splits into an HTTP half and a webhook half, and a new
+T27 adds the `restact` CLI. Where this plan says "board item N", N is a consolidated text in
+`spec/decisions/board-0161/debate/r2-ballot.md` (a); a bare "item N" is still a PR #90 item.
+
+Amended a third time 2026-11-10 for the maintainer rulings above. **Unblocked by the rulings:** T1's
+merge (the `wit/` approval), T5a onward (ADR-0161 accepted), the Fs half of T17 (item 5), T22's
+switch-on (no longer waits on item 7), and T23's result shape. **Sizes changed:** T19 (+20, the
+default), T21a (+5, the `503` case), T23 (+10, the envelope), T17 (+5, the rename), T22 (+5, the
+rows and cell), T1 and T14 (each -5, four worlds).
 
 Wording: a token is **switched on** when its task (T16 or T22) sets its readiness constant, which
 turns its default on. **The public release** is the OSS release. The two are different events.
@@ -28,22 +50,19 @@ Read ADR-0161 first. Every task below names the ADR decision (D1 to D24) it impl
 
 ## 0. Gates before code
 
-| Gate | Blocks | Who |
-|---|---|---|
-| PR #90 item 1 (worlds + WIT text) and the `wit/` change itself (ADR-0116) | PR 1's merge. T1 builds now on a branch (arc and eng read Nathan's 2026-11-10 scope ruling as the go to build); PR 1 merges once a maintainer approves item 1 | a maintainer |
-| x-restact schema change (`httpVerb`, `service.httpVerbs`, 2 tokens, the worlds item 1 settles: 10 as drafted, 4 under the board's curated set) | T2, T11 | a maintainer |
-| PR #90 item 2 (names) | nothing; T3 uses the drafted names, a rename is a search-and-replace | a maintainer |
-| PR #90 item 5 (replay identities survive a restart) | the Fs half of T17 | a maintainer |
-| ADR-0161 accepted | T5a onward. T3, T4, T17 and T18 may start on the proposed text. In any case ADR-0161 is `accepted` before T16 sets the first readiness constant | a maintainer |
-| PR #90 carries a token's recommended sentences (`975-board/board-report.md`, "PR #90 sentences"), merged or approved for merging | that token's readiness flip (T16, T22) | a maintainer |
-| PR #90 item 7 rewritten to fit its purpose clause (the board's S-2 B) | T22's switch-on | a maintainer |
-| The security review of the T8, T17 and T21 diffs (A-security-14): the claim's fate (D21, A-security-1), the isolation pin and the lapse (board items 1 and 2), and the entry gate (D18, A-security-12) | T22. If it does not clear in time, the scope fallback is taken | the coordinator |
-| T26 merged, and each token either switched on (T16, T22) or refused by T26 in release builds | the public release | the coordinator |
-| The release check refuses to tag a commit holding `wit/http.wit` while `verb-http-handler`'s readiness constant is false (T26) | every tag | the coordinator |
-| T7a merged with, or before, the T3 + T4 + T18 PR | that PR's merge to main | the coordinator |
+| Gate | Blocks | Who | State |
+|---|---|---|---|
+| The `wit/` change (ADR-0116): `request`, `response` and the four curated worlds | PR 1's merge | a maintainer | approved 2026-11-10 |
+| x-restact schema change (`httpVerb`, `service.httpVerbs`, 2 tokens, the four world names) | T2, T11 | a maintainer | open |
+| ADR-0161 accepted | T5a onward; before T16 sets the first readiness constant | a maintainer | met 2026-11-10 |
+| PR #90 carries a token's sentences (`spec/decisions/board-0161/board-report.md`, "PR #90 sentences"), merged or approved for merging, and its WIT text names the four worlds | that token's readiness flip (T16, T22) | the spec lane, then a maintainer | sentences approved 2026-11-10; not yet in the PR |
+| The security review of the T8, T17 and T21 diffs (A-security-14): the claim's fate (D21, A-security-1), the isolation pin and the lapse (board items 1 and 2), and the entry gate (D18, A-security-12) | T22. If it does not clear in time, the scope fallback is taken | the coordinator | open |
+| T26 merged, and each token either switched on (T16, T22) or refused by T26 in release builds | the public release | the coordinator | open |
+| The release check refuses to tag a commit holding `wit/http.wit` while `verb-http-handler`'s readiness constant is false (T26) | every tag | the coordinator | open |
+| T7a merged with, or before, the T3 + T4 + T18 PR | that PR's merge to main | the coordinator | open |
 
-Item 1 is on the critical path, so ask for it first. The board recommends the curated set of
-four worlds (W-1 A, 6/6; section 6, item 1), and T1 takes whichever set the maintainer approves.
+The x-restact schema is now the only maintainer gate left in front of code (T2, then T11). Ask for
+it first.
 
 **Scope fallback (Chris, 2026-11-10), the only cut (board item 14).** If time runs short before
 the public release, `verb-http-handler` ships alone (through T16, T23 (HTTP half), T27 (PR-5 half)
@@ -69,8 +88,8 @@ section.
   black-box leg. Where the task touches storage (T17, T19, T20, T21), Mem, Fs and PostgreSQL do too
   (`make postgres-test`).
 - No edit to `wit/`, `host/wit/`, `openapi/x-restact-extension.schema.json` or the draft outside
-  T1 and T2. T1 builds on its branch now and merges only after its gate; T2 waits for its gate. A
-  task that finds it needs one stops and escalates.
+  T1 and T2. T1's gate is met (approved 2026-11-10, exactly the text in section 6 item 1); T2 waits
+  for the schema approval. A task that finds it needs any other such edit stops and escalates.
 - Comments say why, briefly, with an ADR-0161 link. No history words.
 - A new Rust module under `host/src/http_verb/` needs a `docs/architecture/subsystems/` note
   whose `sources:` lists it (`make check-c4`, run by the docs-site workflow). T4 creates the note
@@ -96,7 +115,7 @@ approvals ─┬─ T1 WIT ─┬─ T5a → T5b ─┬─ T6 commit ─┬─ T
            │          ├─ T13 Py ────┤                               │                    ▼ ▼
            │          └─ T14 SDK    │                               │           T16 conformance + SWITCH ON
            ├─ T2 schema ── T11 discovery                            │                    │
-T3 config/deploy ──────────────────┘ (T3 + T4 start before approval)                     │
+T3 config/deploy ──────────────────┘ (T3 + T4 needed no approval)                        │
 T4 response rules ─────────────────┘                                                     │
 T17 replay guard ────────────┐                                                            │
 T18 schemes + MAC ───────────┤                                                            │
@@ -139,11 +158,15 @@ Each brief lists: Implements, Owner, Depends on, Size (implementer turns), Scope
 Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plugins, docs).
 
 ### T1: WIT change set and host bindings
-- **Implements:** item 1 as approved; D6 (link side); ADR-0116 additive change.
-- **Owner:** host-engineer. **Depends on:** nothing to build (it builds now on a branch); PR 1's
-  merge waits on item 1 and a maintainer's `wit/` approval. **Size:** 120.
+- **Implements:** item 1 as approved; D6 (link side); D24's four worlds; ADR-0116 additive change.
+- **Owner:** host-engineer. **Depends on:** nothing. **Unblocked:** Chris approved the `wit/`
+  change on 2026-11-10 under ADR-0116 (W-1 A): the `request` and `response` interfaces and exactly
+  four worlds, `plugin-http-handler`, `plugin-object-http-handler`,
+  `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`.
+  Any other `wit/` edit still needs its own approval. **Size:** 115.
 - **Scope:**
-  - Add `wit/http.wit` with the text of recommendation 1 below, and copy it to `host/wit/`.
+  - Add `wit/http.wit` with the text of recommendation 1 below (four worlds, no others), and copy
+    it to `host/wit/`.
   - Update `wit/.contract-baseline` (`scripts/check-wit-contract.sh`) and the worlds table in `wit/README.md`.
   - Switch `bindgen!` in `wasm_exec.rs` to `plugin-object-compose-event-llm-http-handler`.
   - Add `request` and `response` to `HOST_INTERFACES`, with stub `Host` impls. Every setter is a sticky
@@ -165,7 +188,8 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 - **Done when:**
   - `make clippy clippy-guests check-host-wit` is green, and both runners build with `scripts/build-*-runner.sh`.
   - spike-smoke passes on both backends, so no existing verb changes.
-- **Touches:** `wit/` (approval), runners (bindings only), SDK (vendored WIT).
+  - `wit/http.wit` declares exactly the four worlds above, checked against the contract baseline.
+- **Touches:** `wit/` (approved 2026-11-10), runners (bindings only), SDK (vendored WIT).
 
 ### T2: x-restact schema
 - **Implements:** the schema half of D24.
@@ -175,18 +199,21 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - `$defs/httpVerbs`: `requestHeaders` and an optional `webhookSchemes`.
   - Add `serviceConfig.httpVerbs` and `verb.httpVerb`.
   - Add `verb-http-handler` and `webhook-verification` to the `featureToken` enum.
-  - Add the ten `-http-handler` names to the `world` enum and description.
+  - Add the four `-http-handler` names (D24) to the `world` enum and description, and say that a
+    verb of any other combination reports its base world with `request` and `response` in
+    `interfaces`.
   - Add a worked example in `openapi/examples/`.
 - **Files:** `openapi/x-restact-extension.schema.json`, `openapi/examples/*`.
 - **Tests first:** add a valid and an invalid fixture to `openapi/scripts/validate.py`. The invalid one has an
-  `httpVerb` with an unknown member, which `additionalProperties: false` must refuse.
+  `httpVerb` with an unknown member, which `additionalProperties: false` must refuse. A fixture
+  whose `world` is `plugin-compose-http-handler` (not one of the four) is refused.
 - **Done when:** `python3 openapi/scripts/validate.py` is green.
 - **Touches:** schema (approval).
 
 ### T3: switches, ceiling, deployment record and parameters
 - **Implements:** D1, D2, D3 (the stamp it reads), D4, D5, D6 (deploy side), D7 (deploy refusal),
   D12 (config half); board item 5 (the stamped `requires`) and the boot lines.
-- **Owner:** host-engineer. **Depends on:** nothing (on approval only for the names). **Size:** 130.
+- **Owner:** host-engineer. **Depends on:** nothing (the names are approved). **Size:** 130.
 - **Status.** Implemented on `feat/975-t3` (cf696a83). Its fix round for `975-t3-review.md` must
   bring two points in line with D12 as amended: the default ceiling (I1: it is empty there) and the
   OIDC token header on the deny (C1). Both are in the scope and tests below. The test
@@ -236,7 +263,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - Replace-code keeps `http`.
   - The stamp, one cell per write path (deploy, profile redeploy, options redeploy, profile write, `PUT …:verb/policy`, code replacement, rollback): the stored `requires` holds the shape's tokens, and a redeploy that omits a stamped token still stores it.
   - A stored record carrying `http.verify`, loaded by a build with webhook verification off, answers `501` naming `webhook-verification` at the `:verb` route, the MCP facet and accessor dispatch, and in the worker; a record whose stored `requires` lacks the stamp is refused the same (the union). T7a adds the discovery and `/openapi.json` absence to this test (RQ-5).
-  - Each boot line above, and a bad `RESTACT_WEBHOOK_REPLAY_MAX` refusing boot with both switches off.
+  - Each boot line above, and a bad `RESTACT_WEBHOOK_MAX_REPLAY_IDS` refusing boot with both switches off.
 - **Done when:** clippy is green and `cargo test -p restactd` passes the new tests.
 - **Touches:** docs rows deferred to T16 (the switches are undocumented staging controls until T16 and T22 switch their tokens on).
 
@@ -320,7 +347,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - Real `request::Host` and `response::Host` impls that call T4 at each setter.
   - Assembled validation at frame return, producing `HttpOutcome`.
   - Setter details name the call made and the declaration it needs, for example "response.setStatus is available only to a verb deployed with http=true". The sticky refusal's detail names the first refused call and the rule it broke.
-  - Add an example verb `examples/http-probe` (cargo-component, world `plugin-object-compose-event-http-handler`, or the matching world of the set item 1 approves). It takes a JSON script of setter calls and object writes as its input. Add it to `scripts/build-examples.sh`. T16 ships it as a Wasm conformance fixture.
+  - Add an example verb `examples/http-probe` (cargo-component, world `plugin-object-compose-event-http-handler`). It takes a JSON script of setter calls and object writes as its input. Add it to `scripts/build-examples.sh`. T16 ships it as a Wasm conformance fixture.
 - **Files:** `host/src/http_verb/frame.rs`, `host/src/wasm_exec.rs`, `examples/http-probe/` (new),
   `scripts/build-examples.sh`.
 - **Tests first:**
@@ -477,13 +504,14 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 - **Scope:**
   - `service.httpVerbs.requestHeaders` holds the ceiling, lowercased and sorted, never a deny name. `webhookSchemes` is present only under `webhook-verification`, which T22 fills.
   - The descriptor's `httpVerb` carries `requestHeaders`, `produces` (with the `produces` type first), `redirects`, and `verify{scheme}` without the reference.
-  - The world name gets `-http-handler` when the record declares `http`, both for script verbs (from the grant) and for wasm verbs.
+  - When the record declares `http`, both for script verbs (from the grant) and for wasm verbs: the world is the `-http-handler` world that extends the base world `capabilities_json` would report without `request` and `response`, when one of the four does (`plugin` → `plugin-http-handler`, `plugin-object` → `plugin-object-http-handler`, `plugin-object-compose-event` → `plugin-object-compose-event-http-handler`, `plugin-object-compose-event-llm` → the superset). Any other base world (`plugin-identity`, `plugin-compose`, `plugin-object-compose`, `plugin-object-event`, `plugin-llm`, `plugin-object-llm`) is reported unchanged. `interfaces` lists `rest-act:plugin/request` and `/response` for every HTTP verb (D24).
   - Each OpenAPI operation lists the statuses its kind and grant admit, and the declared header fields as header parameters.
 - **Files:** `host/src/discovery.rs`, `host/src/openapi_doc.rs`.
 - **Tests first:**
   - The discovery descriptor of an HTTP verb validates against the T2 schema. Use the existing schema-validation test helper.
   - The ceiling never lists `authorization`.
   - The OpenAPI operation for a `same-origin` function lists `302`.
+  - A world table: an HTTP component targeting `plugin-object-http-handler` reports that world; an HTTP script verb with no grants reports `plugin-identity`, and one granted object, compose and event reports `plugin-object-compose-event-http-handler`; an HTTP component importing `compose` alone reports `plugin-compose`; each lists `request` and `response` in `interfaces`. A non-HTTP verb's world is unchanged.
 - **Done when:** the tests pass and `python3 openapi/scripts/validate.py` is green.
 
 ### T12: JavaScript runner
@@ -522,14 +550,14 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ### T14: Rust SDK
 - **Implements:** item 1 for the SDK (ADR-0036).
-- **Owner:** host-engineer. **Depends on:** T1. **Size:** 70.
+- **Owner:** host-engineer. **Depends on:** T1. **Size:** 65.
 - **Scope:**
-  - An `http` Cargo feature. `build.rs` maps every feature combination to its `-http-handler` world.
+  - An `http` Cargo feature. With it, `build.rs` maps each feature combination to the smallest of the four curated worlds that includes it (D24): none → `plugin-http-handler`; `object` → `plugin-object-http-handler`; any combination with `compose` or `event` → `plugin-object-compose-event-http-handler`. The component imports only what it calls, so discovery still reports its exact base world.
   - A `restact_sdk::http` module with thin wrappers: `request::method`, `request::header`, `response::set_status`, `set_header` and `set_content_type`.
   - A new example `examples/http-sdk` (plain `cargo build --target wasm32-wasip2`), added to `scripts/build-examples.sh`.
   - Update `sdk/rust/CHANGELOG.md`, `README.md` and `abi-golden` as the SDK's own tests require.
 - **Files:** `sdk/rust/*`, `examples/http-sdk/` (new), `scripts/build-examples.sh`.
-- **Tests first:** the SDK's own world-selection test for each `http` combination, and a black-box cell deploying `http-sdk` that answers `201`.
+- **Tests first:** the SDK's own world-selection test for each `http` combination (six rows, three worlds), and a black-box cell deploying `http-sdk` that answers `201`.
 - **Done when:** `make clippy-guests` and the cell are green.
 - **Touches:** SDK, plugins (`sdk-cheatsheet.md` in T24).
 
@@ -562,7 +590,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ### T16: conformance for `verb-http-handler`, and switching it on
 - **Implements:** the token's advertisement (D1, D2).
-- **Owner:** test-engineer writes the checks, host-engineer switches it on. **Depends on:** T6 to T13, T15, T26 (not T14). The flip also waits on the gates in section 0 (ADR-0161 accepted; PR #90 carrying this token's sentences) and lands in or after the PR carrying T23's HTTP half and T24's HTTP section. **Size:** 140.
+- **Owner:** test-engineer writes the checks, host-engineer switches it on. **Depends on:** T6 to T13, T15, T26 (not T14). The flip also waits on the gates in section 0 (ADR-0161 is accepted; PR #90 must carry this token's sentences) and lands in or after the PR carrying T23's HTTP half and T24's HTTP section. **Size:** 140.
 - **Scope:**
   - New conformance checks gated on `verb-http-handler`, using `examples/http-probe`, shipped as a Wasm conformance fixture. Conformance asserts only what the draft says (A-restact-10); host choices such as D7's refusal, the CAS and `llm` deploy refusals and D22's `runs_as` refusal are tested in the host's suites, not here. The checks:
     - the status baseline accepted;
@@ -587,18 +615,19 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - T26 carries the check that a set constant's token has its `m13` suite and its doc section (`scripts/check-release-gate.sh`); nothing to add here.
 
 ### T17: the replay guard on every store
-- **Implements:** D21. Critical review F1 (owner cap), F4 (store artifact) and F10 (clocks). Board item 2 (the lapse: L-1 A, L-2 B, L-4 A, L-5; L-3 C applied, open), item 13 (rate) and A-engineer-4r (guard I/O).
-- **Owner:** host-engineer. **Depends on:** nothing (Fs half on item 5). **Size:** 170, or 110 if item 5 is declined. Split it in two dispatches at the store boundary: Mem with the shared tests first, then Fs and PostgreSQL.
+- **Implements:** D21. Critical review F1 (owner cap), F4 (store artifact) and F10 (clocks). Board item 2 (the lapse: L-1 A, L-2 B, L-3 C, L-4 A, L-5), item 13 (rate) and A-engineer-4r (guard I/O).
+- **Owner:** host-engineer. **Depends on:** nothing; item 5 is approved, so the Fs half is unblocked. **Size:** 170, plus 5 for the rename below. Split it in two dispatches at the store boundary: Mem with the shared tests first, then Fs and PostgreSQL.
+- **Status.** In progress on `feat/975-t17` (failing tests for every store, then the Mem store). That branch still uses the old names `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER`; the next dispatch renames them in code, tests and boot lines first, with no other change in that commit.
 - **Scope:** `SharedState` gains `webhook_claim(id, owner, retention) -> Claimed(token) | Accepted | InFlight | Full(Owner | Host)`, and `webhook_accept(id, token)` and `webhook_release(id, token)`. The holder token is 128 random bits; accept and release act only for the holder. A start re-stamp, `webhook_start(id, token)`, is a no-op on Mem and Fs (the plan's name for the call; the implementer may fold it elsewhere).
   - **Arguments.** `owner` is the 16-byte tag of D21 (the first 16 bytes of the SHA-256 of the webhook account key). `retention` is `Until(unix secs)` for a timestamped scheme, which the caller computes as the signed timestamp plus 360 s, or `For(secs)` for `github` (72 h), which the store adds to its own clock.
   - **Caps.**
-    - `RESTACT_WEBHOOK_REPLAY_MAX` (default 262144) caps the host's identities.
-    - `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER` caps one owner's. Default: a quarter of the host cap, at least 1. `0` or `off` disables it. A value above the host cap, or anything not a whole number, refuses boot. Parse it as `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` is parsed.
+    - `RESTACT_WEBHOOK_MAX_REPLAY_IDS` (default 262144) caps the host's identities.
+    - `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` caps one owner's. Default: a quarter of the host cap, at least 1. `0` or `off` disables it. A value above the host cap, or anything not a whole number, refuses boot. Parse it as `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` is parsed.
     - Both count unexpired pending and accepted identities. An identity already present answers `Accepted` or `InFlight` before either cap is tested. No unexpired identity is ever evicted.
   - **Lapse.**
     - Mem and Fs: a pending claim never lapses. It ends only with the execution's outcome (T7's claim-fate rules), and a restart clears it.
     - PostgreSQL: each row carries the holder token and `lapse_at` (`timestamptz`) in database time. Every node's lapse test is `now() > lapse_at`, never a lapse computed from its own configuration. The claim stamps `lapse_at = now() + lease`. When execution starts the holder stamps it again, `UPDATE … SET lapse_at = now() + lease WHERE id AND token AND state = 'pending'`; zero rows means the claim was lost, the verb does not run, and the delivery answers as `webhook_claim` would now answer for that identity (`InFlight` → `409`; `Accepted` → the `200` replay). An accept or release that updates no row writes a `claim-lost` audit line.
-    - The lease is E + 30 s, E = max(`RESTACT_MAX_VERB_WALL_MS` + `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`): 95 s at the defaults. A maintainer may switch it to max(the wall limit, the worker kill timeout) plus a named commit margin that covers `RESTACT_PG_OP_TIMEOUT_MS` (L-3, open).
+    - The lease is E + 30 s, E = max(`RESTACT_MAX_VERB_WALL_MS` + `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`): 95 s at the defaults (L-3 C, decided).
     - No special case for a disabled request timeout; no lapse reads it.
   - **Rate (board item 13).** A gauge reports each owner's fill, and an audit warning fires once each time an owner crosses 80% of its cap.
   - **Reset.** `SharedState::reset` keeps the guard on every store, while it goes on clearing idempotency and operations.
@@ -646,7 +675,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
     - a `github` row's `retain_until` is within a few seconds of the database's `now()` plus 72 h;
     - the prune removes an expired row whatever cutoff the leader passes;
     - with the refresh interval forced to zero, the owner cap gives `Full(Owner)` at its count.
-  - **Inert variables.** `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER` are parsed and validated on every boot, so a bad value refuses boot with the switch off; a valid one logs `warning: <VAR> has no effect while RESTACT_WEBHOOK_VERIFICATION is off`. Under the release gate (T26) the wording is `warning: <VAR> has no effect: webhook verification is not in this release`.
+  - **Inert variables.** `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` are parsed and validated on every boot, so a bad value refuses boot with the switch off; a valid one logs `warning: <VAR> has no effect while RESTACT_WEBHOOK_VERIFICATION is off`. Under the release gate (T26) the wording is `warning: <VAR> has no effect: webhook verification is not in this release`.
 - **Done when:** the cargo and postgres tests are green.
 
 ### T18: schemes and the MAC, pure
@@ -672,8 +701,8 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 - **Done when:** the unit tests pass.
 
 ### T19: the webhook account
-- **Implements:** D20. Board items 8 and 9 (D-1 A, R-1 A) and A-architect-11 (the typed account).
-- **Owner:** host-engineer. **Depends on:** T8. **Size:** 100.
+- **Implements:** D20. Board items 8 and 9 (D-1 A, R-1 A), A-architect-11 (the typed account) and S-2 A (the default, Chris 2026-11-10).
+- **Owner:** host-engineer. **Depends on:** T8. **Size:** 120 (the default adds 20). Split it in two dispatches if it runs long: the account and its billing first, then the default.
 - **Scope:**
   - A typed `CostAccount`: a principal's label, or the webhook account of an owner. It becomes the `"\u{1}webhook\u{1}"` + owner string only at the quota-key and storage boundary, never as a sentinel passed beside principal labels.
   - The account key constructor and a test that no subject path can produce it.
@@ -684,6 +713,10 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - Reactions: subscriptions, schedules and hooks registered by anyone but the verb's owner bill their registrant (ADR-0039, ADR-0045); hooks the owner registered bill the owner's own account.
   - A `429` detail naming "the owner's webhook account".
   - PostgreSQL `quota_usage.tenant` holds U+0001; check the column type and add a test.
+  - **The default (D20).** For each dimension the operator leaves unset, the webhook account takes: calls 65536 and fuel 13107200000000 (65536 × the 200,000,000 default verb fuel) per window. The account's window is `RESTACT_QUOTA_WINDOW_SECS` when set, else 86400 s. A dimension the operator sets applies as it does to a principal. Storage and the egress dimensions take no default.
+    - `Quotas` keeps webhook-account tallies even when `enabled()` is false; a principal's tallies are unchanged. The window becomes per account kind: `window_elapsed` and the remaining-window `Retry-After` take the account's window, and the PostgreSQL quota calls pass it per call instead of reading one `window_secs`. Name the constants beside `DEFAULT_MAX_VERB_FUEL`, with a comment linking D20.
+    - The boot summary's quota line gains `webhook: calls=… fuel=… window=…s` when `webhook-verification` is on, and says which values are defaults.
+    - The worker needs nothing new: the parent passes `WireRequest.cost_account`, and the worker's quota view takes the same defaults from the same constants.
 - **Files:** `host/src/quota.rs`, `host/src/wasm_exec.rs`, `host/src/process_exec.rs`,
   `host/src/principal_inflight.rs`, `host/src/http_verb/webhook/account.rs` (new).
 - **Tests first:**
@@ -693,6 +726,13 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - A hook registered by a third party, fired by a delivery's write, bills that registrant; one registered by the owner bills the owner's own account.
   - An exhausted account gives `429`.
   - A PG quota test with the U+0001 key.
+  - **The default**, on Mem, Fs and PostgreSQL, under both backends:
+    - with no `RESTACT_QUOTA_*` set, a delivery billed to an account whose calls tally stands at 65536 is refused `429` naming the owner's webhook account, with a `Retry-After` no greater than 86400; a principal's 65537th call on the same host is admitted;
+    - the same with the fuel tally at 13107200000000;
+    - `RESTACT_QUOTA_CALLS=5` caps both a principal and the account at 5, and the account's fuel stays at its default;
+    - `RESTACT_QUOTA_WINDOW_SECS=60` sets the account's window to 60 s; with it unset and `RESTACT_QUOTA_CALLS` set, a principal's cap stays lifetime while the account's window is 86400 s;
+    - an injected clock past the window resets the account's tally;
+    - the boot line names the account's effective values, and is absent with the switch off.
 - **Done when:** the tests pass and `scripts/quota-test.sh` is unchanged and green.
 
 ### T20: `verify` at deployment
@@ -740,27 +780,27 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ### T21: the verifier pipeline and the entry gate
 - **Implements:** D17, D18, D19, D21's claim fate for the replay claim. Critical review F2 (key cache) and F9 (body facts). Board: A-security-8r, A-security-12, item 3, A-security-1r, A-dx-10.
-- **Owner:** host-engineer. **Depends on:** T8 (the pin and the claim fate under isolation), T15, T17, T18, T19, T20. **Size:** 190, so two dispatches: T21a, the key cache (`keys.rs` and its tests, about 40), then T21b, the pipeline (about 150).
+- **Owner:** host-engineer. **Depends on:** T8 (the pin and the claim fate under isolation), T15, T17, T18, T19, T20. **Size:** 195, so two dispatches: T21a, the key cache (`keys.rs` and its tests, about 45 with the second-resolve `503`), then T21b, the pipeline (about 150).
 - **Scope:**
   - Add `http_verb/webhook/verify.rs`, steps 1 to 9 in the `:verb` `POST` arm:
     1. The size cap `RESTACT_WEBHOOK_MAX_BODY_BYTES` (default 12 MiB, lower-only). It bounds the MAC's content and the verb's input, not memory: the body arrives buffered under the router's 12 MiB limit, held under a `RESTACT_MAX_INFLIGHT` permit and the body deadline like any `/v1` body. Nothing new to build for that.
     2. The exact-route check.
     3. The execute check against the real caller.
     4. The header fields.
-    5. The key: `accepted_by`, mount, `verifiers`, the owner's read as `registrant_principal(owner)` (store reads, every delivery), then the key value from the cache below, then the floor. Every failure here is the same `503` detail. Nothing in steps 1 to 4 touches the secrets backend.
+    5. The key: `accepted_by`, mount, `verifiers`, the owner's read as `registrant_principal(owner)` (store reads, every delivery), then the key value from the cache below, then the floor. Every failure here is the same `503` with the same detail and `Retry-After: 1`, so neither tells a sender which check failed. Nothing in steps 1 to 4 touches the secrets backend.
     6. The MAC, on a blocking thread under the semaphore of `max(2, cores / 2)` permits. One owner tag holds at most half of them.
     7. The claim.
     8. The account.
     9. The start re-stamp (T17), then `invoke_http` with the verified mark. The claim follows T7's claim-fate rules: its guard moves into the blocking closure beside the in-flight slot and the wasm permit, as #1306 moves `IdemClaim`. A request future dropped before the closure starts releases the claim; once it starts, only the outcome decides, so a client that disconnects mid-run changes nothing. Accept on a commit that returned `Ok` or a decodable worker response that reports one; release only on an error return, a status of 400 or more, a refusal before the verb ran, the pin refusal or a `Command::spawn` error; accept an unknown outcome and audit `outcome=unknown`.
   - The key cache, `http_verb/webhook/keys.rs` (D17):
     - Entries keyed by reference path, each value a `SecretValue` (moved to `secrets.rs` by T20), served for 30 s from its resolve. A sweep once a minute and a check on lookup drop expired entries. The 30 s, 5 s and 4 below are constants, not variables.
-    - A miss resolves through `SecretsBackend::resolve` in `spawn_blocking`, never on the reactor. Concurrent misses for one reference share one resolve (single-flight). One owner tag has at most one resolve in flight; a second resolve for that owner waits for it, bounded by the request timeout (contest 19 is open: the other answer is `503` with `Retry-After` at once). Resolves take a permit from a 4-permit semaphore; the permit moves into the blocking closure, so it bounds the blocking threads that backend calls hold even after a request gives up. The request timeout bounds a delivery's wait.
+    - A miss resolves through `SecretsBackend::resolve` in `spawn_blocking`, never on the reactor. Concurrent misses for one reference share one resolve (single-flight). One owner tag has at most one resolve in flight. A delivery that needs a resolve for another reference of an owner whose one resolve is in flight does not wait: it gets the step-5 `503` with `Retry-After: 1` at once, audited `rate-limited`, and takes no resolve permit (D17). Deliveries for the reference already resolving still share that resolve. Resolves take a permit from a 4-permit semaphore; the permit moves into the blocking closure, so it bounds the blocking threads that backend calls hold even after a request gives up. The request timeout bounds a delivery's wait.
     - A resolve that errs or finds nothing is remembered for 5 s, then the delivery gets the step-5 `503` (`secret-unavailable`).
     - On a step-6 mismatch with a key resolved more than 5 s earlier: `try_acquire` a permit. With one, resolve again (single-flight) and check once more. Without one, refuse as a mismatch and audit `rate-limited`. A mismatch with a key resolved in the last 5 s is final, audited `mismatch`.
     - Invalidation: wrap the configured backend in a decorator whose `put` and `delete` drop the reference's entry, so every mount write path invalidates on this node.
     - The cache serves the file backend too.
   - `Restact-Webhook-Replay: 1` on an accepted replay.
-  - The `guard-full` audit line carries `scope=owner` or `scope=host` from T17's `Full`, and the `503`'s detail names the scope and its variable: "the replay guard for this route's owner is full; the server operator can raise RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER", or "this server's replay guard is full; the server operator can raise RESTACT_WEBHOOK_REPLAY_MAX".
+  - The `guard-full` audit line carries `scope=owner` or `scope=host` from T17's `Full`, and the `503`'s detail names the scope and its variable: "the replay guard for this route's owner is full; the server operator can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER", or "this server's replay guard is full; the server operator can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS".
   - The entry gate in `invoke_core`, which the worker honours. It runs after the `requires` check, refuses in every frame but the root of an `invoke_http` call carrying the verified mark, and takes no claim. The mark is consumed at the root.
   - The facet path runs the same pipeline with no header fields, so it gets `403 signature-invalid`, reason `missing-header`.
   - `webhook-audit:` lines under the log target `restact.webhook.audit`, the step 1 to 4 lines rate-limited per reason with a dropped-line counter, and a counter `restact.webhook.deliveries` with `scheme`, `outcome` and `reason` labels and no route label (A-dx-10).
@@ -773,7 +813,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
     - the same delivery again gives `200`, empty, with the replay header;
     - a delivery while the first is in flight is `409` (a slow verb plus a concurrent request);
     - a `422` from the verb releases the claim, so a redelivery runs;
-    - each `403` reason and the `503` for each step-5 condition, with byte-identical bodies across the `503`s;
+    - each `403` reason and the `503` for each step-5 condition, with byte-identical bodies and the same `Retry-After: 1` across the `503`s;
     - inherited-route `403`;
     - the oversize `413`;
     - compose, hook, schedule and facet are all refused;
@@ -793,6 +833,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
     - 50 concurrent misses for one reference make one backend call;
     - a second delivery within 30 s makes none, and one after 30 s makes one;
     - a backend error is cached for 5 s, then retried;
+    - while owner A's resolve for reference R1 is held open, a delivery for A's reference R2 gets `503` with `Retry-After: 1` at once, audited `rate-limited`, makes no backend call and holds no resolve permit; a delivery for R1 waits and shares R1's resolve; a delivery for owner B's reference resolves in parallel; once R1's resolve ends, R2 resolves on its next delivery;
     - a mismatch with a key older than 5 s refreshes once and verifies a rotated key; with all permits held it is refused and audited `rate-limited`; a mismatch within 5 s of a resolve makes no call;
     - a `put` or `delete` through the mount drops the entry;
     - a request that times out while its resolve runs leaves the permit held until the resolve ends, and the result still fills the cache.
@@ -802,7 +843,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ### T22: webhook conformance, and switching it on
 - **Implements:** the `webhook-verification` advertisement.
-- **Owner:** test-engineer, then host-engineer. **Depends on:** T21, T16, T26. The switch-on waits on PR #90 item 7 (the board's S-2 B), the A-security-14 review, and the section 0 gates for this token's sentences, and lands in or after the PR carrying T23's webhook half and T25's section. **Size:** 120.
+- **Owner:** test-engineer, then host-engineer. **Depends on:** T21, T16, T26. The switch-on waits on the A-security-14 review and the section 0 gates for this token's sentences, and lands in or after the PR carrying T23's webhook half and T25's section. It no longer waits on PR #90 item 7: under S-2 A the account has a finite default (D20, T19), so the draft's bound holds on a host with no quota. **Size:** 125.
 - **Scope:**
   - Conformance checks gated on `webhook-verification`. They need a secret under the mount, so skip with a reason when setup can't write one. They cover each scheme's happy path and the main refusals.
   - Fill `service.httpVerbs.webhookSchemes`.
@@ -810,10 +851,12 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - Add a PG leg, and the PostgreSQL cells in `scripts/postgres-test.sh`.
   - A conformance leg with a secrets mount, so these checks run in CI rather than skip; `hmac` and `sha2` in `conformance/Cargo.toml`, cleared by cargo-deny.
   - Set the token's readiness constant (T26), which turns `RESTACT_WEBHOOK_VERIFICATION` on by default.
-  - Add the `docs/configuration.md` rows for it, `RESTACT_WEBHOOK_MAX_BODY_BYTES` (it bounds the verified content, not buffered memory), `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER`.
+  - Add the `docs/configuration.md` rows for it, `RESTACT_WEBHOOK_MAX_BODY_BYTES` (it bounds the verified content, not buffered memory), `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER`.
+  - Extend the `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` and `RESTACT_QUOTA_WINDOW_SECS` rows with the webhook account's default (D20): while webhook verification is on, each owner's webhook account is capped at 65536 calls and 13107200000000 fuel per window for any dimension left unset, over `RESTACT_QUOTA_WINDOW_SECS` or else 86400 s; setting a variable applies it to principals and webhook accounts alike, so raising the account's cap means setting it (high) for principals too. The `RESTACT_QUOTA_STORAGE_BYTES` row says storage takes no webhook default.
+  - A `scripts/webhook-test.sh` cell: with no `RESTACT_QUOTA_*` set, the boot line names the webhook account's default, and a receiver whose account is driven past a lowered cap (`RESTACT_QUOTA_CALLS=2`) answers `429` naming the owner's webhook account while the owner's own call is admitted.
   - Say in the PostgreSQL section that nodes need NTP, within 60 s of the database's clock (D21).
   - One `docs/configuration.md` row on several nodes (board item 15): identical `RESTACT_VERB_HTTP_*` and `RESTACT_WEBHOOK_*` values on every node; the in-flight slot and MAC permits are per node (N times the cap); PostgreSQL's per-owner count can overshoot between 10 s refreshes; NTP; a receiver under process isolation with `RESTACT_QUOTA_STORAGE_BYTES` set has its binary writes refused.
-  - The `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER` row states the `github` rate at the defaults (about 910 deliveries an hour per owner), that a full owner cap refuses all that owner's verify-gated routes for up to 72 h and GitHub never retries, and that a public-repository `github` receiver gets its own owner principal (board item 13).
+  - The `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` row states the `github` rate at the defaults (about 910 deliveries an hour per owner), that a full owner cap refuses all that owner's verify-gated routes for up to 72 h and GitHub never retries, and that a public-repository `github` receiver gets its own owner principal (board item 13).
   - If this sets the last readiness constant, it deletes T26's gate and its constants.
   - Add `webhook-replay.log` to the checkpoint and restore docs' artifact list, and say a reset keeps it.
   - Add a checkpoint and restore cell to `scripts/webhook-test.sh` (Fs): a delivery accepted before the checkpoint is still a replay after a restore.
@@ -823,12 +866,18 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ### T23: the `restact mcp` bridge
 - **Implements:** the bridge reach of D15 and ADR-0161's Channel reach; restactd#1157. Board: A-ai-1r, A-ai-5r, A-ai-6r, A-ai-17, A-dx-2r.
-- **Owner:** mcp-engineer. **Size:** about 170 across two halves.
+- **Owner:** mcp-engineer. **Size:** about 180 across two halves (the envelope adds 10 to the HTTP half).
 - **HTTP half.** **Depends on:** T7, T10, T11. Ships in cut 5 with T16.
   - Read `httpVerb` from discovery.
   - **Whose error it is** (A-ai-1r). Open a tool error with the facet's lead text only when `httpVerb` is present, the status is one of that kind's statuses at 400 or more, and the content type is in `httpVerb.produces`. Anything else keeps "HTTP NNN". Server refusals keep their current shape.
-  - Carry the status, `Location` and content type in `_meta["restact/http-response"]` for every HTTP verb.
-  - For #1157, redirects keep `structuredContent` to the body only, so a declared output schema validates. **Open (maintainer):** this shape amends ADR-0137 D8 and the board split 3 to 3 on it (contest 10); the options are in ADR-0161's Channel reach.
+  - **The result envelope** (A-ai-2r, Chris 2026-11-10; amends ADR-0137 D8 for HTTP verbs; ADR-0161 Channel reach). For #1157:
+    - every HTTP verb's tool declares the `outputSchema` `{status: integer, location?: string, body?: S}`, `status` required, `S` the verb's declared output schema or any value;
+    - `structuredContent` is always that envelope; `status` is the status the bridge received, never read from the body; `body` is the parsed JSON or the text of a text body; a binary body stays in its content block, with no `body`;
+    - the content text leads with "the verb answered NNN", then "; Location: <value>" when there is one, marked "(cross-origin; not followed)" when it is, then the body text;
+    - a `204`, or a `201` or `202` with no body, is `{status: N}`, a valid success;
+    - a verb-set status of 400 or more is a tool error carrying the same envelope; ADR-0137 D8's non-object rule applies to `body`;
+    - the status, `Location` and content type also go in `_meta["restact/http-response"]` for apps, never as the only carrier;
+    - a plain (non-HTTP) verb's tool result is unchanged.
   - Add the HTTP parameters and an HTTP section to the `deploy_verb` description. `runs_as` takes `owner` or `caller`, behind `allow_verb_admin`; `llm` stays `deny` only.
   - The host's `warnings` merge into the bridge's own, as text and in `structuredContent.warnings`.
   - An options redeploy carries `http`, `request_headers`, `http_produces` and `redirects` over from `httpVerb`; an explicit argument overrides, and `http=false` is the only way to drop the declaration.
@@ -843,7 +892,11 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 - **Tests first:**
   - Bridge cargo tests for each mapping.
   - m13 cells (HTTP half):
-    - a real granted `303` end to end, through a tool that declares an output schema, validating;
+    - a real granted `303` end to end, through a tool that declares an output schema, validating, with the `Location` in both `structuredContent` and the text;
+    - a `201` with `Location`, and a `204` against an object output schema, each a success whose `structuredContent` is `{status: N}` (plus `location`);
+    - a `200` whose body is `{"status": 404}` comes back as `{status: 200, body: {"status": 404}}`;
+    - a cross-origin `Location` is marked "(cross-origin; not followed)";
+    - a plain verb's result keeps D8's shape;
     - a `409` tool error;
     - provenance: a non-problem `400` from hyper or axum, or a stub proxy's `502`, keeps "HTTP NNN";
     - host warnings in text and `structuredContent.warnings`;
@@ -875,7 +928,9 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - A webhook guide under `docs/guides/`: the secret, `verifiers`, deploy, the replay semantics, and "anti-replay, not dedup". It also says:
     - `github` carries no timestamp, so after 72 h a captured delivery is accepted again, every 72 h. Its `X-GitHub-Delivery` is unsigned, so deduplicate on signed content, such as the identifiers in the payload. Prefer a sender's timestamped scheme where it offers one;
     - restoring an older checkpoint or a PostgreSQL backup forgets later identities, and a reset keeps them;
-    - one owner can fill at most its share of the guard (`RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER`);
+    - one owner can fill at most its share of the guard (`RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER`);
+    - each owner's deliveries draw on a webhook account capped, on a host with no quota, at 65536 calls a day; past it they get `429` naming the account, and `github` never retries, so a busy receiver's operator sets `RESTACT_QUOTA_CALLS` and `RESTACT_QUOTA_FUEL` (D20);
+    - a delivery that needs a key while another of the same owner's keys is loading gets `503` with `Retry-After: 1`, at most once per key every 30 s; a sender that retries sends it again, and a `github` delivery needs a redelivery (D17);
     - a key changed directly in OpenBao takes up to 30 s to apply on each node; a change through the mount applies at once on the node that made it;
     - clearing `verify` from a verb that runs as its owner needs an explicit `runs_as` (D22);
     - a verify-gated route ignores `Idempotency-Key`; the replay guard is its deduplication;
@@ -949,21 +1004,23 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ## 5. Size
 
-- **Implementer:** about 3,050 turns across 33 dispatches (30 tasks; T17, T21 and T23 take two
-  each). The board's additions are T23's growth to about 170 and T27's 90 to 100; T5's split keeps
-  its 150. The largest single dispatch is T21b (150).
+- **Implementer:** about 3,100 turns across 33 or 34 dispatches (30 tasks; T17, T21 and T23 take
+  two each, and T19 may). The board's additions are T23's growth to about 170 and T27's 90 to 100;
+  T5's split keeps its 150. The rulings add about 50 (T19's default 20, T23's envelope 10, T21a's
+  `503` 5, T17's rename 5, T22's rows and cell 5, less 5 each on T1 and T14 for four worlds). The
+  largest single dispatch is T21b (150).
 - **test-engineer:** about 1,000 turns. **Review and fix rounds:** about 1,300 turns, plus the
   A-security-14 review before T22.
 - **Total:** about 4,950 to 6,450 agent turns.
 - **Code:** about 15,000 to 25,000 lines in all, Rust, shell, conformance and docs (the board's
   estimate, A-engineer-6r), about half of it tests.
-- **Critical path:** item 1, then T1 → T5a → T5b → T6 → T8 → T15 → T21a → T21b → T22, about 930
-  turns. The verb-only path ends at T16, about 760 turns.
+- **Critical path:** T1 → T5a → T5b → T6 → T8 → T15 → T21a → T21b → T22, about 935 turns. The
+  verb-only path ends at T16, about 755 turns. T11 also waits on the schema approval (T2).
 - **Calendar:** with three lanes and two heavy CI slots, 12 to 16 working days for both tokens and 8
-  to 11 for the verb token alone, after item 1 is answered, plus review latency on the WIT and
-  schema PRs.
+  to 11 for the verb token alone, counted from 2026-11-10, plus review latency on the schema PR.
 - **Suggested PR cut:**
-  1. T1 + T2 (the standard-change set);
+  1. T1 (the approved `wit/` change), with T2 in the same PR if the schema approval has come, else
+     T2 on its own as soon as it does;
   2. T3 + T4 + T4a + T7a + T18 + T26 (T7a and T26 are what let it merge to main early; T3 carries
      the stamped `requires`, so the scope fallback is available from here);
   3. T5a, T5b, T6 to T8;
@@ -978,11 +1035,12 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 ### Item 1: the WIT text and the worlds
 
-**Question.** Should `wit/` gain the draft's `request` and `response` interfaces, plus one
-`-http-handler` world for each of the ten existing worlds? Answer yes, or name option B or C.
+**Decided (Chris, 2026-11-10): option D,** the curated set of four worlds. This is also the
+`wit/` approval under ADR-0116 for T1, covering `wit/http.wit` exactly as below. PR #90's WIT text
+names the same four worlds (the spec lane writes it).
 
-**Options.**
-- **A. Ten worlds, as drafted.** This plan's recommendation before the board.
+**Options considered.**
+- **A. Ten worlds, one per existing world.** This plan's recommendation before the board.
   - Buys: every capability set keeps a named world, and discovery's world name stays a function of
     what the verb imports.
   - Costs: about 40 lines of WIT, ten more values in the x-restact `world` enum, and a doubled
@@ -994,7 +1052,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 - **C. No worlds,** interfaces only.
   - Costs: cargo-component and wit-bindgen guests need a world to generate against, so every
     author writes their own. This also breaks the convention in `wit/README.md`.
-- **D. A curated set of four worlds. The board's recommendation (W-1 A, 6/6).**
+- **D. A curated set of four worlds. The board's recommendation (W-1 A, 6/6); chosen.**
   `plugin-http-handler`, `plugin-object-http-handler`, `plugin-object-compose-event-http-handler`
   and the superset `plugin-object-compose-event-llm-http-handler`. Discovery reports a verb of any
   other combination as its base world, with `request` and `response` listed in `interfaces`.
@@ -1006,11 +1064,11 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - Costs: discovery's world name is no longer exact for the other six combinations; the
     `interfaces` list carries the difference.
   - The board's W-2 (how T11 derives `llm` and HTTP world names under A) is moot under D.
-  - ADR-0161 D24 keeps the ten worlds, with an Open (maintainer) note, until a maintainer decides.
-    Under D, T1's text drops six worlds, T2's `world` enum gains four names, and T11 reports the
-    base world plus `interfaces`.
+  - So T1's text has four worlds, T2's `world` enum gains four names, T11 reports the base world
+    plus `interfaces` for the other combinations, and T14 maps each SDK combination to the
+    smallest of the four that includes it.
 
-**Exact proposed text.** A new file, `wit/http.wit` (copied to `host/wit/http.wit`):
+**Exact approved text.** A new file, `wit/http.wit` (copied to `host/wit/http.wit`):
 
 ```wit
 package rest-act:plugin@0.1.0;
@@ -1055,50 +1113,14 @@ world plugin-http-handler {
     import response;
 }
 
-world plugin-compose-http-handler {
-    include plugin-compose;
-    import request;
-    import response;
-}
-
-world plugin-identity-http-handler {
-    include plugin-identity;
-    import request;
-    import response;
-}
-
 world plugin-object-http-handler {
     include plugin-object;
     import request;
     import response;
 }
 
-world plugin-object-compose-http-handler {
-    include plugin-object-compose;
-    import request;
-    import response;
-}
-
-world plugin-object-event-http-handler {
-    include plugin-object-event;
-    import request;
-    import response;
-}
-
 world plugin-object-compose-event-http-handler {
     include plugin-object-compose-event;
-    import request;
-    import response;
-}
-
-world plugin-llm-http-handler {
-    include plugin-llm;
-    import request;
-    import response;
-}
-
-world plugin-object-llm-http-handler {
-    include plugin-object-llm;
     import request;
     import response;
 }
@@ -1112,19 +1134,19 @@ world plugin-object-compose-event-llm-http-handler {
 ```
 
 The interface text is the draft's, word for word. Each world includes its base world instead of
-repeating that world's imports, as `llm.wit` and `event.wit` already do. The draft's own example
+repeating that world's imports, as `llm.wit` and `event.wit` already do. No other world of the
+package gains a counterpart (D24). The draft's own example
 writes `include plugin; import request; import response;`, which is the same thing for the first
 world.
 
 ### Item 2: the names
 
-**Question.** Approve the names as drafted? Answer yes, or no and name the change. The names are
-the tokens `verb-http-handler` and `webhook-verification`, and the variables
+**Decided (Chris, 2026-11-10): option A,** the names as drafted. The names are the tokens `verb-http-handler` and `webhook-verification`, and the variables
 `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
 and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`.
 
-**Options.**
-- **A. As drafted. Recommended.**
+**Options considered.**
+- **A. As drafted. Chosen.**
   - Buys: the token matches the world suffix (`-http-handler`), so token, world and interface read
     as one feature. The three verb variables share one prefix, `RESTACT_VERB_HTTP_`, and the
     webhook switch is named for its token.
@@ -1133,19 +1155,19 @@ and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`.
   - Buys: a shorter token.
   - Costs: the token no longer matches the world names.
 
-**Host-only names in ADR-0161, for the record.** These need no spec approval, but a maintainer can
-rename them:
+**Host-only names in ADR-0161,** approved with the rest (the board's renames of the two replay
+caps, A-dx-11):
 - `RESTACT_WEBHOOK_MAX_BODY_BYTES`, the verified-content cap, lower-only, default 12 MiB.
-- `RESTACT_WEBHOOK_REPLAY_MAX`, the replay guard's capacity, default 262144.
-- `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER`, one owner's share of it, default a quarter of the host cap.
+- `RESTACT_WEBHOOK_MAX_REPLAY_IDS`, the replay guard's capacity, default 262144.
+- `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER`, one owner's share of it, default a quarter of the host cap.
 
 ### Item 5: replay identities survive a restart
 
-**Question.** Must a filesystem host keep accepted delivery identities across a restart, as drafted?
-Answer yes or no.
+**Decided (Chris, 2026-11-10): option A.** A filesystem host keeps accepted delivery identities
+across a restart, as drafted; T17's Fs half proceeds.
 
-**Options.**
-- **A. Yes, as drafted. Recommended.**
+**Options considered.**
+- **A. Yes, as drafted. Chosen.**
   - Buys: no restart window. `github` has no timestamp and a 72-hour retention, so with the
     in-memory guard a delivery captured from a log or a proxy replays once after every restart
     (every upgrade and redeploy) for three days. PostgreSQL meets the rule anyway.
@@ -1159,12 +1181,12 @@ Answer yes or no.
 
 ## 7. Where the draft and the host disagree, or the draft is silent
 
-None of these edits the draft. Each needs a decision, or a sentence added to PR #90.
+None of these edits the draft here. Each is a sentence for PR #90, which the spec lane writes.
 
-The board's recommended sentences for PR #90 are in `975-board/board-report.md`, section "PR #90
-sentences the board recommends"; each needs a maintainer, and each token's set gates its flip
-(section 0). Where the list below and the board's differ, the board's is the later text. Items 2,
-13 and 14 ride along with them.
+The board's recommended sentences for PR #90 are in `spec/decisions/board-0161/board-report.md`,
+section "PR #90 sentences the board recommends". Chris approved all of them on 2026-11-10, with
+items 2, 13 and 14 riding along; each token's set gates its flip once PR #90 carries it (section
+0). Where the list below and the board's differ, the board's is the later text, except item 7.
 
 1. **Commit predicate and composed actions. This one changes behaviour.**
    - The draft discards the writes "of the frame that set it and of the frames beneath it".
@@ -1203,8 +1225,14 @@ sentences the board recommends"; each needs a maintainer, and each token's set g
    default "the size of the owner's own account": on a host with no quota configured (the reference
    host's default), the owner's account has no bound, so neither does the webhook account. Suggest
    "bound it whenever the owner's own account is bounded", or name a separate minimum.
-   - Board (S-2 B, 4/6): rewrite http:1000-1004 and :1021-1022 to fit the purpose clause; T22's
-     switch-on waits for it.
+   - Board (S-2 B, 4/6): rewrite http:1000-1004 and :1021-1022 to fit the purpose clause.
+   - **Decided otherwise (Chris, 2026-11-10, S-2 A):** the host gives the webhook account a finite
+     default on a host with no quota (D20), so the draft's MUST holds as written and T22 does not
+     wait on this item. The approval of "all the board's sentences" also covers S-2 B's rewrite,
+     which no longer fits: it would relax the bound for a server with no quota. Recommended for
+     PR #90 instead: keep the MUST, and make the reference default at :1092 read "the owner's own
+     account's caps where they are set, and otherwise a finite default of the server's choosing".
+     This needs a maintainer's confirmation before the spec lane writes it.
 8. **Scheme fields and the ceiling.** The draft doesn't say that verification reads the scheme's
    fields whatever the ceiling holds, so a reader may think a ceiling without `x-hub-signature-256`
    disables verification. The host reads them directly (D17). One sentence would settle it.
@@ -1218,8 +1246,8 @@ sentences the board recommends"; each needs a maintainer, and each token's set g
     - Moot under the board's lapse (D21): Mem and Fs claims never lapse, and PostgreSQL's lapse
       reads no request timeout.
 11. **Names drift.** The issue and the security review say `http-verbs` and `RESTACT_HTTP_VERB_*`,
-    while the draft says `verb-http-handler` and `RESTACT_VERB_HTTP_*`. Item 2 decides it. After
-    that, the issue text should be brought in line.
+    while the draft says `verb-http-handler` and `RESTACT_VERB_HTTP_*`. Item 2 is decided for the
+    draft's names, so the issue text should be brought in line.
 12. **Clearing `verify` from a verb that runs as its owner. The host is stricter.**
     - The draft asks a server only to warn about `verify=none` on a public verb that runs as its
       owner.
@@ -1243,17 +1271,24 @@ sentences the board recommends"; each needs a maintainer, and each token's set g
       rotated on another node is refused, because it does not verify against the key this node
       holds. The sender's retry verifies within 30 s.
     - Suggest "whose signature verifies against the key the server holds".
+    - It also covers D17's second resolve for one owner: that delivery is refused `503` and audited
+      `rate-limited` before any key for its reference is held, so no signature has been checked
+      against a key the server holds.
 
 ## 8. Issues to file after the release
 
-The board's follow-ups (`975-board/board-report.md`, "Post-release issues"). None is filed yet;
+The board's follow-ups (`spec/decisions/board-0161/board-report.md`, "Post-release issues"). None is filed yet;
 each becomes a `gh issue create` in stackumi/restactd with the post-release Program:
 - An owner-facing verification status for a verify-gated verb.
 - `restact webhook sign`, to sign a test delivery from the CLI.
 - An owner-only `forget` for a replay identity.
 - A discovery hash of the settings every node must share (ADR-0161 Residual risk, Several nodes).
-- Re-keying owner-registered hook usage to the webhook account (D20, R-2; waits on the maintainer's
-  reading of events :155-157).
+- A variable of its own for the webhook account's caps, so an operator can raise them without
+  capping principals (D20, Alternatives). File it only if operators ask.
+
+The board's re-keying of owner-registered hook usage to the webhook account (R-2) is not filed:
+the hooks a delivery fires bill their registrant, and PR #90 scopes the draft's promise to the
+delivery's own tree (D20, Chris 2026-11-10).
 - Joining the replay accept to the commit's transaction, fenced on the holder token (D21).
 - The A-security-5 follow-up: narrow what a worker holds (drop `RESTACT_SECRETS_TOKEN_FILE` and take
   the mount pattern from `WireRequest`, `PR_SET_DUMPABLE` 0 in the parent, review the compile-cache

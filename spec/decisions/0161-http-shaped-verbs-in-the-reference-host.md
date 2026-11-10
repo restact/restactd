@@ -1,6 +1,6 @@
 ---
-status: proposed
-amends: [24, 25, 36, 44, 46, 50, 61, 87, 94, 125, 127, 144, 147, 153, 158]
+status: accepted
+amends: [24, 25, 36, 44, 46, 50, 61, 87, 94, 125, 127, 137, 144, 147, 153, 158]
 summary: >-
   How the reference host implements HTTP verbs and webhook verification: strict switches, requires
   stamped from the record's shape, per-frame request and response state, an always-atomic HTTP frame
@@ -9,42 +9,37 @@ summary: >-
 ---
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
-**Status.** Proposed 2026-11-10; revised 2026-11-10 to apply the expert board's adopted amendments
-(report and votes in `spec/decisions/board-0161/`). **Feature tokens:**
-`verb-http-handler`, `webhook-verification`. **Driven by:** the HTTP Verbs extension draft,
-`draft-byrd-restact-http-verbs-00`; the maintainers' decisions of 2026-11-05 on its security review;
-Nathan Byrd's ruling of 2026-11-10 that the feature ships before the public release; Chris Byrd's
-rulings of 2026-11-10 on clearing `verify` from a verb that runs as its owner (D22) and on the
-release gate (D2); the expert board's review of 2026-11-10.
+**Status.** Accepted 2026-11-10 by Chris Byrd; the questions the board left open are decided as
+D17, D20, D21, D24 and Channel reach state them. **Feature tokens:** `verb-http-handler`,
+`webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
+the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
+that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
+`verify` from a verb that runs as its owner (D22), on the release gate (D2) and on the board's open
+questions; the expert board's review of 2026-11-10.
 
 **Amends:** ADR-0024 and ADR-0025 (the runner frame gains a mode), ADR-0036 (an SDK `http`
 feature), ADR-0044 (billing of a verified delivery, and the `runs_as` rule when `verify` is
 cleared), ADR-0046 (an HTTP frame is always atomic), ADR-0050 (the replay guard joins the shared
 state), ADR-0061 (`set-at-if` is refused in an HTTP frame), ADR-0087 and ADR-0094 (a second caller
 of `SecretsBackend::resolve`, behind a cache), ADR-0125 (the replay guard's file is a store
-artifact), ADR-0127 (removals are buffered in an HTTP frame), ADR-0144 (a delivery's in-flight slot
-keys on the webhook account), ADR-0147 (two host codes), ADR-0153 (an HTTP verb's facet result;
-ADR-0153 is `proposed`, and if it is rejected D15's facet text is rebased), ADR-0158 (its floor
-applies to an HTTP frame's deferred events).
+artifact), ADR-0127 (removals are buffered in an HTTP frame), ADR-0137 D8 (an HTTP verb's bridge
+result is the status envelope, Channel reach), ADR-0144 (a delivery's in-flight slot keys on the
+webhook account), ADR-0147 (two host codes), ADR-0153 (an HTTP verb's facet result; ADR-0153 is
+`proposed`, and if it is rejected D15's facet text is rebased), ADR-0158 (its floor applies to an
+HTTP frame's deferred events).
 
-**Approvals this design waits on.** The draft fixes the wire. This ADR decides how this host
-meets it, and it does not edit the draft. These parts wait on a maintainer: the `wit/` change set
-(the draft's decision 1, ADR-0116); the names (decision 2); replay identities that survive a
-restart (decision 5, which D21 assumes); the x-restact schema members (`httpVerb`,
-`service.httpVerbs`, two feature tokens and the world names, D24); the sentences the board
-recommends for the draft (stackumi/restact PR #90), which gate each readiness flip (D2); and the
-bridge's result shape (Channel reach), which amends ADR-0137 D8.
+**Approvals.** The draft fixes the wire; this ADR decides how this host meets it, and does not
+edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under ADR-0116 (the
+`request` and `response` interfaces and the four worlds of D24, which the draft's WIT text,
+stackumi/restact PR #90, names in place of its ten), the names below, replay identities that
+survive a restart (D21), and the sentences the board recommends for PR #90. The x-restact schema
+members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on
+a maintainer, and each readiness flip waits until PR #90 carries its token's sentences (D2).
 
-**Names.** All of these wait on the maintainer's names decision (decision 2). A rename is a search
-and replace.
-
-- The tokens `verb-http-handler` and `webhook-verification`.
-- The draft's variables `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`,
-  `RESTACT_VERB_HTTP_REQUEST_HEADERS` and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`.
-- This host's own variables: `RESTACT_WEBHOOK_MAX_BODY_BYTES` (D17), and
-  `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER` (D21).
-- **Open (maintainer):** the board passed the renames `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and
-  `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER`, subject to this decision.
+**Names.** The tokens `verb-http-handler` and `webhook-verification`; the draft's variables
+`RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
+and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`; this host's `RESTACT_WEBHOOK_MAX_BODY_BYTES` (D17),
+`RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` (D21).
 
 ## Context
 
@@ -60,26 +55,23 @@ Several of the draft's rules meet the engine as it stands:
   more to discard the writes of the HTTP frame and of every frame beneath it, at every level.
 - **Events go out at the call.** `event.publish` reaches the bus at once. A verb could publish,
   answer 409, and the event would still be out.
-- **Hooks see the request thread-local.** `request.rs` holds the current request in a thread-local
-  that `with_request` sets around `Executor::invoke`. A lifecycle hook run inside that call through
-  `run_tree` sees it too. That is harmless for `Accept` negotiation, but header fields meant for "the
-  root frame only" can't travel that way.
+- **Hooks see the request thread-local.** `with_request` sets it around `Executor::invoke`
+  (`request.rs`), so a lifecycle hook run inside that call through `run_tree` sees it too: harmless
+  for `Accept` negotiation, but header fields meant for "the root frame only" can't travel that way.
 - **Header snapshots drop bytes.** `collect_request_headers` skips a value that is not UTF-8. The
   draft makes such a value a `400`, never "absent".
 - **One status.** Every successful invocation answers `200`; an idempotent replay stores a media
   type and bytes.
 - **One caller of the secrets backend.** Egress resolves a secret in the parent, never in a worker,
-  on the blocking pool that route handlers run on. Verification needs a second caller with its own
-  binding member (`verifiers`, not `connectors`), on a route anyone may call. The OpenBao backend's
-  resolve is a blocking HTTP call of up to 15 seconds.
+  on the route handlers' blocking pool. Verification needs a second caller with its own binding
+  member (`verifiers`), on a route anyone may call; OpenBao's resolve blocks for up to 15 seconds.
 - **Quota and concurrency key on the principal's label.** A verified delivery runs as `anonymous`,
   but the draft bills it to the owner, on an account of its own.
 - **Shared state lives in memory on a filesystem host.** The idempotency cache lives in
   `InProcessSharedState`. It evicts the oldest entry past its cap and is gone after a restart. A
   replay guard may not evict, and the draft wants it kept across a restart.
-- **Request bodies arrive buffered.** The `/v1` handler takes the whole body, read under the
-  router-wide 12 MiB limit before any handler runs. The global `RESTACT_MAX_INFLIGHT` permit and the
-  body deadline bound how many bodies are held and for how long.
+- **Request bodies arrive buffered,** whole, under the router-wide 12 MiB limit before any handler
+  runs; the `RESTACT_MAX_INFLIGHT` permit and the body deadline bound how many are held and how long.
 - **Clocks differ by store.** PostgreSQL's idempotency rows carry the node's clock, and its prune
   takes the leader's clock. Its quota windows read the database's `now()`.
 
@@ -130,9 +122,8 @@ Several of the draft's rules meet the engine as it stands:
     webhook verification is not finished in this release; unset the variable or set it to off`.
     - A release build is one without `debug_assertions`: the release binaries, the container images
       and `make build-release`. A debug build, which every black-box suite runs, honours the switch.
-    - So at the public release each token is either complete on both backends, on by default and
-      documented, or its switch refuses boot. A staging variable never reaches a release in a usable
-      state.
+    - So at the public release each token is complete on both backends, on by default and
+      documented, or its switch refuses boot; a staging variable never ships usable.
     - The gate holds for the artifacts too. A static check fails when a Cargo profile used for
       release artifacts sets `debug-assertions`; the release workflow runs each binary with each
       unfinished switch on and expects the refusal; the image boot smoke has a release-build cell.
@@ -143,8 +134,7 @@ Several of the draft's rules meet the engine as it stands:
     then. The fallback can be taken only once the stamped `requires` (D4) has merged, so a record
     carrying `verify` fails closed. Under it, the changelog, the release notes and the
     configuration row say webhook verification is not in this release.
-  - The cost: a developer's own release-profile build can't run an unfinished token. A Cargo feature
-    would allow that, but every script that builds the host would have to pass it.
+  - The cost: a developer's own release-profile build can't run an unfinished token (Alternatives).
 - **D3 — The off switch is complete.**
   - With `verb-http-handler` off, a stored HTTP verb answers `501 unsupported-feature` naming the
     token, before it runs, through every entry: the `:verb` route, composition, a hook, a
@@ -466,11 +456,14 @@ Several of the draft's rules meet the engine as it stands:
       Resolves share a semaphore of 4 permits, which also bounds the blocking threads backend calls
       hold, and the request timeout bounds the wait. A failed or empty resolve is remembered for 5
       seconds, so a backend that is down sees at most one call per reference in that time.
-    - A delivery that needs a second resolve for an owner whose one resolve is in flight waits for
-      it, bounded by the request timeout.
-      **Open (maintainer):** the board split 3 to 3 on this case. The other option answers it
-      `503 unavailable` with `Retry-After` at once, which holds no in-flight slot but refuses a
-      valid delivery that a short wait would have served.
+    - **A second resolve for one owner.** A delivery needing a resolve for another reference of an
+      owner whose one resolve is in flight gets `503 unavailable` with `Retry-After: 1` at once,
+      audited `rate-limited` (the approved PR #90 sentence scopes that reason's "verifies" to the
+      key the server holds; none is held). It holds no request permit, so an owner naming many
+      references can't fill the slots. It arises only on a cold cache, at most once per reference
+      every 30 seconds; Stripe and Slack retry it, a `github` delivery needs a redelivery. Every
+      step-5 `503` carries `Retry-After: 1` and one detail, so the header doesn't tell an anonymous
+      sender that the reference checks passed.
     - **A mismatch.** When step 6 fails with a key resolved more than 5 seconds earlier and a resolve
       permit is free, the host resolves once more and checks again, so a key rotated on another node
       verifies at once. Without a free permit the delivery is refused as a mismatch, audited
@@ -529,20 +522,26 @@ Several of the draft's rules meet the engine as it stands:
       their owner, and D22 warns when one does not.
     - A `429` for a delivery names "the owner's webhook account", so the owner knows which tally to
       look at.
-  - **Reactions.** What a delivery's writes or events fire is billed as today: subscriptions,
-    schedules and hooks registered by anyone but the verb's owner bill their registrant (ADR-0039,
-    ADR-0045), and hooks the owner registered bill the owner's own account, as every hook bills its
-    registrant.
-    - **Open (maintainer):** whether the Events draft's billing text (events :155-157) lets an
-      owner's hooks fired by a delivery bill the webhook account instead. The board recommends this
-      reading 6 of 6 for now and files a follow-up to re-key owner hook usage.
-  - **Limits.** The account gets the same caps as a principal (`RESTACT_QUOTA_FUEL`,
-    `RESTACT_QUOTA_CALLS`), the draft's reference default. With no quota configured, neither account
-    is bounded. The concurrency slot below still bounds deliveries in flight.
-    - **Open (maintainer):** the draft's text on the unbounded account (PR #90 item 7) is to be
-      rewritten to fit its purpose clause, and `webhook-verification` is not switched on until it
-      is. The other option, a finite default for the webhook account on a host with no quota, was
-      the minority.
+  - **Reactions.** What a delivery's writes or events fire bills its registrant (ADR-0039,
+    ADR-0045), so hooks the owner registered bill the owner's own account. The draft's promise that
+    deliveries "cannot exhaust" the owner's quota covers the delivery's own call tree, as an
+    approved PR #90 sentence says; a schedule paces costly work (Consequences).
+  - **Limits.** The account has a principal's caps (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`),
+    the draft's reference default. The draft requires every webhook account to be bounded, so a
+    dimension the operator leaves unset takes the account's own default, over a window of
+    `RESTACT_QUOTA_WINDOW_SECS` or else 86400 seconds (a lifetime cap would leave an account third
+    parties spend refusing deliveries until a restart):
+    - **Calls:** 65536, the per-owner replay cap (D21), so a `github` receiver meets the guard's
+      cap first and a timestamped scheme gets about 2,700 deliveries an hour all day. The
+      configuration guide's example of 10000 a day would refuse a busy GitHub organisation (364 to
+      545 public events an hour before CI events), and GitHub never retries.
+    - **Fuel:** 13107200000000, 65536 times a default verb's 200,000,000, so calls bind first. The
+      guide's 1000000000 would admit a 5 KB Python receiver, which parses its source on every call
+      (about 14,000,000 units), fewer than a hundred times a day.
+    - The tallies are kept with no principal quota on, on every store (PostgreSQL takes the window
+      per account), and boot logs the caps. Raising them means setting `RESTACT_QUOTA_*`, which caps
+      principals too. Storage and egress take no default: storage is not windowed (ADR-0057), and
+      each delivery's own limits, times the calls cap, bound them.
   - **Concurrency.** A verified delivery takes its in-flight slot under the account's key, at the
     per-principal cap (ADR-0144). A flood to one owner then neither shares nor starves the anonymous
     bucket.
@@ -584,10 +583,10 @@ Several of the draft's rules meet the engine as it stands:
     margin covers a node that lags the database by up to 60 seconds; nodes need NTP, and the docs
     say so.
   - **Capacity.** Two caps. Reaching either answers `Full` (`503`, reason `guard-full`).
-    - `RESTACT_WEBHOOK_REPLAY_MAX` (default 262144) caps the identities kept on the host.
-    - `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER` caps one owner's. Its default is a quarter of the host
-      cap, at least 1 (65536 at the defaults). `0` or `off` disables it. A value above the host cap,
-      or any other value that is not a whole number, refuses boot.
+    - `RESTACT_WEBHOOK_MAX_REPLAY_IDS` (default 262144) caps the identities kept on the host.
+    - `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` caps one owner's. Its default is a quarter of the
+      host cap, at least 1 (65536 at the defaults). `0` or `off` disables it. A value above the host
+      cap, or any other value that is not a whole number, refuses boot.
     - An owner knows its own secret and can sign any number of distinct deliveries. Without the
       owner cap, one owner could fill the guard, and every route on the host would answer `503` for
       up to 72 hours. With it, a full owner's routes are refused and no one else's are.
@@ -596,9 +595,9 @@ Several of the draft's rules meet the engine as it stands:
       an accepted delivery still gets its `200` when the guard is full.
     - A `guard-full` audit line adds `scope=owner` or `scope=host`, and the `503`'s detail names the
       scope and its variable: "the replay guard for this route's owner is full; the server operator
-      can raise RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER", or "this server's replay guard is full; the
-      server operator can raise RESTACT_WEBHOOK_REPLAY_MAX". Only a passing MAC reaches it, so it
-      tells nothing to someone who can't sign.
+      can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER", or "this server's replay guard is full;
+      the server operator can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS". Only a passing MAC reaches it,
+      so it tells nothing to someone who can't sign.
     - An unexpired identity is never evicted.
     - **What the defaults allow.** For `github`, 65536 identities over 72 hours is about 910
       deliveries an hour (15 a minute) per owner. A busy organisation sees about 545 an hour, and
@@ -625,9 +624,8 @@ Several of the draft's rules meet the engine as it stands:
       - **The lease** is E + 30 seconds, where E = max(`RESTACT_MAX_VERB_WALL_MS` +
         `RESTACT_PG_OP_TIMEOUT_MS`, `RESTACT_WORKER_TIMEOUT_MS`). E bounds the time from execution
         start to the accept at the commit: 65 seconds at the defaults, so the lease is 95 seconds.
-        **Open (maintainer):** the board split 3 to 3 between this lease and max(the wall limit, the
-        worker kill timeout) plus a named commit margin, which must then cover
-        `RESTACT_PG_OP_TIMEOUT_MS`. This ADR applies the first; a maintainer may switch it.
+        The 30 seconds cover scheduling delay and the stamp's own round trip; the store call's
+        timeout is inside E, so no margin has to be sized to cover it.
     - No special case remains for a disabled request timeout, since no lapse reads it.
   - **One behaviour on every store.** One table of cap semantics (host cap, owner cap, full,
     retention) runs against Mem, Fs and PostgreSQL on an injected clock, so the stores can't drift
@@ -712,28 +710,25 @@ Several of the draft's rules meet the engine as it stands:
     `webhook-verification`.
   - **A descriptor's `httpVerb`.** It comes from the record, and its `verify` names the scheme,
     never the reference.
-  - **World names.** A verb's world name gets the `-http-handler` suffix when its record declares
-    `http`, for a script verb as for a component.
-    - **Open (maintainer):** the board recommends, 6 of 6, a curated set in place of ten worlds:
-      `plugin-http-handler`, `plugin-object-http-handler`,
-      `plugin-object-compose-event-http-handler` and the superset. Discovery would then report a verb
-      of any other combination as its base world, with `request` and `response` listed in
-      `interfaces`. This is a `wit/` and schema change (ADR-0116), so this ADR keeps the ten worlds
-      until a maintainer decides.
+  - **World names.** `wit/` gains four worlds, each adding `request` and `response` to a base
+    world: `plugin-http-handler`, `plugin-object-http-handler`,
+    `plugin-object-compose-event-http-handler` and the superset the host binds,
+    `plugin-object-compose-event-llm-http-handler`. A verb declaring `http`, script or component,
+    reports the one that extends its base world if there is one, else the base world (a script verb
+    with no grants reports `plugin-identity`); `interfaces` lists `request` and `response` for every
+    HTTP verb. An author needing another combination builds against the smallest of the four that
+    includes it; the component imports only what it uses, so its descriptor stays exact.
   - **OpenAPI.** Each operation lists the statuses its kind and grant admit, and the declared fields
     as header parameters.
 
 ## Alternatives considered
 
-- **Buffer the whole subtree instead of D7.** Every frame beneath an HTTP frame would write into the
-  HTTP frame's buffer, which would commit only when it returns. That lifts D7's restriction, but a
-  child's `get`, `get-at`, `shape` and `query` would have to read the parent's unflushed writes, the
-  lock set would grow to the tree's whole write set, and the commit path would be reworked in both
-  executors. That is more work than the rest of this ADR, and the restriction can be lifted later
-  with no change on the wire.
-- **Carry headers in the request thread-local.** That is one line of plumbing, but hooks started in
-  the same call would see the root's header fields. This is the exposure the draft's "derive what a
-  frame sees from the frame itself" rules out.
+- **Buffer the whole subtree instead of D7,** committing when the HTTP frame returns. That lifts
+  D7's restriction, but a child's reads would have to see the parent's unflushed writes, the lock
+  set would grow to the tree's write set, and both executors' commit paths would be reworked: more
+  than the rest of this ADR. The restriction can be lifted later with no change on the wire.
+- **Carry headers in the request thread-local.** One line of plumbing, but hooks in the same call
+  would see the root's fields, which the draft's "derive what a frame sees from the frame" rules out.
 - **Trust the worker's status.** That would be simpler, but the worker runs untrusted code, and the
   parent already re-checks a worker's events and reply size.
 - **Resolve the key on every delivery.** A key would then sit in memory only for one check, and
@@ -742,32 +737,37 @@ Several of the draft's rules meet the engine as it stands:
 - **Limit resolves per route instead of caching.** A limiter bounds backend load too, but every
   verified delivery still costs a backend call, and a flood of forgeries delays or refuses valid
   ones. With the cache, a flood of any size costs one call per reference every 5 seconds.
-- **Wait for a resolve permit after a mismatch,** instead of refusing when none is free. That spares
-  a delivery signed with a just-rotated key, but each forged delivery would hold its in-flight slot
-  for as long as a backend call takes.
-- **An operator setting for the cache's lifetime.** The draft's step 5 already keeps revocation
-  immediate through the uncached checks, and the refresh after a mismatch handles rotation. A setting
-  would add a name and a doc row for little gain, and it can be added later.
-- **One host-wide replay cap.** That is simpler and exact on every store. But one owner who signs its
-  own deliveries fills it, and then every route on the host answers `503` until the identities
-  expire.
+- **Queue a second resolve for one owner** under the request timeout (D17). It serves a delivery
+  a short wait would save, but each waiter holds a request permit through another reference's
+  backend call, so an owner naming many references fills the request slots.
+- **Wait for a resolve permit after a mismatch.** That spares a delivery signed with a just-rotated
+  key, but each forged delivery would hold its in-flight slot through a backend call.
+- **An operator setting for the cache's lifetime.** Step 5's uncached checks keep revocation
+  immediate and the refresh after a mismatch handles rotation; it can be added later.
+- **An unbounded account on a host with no quota,** with the draft relaxed to match. One rule and
+  no default, but a host at its defaults would let third parties spend without limit.
+- **The guide's example quota as the default** (1000000000 fuel, 10000 calls a day). Familiar, but
+  it refuses a busy GitHub organisation and starves a script receiver (D20).
+- **A variable of its own for the account's caps.** It spares principals, for two more names, and
+  can be added later with no change on the wire.
+- **A lease of max(the wall limit, the worker kill timeout) plus a commit margin** (D21). The margin
+  must cover `RESTACT_PG_OP_TIMEOUT_MS`, and changing that timeout would quietly shrink it.
+- **One host-wide replay cap.** Simpler and exact on every store, but one owner signing its own
+  deliveries fills it, and every route on the host answers `503` until the identities expire.
 - **Exact owner counts on PostgreSQL,** through a counter row updated in the claim's transaction.
   That removes the overshoot, but adds a second table and a decrement on every release, lapse and
   prune; a few seconds' overshoot doesn't defeat a cap that exists so one owner can't fill the guard.
-- **A configurable `github` retention.** A longer retention spaces out the replays of a captured
-  delivery but never ends them, and each identity kept longer counts against the caps. Deduplicating
-  on signed content does end them. The setting can be added later with no change on the wire.
-- **A restore that keeps the live guard.** That closes the replay window of a restore into the same
-  directory, but puts an exception into restore's install and rollback, and does nothing for a
-  restore onto a new machine or for a PostgreSQL backup.
+- **A configurable `github` retention.** A longer one spaces out a captured delivery's replays but
+  never ends them, and costs cap space; deduplicating on signed content ends them.
+- **A restore that keeps the live guard.** It closes a same-directory restore's window, but adds an
+  exception to install and rollback, and does nothing for a new machine or a PostgreSQL backup.
 - **Send the verb's own `Location` text.** That keeps what the verb wrote, but a parser other than
   WHATWG's may then read a target other than the one the check accepted.
 - **An empty default ceiling.** That is the strictest default, and the draft allows it. But the
   2026-11-05 decisions call for a curated default, and with an empty one every receiver that
   dispatches on `X-GitHub-Event` would need its operator to change the host's configuration first.
-- **Refuse boot when an identity header equals a default ceiling name.** That reads the draft's
-  refusal literally, but it would stop a host over a list its operator never wrote. Dropping the name
-  keeps the field out of reach just the same.
+- **Refuse boot when an identity header equals a default ceiling name.** Literal to the draft, but it
+  stops a host over a list its operator never wrote; dropping the name keeps the field out of reach.
 - **A way to remove default ceiling names in this version.** No default carries a credential, so
   removal buys an operator little now. It needs its own variable, and it can be added later.
 - **Test the webhook cap before buffering.** A lowered `RESTACT_WEBHOOK_MAX_BODY_BYTES` would then
@@ -779,27 +779,22 @@ Several of the draft's rules meet the engine as it stands:
 - **Bill a delivery to the owner's own account,** as `runs_as=owner` bills the caller. The 2026-11-05
   decisions rejected this: a sender could exhaust the quota the owner's own requests draw on.
 - **Use the security review's `RESTACT_HTTP_VERB_*` prefix.** This ADR uses the draft's names,
-  pending decision 2.
-- **Stamp `requires` only on deploy, replacement and rollback.** Fewer paths to test, but a policy
-  write or an options redeploy would save a record without its tokens, and the path missed is the
-  one that runs a verb with part of its declaration ignored.
-- **Pin only the code and the `HttpDecl`.** That is a smaller digest, but a redeploy that changes
-  `runs_as`, the grants or `requires` would still run under the parent's verdict. The whole record
-  is one rule to test.
-- **A lapse each node computes from its own configuration.** It needs no extra column, but two nodes
-  with different timeouts disagree on when a claim has lapsed, and on Mem and Fs a lapse could free
-  an identity while its verb may still commit.
+  which a maintainer approved; the security review's are older text.
+- **Stamp `requires` only on deploy, replacement and rollback.** Fewer paths, but a policy write or
+  options redeploy would save a record without its tokens and run it with part of it ignored.
+- **Pin only the code and the `HttpDecl`.** A smaller digest, but a redeploy changing `runs_as`, the
+  grants or `requires` would still run under the parent's verdict.
+- **A lapse each node computes from its own configuration.** No extra column, but nodes with
+  different timeouts disagree, and on Mem and Fs a lapse could free an identity whose verb commits.
 - **Answer a lost fence with `503`.** That is simple, but the identity's real state is known, and a
   sender gets a truthful `409` or the `200` replay instead of a retry.
-- **Bill a delivery's blob bytes to the frame principal.** That leaves the meter where it is, but
-  third-party writes would draw on the owner's own storage tally or on the shared anonymous one. The
-  meter credits nothing, so moving the debit costs nothing.
+- **Bill a delivery's blob bytes to the frame principal.** Third-party writes would then draw on the
+  owner's own storage tally or the shared anonymous one; moving the debit costs nothing.
 - **Bill an owner's hooks fired by a delivery to the webhook account.** That keeps every cost a
-  sender causes on the account the draft gives it, but it contradicts the core's registrant billing
-  until the standard says otherwise. It is recorded as a follow-up.
-- **Admit `llm=allow` on a verify-gated verb under a webhook sub-ceiling.** That keeps one more
-  capability, but each re-signed retry pays for the model again, and under isolation every
-  completion is refused, so every delivery would fail and its sender would retry it.
+  sender causes on the draft's account, but it contradicts the core's registrant billing; the
+  draft's promise is scoped to the delivery's own tree instead (D20).
+- **Admit `llm=allow` on a verify-gated verb under a webhook sub-ceiling.** Each re-signed retry
+  pays for the model again, and under isolation every completion is refused, so each delivery fails.
 - **Deploy `http=true` with `requires: object-cas` and warn.** The verb would deploy and then fail
   on every conditional write, so the refusal tells the author sooner.
 - **Refuse `set-at-if` only in the HTTP frame itself.** Under D7 no frame beneath it can write, so
@@ -809,8 +804,11 @@ Several of the draft's rules meet the engine as it stands:
 - **Make a returned member that differs from a setter call a refusal.** The draft lets a later
   setter call replace an earlier one, and a returned member is a later call.
 - **Teach a subscriber that deduplicates, or a hook that drains the work.** Subscriptions drop
-  firings inside their min-gap, and a hook runs inside the receiver's request, where slow work never
-  belongs. The schedule drain has neither problem.
+  firings inside their min-gap, and a hook runs inside the receiver's request; a schedule has neither.
+- **Ten `-http-handler` worlds,** one per world. Every combination is named, but the set doubles
+  with each later gated interface (D24).
+- **A bridge result that unwraps a `200` object body, with no `outputSchema`.** The shape would
+  depend on the status, so a verb's `200` body could pass for the bridge's redirect or `404` result.
 - **Check the parsed `Location` and compare exact bytes in conformance.** A parsed value can differ
   from the bytes sent, as `/.//evil.example` does, and byte equality would make one URL library's
   output the standard.
@@ -820,17 +818,16 @@ Several of the draft's rules meet the engine as it stands:
 - **Composition and the receiver pattern.** An HTTP verb can't compose an action in this version,
   can't use `set-at-if` and, when verify-gated, can't hold `llm`. The webhook guide teaches one
   pattern for a receiver that must start other work:
-  - answer every delivery `2xx` unless a retry is wanted, and never `3xx`;
-  - never run a model call or other slow work in the receiver, or in a hook on a path it writes;
+  - answer every delivery `2xx` unless a retry is wanted, never `3xx`, and run no model call or
+    other slow work in the receiver or in a hook on a path it writes;
   - write a work item keyed by a signed identifier, never an unsigned header, and answer `202`
     within the sender's timeout;
-  - an owner-registered schedule drains a fixed batch per tick through `obj.query`, and claims
-    each item with `set-at-if` (the pattern needs `object-cas`, which `atomic-invocation`
-    withdraws; docs/configuration.md:210). The drain is a schedule, never a hook.
-  - What remains: a sender's re-signed retry is a new identity, a crash repeats work once, and a
-    GitHub Redeliver of an accepted delivery within 72 hours is answered with the `200` replay.
-  - An event published for a subscription (D10) is best-effort: a subscription drops firings
-    inside its min-gap. The guide teaches no pattern that relies on a subscriber to deduplicate.
+  - an owner-registered schedule, never a hook, drains a fixed batch per tick through `obj.query`
+    and claims each item with `set-at-if` (it needs `object-cas`, which `atomic-invocation`
+    withdraws).
+  - What remains: a re-signed retry is a new identity, a crash repeats work once, a GitHub
+    Redeliver within 72 hours gets the `200` replay, and an event published for a subscription
+    (D10) is best-effort, dropped inside its min-gap; no pattern relies on a subscriber to dedupe.
 - **Consistency.** Under `eventual` or `conditional`, an HTTP verb's foreign writes commit when the
   frame returns, not at the call, and they take ADR-0046's sorted locks.
 - **Caching.** Every HTTP function response carries `no-cache` and its `Vary` list.
@@ -840,12 +837,10 @@ Several of the draft's rules meet the engine as it stands:
   the value in `SecretValue`. A verification key stays in memory up to 30 seconds after its
   resolve, and up to a minute more until the sweep drops it.
 - **Clocks.** Nodes over PostgreSQL need their clocks within 60 seconds of the database's.
-- **Worlds.** The ten `-http-handler` worlds double the world set, and each later gated interface
-  that may combine with every capability set doubles it again. The WIT package freezes at the first
-  public release, and a world can be added after that but never removed. The direction after the
-  release is for discovery to describe a verb's imports as a set, so that a world name stops being
-  the capability signal. The curated set the board recommends (D24, open) would be four worlds
-  instead of ten.
+- **Worlds.** Four `-http-handler` worlds join the package; other combinations report their base
+  world, so a client keying on the world name alone misses the capability (`interfaces` has it).
+  A world can be added after the first public release but never removed. The direction after the
+  release is for discovery to describe a verb's imports as a set, not a world name.
 - **Observability.** Operators get an audit log target and a deliveries counter (D17), and a fill
   gauge per owner (D21).
 - **Runners and the SDK.** They move to the new superset world. A runner is pinned to the host build
@@ -863,15 +858,20 @@ Several of the draft's rules meet the engine as it stands:
     present, the status is one of that kind's statuses at 400 or more, and the content type is in
     `httpVerb.produces`. Anything else keeps "HTTP NNN", since it may come from the server or a
     proxy and not from the verb.
-  - **The result shape.** A redirect's status and `Location` go in `_meta`, not `structuredContent`,
-    and `structuredContent` holds the body only, so a tool with an output schema still validates.
-    **Open (maintainer):** the board split 3 to 3 on this shape, which amends ADR-0137 D8. The
-    options are an envelope `outputSchema` `{status, location?, body?}` with `structuredContent`
-    always the envelope; no `outputSchema`, with a `200` object body unwrapped and otherwise
-    `structuredContent` `{status, location?, contentType, body?}` plus a status text item; or no
-    `outputSchema`, with a non-`200` or `Location` result given as content only, led by the
-    sentence. One member holds that only an unconditional envelope keeps a verb's `200` body from
-    passing for the host's status envelope. The facet's half waits for the draft (PR #90).
+  - **The result shape** (amends ADR-0137 D8 for HTTP verbs; a plain verb keeps D8's shape). Every
+    HTTP verb's tool declares the `outputSchema` `{status: integer, location?: string, body?: S}`,
+    `S` being the verb's declared output schema or any value, and `structuredContent` is always that
+    envelope. `status` is the status received, never read from the body, so a verb's `200` body
+    can't pass for one the host answered; `body` is the parsed JSON or the text of a text body (a
+    binary body stays in its content block). The content text leads with "the verb answered NNN"
+    and any `Location`, marked "(cross-origin; not followed)" when it is, so a client passing only
+    one of the two to the model sees both. A `204`, or a bodiless `201` or `202`, is `{status: N}`,
+    a success; a verb-set status of 400 or more is a tool error with the same envelope, and D8's
+    object rule holds for `body`. The cost: an agent reads an HTTP verb's result at
+    `structuredContent.body`, as the tool's schema and description say.
+    - The facet follows the draft: until PR #90 changes its shape, a facet result below 400 other
+      than `200` carries its status and `Location` only in `_meta`, which current clients don't
+      pass to the model; the cheat-sheets point agents at the bridge or at `get_object`.
   - **Deploying.** `runs_as` takes `owner` or `caller`, behind `allow_verb_admin`, and `llm` stays
     `deny` only. `verify=none` and `runs_as` on a verify-gated verb need `allow_verb_admin`. The
     `deploy_verb` description names the D22 rule ("clearing verify on a verb that runs as its owner
@@ -902,7 +902,7 @@ Several of the draft's rules meet the engine as it stands:
   with a secrets mount, which egress already implies. It also gets a new PostgreSQL migration, the
   CORS exposure of `Content-Disposition` (D14), new runner hashes, and the derived `requires`
   tokens, which appear in stored records and in `requiresFeatures`. stackumi's Rust surface is
-  untouched. The bridge work is about 170 turns, in two halves, one per token.
+  untouched. The bridge work is about 180 turns, in two halves, one per token.
 - **Host-side only.** The key cache, the owner cap, the clock rules, the store artifact and the
   release gate change nothing a client sends. A client sees them only as the `503` and boot
   behaviour described above.
@@ -921,8 +921,8 @@ Several of the draft's rules meet the engine as it stands:
     payload.
   - GitHub keeps that identifier and the signed content the same when it redelivers, so a
     redelivery produces the same MAC and the guard answers it as a replay, unless the first
-    delivery was released. The draft says otherwise today; the board's sentences for PR #90 correct
-    it.
+    delivery was released. The draft says otherwise today; the sentences approved for PR #90
+    correct it.
   - A delivery whose outcome was unknown is accepted (D21). A GitHub Redeliver of it within 72 hours
     gets the `200` replay without running, even if the first run never committed. A sender that
     re-signs its retries, as the timestamped schemes do, presents a new identity, and that retry
@@ -939,27 +939,29 @@ Several of the draft's rules meet the engine as it stands:
   a suspended VM or a store call beyond its timeout, can commit after another node has run the same
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
   token, so a lost claim aborts the commit.
-- **Isolation.** Process isolation is not a privilege boundary. A worker runs as the server's user
-  and opens the same store. A sandbox escape in a worker can read the parent's environment and the
-  server's 0600 files, commit any writes, and still be answered 500. Verification in the parent gives
-  the two backends one behaviour and keeps the webhook key out of the worker; it does not contain an
-  escape (ADR-0119's threat bound). A follow-up issue narrows what a worker holds: it drops
-  `RESTACT_SECRETS_TOKEN_FILE` and takes the mount pattern from `WireRequest`, the parent sets
-  `PR_SET_DUMPABLE` to 0, the compile-cache key `WireRequest` hands the worker is reviewed, and
-  uid, landlock or seccomp separation is weighed.
+- **Isolation.** Process isolation is not a privilege boundary: a worker runs as the server's user
+  on the same store, so a sandbox escape can read the parent's environment and 0600 files, commit
+  any writes, and still be answered 500. Verifying in the parent gives both backends one behaviour
+  and keeps the key out of the worker, but contains no escape (ADR-0119's threat bound). A follow-up
+  narrows what a worker holds: no `RESTACT_SECRETS_TOKEN_FILE` (the mount pattern comes in
+  `WireRequest`), `PR_SET_DUMPABLE` 0 in the parent, a review of the compile-cache key it hands the
+  worker, and uid, landlock or seccomp separation weighed.
 - **Reactions.** An owner's own hook, schedule or subscription on what a receiver writes or
-  publishes lets senders spend the owner's quota at the sender's rate (D20). A subscription also
-  drops deliveries inside its min-gap, after the sender has had its `2xx`. The receiver pattern
-  (Consequences) keeps costly work on a schedule the owner paces.
+  publishes lets senders spend the owner's quota at the sender's rate, up to the webhook account's
+  calls (D20). A subscription also drops deliveries inside its min-gap, after the sender has had
+  its `2xx`. The receiver pattern (Consequences) keeps costly work on a schedule the owner paces.
+- **Refused deliveries.** On a host with no quota, a receiver past 65536 deliveries in a day gets
+  `429`, naming the owner's webhook account, for the rest of its window; a cold key for a busy owner
+  gets `503` (D17). A sender that does not retry, as `github` does not, loses those deliveries until
+  they are redelivered by hand.
 - **Objects a receiver creates.** A receiver that runs as the caller creates objects counted
   against the shared `anonymous` tally (D20); receivers that store data run as their owner.
 - **Several nodes.** All nodes on one store must run identical `RESTACT_VERB_HTTP_*` and
-  `RESTACT_WEBHOOK_*` values; the stamped `requires` makes a node that lags behind fail closed. The
-  in-flight slot and the MAC permits are per node, so N nodes admit N times the cap. PostgreSQL's
-  per-owner count can overshoot between its 10-second refreshes. Nodes need NTP. A receiver under
-  process isolation on a host with `RESTACT_QUOTA_STORAGE_BYTES` set has its binary writes refused,
-  as every isolated verb does. `docs/configuration.md` carries a row on all this, and a follow-up
-  issue adds a discovery hash of these settings so a mismatch shows.
+  `RESTACT_WEBHOOK_*` values; the stamped `requires` makes a lagging node fail closed. The in-flight
+  slot and the MAC permits are per node, so N nodes admit N times the cap. PostgreSQL's per-owner
+  count can overshoot between its 10-second refreshes. Nodes need NTP. Under process isolation with
+  `RESTACT_QUOTA_STORAGE_BYTES` set, a receiver's binary writes are refused, as any isolated verb's
+  are. `docs/configuration.md` has a row; a follow-up adds a discovery hash so a mismatch shows.
 - **Whose error it is, in the bridge.** A `400` that axum or hyper answers itself, with no
   problem body, to a request for a verb that declares `text/plain` passes the bridge's test and is
   shown as the verb's own.
@@ -969,16 +971,14 @@ Several of the draft's rules meet the engine as it stands:
   deliveries hold every resolve permit, a delivery signed with a key just rotated on another node
   can be refused as a mismatch until the cached key expires. The sender's retry then verifies.
 - **The cost of a check.** An anonymous sender can make the host compute a MAC over up to 12 MiB per
-  request; the semaphore bounds the CPU and the request timeout the wait. Buffering is not specific
-  to webhooks: every `/v1` request may carry 12 MiB, so buffered bodies are bounded at
-  `RESTACT_MAX_INFLIGHT` times 12 MiB (3 GiB at the defaults), each held at most until the body
-  deadline. With either variable `0`, nothing bounds them; a byte budget for buffered bodies would
-  be a host-wide change, outside this ADR.
-- **Portability.** Because of D7, a verb that deploys on a server that buffers the whole subtree may
-  be refused here. The draft does not yet say a server may refuse it. A `verify=none` that omits
-  `runs_as` is refused here too, where another server would only warn (D22). So are `http=true` with
-  `requires: object-cas` (D9) and `llm=allow` on a verify-gated verb (D22). The sentences the board
-  recommends for PR #90 would make each of these a refusal the draft allows.
+  request; the semaphore bounds the CPU and the request timeout the wait. Every `/v1` request may
+  carry 12 MiB, so buffered bodies are bounded at `RESTACT_MAX_INFLIGHT` times 12 MiB (3 GiB at the
+  defaults), each held at most until the body deadline; with either variable `0` nothing bounds
+  them, and a byte budget for buffered bodies is a host-wide change outside this ADR.
+- **Portability.** A verb that deploys on a server that buffers the whole subtree may be refused
+  here (D7), as are a `verify=none` without `runs_as`, where another server would only warn,
+  `http=true` with `requires: object-cas` (D9) and `llm=allow` on a verify-gated verb (D22). The
+  sentences approved for PR #90 make each a refusal the draft allows; the published draft does not.
 - **Anonymous authority.** A verify-gated verb runs with `anonymous` authority. Anything it writes
   must therefore be writable by `anonymous`, which every other anonymous verb can then use too, or
   the verb must run as its owner. Clearing `verify` from a verb that runs as its owner takes an
