@@ -339,15 +339,6 @@ impl WasmtimeExecutor {
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<serde_json::Value> {
-        self.ctx.object_provenance(object_path, principal).ok().flatten()
-    }
-
-    /// [`object_provenance`](Self::object_provenance) that reports a store fault (`Err`, `Unavailable`).
-    pub fn object_provenance_checked(
-        &self,
-        object_path: &str,
-        principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
         self.ctx.object_provenance(object_path, principal)
     }
@@ -475,17 +466,6 @@ impl WasmtimeExecutor {
     /// object read gate. The returned record is the **effective** policy (defaults
     /// filled for any dimension `$policy` left unset) rendered back to wire tokens.
     pub fn object_policy(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
-        self.object_policy_checked(object_path, principal, raw).ok().flatten()
-    }
-
-    /// [`object_policy`](Self::object_policy) that reports a store fault on the object's own record
-    /// or its governing-policy walk (`Err`, `Unavailable`), never the `None` of an absent or denied one.
-    pub fn object_policy_checked(
         &self,
         object_path: &str,
         principal: &Principal,
@@ -680,7 +660,7 @@ impl WasmtimeExecutor {
             // owner-only default.
             // ADR-0100 D4: `restact.policy` — the
             // data-plane arm's object-level `$policy.delete` decision,
-            // mirroring `object_read_allowed`'s span (previously only a
+            // mirroring `object_read_allowed_checked`'s span (previously only a
             // denied READ minted one; a denied DELETE minted none).
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
@@ -2453,15 +2433,19 @@ impl ExecCtx {
         }
         // Object-level read gate: own `$policy.read`, else a governing anchor's,
         // else default (ADR-0062). Backs the binary GET + native `get_bytes`.
-        if !self.object_read_allowed(path, attrs, principal) {
-            // A denial caused by an unresolvable governing policy is a store fault, as on the
-            // data plane (`object_get_repr`, restact#205); a resolved denial is no value.
-            if matches!(self.effective_object_policy(path, attrs).source, PolicySource::Unresolvable) {
-                return Err(BlobReadError::Fault(InvokeError::Unavailable(
-                    "the governing policy could not be resolved".to_string(),
-                )));
+        match self.object_read_allowed_checked(path, attrs, principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                // A denial caused by a malformed governing policy (which persists, so this re-check is
+                // stable) is a fault, as on the data plane (`object_get_repr`); a resolved denial is no value.
+                if matches!(self.effective_object_policy(path, attrs).source, PolicySource::Unresolvable) {
+                    return Err(BlobReadError::Fault(InvokeError::Unavailable(
+                        "the governing policy could not be resolved".to_string(),
+                    )));
+                }
+                return Ok(BlobStep::Done(None));
             }
-            return Ok(BlobStep::Done(None));
+            Err(e) => return Err(BlobReadError::Fault(e)),
         }
         // A secrets-mount slot never serves binary content, whatever it stored before the mount.
         if self.is_secret_mount_path(path) {
@@ -2492,7 +2476,7 @@ impl ExecCtx {
     }
 
     /// ADR-0109 D10: the provenance record of an object, or `None` when it is absent or
-    /// `principal` fails the object-level read gate (`object_read_allowed`: the object's
+    /// `principal` fails the object-level read gate (`object_read_allowed_checked`: the object's
     /// own `$policy.read`, or the governing anchor's under ADR-0062) -- the very first
     /// test a `GET` applies, so a denial and an absent object are indistinguishable.
     /// A per-property ACL that hides every VALUE does not hide the record, as on a `GET`
@@ -2527,7 +2511,7 @@ impl ExecCtx {
             return ObjectRepr::Absent;
         }
         // ADR-0100 D4: `restact.store.op` (`op="get"`) wraps ONLY the raw
-        // store read — scoped tightly so it exits BEFORE `object_read_allowed`
+        // store read — scoped tightly so it exits BEFORE `object_read_allowed_checked`
         // below mints its `restact.policy` span, keeping `restact.policy` a
         // direct child of `restact.auth` (D4's tree), not nested under
         // `restact.store.op`.
@@ -3674,9 +3658,8 @@ impl ExecCtx {
         match self.nearest_marked_anchor(object_path) {
             Ok(anchor) => Ok(self.effective_object_policy_from(own_attrs, anchor)),
             Err(e) => {
-                // restact#205: an unreadable or malformed ancestor record is
-                // "cannot tell who governs", which denies; it never resolves to the
-                // public default.
+                // A malformed ancestor record denies and a store fault errs; neither ever
+                // resolves to the public default (restact#205).
                 emit_fault_record((
                     format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
                     e.to_string(),
@@ -3739,18 +3722,8 @@ impl ExecCtx {
     /// admits `principal`. Replaces the former per-attrs-only helper so every
     /// read gate honors a governing anchor. `attrs` is the object's own attribute
     /// map (the buffer, for a capability read); ancestors are read from the store.
-    pub(crate) fn object_read_allowed(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        self.object_read_allowed_checked(object_path, attrs, principal).unwrap_or(false)
-    }
-
-    /// [`object_read_allowed`](Self::object_read_allowed) that reports a store fault on the
-    /// governing-policy walk: `Err` is `Unavailable`, never a denial. A malformed policy record
-    /// still denies (`Ok(false)`).
+    /// `Err` is a store fault on the governing-policy walk (`Unavailable`), never a denial. A
+    /// malformed policy record still denies (`Ok(false)`).
     pub(crate) fn object_read_allowed_checked(
         &self,
         object_path: &str,
@@ -3795,7 +3768,7 @@ impl ExecCtx {
     /// ADR-0083 half 1 disclosure filter: would `principal` be able to read `path`
     /// DIRECTLY right now — i.e. would a `GET /v1/<path>` by `principal` return `200`
     /// rather than `404`? That is exactly "exists" (`attrs` non-empty) AND the
-    /// object-level read gate ([`object_read_allowed`](Self::object_read_allowed)),
+    /// object-level read gate ([`object_read_allowed_checked`](Self::object_read_allowed_checked)),
     /// the same two conditions [`read_object_from_attrs`](Self::read_object_from_attrs)
     /// requires before it returns `Some` (even an empty `{}` representation) instead
     /// of `None`. Deliberately NOT per-property: the read-set header discloses PATHS,
@@ -3825,7 +3798,7 @@ impl ExecCtx {
             return Ok(false);
         }
         // One walk decides both the answer and whether it was a fault, so a one-shot ancestor
-        // error cannot read as a denial. The same `restact.policy` span as object_read_allowed.
+        // error cannot read as a denial. The same `restact.policy` span as object_read_allowed_checked.
         let span = crate::telemetry::facade::policy_span();
         let _entered = span.enter();
         let eff = self.effective_object_policy(path, &attrs);
@@ -4709,7 +4682,7 @@ pub(crate) fn check_object_write(
                         // admission-gated separately (`check_creation_gate`).
                         // ADR-0100 D4: `restact.policy`
                         // — the data-plane arm's object-level `$policy.write`
-                        // decision, mirroring `object_read_allowed`'s span
+                        // decision, mirroring `object_read_allowed_checked`'s span
                         // (previously only a denied READ minted one, never a
                         // denied WRITE). Computed
                         // and spanned ONCE per call (cached above), not once
@@ -4823,7 +4796,7 @@ pub(crate) fn check_object_size_stamped(
 }
 
 // The whole-object read gate now lives on `ExecCtx` as
-// `object_read_allowed(object_path, attrs, principal)` (ADR-0062), so it can
+// `object_read_allowed_checked(object_path, attrs, principal)` (ADR-0062), so it can
 // resolve a governing ancestor anchor in addition to the object's own `$policy`.
 // See the method above; the former free fn (own-attrs only) was folded into it.
 
@@ -9685,7 +9658,7 @@ mod tests {
         // exist, as `HostState::get_value` does.
         let mut inherited = d.inherited.clone();
         if !d.instance_attrs.is_empty() && !inherited.contains_key(name) {
-            if let Ok(Some(Some(hv))) = exec.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, who, name) {
+            if let Some(Some(hv)) = exec.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, who, name).expect("no store fault in these fixtures") {
                 inherited.insert(name.to_string(), hv);
             }
         }
@@ -10296,7 +10269,7 @@ mod tests {
     }
 
     /// PIN (#295 M3a): F10 through the bound `get`. Mutation check: dropping the
-    /// `object_read_allowed` clause from the ancestor walk turns this RED.
+    /// `object_read_allowed_checked` clause from the ancestor walk turns this RED.
     #[test]
     fn m295_m3a_f10_through_the_bound_get() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());

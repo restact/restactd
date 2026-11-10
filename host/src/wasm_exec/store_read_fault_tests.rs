@@ -20,8 +20,9 @@
 //!
 //! Backend coverage: the in-process executor, over `MemStore` (the `FaultStore` wrapper). The
 //! process-isolation worker opens its own store handle, so a `FaultStore` cannot reach it; its
-//! leg is `worker_reports_store_fault_as_503` in this file (needs the QuickJS runner), which
-//! damages one stored object's state file on disk (a real read error on the `FsStore`).
+//! legs are `worker_reports_store_fault_as_503` and `worker_reports_inherited_walk_store_fault_as_503`
+//! in this file (need the QuickJS runner), which damage a stored object's state file on disk (a real
+//! read error on the `FsStore`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -874,7 +875,7 @@ fn policy_walk_exec() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
 }
 
 /// `get-at` whose governing policy cannot be resolved because the anchor walk hit a STORE error is a
-/// fault (503), as `get-bytes` is since #999, not "no value".
+/// fault (503), as `get-bytes` is, not "no value".
 #[test]
 fn get_at_governing_policy_store_fault_fails_503_not_no_value() {
     let (store, exec) = policy_walk_exec();
@@ -933,4 +934,149 @@ fn get_at_and_shape_at_malformed_policy_record_is_no_value_never_a_trap() {
         }
     }
     assert_eq!(store.injected(), 0, "no store fault is involved in the malformed-record pins");
+}
+
+/// A compare-and-set whose observed value rides the inherited walk: a fault on the nearer holder
+/// fails the write 503 and stores nothing, never comparing against the farther holder's value.
+#[test]
+fn set_at_if_inherited_walk_fault_is_503_and_writes_nothing() {
+    let (store, exec) = inherit_exec(false);
+    store.put_attrs("inh/g1", &attrs(&[("$owner", "alice"), ("note", "near"), ("color", "blue")])).unwrap();
+    let alice = principal("alice");
+    store.fail_get_attrs("inh/g1");
+    let before = store.injected();
+    let err = exec
+        .object_set_at_if("inh/g1/o1", "color", "\"green\"".into(), Some("\"red\"".into()), &alice)
+        .expect_err("a faulted nearer holder must fail the compare-and-set");
+    assert_eq!(invoke_status(err), 503);
+    assert!(store.injected() > before, "the injected ancestor fault never fired");
+    store.heal();
+    assert!(!store.get_attrs("inh/g1/o1").unwrap().contains_key("color"), "nothing may be written");
+    let err = exec
+        .object_set_at_if("inh/g1/o1", "color", "\"green\"".into(), Some("\"red\"".into()), &alice)
+        .expect_err("healed: the visible value is the nearer holder's, so the stale expected value conflicts");
+    assert_eq!(invoke_status(err), 412);
+}
+
+/// The lazy inherited read (a member only ANOTHER verb declares `inherit`) takes the same rule.
+#[test]
+fn bound_get_lazy_inherited_walk_fault_fails_503() {
+    let (store, exec) = inherit_exec(false);
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
+    spec.granted_data = true;
+    let handler: NativeHandler =
+        Arc::new(|ctx: &mut NativeCtx| Ok(ctx.get("color")?.unwrap_or_else(|| "<none>".into()).into_bytes()));
+    exec.register_native_verb("inh/{g}/{id}:other", spec, handler);
+    let go = || {
+        exec.invoke("inh/g1/o1:other", Some(VerbKind::Action), &principal("alice"), Vec::new())
+            .map(|b| String::from_utf8(b).unwrap())
+    };
+    assert_eq!(go().expect("control"), "red");
+    store.fail_get_attrs("inh/g1");
+    let before = store.injected();
+    match go() {
+        Err(e) => assert_eq!(invoke_status(e), 503),
+        Ok(v) => panic!("a store error on a nearer ancestor must fail the lazy read, got {v:?}"),
+    }
+    assert!(store.injected() > before, "the injected ancestor fault never fired");
+}
+
+/// `get-bytes` under a governing policy: a one-shot fault on the anchor walk is a fault, not "no value"
+/// for a reader the policy admits.
+#[test]
+fn get_bytes_one_shot_policy_walk_fault_is_503_not_no_value() {
+    let (store, exec) = policy_walk_exec();
+    let alice = principal("alice");
+    exec.object_put_blob("ws/b1", &alice, "text/plain", b"hello".to_vec(), None).expect("seed blob");
+    assert!(exec.object_get_blob_checked("ws/b1", &alice).expect("control").is_some());
+    let before = store.injected();
+    store.fail_get_attrs_nth("ws", 1);
+    match exec.object_get_blob_checked("ws/b1", &alice) {
+        Err(e) => assert_eq!(invoke_status(e), 503),
+        Ok(v) => panic!("a one-shot policy-walk fault must fail get-bytes, got {:?}", v.map(|(t, _)| t)),
+    }
+    assert_eq!(store.injected(), before + 1, "the one-shot fault never fired");
+}
+
+/// The inherited-value walk under process isolation: the worker reads the ancestor through its own
+/// `FsStore`, so the fault is a real one, an ancestor's state file that no longer parses. A bound JS
+/// `get` of an inherited property answers 503 in the worker exactly as in-process, never the
+/// farther holder's value. Needs the QuickJS runner (skips otherwise).
+#[test]
+fn worker_reports_inherited_walk_store_fault_as_503() {
+    use crate::executors::Executor;
+    use crate::process_exec::ProcessExecutor;
+    use crate::store::FsStore;
+
+    let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let Ok(js_runner) = std::fs::read(js) else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
+    let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+    let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+    FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+    pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+    pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+    inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+
+    let alice = principal("alice");
+    for (path, pairs) in [("inh", ("color", "red")), ("inh/g1", ("note", "near")), ("inh/g1/o1", ("title", "t"))] {
+        inproc.object_put(path, &alice, attrs(&[pairs]), None).expect("seed");
+    }
+    let route = "inh/{g}/{id}:read";
+    for exec in [&pe as &dyn Executor, &inproc as &dyn Executor] {
+        let opts = DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
+            allowed_calls: HashSet::new(),
+            source_media_type: "text/javascript".to_string(),
+            policy: crate::policy::Policy::default_for("alice"),
+            grant_compose: false,
+            grant_data: true,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            schemas: Default::default(),
+            runs_as_owner: false,
+            invoker_grant: false,
+            paused: false,
+            deployed_by: None,
+            stamp: Default::default(),
+        };
+        let src = r#"function invoke(i){ const v = obj.get("color"); return v === null || v === undefined ? "<none>" : String(v); }"#;
+        exec.deploy_source(route, src.as_bytes(), opts).unwrap_or_else(|e| panic!("deploy: {e:?}"));
+        let prop = crate::store::PropertyDefRecord {
+            name: "color".into(),
+            scope: "instance".into(),
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: true,
+            acl: crate::store::AclRecord { read: vec!["public".into()], write: vec!["public".into()] },
+        };
+        assert!(matches!(exec.set_properties(route, vec![prop], None, None), Some(Ok(()))), "declare color");
+    }
+    let run = |exec: &dyn Executor| exec.invoke("inh/g1/o1:read", Some(VerbKind::Action), &alice, Vec::new());
+    for (label, exec) in [("process-isolation", &pe as &dyn Executor), ("in-process", &inproc as &dyn Executor)] {
+        assert_eq!(run(exec).unwrap_or_else(|e| panic!("{label} control: {e:?}")), b"red", "{label} control");
+    }
+
+    let state = dir.path().join("objects").join(format!("{}.json", crate::store::sha256_hex(b"inh/g1")));
+    let state = if state.exists() { state } else { find_state_file(dir.path(), "near") };
+    std::fs::write(&state, b"{ this is not json").unwrap();
+
+    for (label, exec) in [("process-isolation", &pe as &dyn Executor), ("in-process", &inproc as &dyn Executor)] {
+        match run(exec) {
+            Err(e) => assert_eq!(invoke_status(e), 503, "{label}"),
+            Ok(out) => panic!("{label}: a damaged ancestor must fail the invocation 503, the verb saw {:?}", String::from_utf8_lossy(&out)),
+        }
+    }
 }

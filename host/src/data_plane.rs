@@ -648,7 +648,7 @@ pub(crate) fn meta_op(
         );
     }
     match facet {
-        "policy" => match state.exec.object_policy_checked(object_path, principal, raw) {
+        "policy" => match state.exec.object_policy(object_path, principal, raw) {
             Err(_) => store_fault_problem(object_path),
             Ok(Some((owner, rec, source))) => {
                 let mut body = serde_json::json!({
@@ -683,7 +683,7 @@ pub(crate) fn meta_op(
         },
         // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
         // exactly as a `GET` of the object does (the same `404` `not-found`).
-        "provenance" => match state.exec.object_provenance_checked(object_path, principal) {
+        "provenance" => match state.exec.object_provenance(object_path, principal) {
             Err(_) => store_fault_problem(object_path),
             Ok(Some(body)) => json_response(StatusCode::OK, body),
             Ok(None) if state.exec.object_governance_fault(object_path) => {

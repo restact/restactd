@@ -1235,23 +1235,15 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(object_path, principal, raw)
     }
-    fn object_policy_checked(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        raw: bool,
-    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
-        self.inner.object_policy_checked(object_path, principal, raw)
-    }
-    fn object_provenance_checked(
+    fn object_provenance(
         &self,
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
-        self.inner.object_provenance_checked(object_path, principal)
+        self.inner.object_provenance(object_path, principal)
     }
     fn accessor_read_advisory(
         &self,
@@ -1260,9 +1252,6 @@ impl Executor for ProcessExecutor {
         anonymous_only: bool,
     ) -> Option<crate::executors::AccessorAdvisory> {
         self.inner.accessor_read_advisory(route, caller, anonymous_only)
-    }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
-        self.inner.object_provenance(object_path, principal)
     }
     fn object_delete(
         &self,

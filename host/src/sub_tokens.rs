@@ -340,12 +340,12 @@ pub(crate) async fn mint_sub_token(
     };
     // D2's load-bearing attenuation check: can the CALLER itself read `prefix`,
     // against LIVE policy (the same read gate the data plane uses:
-    // `Executor::object_get`, which returns `None` for absent-OR-denied,
-    // indistinguishable — the same fail-closed shape `GET /v1/<path>` itself
-    // exhibits). Synchronous FsStore I/O, so run it off the reactor — carrying
+    // `Executor::object_directly_readable_checked`: `false` for absent-OR-denied,
+    // indistinguishable, like `GET /v1/<path>`; `Err` for a store fault, which is a 503, not a
+    // refusal of authority). Synchronous FsStore I/O, so run it off the reactor — carrying
     // the span and dispatch across that hop (the same carry `list_objects_handler`
     // and `meta_op`'s blocking hop use), or the `restact.policy` span
-    // `object_read_allowed` mints resolves the ambient dispatcher on the
+    // `object_read_allowed_checked` mints resolves the ambient dispatcher on the
     // blocking pool's own thread and is silently dropped from this request's
     // tree instead of nesting under `restact.auth`.
     let st = state.clone();
@@ -355,11 +355,22 @@ pub(crate) async fn mint_sub_token(
     let readable = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
             let _entered = carry_span.enter();
-            st.exec.object_get(&prefix2, &p2).is_some()
+            st.exec.object_directly_readable_checked(&prefix2, &p2)
         })
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or(Ok(false));
+    let readable = match readable {
+        Ok(r) => r,
+        Err(_) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the object store could not be read; retry".into(),
+                ROUTE,
+            )
+        }
+    };
     if !readable {
         return problem(
             StatusCode::FORBIDDEN,
