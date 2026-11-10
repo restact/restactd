@@ -113,7 +113,7 @@ RouteContext {              // #[non_exhaustive]
 }
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style
-RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json
+RouteError::new(status: u16, detail: impl Into<String>)         // -> application/problem+json, restact_code `route-error`
 ```
 
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /

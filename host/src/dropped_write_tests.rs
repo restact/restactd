@@ -609,7 +609,7 @@ fn r947_unavailable_survives_the_worker_reply_encoding() {
     use crate::wasm_exec::InvokeError;
     let (status, code, detail) = invoke_error_parts(InvokeError::Unavailable("store down".into()));
     assert_eq!((status, code.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
-    let (s2, c2, d2) = invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail });
+    let (s2, c2, d2) = invoke_error_parts(InvokeError::Remote { status: status.as_u16(), code, detail, over_limit: false });
     assert_eq!((s2, c2.as_str(), d2.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable", "store down"));
 }
 

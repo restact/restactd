@@ -55,7 +55,7 @@ AH="Authorization: Bearer $(mint alice)"
 JA='Content-Type: application/json'
 
 # Reserved codes a verb may not raise. Each is a host-attested status or header source.
-RESERVED="internal unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect host-error invalid-component payload-too-large module-too-large invalid-source application-error"
+RESERVED="unauthorized quota cpu-budget timeout unavailable memory-limit composition-cycle unsupported-feature egress-denied secret-denied object-too-large precondition-failed property-final forbidden-side-effect internal invalid-component payload-too-large invalid-source application-error"
 
 # call_raise <label> <verb-url> <input> <code>: POST, then assert the answer is the verb's own
 # error. The headers land in $HDR and the body in $BODY.
@@ -86,8 +86,8 @@ wasm_cells() {
       *) bad "[$p] $c: wanted restact_code invalid-input with the attempted code in the detail, got $BODY" ;;
     esac
   done
-  # Guest-raisable codes and an application code keep the verb's own code and status.
-  for pair in forbidden:403 not-found:404 conflict:409 invalid-input:422 probe-failed:422; do
+  # Guest-raisable codes and an application code (a name the host does not reserve, such as host-error, is one) keep the verb's own code and status.
+  for pair in forbidden:403 not-found:404 conflict:409 invalid-input:422 probe-failed:422 host-error:422; do
     c="${pair%%:*}"; st="${pair##*:}"
     BODY="$(curl -gs -D "$HDR" -X POST -H "$AH" -H 'Content-Type: text/plain' --data-binary "raise $c own" "$B/v1/$p/o:wrun")"
     [ "$(awk 'NR==1{print $2}' "$HDR")" = "$st" ] && ok "[$p] $c passes through as $st" || bad "[$p] $c wanted $st, got $(awk 'NR==1{print $2}' "$HDR")"

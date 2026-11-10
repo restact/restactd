@@ -1692,7 +1692,7 @@ async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
 }
 
 // 36 (m1)
-/// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 500 `store-error`: a
+/// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 503 `unavailable`: a
 /// reown that lands between the PUT's owner read and its write makes the executor answer
 /// `Conflict`. Driven through the handler's error arm with an executor that answers it.
 #[tokio::test]

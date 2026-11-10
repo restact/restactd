@@ -1012,7 +1012,7 @@ async fn sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap() {
     let ops: Vec<String> = (0..33).map(|i| format!("setbytesat {} text/plain n{i}", fx.p(&format!("n-{i}")))).collect();
     let out = fx.run("bob", "run", &home, &ops.join("\n"));
     assert!(out[..32].iter().all(|l| l == "ok"), "the first 32 distinct paths are buffered: {out:?}");
-    assert_eq!(code(&out[32]), "too-large", "the 33rd distinct foreign object is refused (as set-at refuses it): {out:?}");
+    assert_eq!(code(&out[32]), "object-too-large", "the 33rd distinct foreign object is refused (as set-at refuses it): {out:?}");
     for i in 0..32 {
         assert!(fx.blob_ref(&fx.p(&format!("n-{i}"))).is_some(), "path {i} committed with the invocation");
     }
