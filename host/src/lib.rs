@@ -282,6 +282,8 @@ mod strict_deploy_params_1153_tests;
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
 mod requires_features_1159_tests;
+#[cfg(test)]
+mod requires_invoke_paths_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
@@ -3549,6 +3551,9 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap)?;
         exec.set_ancestry_guard(ancestry_guard);
+        if let Some(f) = &req.advertised_features {
+            exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
+        }
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -4884,7 +4889,7 @@ async fn handle_v1_inner(
                             VerbKind::Function => {
                                 // Mirror the verb GET input rule: the body, or `?input=`, never both.
                                 if params.contains_key("input") && !body.is_empty() {
-                                    let resp = both_inputs_refused(&format!("/v1/{path}"));
+                                    let resp = both_inputs_refused(&route);
                                     access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                                     return resp;
                                 }
@@ -5139,7 +5144,9 @@ async fn handle_v1_inner(
                 // refused: a body-derived response must not sit under a URL keyed
                 // by `?input=`.
                 if params.contains_key("input") && !body.is_empty() {
-                    return both_inputs_refused(&route);
+                    let resp = both_inputs_refused(&route);
+                    log_invocation_access("GET", &route, principal.label(), resp.status());
+                    return resp;
                 }
                 let input = match params.get("input") {
                     Some(v) => Bytes::copy_from_slice(v.as_bytes()),
@@ -5221,12 +5228,12 @@ fn precondition_refused(route: &str, instance: &str) -> Response {
 
 /// `400 invalid-input` for a function request carrying both `?input=` and a body: a body-derived
 /// response must not sit under a URL whose cache key is the `?input=` value.
-fn both_inputs_refused(instance: &str) -> Response {
+fn both_inputs_refused(route: &str) -> Response {
     problem(
         StatusCode::BAD_REQUEST,
         "invalid-input",
         "a function request takes its input from the `input` query parameter or the request body, not both".to_string(),
-        instance,
+        route,
     )
 }
 

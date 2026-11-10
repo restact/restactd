@@ -143,7 +143,7 @@ pub struct DeploymentRecord {
     // `wasm_exec/deploy.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    // Feature tokens the verb requires; absent in an older record reloads as none.
+    // Feature tokens the verb requires; absent means none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
     // ADR-0137: declared input/output JSON Schemas; absent = none (legacy records reload as none).

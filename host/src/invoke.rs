@@ -109,26 +109,6 @@ where
     .await
 }
 
-/// `501 unsupported-feature` while the server does not advertise a feature token the verb
-/// declared it requires (draft, Deployment profile, "Required features"). Checked before the
-/// verb runs, on every path that invokes one.
-pub(crate) fn unadvertised_requirement(state: &AppState, route: &str) -> Option<Response> {
-    let req = state.exec.verb_requires(route);
-    if req.is_empty() {
-        return None;
-    }
-    let advertised = crate::discovery::service_config_json(state);
-    let have: Vec<&str> =
-        advertised["features"].as_array().map(|a| a.iter().filter_map(|f| f.as_str()).collect()).unwrap_or_default();
-    let missing = req.iter().find(|t| !have.contains(&t.as_str()))?;
-    Some(problem(
-        StatusCode::NOT_IMPLEMENTED,
-        "unsupported-feature",
-        format!("this server does not advertise the feature '{missing}' that /v1/{route} requires"),
-        route,
-    ))
-}
-
 /// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
 /// quota inside the executor).
 #[allow(clippy::too_many_arguments)]
@@ -145,9 +125,6 @@ pub(crate) async fn invoke_op(
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
 ) -> Response {
-    if let Some(r) = unadvertised_requirement(state, route) {
-        return r;
-    }
     let input = body.to_vec();
     let st = state.clone();
     let route2 = route.to_string();
@@ -405,9 +382,6 @@ pub(crate) fn start_async(
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
 ) -> Response {
-    if let Some(r) = unadvertised_requirement(state, route) {
-        return r;
-    }
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
     // surfacing the refusal on poll. The actual fuel is debited by the executor.

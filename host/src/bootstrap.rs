@@ -646,6 +646,13 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
+    bootstrap_content(state);
+    // Runners registered above change `source-languages`, so the executor's advertised set is
+    // taken after them.
+    crate::discovery::refresh_advertised_features(state);
+}
+
+fn bootstrap_content(state: &AppState) {
     let paths = BootPaths::from_env();
     let tier = |t: Tier, choice: &RunnerChoice| bootstrap_tier(state, t, choice, &tier_pin(t));
     // The scripting-tier runners are not example content: they register whenever built.

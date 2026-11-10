@@ -115,6 +115,20 @@ pub(crate) fn targeted_invalidation_advertised(state: &AppState) -> bool {
 /// the generated OpenAPI document (`GET /openapi.json`, [`crate::openapi_doc`]);
 /// the two therefore cannot drift, and the OpenAPI document never advertises
 /// more than unauthenticated discovery.
+/// The feature tokens `service.features` carries.
+pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSet<String> {
+    service_config_json(state)["features"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Give the executor the set discovery advertises now, so its invocation refusal and the
+/// document cannot disagree. Called after boot and after a reset.
+pub(crate) fn refresh_advertised_features(state: &AppState) {
+    state.exec.set_advertised_features(std::sync::Arc::new(advertised_features(state)));
+}
+
 pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     let d = Limits::default();
     // Accepted source languages (ADR-0010): the executable `application/wasm`

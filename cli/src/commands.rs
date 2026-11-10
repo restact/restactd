@@ -420,9 +420,9 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             q.push(("calls".into(), a.calls.join(",")));
         }
         if let Some(r) = &a.requires {
-            // An empty token list is the explicit clear, so it still sends `requires=`.
-            let toks: Vec<&str> = r.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
-            q.push(("requires".into(), toks.join(",")));
+            // Sent as given: `--requires ''` is the explicit clear (`requires=`), and an empty
+            // token among others reaches the host, which refuses the list.
+            q.push(("requires".into(), r.join(",")));
         }
         if let Some(p) = &a.produces {
             q.push(("produces".into(), p.clone()));

@@ -57,10 +57,14 @@ impl WasmtimeExecutor {
         self.ctx.registry.info(op, v)
     }
 
-    /// The feature tokens the resolved verb requires (empty when none or it does not exist).
-    pub fn verb_requires(&self, route: &str) -> Vec<String> {
-        let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v).map(|dv| dv.requires.clone()).unwrap_or_default()
+    /// Set the feature tokens this server advertises (see `ExecCtx::advertised`).
+    pub fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
+        *self.ctx.advertised.lock_safe() = Some(features);
+    }
+
+    /// The advertised set last given to [`Self::set_advertised_features`].
+    pub fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        self.ctx.advertised.lock_safe().clone()
     }
 
     /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).

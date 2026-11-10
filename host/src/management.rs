@@ -197,9 +197,16 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// The KEY is percent-decoded before it is compared with `name`, as `Query<UploadParams>` decodes
 /// the other parameters' keys, so `%64escription=…` is `description`.
 fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
+    Ok(strict_decode_all(raw_query, name)?.into_iter().next().filter(|v| !v.is_empty()))
+}
+
+/// Every value of `name` in the raw query, strictly decoded as [`strict_decode_param`] does, in
+/// order and empty ones included. `Err(())` is invalid UTF-8 in any of them.
+fn strict_decode_all(raw_query: Option<&str>, name: &str) -> Result<Vec<String>, ()> {
     let Some(raw_query) = raw_query else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
+    let mut out = Vec::new();
     for pair in raw_query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("").replace('+', " ");
@@ -207,14 +214,10 @@ fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<Str
             continue;
         }
         let raw_value = parts.next().unwrap_or("");
-        let plus_decoded: String =
-            raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
-        let decoded = percent_encoding::percent_decode_str(&plus_decoded)
-            .decode_utf8()
-            .map_err(|_| ())?;
-        return Ok(if decoded.is_empty() { None } else { Some(decoded.into_owned()) });
+        let plus_decoded: String = raw_value.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
+        out.push(percent_encoding::percent_decode_str(&plus_decoded).decode_utf8().map_err(|_| ())?.into_owned());
     }
-    Ok(None)
+    Ok(out)
 }
 
 /// A feature-token name: lowercase kebab-case.
@@ -223,35 +226,36 @@ fn is_feature_token(t: &str) -> bool {
         && t.split('-').all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
+/// The most feature tokens one deployment may require, as with `calls`.
+const MAX_REQUIRED_FEATURES: usize = 256;
+
 /// The `requires` deploy parameter (draft, Deployment profile): a comma-separated list of feature
-/// tokens the verb needs. An empty value declares none; a malformed list is `400 invalid-input`
-/// and the first token the server does not advertise is `501 unsupported-feature`.
+/// tokens the verb needs. An empty value declares none, and a repeated key adds its values. A
+/// malformed or oversized list is `400 invalid-input` and the first token the server does not
+/// advertise is `501 unsupported-feature`.
 fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Vec<String>, Box<Response>> {
-    let raw = match strict_decode_param(raw_query, "requires") {
-        Err(()) => {
-            return Err(Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", "requires is not valid UTF-8".to_string(), verb)))
-        }
-        Ok(None) => return Ok(Vec::new()),
-        Ok(Some(v)) => v,
+    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    let Ok(values) = strict_decode_all(raw_query, "requires") else {
+        return Err(bad("requires is not valid UTF-8".to_string()));
     };
-    let mut toks: Vec<String> = Vec::new();
-    for t in raw.split(',') {
-        if !is_feature_token(t) {
-            return Err(Box::new(problem(
-                StatusCode::BAD_REQUEST,
-                "invalid-input",
-                "requires must be a comma-separated list of feature-token names (lowercase kebab-case)".to_string(),
-                verb,
-            )));
-        }
-        if !toks.iter().any(|x| x == t) {
-            toks.push(t.to_string());
+    let mut toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen = 0usize;
+    for v in values.iter().filter(|v| !v.is_empty()) {
+        for t in v.split(',') {
+            seen += 1;
+            if seen > MAX_REQUIRED_FEATURES {
+                return Err(bad(format!("requires names more than {MAX_REQUIRED_FEATURES} features")));
+            }
+            if !is_feature_token(t) {
+                return Err(bad(
+                    "requires must be a comma-separated list of feature-token names (lowercase kebab-case)".to_string(),
+                ));
+            }
+            toks.insert(t.to_string());
         }
     }
-    let advertised = crate::discovery::service_config_json(state);
-    let have: Vec<&str> =
-        advertised["features"].as_array().map(|a| a.iter().filter_map(|f| f.as_str()).collect()).unwrap_or_default();
-    if let Some(missing) = toks.iter().find(|t| !have.contains(&t.as_str())) {
+    let have = crate::discovery::advertised_features(state);
+    if let Some(missing) = toks.iter().find(|t| !have.contains(t.as_str())) {
         return Err(Box::new(problem(
             StatusCode::NOT_IMPLEMENTED,
             "unsupported-feature",
@@ -259,7 +263,7 @@ fn parse_requires(raw_query: Option<&str>, state: &AppState, verb: &str) -> Resu
             verb,
         )));
     }
-    Ok(toks)
+    Ok(toks.into_iter().collect())
 }
 
 /// Parse the `kind` upload param; defaults to `action`.

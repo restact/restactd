@@ -268,10 +268,61 @@ async fn r1159_a_verb_whose_required_token_is_not_advertised_is_refused_at_invoc
     assert!(!feats.contains(&TOK), "control: {TOK} is withdrawn on the second state");
 
     // Control: while advertised, the verb is not refused for a missing feature.
+    crate::discovery::refresh_advertised_features(&on);
     let ok = send(&on, "GET", &format!("/v1/{route}"), None, "application/json", Vec::new()).await;
     assert_ne!(ok.status, StatusCode::NOT_IMPLEMENTED, "{}", ok.text);
+    crate::discovery::refresh_advertised_features(&off);
     let refused = send(&off, "GET", &format!("/v1/{route}"), None, "application/json", Vec::new()).await;
     assert_eq!(refused.status, StatusCode::NOT_IMPLEMENTED, "{}", refused.text);
     assert_eq!(refused.json["restact_code"], "unsupported-feature", "{}", refused.text);
     assert!(refused.json["detail"].as_str().unwrap_or("").contains(TOK), "names the token: {}", refused.text);
+}
+
+/// At most 256 tokens; one more is `400`, and a repeated token counts each time it is supplied.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1159_more_than_256_tokens_is_400_and_256_are_accepted() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let list = |n: usize| vec![T1; n].join(",");
+    let ok = deploy(&st, &alice, &format!("verb={}:probe&kind=function&requires={}", uniq("r1159"), list(256))).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text);
+    let route = format!("{}:probe", uniq("r1159"));
+    let r = deploy(&st, &alice, &format!("verb={route}&kind=function&requires={}", list(257))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-input", "{}", r.text);
+    let m = send(&st, "GET", &format!("/v1/{route}/meta"), Some(&alice), "application/json", Vec::new()).await;
+    assert_eq!(m.status, StatusCode::NOT_FOUND, "nothing was deployed");
+}
+
+/// A repeated `requires` key adds its values, and a duplicate token is stored once.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1159_a_repeated_key_merges_and_duplicates_collapse() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:probe", uniq("r1159"));
+    let r = deploy(&st, &alice, &format!("verb={route}&kind=function&requires={T1}&requires={T2},{T1}")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(surfaces(&st, &alice, &route).await, [set(&[T1, T2]), set(&[T1, T2]), set(&[T1, T2])]);
+    let m = get_json(&st, &alice, &format!("/v1/{route}/meta")).await;
+    assert_eq!(m["verb"]["requiresFeatures"].as_array().map(Vec::len), Some(2), "{m}");
+}
+
+/// The list is stored with the deployment, so a host restarted over the same store still reflects
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1159_list_survives_a_restart() {
+    for b in backends() {
+        let st = auth_state(b.store.clone());
+        let alice = token("alice");
+        let route = format!("{}:probe", uniq("r1159"));
+        let r = deploy(&st, &alice, &format!("verb={route}&kind=function&requires={T1},{T2}")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", b.name, r.text);
+        let again = auth_state(b.store.clone());
+        assert_eq!(
+            surfaces(&again, &alice, &route).await,
+            [set(&[T1, T2]), set(&[T1, T2]), set(&[T1, T2])],
+            "[{}] reloaded",
+            b.name
+        );
+    }
 }

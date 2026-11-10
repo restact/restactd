@@ -2820,6 +2820,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if declared(c, "confreq:v")? != Some(vec![tok.to_string()]) {
             return Err(format!("discovery must reflect requiresFeatures [{tok}], got {:?}", declared(c, "confreq:v")?));
         }
+        // `:meta` carries the same descriptor member where the server serves it.
+        let meta = c.send("GET", "/v1/confreq:v/meta", &[], None)?;
+        if meta.status == 200 {
+            let v: serde_json::Value = serde_json::from_str(&meta.body).map_err(|e| e.to_string())?;
+            if v["verb"]["requiresFeatures"] != serde_json::json!([tok]) {
+                return Err(format!(":meta must reflect requiresFeatures [{tok}], got {}", meta.body));
+            }
+        }
         let put = c.send("PUT", "/v1/confreq:v/code", &ct, Some(&wc))?;
         if !(200..300).contains(&put.status) {
             return Err(format!("PUT :code returned {}", put.status));

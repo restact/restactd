@@ -241,6 +241,7 @@ impl WasmtimeExecutor {
             unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
             unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
+            advertised: Arc::new(Mutex::new(None)),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
             // ADR-0050: the injected coordinator (single-node by default; the

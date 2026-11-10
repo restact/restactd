@@ -65,6 +65,10 @@ pub struct WireRequest {
     /// kill time less a margin ([`wasm_deadline_margin_ms`]). Absent: no worker-side clamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    /// The feature tokens the parent advertises, so the worker refuses a verb that requires one
+    /// outside the set exactly as the parent would. Absent counts as none (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_features: Option<Vec<String>>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -453,6 +457,7 @@ impl ProcessExecutor {
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
+            advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -930,8 +935,8 @@ impl Executor for ProcessExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }
-    fn verb_requires(&self, route: &str) -> Vec<String> {
-        self.inner.verb_requires(route)
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
+        self.inner.set_advertised_features(features)
     }
     fn verb_paused(&self, route: &str) -> bool {
         self.inner.verb_paused(route)
@@ -1422,6 +1427,7 @@ mod tests {
             compile_cache_key_b64: None,
             hook_allowance: None,
             deadline_unix_ms: None,
+            advertised_features: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -2064,6 +2070,29 @@ mod tests {
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_exe(host);
         Some((pe, dir))
+    }
+
+    /// The worker refuses a verb whose required feature the parent does not advertise, exactly as
+    /// the parent would: the set rides the wire request.
+    #[test]
+    fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+            return;
+        };
+        let mut o = crate::link_at_deploy_tests::opts(VerbKind::Action, false, false);
+        o.requires = vec!["event-subscriptions".to_string()];
+        pe.deploy("pe:req", &crate::link_at_deploy_tests::verb_component(""), o).expect("deploy");
+        let who = Principal { subject: Some("alice".to_string()), ..Default::default() };
+
+        pe.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
+        let err = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new()).expect_err("refused");
+        assert!(format!("{err:?}").contains("unsupported-feature"), "{err:?}");
+
+        // Control: advertised, the worker does not refuse it for the feature.
+        pe.set_advertised_features(Arc::new(std::collections::BTreeSet::from(["event-subscriptions".to_string()])));
+        let r = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new());
+        assert!(!format!("{r:?}").contains("unsupported-feature"), "{r:?}");
     }
 
     #[test]
