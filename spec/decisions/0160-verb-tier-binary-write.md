@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: proposed
 amends: [53, 126]
 summary: >-
   A compiled verb writes an object's binary value with set-bytes and set-bytes-at (feature
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0160 — Verb-tier binary write: set-bytes and set-bytes-at
 
-Accepted 2026-11-10, recording the behaviour the host ships under the `object-binary-write` token and
+Proposed 2026-11-10. It records the behaviour the host ships under the `object-binary-write` token and
 the Objects draft's "Object Data Access" and "Binary values" sections. Amends ADR-0053, which lists a
 verb's binary write as out of scope, and ADR-0126, which covers only the script tiers' reads. What a
 binary write fires is ADR-0157's and is not repeated here. **No `wit/`, x-restact schema or
