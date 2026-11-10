@@ -325,17 +325,24 @@ pub(crate) async fn invoke_action(
                 route,
             )
         }
+        IdemOutcome::Saturated => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many in-flight idempotent requests; retry later".to_string(),
+                route,
+            )
+        }
         IdemOutcome::Claimed => {}
     }
     // The claim moves into the blocking closure, so it outlives a dropped request for as
     // long as the verb runs.
     let mut claim = IdemClaim {
         state: state.clone(),
-        ck: ck.clone(),
+        ck,
         committed: false,
     };
     let input = body.to_vec();
-    let st = state.clone();
     let route2 = route.to_string();
     let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
     let reqctx2 = reqctx.clone();
@@ -351,15 +358,15 @@ pub(crate) async fn invoke_action(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    st.exec
+                    claim.state.exec
                         .invoke(&route2, Some(VerbKind::Action), &principal, input)
                 })
             })
         });
         // A failed run leaves `committed` false, so the drop releases the key and a
-        // retry can run (nothing was committed).
+        // retry can run (no result was recorded).
         if let Ok(bytes) = &res {
-            st.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
+            claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
             claim.disarm();
         }
         res

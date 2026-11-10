@@ -48,6 +48,9 @@ pub(crate) enum IdemOutcome {
     Replay(Vec<u8>),
     /// Another request holds the claim (still in flight) — refuse with `409`.
     InProgress,
+    /// The in-process table is full of in-flight claims (none can be evicted without
+    /// losing single-flight) — refuse with `503`; the client retries.
+    Saturated,
 }
 
 /// Result of registering a new async operation.
@@ -81,9 +84,8 @@ pub(crate) trait SharedState: Send + Sync {
     /// Record the successful `result` under `ck`, replacing the `Pending` claim with
     /// a replayable `Done` entry.
     fn idem_commit(&self, ck: &str, result: Vec<u8>);
-    /// Release a still-`Pending` claim under `ck` (the side effect failed or the
-    /// request future was dropped). A `Done` result a racing path already committed
-    /// is left untouched.
+    /// Release a still-`Pending` claim under `ck` (the verb failed, or never started).
+    /// A `Done` result a racing path already committed is left untouched.
     fn idem_release(&self, ck: &str);
 
     // --- Async operations (AIP-151), owner-scoped ---
@@ -177,7 +179,12 @@ impl SharedState for InProcessSharedState {
             Some(IdemEntry::Done(bytes)) => IdemOutcome::Replay(bytes.clone()),
             Some(IdemEntry::Pending) => IdemOutcome::InProgress,
             None => {
-                cache.insert(ck.to_string(), IdemEntry::Pending);
+                // Like the operations table (MOD-C5): evict only settled entries, never
+                // an in-flight claim, whose eviction would let a second run start.
+                if cache.count_non_evictable(|e| matches!(e, IdemEntry::Done(_))) >= MAX_IDEMPOTENCY_ENTRIES {
+                    return IdemOutcome::Saturated;
+                }
+                cache.insert_evicting(ck.to_string(), IdemEntry::Pending, |e| matches!(e, IdemEntry::Done(_)));
                 IdemOutcome::Claimed
             }
         }
@@ -186,7 +193,7 @@ impl SharedState for InProcessSharedState {
     fn idem_commit(&self, ck: &str, result: Vec<u8>) {
         self.idempotency
             .lock_safe()
-            .insert(ck.to_string(), IdemEntry::Done(result));
+            .insert_evicting(ck.to_string(), IdemEntry::Done(result), |e| matches!(e, IdemEntry::Done(_)));
     }
 
     fn idem_release(&self, ck: &str) {

@@ -40,6 +40,7 @@ impl<V> BoundedMap<V> {
     pub(crate) fn get_mut(&mut self, k: &str) -> Option<&mut V> {
         self.map.get_mut(k)
     }
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, k: String, v: V) {
         if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());

@@ -510,7 +510,7 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
     [ "$c" != 409 ] && break
     sleep 0.1
   done
-  [ "$c" = 200 ] && ok "[$p] once the run ended the key settled (HTTP 200)" || bad "[$p] the key never settled: HTTP $c"
+  if [ "$c" = 200 ]; then ok "[$p] once the run ended the key settled (HTTP 200)"; else bad "[$p] the key never settled: HTTP $c"; fi
   # A fresh run would answer slept:10; only a replay of the dropped run says slept:2000.
   case "${g%$'\n'*}" in slept:2000) ok "[$p] the retry replayed the first run's result" ;; *) bad "[$p] wanted a replay of slept:2000, got '${g%$'\n'*}'" ;; esac
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null

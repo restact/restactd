@@ -774,6 +774,8 @@ For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same a
 the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
 runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
+A request that dropped (timeout, disconnect) keeps its key claimed until its verb ends. If the in-process
+table is full of in-flight keyed requests, a new key answers `503` `unavailable`; retry later.
 
 ### Async operations
 
