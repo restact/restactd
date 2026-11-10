@@ -584,7 +584,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - `./scripts/conformance-test.sh` passes on both backends with the default config.
   - `make ci` is green.
   - T24's HTTP section is at least drafted, since the authoring guide is a release gate for the token.
-  - `scripts/check-release-gate.sh` also fails while a set constant's token lacks its `m13` suite or its doc section (T26 left this out because it has no effect until a constant is true; it lands here, with the first constant set).
+  - T26 carries the check that a set constant's token has its `m13` suite and its doc section (`scripts/check-release-gate.sh`); nothing to add here.
 
 ### T17: the replay guard on every store
 - **Implements:** D21. Critical review F1 (owner cap), F4 (store artifact) and F10 (clocks). Board item 2 (the lapse: L-1 A, L-2 B, L-4 A, L-5; L-3 C applied, open), item 13 (rate) and A-engineer-4r (guard I/O).
@@ -646,6 +646,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
     - a `github` row's `retain_until` is within a few seconds of the database's `now()` plus 72 h;
     - the prune removes an expired row whatever cutoff the leader passes;
     - with the refresh interval forced to zero, the owner cap gives `Full(Owner)` at its count.
+  - **Inert variables.** `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER` are parsed and validated on every boot, so a bad value refuses boot with the switch off; a valid one logs `warning: <VAR> has no effect while RESTACT_WEBHOOK_VERIFICATION is off`. Under the release gate (T26) the wording is `warning: <VAR> has no effect: webhook verification is not in this release`.
 - **Done when:** the cargo and postgres tests are green.
 
 ### T18: schemes and the MAC, pure
@@ -795,6 +796,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
     - a mismatch with a key older than 5 s refreshes once and verifies a rotated key; with all permits held it is refused and audited `rate-limited`; a mismatch within 5 s of a resolve makes no call;
     - a `put` or `delete` through the mount drops the entry;
     - a request that times out while its resolve runs leaves the permit held until the resolve ends, and the result still fills the cache.
+  - **Inert variable.** `RESTACT_WEBHOOK_MAX_BODY_BYTES` follows the same rule: always parsed and validated; valid but inert, it logs `warning: <VAR> has no effect while RESTACT_WEBHOOK_VERIFICATION is off`, and under the release gate (T26) `warning: <VAR> has no effect: webhook verification is not in this release`.
 - **Done when:** `scripts/webhook-test.sh` passes on both backends.
 - **Review:** the A-security-14 review (section 0) reads this diff with T8's and T17's before T22.
 
