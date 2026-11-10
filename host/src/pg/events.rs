@@ -323,7 +323,7 @@ impl EventTransport for PgEventTransport {
         let pool = self.backend.pool();
         let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
         let now = crate::store::now_unix() as i64;
-        let encoded = pre_delete_read.map(crate::policy::PreDeleteRead::encode);
+        let encoded = pre_delete_read.map(|s| s.encode().to_string());
         // The set counts against the log's byte bound like the data it travels with.
         let charge = (crate::events::event_charge(topic, name, data) + encoded.as_ref().map_or(0, String::len)) as i64;
         let key = crate::events::topic_key(topic).to_vec();

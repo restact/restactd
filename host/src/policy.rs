@@ -697,8 +697,16 @@ pub(crate) fn read_atoms(
 
 /// The read policy an object had at the instant it was deleted, as principal-independent atoms
 /// (ADR-0159 D1). It rides an `onDelete` event so every delivery gate decides without a store read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreDeleteRead(Vec<ReadAtom>);
+#[derive(Debug, Clone)]
+pub(crate) struct PreDeleteRead(Vec<ReadAtom>, std::sync::OnceLock<String>);
+
+// The memoized encoding is derived from the atoms, so equality ignores it.
+impl PartialEq for PreDeleteRead {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for PreDeleteRead {}
 
 /// The column form of one atom. A separate type keeps the stored shape independent of `ReadAtom`'s
 /// layout, and `deny_unknown_fields` makes the decoder strict.
@@ -745,16 +753,16 @@ impl From<StoredAtom> for ReadAtom {
 impl PreDeleteRead {
     /// The empty set: admits no one.
     pub(crate) fn deny_all() -> Self {
-        Self(Vec::new())
+        Self(Vec::new(), Default::default())
     }
     /// A set over `atoms`, sorted, deduplicated and collapsed to `[Everyone]` when any atom is `Everyone`.
     pub(crate) fn from_atoms(mut atoms: Vec<ReadAtom>) -> Self {
         if atoms.contains(&ReadAtom::Everyone) {
-            return Self(vec![ReadAtom::Everyone]);
+            return Self(vec![ReadAtom::Everyone], Default::default());
         }
         atoms.sort();
         atoms.dedup();
-        Self(atoms)
+        Self(atoms, Default::default())
     }
     /// The atoms, in their normalized order.
     #[cfg(test)]
@@ -775,9 +783,12 @@ impl PreDeleteRead {
         })
     }
     /// The strict JSON encoding stored in the PostgreSQL `event_log.pre_delete_read` column.
-    pub(crate) fn encode(&self) -> String {
-        let stored: Vec<StoredAtom> = self.0.iter().map(StoredAtom::from).collect();
-        serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_string())
+    /// Computed once per set: the event cap check and the PostgreSQL append both need it.
+    pub(crate) fn encode(&self) -> &str {
+        self.1.get_or_init(|| {
+            let stored: Vec<StoredAtom> = self.0.iter().map(StoredAtom::from).collect();
+            serde_json::to_string(&stored).unwrap_or_else(|_| "[]".to_string())
+        })
     }
     /// The inverse of [`Self::encode`]; `None` for an unknown atom kind or any malformation.
     #[cfg(any(feature = "postgres", test))]
@@ -1402,17 +1413,17 @@ mod pre_delete_read_tests {
     fn encode_decode_round_trips_every_atom_kind() {
         for atom in every_kind() {
             let set = PreDeleteRead::from_atoms(vec![atom.clone()]);
-            assert_eq!(PreDeleteRead::decode(&set.encode()), Some(set), "{atom:?} must survive the column");
+            assert_eq!(PreDeleteRead::decode(set.encode()), Some(set), "{atom:?} must survive the column");
         }
         let mixed = PreDeleteRead::from_atoms(every_kind().into_iter().filter(|a| *a != Everyone).collect());
-        assert_eq!(PreDeleteRead::decode(&mixed.encode()), Some(mixed.clone()), "a mixed set round-trips");
+        assert_eq!(PreDeleteRead::decode(mixed.encode()), Some(mixed.clone()), "a mixed set round-trips");
         assert_eq!(mixed.encode(), PreDeleteRead::from_atoms(mixed.atoms().iter().rev().cloned().collect()).encode(), "the encoding is canonical");
     }
 
     /// The decoder is strict: anything it cannot place is `None`, which the gate withholds.
     #[test]
     fn decode_is_strict() {
-        let valid = PreDeleteRead::from_atoms(vec![Sub(s("alice"))]).encode();
+        let valid = PreDeleteRead::from_atoms(vec![Sub(s("alice"))]).encode().to_string();
         assert!(PreDeleteRead::decode(&valid).is_some(), "control: a valid encoding decodes");
         assert_eq!(
             PreDeleteRead::decode("[]"),

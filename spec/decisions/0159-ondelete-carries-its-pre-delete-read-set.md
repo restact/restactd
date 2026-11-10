@@ -5,7 +5,7 @@ summary: >-
   An onDelete carries the read policy that governed the object at deletion, resolved under the delete
   lock into principal-independent atoms, in place of its attributes. Mem and Fs keep it in memory only;
   PostgreSQL stores it in an event_log column cleared after RESTACT_PG_RETENTION_SECS. One store-free
-  check gates every onDelete delivery and hook. No feature token.
+  check gates every onDelete event delivery. The hook gate is unchanged. No feature token.
 ---
 # ADR-0159 — An `onDelete` carries its pre-delete read set on every transport (restactd#219)
 
@@ -15,7 +15,7 @@ Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residu
 - ADR-0050: `event_log` gains a column and `restact_event_append` a parameter (migration 0016);
 - ADR-0083: what an `onDelete` carries for the subtree read gate, and the ring no longer keeps it;
 - ADR-0110: `onDelete` deliveries work on PostgreSQL, and alternative M's premise is restated (D6);
-- ADR-0120 D8: the hook gate keeps its rule and changes its mechanism (D4).
+- ADR-0120 D8: the hook gate keeps its rule and its mechanism; moving it to the carried set is open (D4, Q4).
 
 It composes with ADR-0143 and with [ADR-0158](0158-sse-replay-authorization-floor.md) (D4 tombstones,
 D7 late deliveries), and leaves ADR-0156 (restactd#1020, in flight) untouched. **No feature token, and
@@ -112,7 +112,7 @@ drains a row after the clear sees `None` and withholds it, which affects only a 
 window behind. A verb subscription is delivered by whichever node claims it first, normally a current
 one. The byte and row bounds delete rows sooner on a busy log.
 
-### D4. One store-free gate for every `onDelete`
+### D4. One store-free gate for every `onDelete` event delivery
 
 - **`event_read_gate`.** Its `onDelete` branch checks the carried set: `None` gives
   `no-pre-delete-snapshot`, a set that admits the principal gives `Ok`, anything else `not-readable`.
@@ -122,10 +122,11 @@ one. The byte and row bounds delete rows sooner on a busy log.
   topic's own `onDelete` passes the same gate as any other delivery, on every store. A real `onDelete`
   always carries a set, so this changes nothing on Mem and Fs. On PostgreSQL it ends the delivery to a
   subscriber who lost read before the deletion.
-- **Hooks.** `fire_hook`'s `onDelete` registrant check uses the same set. ADR-0120 D8's rule, the
-  pre-delete authorization of the registrant's subject-only principal, is unchanged; only the
-  mechanism moves from re-resolving the policy to the carried set. `object_delete_locked` returns the
-  set instead of the attributes, and `on_object_delete` and the secrets-mount delete pass it on.
+- **Hooks.** `fire_hook`'s `onDelete` registrant check keeps its current mechanism: the attributes
+  snapshot taken under the delete lock, resolved to a policy and walked against the live anchors after
+  unlock. ADR-0120 D8's rule, the pre-delete authorization of the registrant's subject-only principal,
+  is unchanged. `object_delete_locked` still returns the attributes. Moving the hook to the carried set
+  is Q4; its decision goes in a later amendment.
 - **`Executor::object_readable_from_snapshot` is removed** from the trait and its three
   implementations, since nothing calls it.
 
@@ -134,7 +135,7 @@ one. The byte and row bounds delete rows sooner on a busy log.
 | Subtree SSE | snapshot, live anchor walk | always suppressed | carried set |
 | Verb subscription | snapshot, live anchor walk | always skipped | carried set |
 | Exact-topic SSE, live | snapshot, live anchor walk | admitted ungated (carve-out) | carried set |
-| `onDelete` hook | snapshot, anchor walk after unlock | snapshot, anchor walk after unlock | carried set |
+| `onDelete` hook | snapshot, anchor walk after unlock | snapshot, anchor walk after unlock | unchanged (Q4) |
 
 ### D5. Composition with ADR-0143 and ADR-0158
 
@@ -288,7 +289,8 @@ bridge needs no edit.
 - **Q3.** Over the cap, withhold (D1) rather than refuse the delete (alternative 12)? Recommendation:
   withhold.
 - **Q4.** Move the hook gate to the carried set (D4, ADR-0120 D8's mechanism)? Recommendation: yes. It
-  is a separate task and can be dropped without touching the rest.
+  is a separate task and can be dropped without touching the rest. Open: the hook keeps its current
+  mechanism, and the decision goes in a later amendment to this ADR.
 - **Q5.** Reuse `RESTACT_PG_RETENTION_SECS` for the clear rather than add a variable or skip the clear?
   Recommendation: reuse.
 - **Q6.** Order against restactd#1278's late-delivery task and ADR-0156. Recommendation: land after
