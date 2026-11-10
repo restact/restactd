@@ -43,7 +43,7 @@ discovery descriptor.
 | Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
-| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |
+| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over) |
 | List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
@@ -73,6 +73,8 @@ POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```
+
+An unrecognised query parameter is `400 invalid-input` (named in `detail`); nothing is deployed.
 
 Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 

@@ -1959,6 +1959,20 @@ impl WasiView for HostState {
 /// for legitimate verbs (function/element tables rarely exceed thousands).
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
+/// The most live component handles (WASI resources and the like) one verb store may hold. A guest can
+/// create handles without dropping them; past this the creating call traps. Applied in
+/// `instantiate_and_call` (the store's component-handle cap and the `ResourceTable` capacity).
+pub(crate) const MAX_LIVE_HANDLES_PER_STORE: usize = 10_000;
+
+/// The most bytes one `wasi:io/streams` `output-stream.write` may carry: the permit `check-write`
+/// advertises for the discarding sink a verb's stdio is bound to (wasmtime-wasi's
+/// `MAX_READ_SIZE_ALLOC`). The stock sink ignores the permit and copies whatever the guest lifted,
+/// so the shadow checks the length before the bytes are copied out of guest memory.
+pub(crate) const MAX_OUTPUT_STREAM_WRITE_BYTES: usize = 64 * 1024;
+
+/// The most bytes one `blocking-write-and-flush` may carry (the WASI-specified 4096).
+pub(crate) const MAX_BLOCKING_WRITE_BYTES: usize = 4096;
+
 /// Committed linear-memory bytes and table elements across ALL of one store's memories and tables.
 ///
 /// A component can hold many core instances, each with a memory and tables of its own, so comparing
@@ -3892,6 +3906,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
     clamp_monotonic_clock(&mut linker)?;
+    clamp_output_stream_writes(&mut linker)?;
+    clamp_poll(&mut linker)?;
     // Bindgen-link every host interface EXCEPT compose. `compose.invoke` is wrapped
     // manually below so the trampoline gets a `StoreContextMut` and can read the
     // calling frame's live store fuel — the bindgen `Host` trait only yields
@@ -3974,7 +3990,9 @@ fn instantiate_and_call(
 ) -> (std::result::Result<Vec<u8>, InvokeError>, Store<HostState>) {
     let mut state = state;
     state.wall.arm(deadline, tick_ms);
+    state.table.set_max_capacity(MAX_LIVE_HANDLES_PER_STORE);
     let mut store = Store::new(engine, state);
+    store.set_max_component_handles(MAX_LIVE_HANDLES_PER_STORE);
     store.limiter(|s| s);
     store.set_epoch_deadline(deadline);
     if let Err(e) = store.set_fuel(fuel) {
@@ -4064,6 +4082,87 @@ fn clamp_monotonic_clock(linker: &mut Linker<HostState>) -> Result<()> {
             let want = std::time::Duration::from_nanos(when.saturating_sub(now));
             let ns = u64::try_from(st.wall.clamp(want).as_nanos()).unwrap_or(u64::MAX);
             Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// Shadow `output-stream.write` and `.blocking-write-and-flush`: the stock functions copy the guest's
+/// whole `list<u8>` into a host `Vec` before checking (or, for the sink, ignoring) the permit, so the
+/// length is checked first and an over-permit write traps. Same literal-version caveat as
+/// [`clamp_monotonic_clock`].
+fn clamp_output_stream_writes(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::{Resource, WasmList};
+    use wasmtime::AsContext as _;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::p2::bindings::sync::io::streams::{Host as _, HostOutputStream as _, OutputStream};
+    type WriteResult = wasmtime::Result<(std::result::Result<(), wasmtime_wasi::p2::bindings::sync::io::streams::StreamError>,)>;
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:io/streams@0.2.12")?;
+    inst.func_wrap(
+        "[method]output-stream.write",
+        |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
+            if list.len() > MAX_OUTPUT_STREAM_WRITE_BYTES {
+                return Err(wasmtime::format_err!(
+                    "output-stream.write of {} bytes exceeds limit {MAX_OUTPUT_STREAM_WRITE_BYTES}",
+                    list.len()
+                ));
+            }
+            let bytes = list.as_le_slice(c.as_context()).to_vec();
+            let t = &mut c.data_mut().table;
+            match t.write(s, bytes) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    inst.func_wrap(
+        "[method]output-stream.blocking-write-and-flush",
+        |mut c: StoreContextMut<'_, HostState>, (s, list): (Resource<OutputStream>, WasmList<u8>)| -> WriteResult {
+            if list.len() > MAX_BLOCKING_WRITE_BYTES {
+                return Err(wasmtime::format_err!(
+                    "output-stream.blocking-write-and-flush of {} bytes exceeds limit {MAX_BLOCKING_WRITE_BYTES}",
+                    list.len()
+                ));
+            }
+            let bytes = list.as_le_slice(c.as_context()).to_vec();
+            let t = &mut c.data_mut().table;
+            match t.blocking_write_and_flush(s, bytes) {
+                Ok(()) => Ok((Ok(()),)),
+                Err(e) => Ok((Err(t.convert_stream_error(e)?),)),
+            }
+        },
+    )?;
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
+/// Shadow `poll` so the guest's `list<borrow<pollable>>` is length-checked before it is lifted. Borrow
+/// slots are not charged against the store's handle cap, so the stock lift (`Vec::with_capacity(len)`
+/// plus per-element vectors) is bounded only by fuel; this shadow is the bound. A longer list could only
+/// repeat a pollable. Same literal-version caveat as [`clamp_monotonic_clock`].
+fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
+    use wasmtime::component::{Resource, WasmList};
+    use wasmtime::AsContextMut as _;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::p2::bindings::sync::io::poll::{Host as _, Pollable};
+    linker.allow_shadowing(true);
+    let mut inst = linker.instance("wasi:io/poll@0.2.12")?;
+    inst.func_wrap(
+        "poll",
+        |mut c: StoreContextMut<'_, HostState>, (list,): (WasmList<Resource<Pollable>>,)| -> wasmtime::Result<(Vec<u32>,)> {
+            if list.len() > MAX_LIVE_HANDLES_PER_STORE {
+                return Err(wasmtime::format_err!(
+                    "poll of {} pollables exceeds limit {MAX_LIVE_HANDLES_PER_STORE}",
+                    list.len()
+                ));
+            }
+            let mut v = Vec::with_capacity(list.len());
+            for p in list.iter(c.as_context_mut())? {
+                v.push(p?);
+            }
+            Ok((c.data_mut().table.poll(v)?,))
         },
     )?;
     linker.allow_shadowing(false);
@@ -4434,15 +4533,17 @@ fn invoke_core_resolved(
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
                 let tree_at = tree_deadline.get();
-                if worker_deadline_passed() || std::time::Instant::now() >= tree_at {
+                if worker_deadline_passed() || tree_at.is_some_and(|at| std::time::Instant::now() >= at) {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store);
                 }
                 // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
-                let left_ms = tree_at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
-                let tree_ticks = left_ms.div_ceil(ctx.tick_ms.max(1)).max(1);
+                let tree_ticks = tree_at.map_or(u64::MAX, |at| {
+                    let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                    left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
+                });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
                 let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
@@ -4482,25 +4583,59 @@ fn invoke_core_resolved(
 
 /// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
 /// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
-/// it at entry) and shared by every frame.
+/// it at entry) and shared by every frame. A tree started inside another (a lifecycle hook fired by
+/// a write inside it) also ends by that tree's deadline, so a hook cannot outrun the request's wall.
 struct TreeDeadline {
     wall: std::time::Duration,
-    at: std::sync::OnceLock<std::time::Instant>,
+    /// The enclosing tree's deadline, if this tree runs inside one.
+    cap: Option<std::time::Instant>,
+    /// `None` once started means no deadline: the wall overflows an `Instant`.
+    at: std::sync::OnceLock<Option<std::time::Instant>>,
 }
 
 impl TreeDeadline {
     fn new(wall: std::time::Duration) -> Self {
-        Self { wall, at: std::sync::OnceLock::new() }
+        Self { wall, cap: None, at: std::sync::OnceLock::new() }
     }
 
     /// The deadline, starting the clock on first use (the root, before any child can run).
-    fn get(&self) -> std::time::Instant {
-        *self.at.get_or_init(|| std::time::Instant::now() + self.wall)
+    fn get(&self) -> Option<std::time::Instant> {
+        *self.at.get_or_init(|| {
+            let own = std::time::Instant::now().checked_add(self.wall);
+            match (own, self.cap) {
+                (Some(own), Some(cap)) => Some(own.min(cap)),
+                (own, cap) => own.or(cap),
+            }
+        })
     }
 
-    /// Has a started clock run out? Never starts it.
+    /// Has the deadline run out? Never starts the clock; before it starts, only the cap can pass.
     fn passed(&self) -> bool {
-        self.at.get().is_some_and(|at| std::time::Instant::now() >= *at)
+        let now = std::time::Instant::now();
+        match self.at.get() {
+            Some(at) => at.is_some_and(|at| now >= at),
+            None => self.cap.is_some_and(|cap| now >= cap),
+        }
+    }
+}
+
+thread_local! {
+    /// The deadline of the tree running on this thread; a tree started inside it is capped by it.
+    static CURRENT_DEADLINE: std::cell::RefCell<Option<Arc<TreeDeadline>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `deadline` the thread's current tree deadline, restoring the previous one on drop.
+struct DeadlineScope(Option<Arc<TreeDeadline>>);
+
+impl DeadlineScope {
+    fn enter(deadline: &Arc<TreeDeadline>) -> Self {
+        DeadlineScope(CURRENT_DEADLINE.with(|c| c.replace(Some(deadline.clone()))))
+    }
+}
+
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        CURRENT_DEADLINE.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 
@@ -4671,7 +4806,7 @@ fn invoke_native(
             )));
         }
     }
-    if std::time::Instant::now() >= tree_deadline.get() {
+    if tree_deadline.get().is_some_and(|at| std::time::Instant::now() >= at) {
         return Err(InvokeError::Timeout);
     }
     // A drained shared pool means an ancestor wasm frame already spent the request's
@@ -5193,7 +5328,12 @@ fn run_tree(
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let tree_deadline = Arc::new(TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms)));
+    let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    let tree_deadline = Arc::new(TreeDeadline {
+        cap,
+        ..TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms))
+    });
+    let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
     let call_stack = Arc::new(Mutex::new(Vec::new()));
@@ -5408,7 +5548,8 @@ mod llm_call_site_tests {
 
     /// restact#1033: after the one-shot listener has served its last connection and its thread
     /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
     fn a_served_listener_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
@@ -5425,8 +5566,6 @@ mod llm_call_site_tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(l);
-        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
@@ -6247,5 +6386,19 @@ mod tree_deadline_unit_tests {
         let first = d.get();
         assert!(d.at.get().is_some(), "get() starts the clock");
         assert_eq!(d.get(), first, "a later get() returns the same instant");
+    }
+
+    /// restact#1216: a wall too large to add to an `Instant` means no tree deadline, not a panic.
+    #[test]
+    fn an_overflowing_wall_is_no_deadline_and_does_not_panic() {
+        // The largest wall a verb can declare; whether it overflows depends on the platform's `Instant`.
+        let d = TreeDeadline::new(Duration::from_millis(u64::MAX));
+        let _ = d.get();
+        assert!(!d.passed(), "a huge wall has not passed");
+        let d = TreeDeadline::new(Duration::MAX);
+        let first: Option<std::time::Instant> = d.get();
+        assert!(first.is_none(), "an overflowing wall has no deadline");
+        assert!(d.get().is_none(), "and stays that way on a later get()");
+        assert!(!d.passed(), "no deadline never passes");
     }
 }

@@ -13038,6 +13038,122 @@ fn oidc_jwks_url_scheme_gate_unparseable_https_refused() {
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
 
+/// On these fixed routes OPTIONS and the method-mismatch 405 share one `Allow` string, the 405
+/// is a `method-not-allowed` problem, and a method answers 405 iff OPTIONS omits it (restact#1173).
+#[tokio::test]
+async fn fixed_routes_options_and_405_agree() {
+    // The admin routes are deny-by-default (404 for every method while off), so the table runs on
+    // a state with all three configured; the off state is pinned below.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(
+        with_reown_policy(with_reset_policy(fresh_state(), &["role:wizard"]), &["role:wizard"]),
+        &["role:wizard"],
+        snaps.path(),
+    );
+    let table: &[(&str, &[&str])] = &[
+        ("/v1", &["GET", "HEAD", "OPTIONS"]),
+        ("/v1/modules", &["POST", "OPTIONS"]),
+        ("/operations", &["GET", "HEAD", "OPTIONS"]),
+        ("/operations/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+        ("/v1/tokens/sub", &["POST", "OPTIONS"]),
+        ("/v1/tokens/grants", &["POST", "GET", "HEAD", "OPTIONS"]),
+        ("/v1/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),
+        ("/v1/tokens/exchange", &["POST", "OPTIONS"]),
+        ("/v1/tokens/grants/redeem", &["POST", "OPTIONS"]),
+        ("/admin/reset", &["POST", "OPTIONS"]),
+        ("/admin/reown", &["POST", "OPTIONS"]),
+        ("/admin/checkpoint", &["POST", "OPTIONS"]),
+        ("/.well-known/restact", &["GET", "HEAD", "OPTIONS"]),
+        ("/openapi.json", &["GET", "HEAD", "OPTIONS"]),
+        ("/healthz", &["GET", "HEAD", "OPTIONS"]),
+        ("/readyz", &["GET", "HEAD", "OPTIONS"]),
+    ];
+    let allow_of = |h: &HeaderMap| {
+        h.get(header::ALLOW)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    // The ordinary router leaves the grants/exchange routes dark; `test_router` mounts them live.
+    async fn send_via(
+        st: &Arc<AppState>,
+        path: &str,
+        req: Request<Body>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let r = if path.starts_with("/v1/tokens/") && path != "/v1/tokens/sub" {
+            crate::grants::test_router(st)
+        } else {
+            router(st)
+        };
+        let resp = r.oneshot(req).await.unwrap();
+        let (s, h) = (resp.status(), resp.headers().clone());
+        (s, h, axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+    // Collect every failure so one run shows the whole gap.
+    let mut bad: Vec<String> = Vec::new();
+    for (path, expect) in table {
+        let req = |m: &str| Request::builder().method(m).uri(*path).body(Body::empty()).unwrap();
+        let (s, h, _) = send_via(&st, path, req("OPTIONS")).await;
+        let ao = allow_of(&h);
+        let grants_route = path.starts_with("/v1/tokens/") && *path != "/v1/tokens/sub";
+        let no_store = |h: &HeaderMap| {
+            h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("no-store"))
+        };
+        if grants_route && !no_store(&h) {
+            bad.push(format!("OPTIONS {path} lacks Cache-Control: no-store"));
+        }
+        for m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            let (s, _, _) = send_via(&st, path, req(m)).await;
+            let listed = expect.contains(&m);
+            if listed == (s == StatusCode::METHOD_NOT_ALLOWED) {
+                bad.push(format!("{m} {path} -> {s}, listed in Allow: {listed}"));
+            }
+        }
+        if s != StatusCode::NO_CONTENT {
+            bad.push(format!("OPTIONS {path} -> {s}"));
+        }
+        let mut got: Vec<&str> = ao.split(", ").collect();
+        let mut want: Vec<&str> = expect.to_vec();
+        got.sort_unstable();
+        want.sort_unstable();
+        if got != want {
+            bad.push(format!("OPTIONS {path} Allow '{ao}', want set {want:?} joined with \", \""));
+        }
+        for m in ["FOO", "PUT"] {
+            let (s, h, body) = send_via(&st, path, req(m)).await;
+            if s != StatusCode::METHOD_NOT_ALLOWED {
+                bad.push(format!("{m} {path} -> {s}, want 405"));
+                continue;
+            }
+            if grants_route && !no_store(&h) {
+                bad.push(format!("{m} {path} 405 lacks Cache-Control: no-store"));
+            }
+            if allow_of(&h) != ao {
+                bad.push(format!("{m} {path} 405 Allow '{}' != OPTIONS '{ao}'", allow_of(&h)));
+            }
+            let ct = h.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()).unwrap_or("");
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["restact_code"].as_str().map(str::to_owned));
+            if !ct.starts_with("application/problem+json") || code.as_deref() != Some("method-not-allowed") {
+                bad.push(format!("{m} {path} 405 body not a method-not-allowed problem (ct '{ct}', code {code:?})"));
+            }
+        }
+    }
+    // Off, an admin route stays indistinguishable from no route: 404 for OPTIONS and a wrong
+    // method alike, never the 405 / Allow that would reveal it exists.
+    let off = fresh_state();
+    for path in ["/admin/reset", "/admin/reown", "/admin/checkpoint"] {
+        for m in ["OPTIONS", "PUT", "GET"] {
+            let req = Request::builder().method(m).uri(path).body(Body::empty()).unwrap();
+            let (s, h, _) = send_via(&off, path, req).await;
+            if s != StatusCode::NOT_FOUND || h.contains_key(header::ALLOW) {
+                bad.push(format!("{m} {path} while off -> {s}, Allow {:?} (want bare 404)", h.get(header::ALLOW)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "#1173 mismatches:\n{}", bad.join("\n"));
+}
+
 #[tokio::test]
 async fn options_on_verbs_and_unknown() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -29202,6 +29318,47 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     assert!(ok.is_ok(), "{ok:?}");
 }
 
+/// ADR-0148 cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
+/// conditional rules. Its `GET` tag is not the blob hash and (the new part, red today) not the
+/// bare sha256 of the readable map either; `If-Match` on the slot's mediated `PUT` and on `DELETE`
+/// is `400`; `If-None-Match: *` is `412` while the slot exists.
+#[tokio::test]
+async fn adr0148_mount_slot_keeps_its_conditional_rules_and_a_keyed_tag() {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let (s, h, body) = send(&st, Request::builder().method("GET").uri(&uri).header(header::AUTHORIZATION, format!("Bearer {alice}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a slot GET carries an ETag").to_string();
+    assert_ne!(tag, format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB)), "not the blob hash");
+    let readable: crate::store::Attrs = serde_json::from_slice(&body).expect("the slot's readable map");
+    assert_ne!(
+        tag,
+        format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&readable))),
+        "ADR-0148 D2: the slot's tag is keyed, not a bare hash of its readable map"
+    );
+    let with = |method: &str, hdr: (&str, &str), body: &'static [u8]| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(hdr.0, hdr.1.to_string());
+        if !body.is_empty() {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        b.body(Body::from(body)).unwrap()
+    };
+    for (what, req) in [
+        ("PUT If-Match", with("PUT", ("if-match", &tag), br#"{"value":"rotated"}"#)),
+        ("DELETE If-Match", with("DELETE", ("if-match", &tag), b"")),
+    ] {
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: a slot has no ETag to match: {}", String::from_utf8_lossy(&b));
+    }
+    let (s, _, b) = send(&st, with("PUT", ("if-none-match", "*"), br#"{"value":"rotated"}"#)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "If-None-Match: * on an existing slot: {}", String::from_utf8_lossy(&b));
+}
+
 // =========================================================================
 // restact#816 (ADR-0136 D2, D4-D7): typed property values on the data plane, feature `typed-values`.
 // Every cell here fails on a host that still refuses a non-string member with 400.
@@ -29312,32 +29469,31 @@ async fn issue_816_dollar_members() {
     }
 }
 
-/// Cell 4 (D2): the ETag is sha256 of the JCS of the readable map; an all-string object's ETag is
-/// the legacy serde_json encoding.
+/// Cell 4 (D2), rewritten for ADR-0148 (restactd#252): the tag is keyed and path-bound, so it can
+/// no longer be recomputed from the readable map. What D2 still pins is that the tag is over the
+/// CANONICAL map: two writes at one path that normalize to the same canonical map keep one tag.
+/// The hand-written JCS check stays, on `canonical_json_map`.
 #[tokio::test]
 async fn issue_816_etag_is_over_the_canonical_map() {
     let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
-    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5.0}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let t1 = t816_get(&st, "/v1/t816/etag").await.headers.get(header::ETAG).cloned().expect("ETag");
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5}"#).await;
     assert!(r.status.is_success(), "{} {}", r.status, r.text);
     let g = t816_get(&st, "/v1/t816/etag").await;
+    assert_eq!(g.json["n"], serde_json::json!(5), "{}", g.text);
+    assert_eq!(g.headers.get(header::ETAG), Some(&t1), "`5.0` and `5` normalize to one canonical map, so one tag");
+
+    // Hand-written JCS for typed members.
+    let r = t816_put(&st, "/v1/t816/etag-h", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/etag-h").await;
     let m: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(g.json.clone()).unwrap();
-    assert_eq!(m["n"], serde_json::json!(5), "{}", g.text);
-    let want = format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&m)));
-    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(want.as_str()), "{}", g.text);
-    // Hand-written JCS for the typed members only (the read view also carries `$owner`).
-    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
     let sub: std::collections::BTreeMap<String, serde_json::Value> =
         m.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
     assert_eq!(String::from_utf8(crate::canonical_json::canonical_json_map(&sub)).unwrap(), hand);
-
-    // All-string: unchanged from the legacy encoding. (Written after the typed PUT so this test is
-    // red on the typed half; the legacy half pins that nothing regresses.)
-    let r = t816_put(&st, "/v1/t816/etag-s", r#"{"a":"x","b":"y"}"#).await;
-    assert!(r.status.is_success(), "{}", r.text);
-    let g = t816_get(&st, "/v1/t816/etag-s").await;
-    let sm: std::collections::BTreeMap<String, String> = serde_json::from_value(g.json.clone()).unwrap();
-    let legacy = format!("\"{}\"", crate::store::sha256_hex(&serde_json::to_vec(&sm).unwrap()));
-    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(legacy.as_str()));
 }
 
 /// Cell 5 (D4): `filter=key=literal` matches a string byte for byte, a non-string by canonical JSON.
