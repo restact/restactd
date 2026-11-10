@@ -212,6 +212,15 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+/// Host faults answer `internal` / `unavailable`.
+#[cfg(test)]
+mod fault_codes_tests;
+/// Request content over a size cap answers `payload-too-large`.
+#[cfg(test)]
+mod payload_too_large_tests;
+/// The egress and llm refusals carry registered codes.
+#[cfg(test)]
+mod egress_codes_tests;
 // restact#612: a write dropped entirely at commit leaves no trace.
 #[cfg(test)]
 mod dropped_write_tests;
@@ -730,6 +739,12 @@ fn select_fs_coordinator(
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
+    // The in-flight limiters every guest-running method takes, so an embedder route is bounded
+    // like a built-in one.
+    state: Arc<AppState>,
+    // The request's own principal, which the per-principal slot is billed to (ADR-0144 D1);
+    // the `principal` a method takes is only the authority the work runs as.
+    requester: Principal,
 }
 
 /// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
@@ -752,6 +767,39 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
 }
 
 impl RouteExecutor {
+    pub(crate) fn new(state: &Arc<AppState>, requester: Principal) -> Self {
+        Self { inner: state.exec.clone(), state: state.clone(), requester }
+    }
+
+    /// The bounds a built-in request holds while guest code runs (ADR-0144 D1, D6): the
+    /// requester's slot, then the global permit, waited for up to 5 s like source validation.
+    /// The wait happens only on a multi-thread runtime (production, and where custom routes run on
+    /// the blocking pool); otherwise the permit is taken without waiting.
+    fn admit(&self) -> Result<(Option<principal_inflight::Slot>, invoke::InflightPermit), InvocationError> {
+        let slot = self.state.principal_inflight.try_slot(&self.state, &self.requester).map_err(|()| InvocationError {
+            code: "quota".into(),
+            message: principal_inflight::QUOTA_DETAIL.into(),
+        })?;
+        let limiter = &self.state.wasm_limiter;
+        let mut permit = invoke::try_acquire_wasm_permit(limiter);
+        if permit.is_none() {
+            // Custom routes run on the blocking pool under a multi-thread runtime, where
+            // `block_in_place` allows the wait; any other runtime gets the no-wait answer.
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    let wait = std::time::Duration::from_secs(5);
+                    permit = tokio::task::block_in_place(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait))));
+                }
+            }
+        }
+        match permit {
+            Some(p) => Ok((slot, p)),
+            None => Err(InvocationError {
+                code: "unavailable".into(),
+                message: http_util::WASM_SATURATED_DETAIL.into(),
+            }),
+        }
+    }
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
         &self,
@@ -769,6 +817,8 @@ impl RouteExecutor {
         incoming: crate::store::Attrs,
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
+        // A write can fire a lifecycle hook, which is guest code.
+        let _admitted = self.admit()?;
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
         self.inner.object_put(path, principal, incoming, None).map_err(route_error)
@@ -795,6 +845,7 @@ impl RouteExecutor {
         bytes: Vec<u8>,
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
+        let _admitted = self.admit()?;
         self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
@@ -814,6 +865,9 @@ impl RouteExecutor {
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     /// The route takes no leading slash (`"things/x:verb"`).
+    /// Bounded like a built-in invocation (ADR-0144): the requester at its slot cap is refused
+    /// `quota` at once; a host with no free permit after 5 s is refused `unavailable`. Map them
+    /// to 429 and 503, each with `Retry-After`. Object writes are bounded the same way.
     pub fn invoke(
         &self,
         route: &str,
@@ -821,6 +875,7 @@ impl RouteExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
+        let _admitted = self.admit()?;
         self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
@@ -1313,7 +1368,18 @@ fn configure_host() -> HostBuilder {
             }
             match rc.mediated_call(req) {
                 // D8: the feature does not exist on this host.
-                None => Ok(RouteResponse::status(404, EgressError::UNAVAILABLE)),
+                None => Ok(RouteResponse {
+                    status: 404,
+                    content_type: "application/problem+json".to_string(),
+                    body: serde_json::to_vec(&http_util::problem_value(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "no resource at /demo/egress".into(),
+                        "/demo/egress",
+                    ))
+                    .unwrap_or_default(),
+                    headers: Vec::new(),
+                }),
                 Some(Err(e)) => {
                     let body = serde_json::json!({
                         "restact_code": e.code,
@@ -2745,9 +2811,13 @@ pub(crate) fn build_router_rooted(
     } else {
         router.fallback(site::not_found)
     };
+    // axum's body-limit rejection is a bare text 413; answer it as the problem document every
+    // other request-size refusal is. Layered here, before the embedder routes and the MCP facet
+    // exist, so their own 413 bodies are never rewritten.
+    router = router.layer(axum::middleware::from_fn(body_limit_problem_middleware));
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
-    // before the body-limit layer + before state is baked in, so each sees the same
+    // before DefaultBodyLimit + before state is baked in, so each sees the same
     // limits and the shared `AppState`. The stock host registers none (empty vec → no
     // change). A path that collides with a built-in route panics at build time (an
     // embedder error, surfaced loudly).
@@ -2756,7 +2826,7 @@ pub(crate) fn build_router_rooted(
     }
     // The optional remote MCP facet (ADR-0093): a no-op when `state.mcp_enabled`
     // is false (the default) — added at the same point as the custom routes
-    // above, for the same reason (before the body-limit layer + before state is
+    // above, for the same reason (before DefaultBodyLimit + before state is
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
@@ -2793,6 +2863,29 @@ pub(crate) fn build_router_rooted(
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+fn body_too_large_problem() -> Response {
+    problem(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload-too-large",
+        "request body is over the size limit".into(),
+        "",
+    )
+}
+
+/// Rewrites a 413 that is not already a problem document (axum's `DefaultBodyLimit` rejection).
+async fn body_limit_problem_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let resp = next.run(req).await;
+    let is_problem = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/problem+json"));
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE && !is_problem {
+        return body_too_large_problem();
+    }
+    resp
 }
 
 tokio::task_local! {
@@ -3010,12 +3103,7 @@ fn custom_route_handler(
                     .await
                 {
                     Ok(b) => b,
-                    Err(_) => {
-                        return Response::builder()
-                            .status(StatusCode::PAYLOAD_TOO_LARGE)
-                            .body(Body::from("request body too large"))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
+                    Err(_) => return body_too_large_problem(),
                 };
                 let headers: Vec<(String, String)> = parts
                     .headers
@@ -3025,7 +3113,7 @@ fn custom_route_handler(
                     })
                     .collect();
                 let rc = RouteContext {
-                    exec: RouteExecutor { inner: state.exec.clone() },
+                    exec: RouteExecutor::new(&state, principal.clone()),
                     state: state.clone(),
                     principal,
                     method: parts.method.as_str().to_string(),
@@ -3877,7 +3965,7 @@ async fn authenticate_request_inner(
                 Err(join) => {
                     return Err(problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("auth task failed: {join}"),
                         "",
                     ))
@@ -3998,7 +4086,7 @@ async fn delegated_principal(
         .map_err(|e| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                "internal",
                 format!("auth task failed: {e}"),
                 "",
             )
@@ -4006,8 +4094,8 @@ async fn delegated_principal(
         .map_err(|e| {
             tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
             problem(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host-error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 "grant store unavailable".into(),
                 "",
             )
@@ -4143,7 +4231,7 @@ async fn list_objects_handler_inner(
     .unwrap_or_else(|j| {
         problem(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "host-error",
+            "internal",
             format!("object-listing task failed: {j}"),
             "",
         )
@@ -4880,7 +4968,7 @@ async fn handle_v1_inner(
                     .unwrap_or_else(|j| {
                         problem(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            "host-error",
+                            "internal",
                             format!("meta task failed: {j}"),
                             &path,
                         )
@@ -5039,7 +5127,7 @@ async fn handle_v1_inner(
             .unwrap_or_else(|j| {
                 problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    "internal",
                     format!("data-plane task failed: {j}"),
                     &path,
                 )
@@ -5189,7 +5277,7 @@ async fn handle_v1_inner(
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "host-error",
+                        "internal",
                         format!("management task failed: {j}"),
                         &route,
                     )

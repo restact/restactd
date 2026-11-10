@@ -3498,8 +3498,8 @@ async fn rollback_stale_echo_refuses_409() {
 /// D7 / PR #71 review item 5 — a history entry naming a blob the store no
 /// longer has (the EXPECTED state after `/admin/reset` or a partial
 /// checkpoint-restore, not a server malfunction) must refuse `409 conflict`
-/// with a detail saying the version's bytes are gone — never `500
-/// store-error`, which would wrongly read as an operator-fixable fault.
+/// with a detail saying the version's bytes are gone — never `503
+/// unavailable`, which would wrongly read as an operator-fixable fault.
 #[tokio::test]
 async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -3526,7 +3526,7 @@ async fn rollback_target_naming_a_purged_blob_is_409_not_500() {
     assert!(store.get_blob(&purged_sha).unwrap().is_none(), "the purged sha256 truly names no blob");
 
     let (s, b) = rollback_as(&st, "/v1/rb:purged/rollback", &alice, &purged_sha, None, None).await;
-    assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 500 store-error: {b}");
+    assert_eq!(s, StatusCode::CONFLICT, "must be 409, not 503 unavailable: {b}");
     assert!(b.contains("\"restact_code\":\"conflict\""), "{b}");
     assert!(b.to_lowercase().contains("gone") || b.to_lowercase().contains("missing"), "{b}");
 }
@@ -7292,7 +7292,7 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
 // render-html must keep rendering in a browser.
 
 const VERB_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+    "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox";
 
 /// A native verb of `kind` at `route` producing `produces`, public execute.
 fn register_csp_probe(exec: &WasmtimeExecutor, route: &str, kind: crate::wasm_exec::VerbKind, produces: &str) {
@@ -10481,7 +10481,7 @@ async fn script_llm_grant_survives_policy_and_code_writes_without_a_connector() 
 }
 
 /// A script calling `llm.complete` on a connector-less host is refused as NOT
-/// GRANTED (`forbidden`), the existing ungranted path, not `mediated-egress-unavailable`.
+/// GRANTED (`forbidden`), the existing ungranted path, not `unsupported-feature`.
 #[tokio::test]
 async fn js_llm_complete_on_a_connector_less_host_is_refused_forbidden() {
     let Some(st) = js_state() else { return };
@@ -17159,7 +17159,7 @@ fn egress_probe_app(st: Arc<AppState>) -> axum::Router {
                 // D8: the feature does not exist on this host.
                 None => Ok(crate::RouteResponse::status(
                     404,
-                    crate::EgressError::UNAVAILABLE,
+                    "not-found",
                 )),
                 Some(Err(e)) => Ok(crate::RouteResponse::status(e.status(), e.code)),
                 Some(Ok(_)) => Ok(crate::RouteResponse::status(200, "sent")),
@@ -17185,7 +17185,7 @@ async fn egress_probe(app: axum::Router, bearer: Option<&str>, body: &[u8]) -> (
 }
 
 /// D8: with no `RESTACT_EGRESS_ALLOW` the surface does not exist — `None`, which
-/// the embedder's route answers `404 mediated-egress-unavailable`. Nothing about
+/// the embedder's route answers `404 not-found`. Nothing about
 /// the connector, the caller, or the request is even looked at.
 #[tokio::test]
 async fn mediated_call_is_none_when_egress_is_unconfigured() {
@@ -17193,7 +17193,7 @@ async fn mediated_call_is_none_when_egress_is_unconfigured() {
     let app = egress_probe_app(egress_state(false));
     let (s, body) = egress_probe(app, Some(&alice), b"").await;
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body, "mediated-egress-unavailable");
+    assert_eq!(body, "not-found");
 }
 
 /// D2.1 / A1: the principal is the request's own, resolved INSIDE the surface
@@ -28558,7 +28558,7 @@ async fn issue_815_data_plane_stores_non_string_members_typed() {
 #[tokio::test]
 async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
     let st = auth_state();
-    let re = crate::RouteExecutor { inner: st.exec.clone() };
+    let re = crate::RouteExecutor::new(&st, crate::auth::Principal::anonymous());
     let anon = crate::auth::Principal::anonymous();
     for v in [serde_json::json!(5), serde_json::json!(true), serde_json::json!([1])] {
         let r = re.object_put("t815/route", &anon, std::collections::BTreeMap::from([("n".to_string(), v.clone())]));
@@ -30268,7 +30268,7 @@ mod issue_999_native_blob_read {
     }
 
     fn route_read(exec: &Arc<WasmtimeExecutor>, who: &str, path: &str) -> String {
-        let re = crate::RouteExecutor { inner: exec.clone() };
+        let re = crate::RouteExecutor::new(&mk_state(exec.clone(), None, Default::default()), crate::auth::Principal::anonymous());
         code_of(re.object_get_blob(path, &subj(who)))
     }
 

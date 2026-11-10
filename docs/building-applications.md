@@ -184,13 +184,17 @@ builder = builder.register_route(
 
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
-maps to an `application/problem+json` response, so `?` works for failures.
+maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
 [`RouteContext`](../host/src/lib.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, and a `RouteExecutor` (`rc.exec`), a narrowed
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `object_put_blob` refuses a content type that is not exactly one media type with
+construction. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
+hook), so each takes the request's in-flight slot and a global permit first. A request over its
+per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a saturated host gets
+`unavailable` after waiting up to 5 s (answer `503` with `Retry-After: 1`). The slot is billed to
+the request's own caller, not to the `&Principal` the call runs as. `object_put_blob` refuses a content type that is not exactly one media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns

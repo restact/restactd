@@ -748,7 +748,7 @@ impl WasmtimeExecutor {
                 // Authorized: the shared-state keys to prune are `@shared/<definition path>`
                 // of each removed definition (the object itself, and each pattern beneath it).
                 // I-1: the store write happens FIRST and its error
-                // propagates (500 `store-error`, matching the deploy-management
+                // propagates (503 `unavailable`, matching the deploy-management
                 // plane's own `DeployError::Io` handling) — the registry entry
                 // and the peer notify are only touched after the store accepts,
                 // same ordering `wasm_exec/manage.rs::remove` now uses, and for
@@ -769,7 +769,7 @@ impl WasmtimeExecutor {
                             "object-delete cascade: store refused to remove verb {route:?}: {e}"
                         );
                         InvokeError::Refused {
-                            code: "store-error".into(),
+                            code: "unavailable".into(),
                             detail: "the durable store refused the write (see server log)"
                                 .into(),
                         }
@@ -8377,7 +8377,7 @@ mod tests {
     // registry-first-then-`let _ =` left 1068/1068 passing). Mirrors
     // `wasm_exec::manage::remove_tests`'s pin exactly, one level up: a coupled
     // (cascade=true) object delete whose store write is refused must (a) return
-    // `Err(InvokeError::Refused{code:"store-error",..})`, (b) leave the bound verb
+    // `Err(InvokeError::Refused{code:"unavailable",..})`, (b) leave the bound verb
     // still served, and (c) leave the manifest byte-unchanged — the cascade's
     // `store.delete_deployment` call must run BEFORE `registry.remove_exact`.
 
@@ -8455,10 +8455,10 @@ mod tests {
         let result = exec.object_delete("thing", &thing_owner(), true, None);
         match &result {
             Err(InvokeError::Refused { code, .. }) => {
-                assert_eq!(code, "store-error", "wrong refusal code: {result:?}");
+                assert_eq!(code, "unavailable", "wrong refusal code: {result:?}");
             }
             other => panic!(
-                "a refused cascade delete must return Err(InvokeError::Refused{{code:\"store-error\",..}}), got {other:?}"
+                "a refused cascade delete must return Err(InvokeError::Refused{{code:\"unavailable\",..}}), got {other:?}"
             ),
         }
         assert!(
