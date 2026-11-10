@@ -200,6 +200,8 @@ mod reown_tests;
 #[cfg(test)]
 mod replay_floor_tests;
 #[cfg(test)]
+mod replay_floor_prop_tests;
+#[cfg(test)]
 mod replay_floor_bus_tests;
 #[cfg(test)]
 mod multi_node_mem_tests;
