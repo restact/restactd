@@ -1639,6 +1639,7 @@ mod r3_i1_tests {
 
     fn opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: std::collections::HashSet::new(),

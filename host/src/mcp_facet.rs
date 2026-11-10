@@ -1037,6 +1037,7 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let opts = crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Function,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: std::collections::HashSet::new(),

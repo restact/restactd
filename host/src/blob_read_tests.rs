@@ -98,6 +98,7 @@ impl Store for CountingStore {
 
 fn opts(media: &str) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits::default(),
         allowed_calls: HashSet::new(),

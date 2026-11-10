@@ -861,6 +861,7 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
@@ -995,6 +996,7 @@ mod tests {
 
     fn llm_deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: crate::wasm_exec::VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: Default::default(),
@@ -1097,6 +1099,7 @@ mod tests {
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,

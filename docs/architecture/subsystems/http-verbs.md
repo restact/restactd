@@ -1,9 +1,12 @@
 ---
 slug: http-verbs
-name: 'HTTP-shaped verbs: the response rules'
+name: 'HTTP-shaped verbs: configuration, deployment and response rules'
 sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
+  - path: host/src/management.rs
+  - path: host/src/wasm_exec/deploy.rs
+  - path: host/src/wasm_exec/manage.rs
   - path: spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md
 ---
 
@@ -11,6 +14,47 @@ sources:
 
 An HTTP verb controls its own response status, a small set of header fields and its content type
 (ADR-0161). The module `host/src/http_verb/` holds the host's side of that contract.
+
+## Switches and the ceiling
+
+Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION`, default off.
+They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
+lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
+is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
+secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
+as it was: the parameters are unknown and no config exists.
+
+- **The ceiling** (`RESTACT_VERB_HTTP_REQUEST_HEADERS`) is a list of exact, lowercased header field
+  names, empty by default, so the operator names every field a verb may read. A name that is not an
+  RFC 9110 token, or is `*` or holds one, refuses boot.
+- **The fixed deny** is the draft's credential and proxy-assertion fields, the connection-specific
+  fields and every configured `RESTACT_TRUSTED_*_HEADER` name. A ceiling that names one refuses boot.
+- **Redirect origins** (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`) are `https` origins with no path,
+  query, fragment or credentials, stored as the `url` crate serializes them (a default port is
+  dropped), so the edge compares them by equality.
+
+## Deployment
+
+`management::deploy_params` is the accepted deploy-parameter list: the core list, plus `http`,
+`request_headers`, `http_produces` and `redirects` when `http_verbs` is set, plus `verify` and
+`verify_secret` when webhooks are. The strict-parameter check refuses any other name, so a host
+without the token refuses them as unknown. While webhook verification is not built, `verify` is
+refused even when listed, so a receiver never deploys unverified.
+
+`http_verb::declaration` validates the four parameters and returns an `HttpDecl`, which is stored in
+`DeploymentRecord.http` and mirrored on `DeployedVerb` and `VerbInfo`:
+
+- `http` takes `true` or `false`; the other three need `http=true`.
+- `request_headers` is at most 16 names, each inside the ceiling and off the deny. A name outside
+  the ceiling and a name on the deny are refused in the same words, so the refusal does not map
+  the deny.
+- `http_produces` is single media types, none of them a type only the server writes.
+- `redirects` is `none`, `same-origin` or `listed-origins`, and must be `none` on an accessor name.
+- An HTTP verb may not declare a call to a deployed action or a `*:` pattern (`invalid-call-graph`),
+  checked in `wasm_exec/deploy.rs` with the other call-graph rules.
+
+A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
+deployment states it again, so omitting the parameters declares none.
 
 ## Response rules
 

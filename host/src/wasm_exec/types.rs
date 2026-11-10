@@ -386,6 +386,8 @@ pub struct DeployOptions {
     /// that is merely rewriting policy/props may pass its own identity here
     /// without it corrupting the CODE's attribution.
     pub deployed_by: Option<String>,
+    /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// ADR-0109 D6 c: the delegation this write was made under, and the
     /// rollback target's provenance. Default (no delegation, not a rollback)
     /// for every write except a delegated one and a rollback.

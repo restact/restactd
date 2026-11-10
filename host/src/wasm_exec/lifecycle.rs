@@ -808,6 +808,7 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
+                http: rec.http.clone(),
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),

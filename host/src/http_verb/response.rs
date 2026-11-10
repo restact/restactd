@@ -456,7 +456,7 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
 }
 
 /// The media types the server owns: a verb's response never carries one, declared or not.
-const SERVER_TYPES: [&str; 3] = ["application/problem+json", "application/problem+xml", "text/event-stream"];
+pub(super) const SERVER_TYPES: [&str; 3] = ["application/problem+json", "application/problem+xml", "text/event-stream"];
 
 /// Parameters after the media type: `name=token` or `name="quoted"`, `;`-separated, none empty.
 fn check_media_params(params: &str) -> bool {

@@ -100,6 +100,32 @@ fn validate_function_call_edges(
     Ok(())
 }
 
+/// An HTTP verb composes functions only (ADR-0161 D7): a declared call to a deployed action, or
+/// a `*:` pattern, is refused. A function is already held to this by the checks above.
+fn validate_http_calls(
+    registry: &Registry,
+    is_http: bool,
+    allowed_calls: &HashSet<String>,
+) -> std::result::Result<(), DeployError> {
+    if !is_http {
+        return Ok(());
+    }
+    for callee in allowed_calls {
+        if callee.starts_with('*') {
+            return Err(DeployError::InvalidCallGraph(format!(
+                "an HTTP verb may not declare the dynamic call pattern '{callee}'"
+            )));
+        }
+        let (op, v) = split_route(callee);
+        if registry.resolve(op, v).is_some_and(|dv| dv.kind == VerbKind::Action) {
+            return Err(DeployError::InvalidCallGraph(format!(
+                "an HTTP verb may not declare a call to the action '{callee}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// D4 (ADR-0095): a `function` MUST NOT import the `llm` typed-connector
 /// interface — `llm.complete` is EFFECTFUL BY CONSTRUCTION (it spends money, is
 /// non-deterministic, and leaves the prompt with a counterparty), so no
@@ -488,12 +514,14 @@ impl WasmtimeExecutor {
             invoker_grant,
             paused,
             deployed_by,
+            http,
             stamp: stamp_ctx,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -548,7 +576,7 @@ impl WasmtimeExecutor {
             granted_data,
             granted_event,
             granted_llm,
-            http: None,
+            http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
             requires: requires.clone(),
@@ -610,6 +638,7 @@ impl WasmtimeExecutor {
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 native: None,
+                http,
             },
         );
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
@@ -794,12 +823,14 @@ impl WasmtimeExecutor {
             invoker_grant,
             paused,
             deployed_by,
+            http,
             stamp: stamp_ctx,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         // Store the source (content-addressed); the executable is the shared
         // runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);
@@ -863,7 +894,7 @@ impl WasmtimeExecutor {
             granted_data,
             granted_event,
             granted_llm,
-            http: None,
+            http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
             requires: requires.clone(),
@@ -916,6 +947,7 @@ impl WasmtimeExecutor {
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 native: None,
+                http,
             },
         );
         // Tell peer nodes to reload this route (ADR-0050); no-op single-node.
@@ -1008,6 +1040,7 @@ mod tests {
 
     fn opts(kind: VerbKind, grant_llm: bool) -> DeployOptions {
         DeployOptions {
+            http: None,
             kind,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),

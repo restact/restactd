@@ -1177,6 +1177,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
         &route,
         &component_with_no_imports(),
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: Default::default(),
@@ -8764,6 +8765,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     let exec = WasmtimeExecutor::new(store).expect("exec");
     let anon = crate::auth::Principal::anonymous();
     let burn_opts = |fuel: u64, calls: &[&str]| DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits {
             fuel,
@@ -21639,6 +21641,7 @@ fn c1_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, o
             route,
             C1_HIJACK_SRC.as_bytes(),
             crate::wasm_exec::DeployOptions {
+                http: None,
                 kind,
                 limits: crate::wasm_exec::Limits::default(),
                 allowed_calls: Default::default(),

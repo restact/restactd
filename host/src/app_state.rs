@@ -278,7 +278,6 @@ pub(crate) struct AppState {
     /// discovered on first use), so a parallel test can't flip it mid-flight.
     pub(crate) egress: Option<std::sync::Arc<crate::egress::EgressConfig>>,
     /// The HTTP-verb switches, present exactly when `RESTACT_VERB_HTTP_HANDLERS` is on (ADR-0161 D1).
-    #[allow(dead_code)]
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here

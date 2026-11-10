@@ -1854,6 +1854,14 @@ async fn serve(
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
+    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -2267,7 +2275,7 @@ async fn serve(
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
         egress,
-        http_verbs: None,
+        http_verbs,
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before

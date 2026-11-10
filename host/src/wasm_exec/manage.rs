@@ -99,6 +99,7 @@ impl WasmtimeExecutor {
             invoker_grant: dv.invoker_grant,
             paused: false,
             deployed_by,
+            http: dv.http.clone(),
             stamp,
         }
     }
@@ -250,6 +251,7 @@ impl WasmtimeExecutor {
                         invoker_grant: dv.invoker_grant,
                         paused: dv.paused,
                         deployed_by,
+                        http: dv.http.clone(),
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
                     Some(bound),
@@ -283,6 +285,7 @@ impl WasmtimeExecutor {
                     invoker_grant: dv.invoker_grant,
                     paused: dv.paused,
                     deployed_by,
+                    http: dv.http.clone(),
                     stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                 },
             )
@@ -740,6 +743,7 @@ mod remove_tests {
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -840,6 +844,7 @@ mod ownership_fixed_tests {
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),

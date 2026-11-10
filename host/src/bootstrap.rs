@@ -103,6 +103,7 @@ impl BootVerb {
     /// Bootstrap deploys are host-owned, anonymous and not caller-attributable (ADR-0089).
     fn options(&self) -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: self.kind,
             limits: Limits::default(),
             allowed_calls: self.allowed_calls.iter().map(|c| c.to_string()).collect(),
