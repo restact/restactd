@@ -224,6 +224,11 @@ core_minimal() {
   if [ "$bad" -eq 0 ]; then rm -f "$LOG"; else echo "core-minimal host log kept: $LOG"; fi
 }
 
+# restact#1072: the delegated-schedule checks register at the host's own minimum interval (they read it from
+# the 400 a below-floor registration gets) and size their quiet windows from it. A 2 s floor on the two main
+# legs takes them from ~75 s to about 37 s; a stock host (floor 10 s) still gets the 10 s schedules.
+export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:-2}"
+
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
 # RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind, default all) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).

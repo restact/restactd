@@ -715,6 +715,12 @@ fn select_fs_coordinator(
 #[derive(Clone)]
 pub struct RouteExecutor {
     inner: Arc<dyn Executor>,
+    // The in-flight limiters every guest-running method takes, so an embedder route is bounded
+    // like a built-in one.
+    state: Arc<AppState>,
+    // The request's own principal, which the per-principal slot is billed to (ADR-0144 D1);
+    // the `principal` a method takes is only the authority the work runs as.
+    requester: Principal,
 }
 
 /// An embedder's error: the code and detail the HTTP plane answers with, not the sub-verb
@@ -737,6 +743,39 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
 }
 
 impl RouteExecutor {
+    pub(crate) fn new(state: &Arc<AppState>, requester: Principal) -> Self {
+        Self { inner: state.exec.clone(), state: state.clone(), requester }
+    }
+
+    /// The bounds a built-in request holds while guest code runs (ADR-0144 D1, D6): the
+    /// requester's slot, then the global permit, waited for up to 5 s like source validation.
+    /// The wait happens only on a multi-thread runtime (production, and where custom routes run on
+    /// the blocking pool); otherwise the permit is taken without waiting.
+    fn admit(&self) -> Result<(Option<principal_inflight::Slot>, invoke::InflightPermit), InvocationError> {
+        let slot = self.state.principal_inflight.try_slot(&self.state, &self.requester).map_err(|()| InvocationError {
+            code: "quota".into(),
+            message: principal_inflight::QUOTA_DETAIL.into(),
+        })?;
+        let limiter = &self.state.wasm_limiter;
+        let mut permit = invoke::try_acquire_wasm_permit(limiter);
+        if permit.is_none() {
+            // Custom routes run on the blocking pool under a multi-thread runtime, where
+            // `block_in_place` allows the wait; any other runtime gets the no-wait answer.
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    let wait = std::time::Duration::from_secs(5);
+                    permit = tokio::task::block_in_place(|| h.block_on(invoke::acquire_wasm_permit(limiter, Some(wait))));
+                }
+            }
+        }
+        match permit {
+            Some(p) => Ok((slot, p)),
+            None => Err(InvocationError {
+                code: "unavailable".into(),
+                message: http_util::WASM_SATURATED_DETAIL.into(),
+            }),
+        }
+    }
     /// Read an object's representation — the caller-readable properties, ACL-gated.
     pub fn object_get(
         &self,
@@ -754,6 +793,8 @@ impl RouteExecutor {
         incoming: crate::store::Attrs,
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
+        // A write can fire a lifecycle hook, which is guest code.
+        let _admitted = self.admit()?;
         // Host-side embedding seam (RouteExecutor): unconditional writes only —
         // conditional `If-Match` is a client/data-plane concern (ADR-0061).
         self.inner.object_put(path, principal, incoming, None).map_err(route_error)
@@ -780,6 +821,7 @@ impl RouteExecutor {
         bytes: Vec<u8>,
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
+        let _admitted = self.admit()?;
         self.inner.object_put_blob(path, principal, content_type, bytes, None).map_err(route_error)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
@@ -799,6 +841,9 @@ impl RouteExecutor {
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     /// The route takes no leading slash (`"things/x:verb"`).
+    /// Bounded like a built-in invocation (ADR-0144): the requester at its slot cap is refused
+    /// `quota` at once; a host with no free permit after 5 s is refused `unavailable`. Map them
+    /// to 429 and 503, each with `Retry-After`. Object writes are bounded the same way.
     pub fn invoke(
         &self,
         route: &str,
@@ -806,6 +851,7 @@ impl RouteExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
+        let _admitted = self.admit()?;
         self.inner.invoke(route, required, principal, input).map_err(route_error)
     }
     /// The resolved verb's kind (function/action), or `None` if no verb resolves.
@@ -3043,7 +3089,7 @@ fn custom_route_handler(
                     })
                     .collect();
                 let rc = RouteContext {
-                    exec: RouteExecutor { inner: state.exec.clone() },
+                    exec: RouteExecutor::new(&state, principal.clone()),
                     state: state.clone(),
                     principal,
                     method: parts.method.as_str().to_string(),
