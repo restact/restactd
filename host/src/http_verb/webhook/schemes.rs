@@ -3,6 +3,7 @@
 
 use axum::http::HeaderMap;
 use base64::Engine;
+use zeroize::Zeroizing;
 
 /// Seconds either side of the server's clock a timestamp may sit.
 pub const TOLERANCE_SECS: i64 = 300;
@@ -30,7 +31,7 @@ impl Scheme {
     }
 }
 
-/// The closed set of reasons a scheme or key check can refuse (the draft's audit set).
+/// The draft's audit reasons that a scheme or key check produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     MissingHeader,
@@ -57,7 +58,7 @@ impl Reason {
 
 /// A delivery's header fields, parsed: the signed content is `prefix` followed by the request
 /// content, and the delivery verifies when any candidate equals the computed MAC.
-#[derive(Debug)]
+// No `Debug`: the candidates are signatures, which an audit record never carries.
 pub struct Parsed {
     pub prefix: Vec<u8>,
     pub candidates: Vec<Vec<u8>>,
@@ -199,16 +200,19 @@ pub fn parse(scheme: Scheme, headers: &HeaderMap, now_secs: i64) -> Result<Parse
 }
 
 /// The key bytes from the reference's stored value; below the 16-byte floor (an undecodable
-/// standard-webhooks value included) is `KeyTooShort`.
-pub fn decode_key(scheme: Scheme, stored: &[u8]) -> Result<Vec<u8>, Reason> {
+/// standard-webhooks value included) is `KeyTooShort`. The key never sits in a plain `Vec`, so
+/// every path, the refusal included, wipes it on drop (ADR-0161 D17).
+pub fn decode_key(scheme: Scheme, stored: &[u8]) -> Result<Zeroizing<Vec<u8>>, Reason> {
     let key = match scheme {
         Scheme::StandardWebhooks => {
             let b64 = stored.strip_prefix(b"whsec_").unwrap_or(stored);
+            let mut out = Zeroizing::new(Vec::with_capacity(b64.len() / 4 * 3 + 3));
             base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|_| Reason::KeyTooShort)?
+                .decode_vec(b64, &mut out)
+                .map_err(|_| Reason::KeyTooShort)?;
+            out
         }
-        _ => stored.to_vec(),
+        _ => Zeroizing::new(stored.to_vec()),
     };
     if key.len() < MIN_KEY_BYTES {
         return Err(Reason::KeyTooShort);
@@ -217,22 +221,28 @@ pub fn decode_key(scheme: Scheme, stored: &[u8]) -> Result<Vec<u8>, Reason> {
 }
 
 /// Draft step 6: one HMAC-SHA256 over `parts` concatenated, each candidate compared as decoded
-/// bytes in constant time. `Mismatch` when none matches.
-pub fn verify(key: &[u8], parts: &[&[u8]], candidates: &[Vec<u8>]) -> Result<(), Reason> {
+/// bytes in constant time. On a match, the MAC the server computed: the replay identity's input
+/// (ADR-0161 D21), never a header field. `Mismatch` when none matches.
+pub fn verify(key: &[u8], parts: &[&[u8]], candidates: &[Vec<u8>]) -> Result<[u8; 32], Reason> {
     let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
     let mut ctx = ring::hmac::Context::with_key(&k);
     for p in parts {
         ctx.update(p);
     }
     let tag = ctx.sign();
-    // ring's own slice compare is deprecated, so equality goes through `hmac::verify`: a
-    // candidate matches when its MAC under a throwaway key equals the computed tag's.
+    // Each candidate is checked as HMAC(tag, candidate) against HMAC(tag, tag) through
+    // `hmac::verify`, whose compare is constant-time over fixed 32-byte values and costs one
+    // short MAC per candidate, not one over the body. ring's public slice compare is deprecated.
     let cmp = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, tag.as_ref());
     let want = ring::hmac::sign(&cmp, tag.as_ref());
-    // Every candidate is compared; none short-circuits on position.
     let mut ok = false;
     for c in candidates {
         ok |= ring::hmac::verify(&cmp, c, want.as_ref()).is_ok();
     }
-    if ok { Ok(()) } else { Err(Reason::Mismatch) }
+    if !ok {
+        return Err(Reason::Mismatch);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    Ok(out)
 }

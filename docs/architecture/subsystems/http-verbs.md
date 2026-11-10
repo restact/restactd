@@ -25,7 +25,9 @@ so the whole check is unit-testable against the registry's vectors.
 - `decode_key` turns the stored value into key bytes (`standard-webhooks` takes `whsec_` plus
   base64 or base64 alone; the others use the stored bytes) and refuses anything under 16 bytes.
 - `verify` computes one HMAC-SHA256 over the prefix and the request content with `ring` and
-  compares every candidate in constant time.
+  compares every candidate in constant time, as HMAC(tag, candidate) against HMAC(tag, tag),
+  so a header of many candidates costs no extra pass over the body. It returns the computed MAC,
+  the replay identity's input.
 
 A repeated or non-text field is malformed. A signature of a bad form inside a header that
 carries the element (Stripe `v1`, Standard Webhooks `v1`) never matches and ends as a mismatch.

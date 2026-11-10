@@ -1,5 +1,5 @@
 //! HTTP-shaped verbs and webhook verification (ADR-0161).
 
-// The consumers (the verify steps) land after the pure scheme module, so it is unreferenced until then.
+// Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
 #[allow(dead_code)]
 pub mod webhook;
