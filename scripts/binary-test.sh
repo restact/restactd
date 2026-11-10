@@ -140,7 +140,8 @@ cargo build -q -p restactd || { echo "build failed"; exit 1; }
 # Build obj-probe (cargo-component) for the verb-level get-bytes assertions; if it is
 # unavailable (fresh checkout without cargo-component), skip those assertions only.
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
-if ! ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ); then
+if ! build_guest component obj-probe; then
+  guests_prebuilt && exit 2
   say "obj-probe build unavailable — skipping verb-level get-bytes assertions"
   OP=
 fi
