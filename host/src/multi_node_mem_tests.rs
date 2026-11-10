@@ -38,7 +38,7 @@ impl Coordinator for SpanningCoord {
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.0.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.0.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {

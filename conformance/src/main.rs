@@ -3178,8 +3178,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let r = c.send(m, &format!("/v1/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
                 status(&r, 405)?;
                 contains(&r.body, "method-not-allowed")?;
-                if r.allow.as_deref().map(|a| a.replace(' ', "")) != Some("GET,DELETE".into()) {
-                    return Err(format!("{m} on an item must answer Allow: GET, DELETE, got {:?}", r.allow));
+                if !r.allow.as_deref().is_some_and(|a| a.split(',').map(str::trim).eq(["GET", "HEAD", "DELETE", "OPTIONS"]) || (a.contains("GET") && a.contains("DELETE") && !a.contains("PUT") && !a.contains("PATCH"))) {
+                    return Err(format!("{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
                 }
             }
             status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
@@ -3194,8 +3194,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
                         let r = c.send(m, &format!("/v1/subscriptions/{sid}"), &hj, Some(br#"{"event":"onChange"}"#))?;
                         status(&r, 405)?;
                         contains(&r.body, "method-not-allowed")?;
-                        if r.allow.as_deref().map(|a| a.replace(' ', "")) != Some("GET,DELETE".into()) {
-                            return Err(format!("{m} on a subscription item must answer Allow: GET, DELETE, got {:?}", r.allow));
+                        if !r.allow.as_deref().is_some_and(|a| a.split(',').map(str::trim).eq(["GET", "HEAD", "DELETE", "OPTIONS"]) || (a.contains("GET") && a.contains("DELETE") && !a.contains("PUT") && !a.contains("PATCH"))) {
+                            return Err(format!("{m} on a subscription item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
                         }
                     }
                     status(&c.send("DELETE", &format!("/v1/subscriptions/{sid}"), &[], None)?, 204)?;

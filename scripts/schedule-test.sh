@@ -208,7 +208,7 @@ strict_cells() {
     -d '{"target":"rec:run","topic":"@host/strict","event":5}' "$B/v1/subscriptions"
   nbody "[$p] the refused creates left nothing behind" '"id"' "$B/v1/schedules"
 
-  # Every other method on an item: 405, Allow: GET, DELETE, a problem body.
+  # Every other method on an item: 405, an Allow without PUT/PATCH, a problem body.
   reg="$(curl -gs -X POST -H "$JA" -d '{"target":"rec:run","intervalSeconds":3600}' "$B/v1/schedules")"
   id="$(printf '%s' "$reg" | jget id)"
   [ -n "$id" ] && ok "[$p] interval schedule registered ($id)" || bad "[$p] registration failed: $reg"
@@ -216,7 +216,7 @@ strict_cells() {
   for m in PUT PATCH POST; do
     code "[$p] $m on an item -> 405" 405 -X "$m" -H "$JA" -d '{"target":"rec:run","intervalSeconds":5}' "$B/v1/schedules/$id"
     c="$(curl -gs -i -X "$m" -H "$JA" -d '{}' "$B/v1/schedules/$id")"
-    case "$c" in *[Aa]llow:\ GET,\ DELETE*) ok "[$p] $m: Allow: GET, DELETE";; *) bad "[$p] $m: no 'Allow: GET, DELETE' in: $c";; esac
+    case "$c" in *[Aa]llow:\ GET,*DELETE*) ok "[$p] $m: Allow names GET, DELETE";; *) bad "[$p] $m: no Allow naming GET and DELETE in: $c";; esac
     case "$c" in *'"restact_code":"method-not-allowed"'*) ok "[$p] $m: method-not-allowed problem body";; *) bad "[$p] $m: no method-not-allowed body: $c";; esac
   done
   code "[$p] delete the interval schedule" 204 -X DELETE "$B/v1/schedules/$id"

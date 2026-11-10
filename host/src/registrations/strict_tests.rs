@@ -195,7 +195,7 @@ async fn put_and_patch_on_a_schedule_item_are_405_with_a_problem_body_and_allow(
     for m in [Method::PUT, Method::PATCH] {
         let (s, h, v) = fx.http(m.clone(), &format!("/v1/schedules/{id}"), Some(r#"{"target":"rat/tick:act","intervalSeconds":5}"#)).await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{m}: {v}");
-        assert_eq!(h.get(header::ALLOW).and_then(|a| a.to_str().ok()), Some("GET, DELETE"), "{m}");
+        assert_eq!(h.get(header::ALLOW).and_then(|a| a.to_str().ok()), Some("GET, HEAD, DELETE, OPTIONS"), "{m}");
         assert_eq!(v["restact_code"], "method-not-allowed", "{m}: {v}");
         assert!(h.get(header::CONTENT_TYPE).and_then(|c| c.to_str().ok()).unwrap_or("").starts_with("application/problem+json"), "{m}");
     }
@@ -267,10 +267,10 @@ async fn every_other_method_on_an_item_is_405_with_the_problem_body_and_allow() 
     assert_eq!(s, StatusCode::CREATED, "{sub}");
     let subid = sub["id"].as_str().unwrap().to_string();
     for (noun, id) in [("schedules", sid.as_str()), ("subscriptions", subid.as_str())] {
-        for m in [Method::PUT, Method::PATCH, Method::POST, Method::OPTIONS] {
+        for m in [Method::PUT, Method::PATCH, Method::POST] {
             let (s, h, v) = fx.http(m.clone(), &format!("/v1/{noun}/{id}"), Some("{}")).await;
             assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{noun} {m}: {v}");
-            assert_eq!(h.get(header::ALLOW).and_then(|a| a.to_str().ok()), Some("GET, DELETE"), "{noun} {m}");
+            assert_eq!(h.get(header::ALLOW).and_then(|a| a.to_str().ok()), Some("GET, HEAD, DELETE, OPTIONS"), "{noun} {m}");
             assert_eq!(v["restact_code"], "method-not-allowed", "{noun} {m}: {v}");
         }
     }
