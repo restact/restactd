@@ -348,4 +348,93 @@ mod tests {
             assert!(!is_setup_route(&format!("/v1/{r}/policy")), "{r}/policy is not deployed by setup");
         }
     }
+
+    // A base URL may carry a path prefix. Paths the runner writes are joined to it as text;
+    // a URI reference the server returned (`Location`, `service.openapi`) resolves against the
+    // URL of the request that returned it. Resolving a path as a reference drops the prefix.
+    // Pinned API: `join_base(base, path) -> String`, `resolve_ref(request_url, reference) ->
+    // String`, and `Client::send_ref(method, reference, from_path, headers, body)`, which sends to
+    // `reference` resolved against the URL of the request made to `from_path`.
+
+    #[test]
+    fn join_base_appends_the_path_to_a_prefixed_base_as_text() {
+        assert_eq!(join_base("http://h/restact", "/v1/a"), "http://h/restact/v1/a");
+        assert_eq!(join_base("http://h", "/v1/a"), "http://h/v1/a");
+        assert_eq!(join_base("http://h/restact", "/.well-known/restact"), "http://h/restact/.well-known/restact");
+    }
+
+    #[test]
+    fn join_base_trims_a_trailing_slash_from_the_base() {
+        assert_eq!(join_base("http://h/restact/", "/v1/a"), "http://h/restact/v1/a");
+        assert_eq!(join_base("http://h/", "/v1/a"), "http://h/v1/a");
+    }
+
+    #[test]
+    fn resolve_ref_does_not_double_the_prefix_of_an_absolute_path_reference() {
+        assert_eq!(
+            resolve_ref("http://h/restact/v1/a:act", "/restact/operations/1"),
+            "http://h/restact/operations/1"
+        );
+        assert_eq!(resolve_ref("http://h/v1/a:act", "/operations/1"), "http://h/operations/1");
+    }
+
+    #[test]
+    fn resolve_ref_passes_an_absolute_url_through_and_resolves_a_relative_one() {
+        assert_eq!(resolve_ref("http://h/restact/v1/a", "http://other/x/y"), "http://other/x/y");
+        assert_eq!(resolve_ref("http://h/restact/v1/a:act", "op/1"), "http://h/restact/v1/op/1");
+    }
+
+    /// A one-connection-per-request stub that records each request target and answers 202 with
+    /// `Location` for a POST and 200 otherwise. Returns its address and the recorded targets.
+    fn stub(location: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut line = head.lines().next().unwrap_or("").split_whitespace();
+                let method = line.next().unwrap_or("").to_string();
+                let target = line.next().unwrap_or("").to_string();
+                sink.lock().expect("lock").push(target);
+                let reply = if method == "POST" {
+                    format!("HTTP/1.1 202 A\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                };
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn a_base_with_a_path_and_a_trailing_slash_is_requested_without_a_doubled_slash() {
+        let (addr, seen) = stub("/restact/operations/1");
+        let c = Client::new(format!("http://{addr}/restact/"), None);
+        let r = c.send("GET", "/v1/a", &[], None).expect("send");
+        assert_eq!(r.status, 200);
+        assert_eq!(*seen.lock().expect("lock"), vec!["/restact/v1/a".to_string()]);
+    }
+
+    #[test]
+    fn an_async_location_from_a_prefixed_server_is_requested_under_the_prefix_once() {
+        let (addr, seen) = stub("/restact/operations/1");
+        let c = Client::new(format!("http://{addr}/restact"), None);
+        let r = c.send("POST", "/v1/a:act", &[], Some(b"{}")).expect("send");
+        assert_eq!(r.status, 202);
+        let loc = r.location.expect("the stub sent a Location");
+        let r2 = c.send_ref("GET", &loc, "/v1/a:act", &[], None).expect("follow");
+        assert_eq!(r2.status, 200);
+        // The intercept fired (two requests) and the second one carries the prefix exactly once.
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec!["/restact/v1/a:act".to_string(), "/restact/operations/1".to_string()]
+        );
+    }
 }
