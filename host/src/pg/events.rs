@@ -1141,14 +1141,25 @@ mod tests {
     }
 
     /// A topic far past the btree row limit still logs, and the range lookup tells paths apart that share the
-    /// whole 512-character index prefix. Kills: an index over the full topic (the append fails, seq 0); a
-    /// lookup that stops at the prefix.
+    /// whole 512-character index prefix. The segment is random, since a repetitive one compresses inline and fits
+    /// even a full-topic index. Kills: an index over the full topic (the append fails, seq 0); a lookup that stops
+    /// at the prefix.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_long_topics_log_and_are_told_apart_past_the_index_prefix() {
         scratch(|url| async move {
             let pg = node(&url, bounds(1 << 30, 100));
             let t = pg.event_transport.clone();
-            let base = format!("lt/{}", "q".repeat(2687));
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            let alnum = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let seg: String = (0..2687)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    alnum[(x % 62) as usize] as char
+                })
+                .collect();
+            let base = format!("lt/{seg}");
             let child = format!("{base}/x");
             let sib = format!("{base}y");
             let s1 = t.publish(&child, "n", "{}");

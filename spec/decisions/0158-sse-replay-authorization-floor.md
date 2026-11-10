@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
-Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. He also decided that a mark of another epoch withholds everything replayed from before the boot (D2) and the per-path sweep rule (D4) on 2026-11-10. From the design for restactd#1278. He approved the behaviour on 2026-11-10
+Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). From the design for restactd#1278. He approved the behaviour on 2026-11-10
 (stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
@@ -183,7 +183,8 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   seqs cannot be compared (D2). The sweep only reads `@events/log`; a record or log that cannot be read or
   parsed keeps every tombstone. It runs at boot and hourly on every serving parent, whether or not events
   are served, and reads the tombstones through a paginated prefix query, never a listing of every object.
-  With events off nothing is published under any path, so a tombstone goes at the next sweep. On
+  With events off nothing this boot publishes keeps a tombstone, so it goes at the next sweep unless the durable
+  log record, at most 256 events, holds one under its path. On
   PostgreSQL replay is served only from `event_log`, so the check is one indexed range lookup on the topic per
   tombstone; this node's rings are counted too, which only keeps a tombstone longer. The sweep gathers the
   retained events after reading each page of tombstones, so a tombstone written while it runs is judged
@@ -309,9 +310,11 @@ committed write that changes such a property is an authorization change under D1
   so no one can cut replay outside what they govern.
 - **Tombstone growth.** Each tombstone costs creating a marked anchor, which counts against the object
   quota, and deleting it. D4's sweep keeps one only while an event under its path that it withholds is
-  retained. With events off, a tombstone goes at the next sweep. With events on, the deletion publishes
-  `onDelete` on its own path, so every live tombstone has a retained event it withholds, and the ring and
-  log budgets bound how many there can be.
+  retained. With events off nothing this boot publishes keeps a tombstone, so it goes at the next sweep unless
+  the durable log record, at most 256 events, holds one under its path. With events on, the deletion
+  publishes `onDelete` on its own path. After a sweep, each remaining tombstone withholds a retained event at
+  or under its path, so the ring and log budgets, times the path depth, bound them. Between sweeps they are
+  bounded by the deletions since the last one.
 - **Lowering a floor.** Nothing can. Marks only move forward within an epoch, and only a
   maintainer-run restore can bring back older ones.
 - **Object values** cannot write a mark directly. A write to a property a `prop:` matcher reads moves

@@ -1298,65 +1298,33 @@ async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
     }
 }
 
-/// A coordinator that, on its first lock, publishes under `zz/a` and stores that path's tombstone: a deletion that
-/// lands while the sweep is paging.
-struct DeleteDuringSweep {
-    inner: crate::coordinator::InProcessCoordinator,
-    bus: Arc<crate::events::EventBus>,
-    store: Arc<dyn Store>,
-    fired: std::sync::atomic::AtomicBool,
-}
-
-impl crate::coordinator::Coordinator for DeleteDuringSweep {
-    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
-        self.inner.lock_for(key)
-    }
-    fn stripe_of(&self, key: &str) -> usize {
-        self.inner.stripe_of(key)
-    }
-    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
-        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.bus.publish("zz/a/x", "note", r#"{"m":"RACE"}"#);
-            let mark = self.bus.replay_mark().expect("mark");
-            seed(&*self.store, "@replay-floor/zz/a", Some(&format!("{}:{}", mark.0, mark.1)));
-        }
-        self.inner.with_locks(keys, body)
-    }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
-        self.inner.claim_schedule(rec, prev)
-    }
-    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
-        self.inner.claim_subscription_fire(id, seq)
-    }
-    fn notify_registry_change(&self, route: &str) {
-        self.inner.notify_registry_change(route)
-    }
-    fn notify_registration_change(&self) {
-        self.inner.notify_registration_change()
-    }
-}
-
-/// A tombstone written after the sweep read its first page withholds events published before it, and is judged
-/// against a set gathered after it was read. Kills: a sweep that gathers the retained events once, before paging.
+/// A tombstone written just before the sweep reads a page withholds events published before it, and the page is
+/// judged against a set gathered after that read. The deletion lands inside the second page's query (the first
+/// query is the sweep's probe). Kills: a sweep that gathers once, and one that gathers before the page's query.
 #[tokio::test]
 async fn a_tombstone_written_while_the_sweep_pages_is_kept() {
     for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
-        let store = b.store.clone();
+        let faulty = FaultStore::new(b.store.clone());
+        let store: Arc<dyn Store> = faulty.clone();
         let bus = Arc::new(crate::events::EventBus::new());
         let epoch = bus.floor_basis().expect("basis").0;
-        for i in 0..450 {
+        for i in 0..250 {
             seed(&*store, &format!("@replay-floor/aa/{i:04}"), Some(&format!("{epoch}:0")));
         }
-        let coord = DeleteDuringSweep {
-            inner: crate::coordinator::InProcessCoordinator::new(store.clone()),
-            bus: bus.clone(),
-            store: store.clone(),
-            fired: Default::default(),
-        };
+        let (bus2, store2) = (bus.clone(), store.clone());
+        faulty.before_query_after(
+            2,
+            Box::new(move || {
+                bus2.publish("zz/a/x", "note", r#"{"m":"RACE"}"#);
+                let mark = bus2.replay_mark().expect("mark");
+                seed(&*store2, "@replay-floor/zz/a", Some(&format!("{}:{}", mark.0, mark.1)));
+            }),
+        );
+        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         assert!(kept(&*store, "@replay-floor/zz/a"), "[{n}] the event under zz/a is still retained and its mark covers it");
-        assert!((0..450).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))), "[{n}] the removable tombstones went");
+        assert!((0..250).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))), "[{n}] the removable tombstones went");
         store.delete_attrs("@replay-floor/zz/a").expect("cleanup");
     }
 }
