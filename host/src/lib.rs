@@ -1656,7 +1656,7 @@ async fn serve(
     // One startup line echoing the resolved quota posture + a warning on an
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
-    quotas.log_config();
+    quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
     // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
@@ -3472,14 +3472,14 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
     // (`off` or a number), so a worker without a usable value is a broken spawn.
-    let object_cap = quota::object_cap_for_worker(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+    let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
             anyhow::anyhow!(m)
         })?;
 
     // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
-    let storage_cap = quota::storage_cap_for_worker(std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
+    let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
             anyhow::anyhow!(m)

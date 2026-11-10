@@ -546,3 +546,38 @@ async fn d_a_trapped_frame_over_a_committed_path_releases_its_credit() {
         }
     }
 }
+
+/// E: a conditional `set-bytes-at` commits over a path another frame is staging. The pre-tree 80 there
+/// leaves `held` at that commit, so its credit ends with it: held 20 + the parent's pinned 10 + `x` 71 >
+/// 100 is refused, and 70 is exactly the cap. A credit kept for the gone 80 (net -70) would admit 71.
+#[tokio::test]
+async fn e_a_conditional_commit_over_a_staged_path_ends_that_paths_credit() {
+    let Some(wasm) = have_probe() else { return };
+    for (len, refused) in [(71usize, true), (70, false)] {
+        for b in capped(100) {
+            let n = format!("{} len={len}", b.name);
+            let fx = fx_on(&wasm, &b, false).await;
+            let (home, q, x) = (fx.p("e-home"), fx.p("e-q"), fx.p("e-x"));
+            for p in [&home, &q, &x] {
+                fx.seed(p, json!({"a":"1"}), &fx.open).await;
+            }
+            fx.deploy(&wasm, "callp", "action", &format!("&object=allow&calls={q}:run")).await;
+            assert_eq!(go(&fx, &fx.a, "run", &home, &format!("setbytes text/plain {}", fill('s', 80))), ["ok"], "[{n}] setup: 80 committed on home");
+            let puts = fx.store.blob_puts();
+            let out = go(
+                &fx,
+                &fx.a,
+                "callp",
+                &home,
+                &format!("setbytes text/plain {}\ncall {q}:run setbytesat {home} text/plain {}\nsetbytesat {x} text/plain {}", fill('a', 10), fill('m', 20), fill('x', len)),
+            );
+            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] the parent's 10 and the child's committing 20 are admitted: {out:?}");
+            if refused {
+                assert_eq!(code(&out[2]), "quota", "[{n}] held 20 + 10 pinned + 71 > 100: {out:?}");
+                assert_eq!(fx.store.blob_puts() - puts, 2, "[{n}] the refused x never reached put_blob");
+            } else {
+                assert_eq!(out[2], "ok", "[{n}] control: 20 + 10 + 70 is exactly the cap: {out:?}");
+            }
+        }
+    }
+}

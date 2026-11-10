@@ -1137,15 +1137,41 @@ pub enum Probe {
 #[derive(Debug)]
 pub struct ObjectQuotaRefusal {
     pub owner: String,
-    /// Which cap was hit: `"objects"` or `"storage"`.
-    pub dimension: &'static str,
+    /// Which cap was hit.
+    pub dimension: QuotaDimension,
+}
+
+/// The per-owner caps a store enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaDimension {
+    Objects,
+    Storage,
+}
+
+impl QuotaDimension {
+    /// The environment variable that sets this cap.
+    pub fn env_var(self) -> &'static str {
+        match self {
+            Self::Objects => "RESTACT_QUOTA_OBJECTS",
+            Self::Storage => "RESTACT_QUOTA_STORAGE_BYTES",
+        }
+    }
+}
+
+impl std::fmt::Display for QuotaDimension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Objects => "objects",
+            Self::Storage => "storage",
+        })
+    }
 }
 
 impl std::fmt::Display for ObjectQuotaRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.dimension {
-            "storage" => write!(f, "stored bytes cap reached for {}", self.owner),
-            _ => write!(f, "object count cap reached for {}", self.owner),
+            QuotaDimension::Storage => write!(f, "stored bytes cap reached for {}", self.owner),
+            QuotaDimension::Objects => write!(f, "object count cap reached for {}", self.owner),
         }
     }
 }
@@ -1158,14 +1184,14 @@ pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
 }
 
 pub(crate) fn object_quota_error(owner: &str) -> io::Error {
-    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: "objects" })
+    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: QuotaDimension::Objects })
 }
 
 pub(crate) fn storage_quota_error(owner: &str) -> io::Error {
-    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: "storage" })
+    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: QuotaDimension::Storage })
 }
 
-/// The bytes a row charges its owner (design 4.1, ADR-0152): N when `$owner` and `$blob` are JSON
+/// The bytes a row charges its owner (ADR-0152 D1): N when `$owner` and `$blob` are JSON
 /// strings and the text of `$blob-size` (a string's contents or a number's literal) is 1 to 18
 /// decimal digits, else 0. `pg/store.rs` `ROW_CHARGE_SQL` is the same rule for PostgreSQL.
 pub(crate) fn row_charge(attrs: &Attrs) -> u64 {
@@ -1305,7 +1331,7 @@ impl TallyMap for BTreeMap<String, (u64, u64)> {
 }
 
 /// File under the Fs data directory holding the per-owner tallies: a JSON object of owner to
-/// `{"n": rows, "bytes": stored bytes}`. A pre-#183 file (owner to a bare count) fails to parse and is rebuilt. Written under `locks/object-index.lock`.
+/// `{"n": rows, "bytes": stored bytes}`. An older-format file (owner to a bare count) fails to parse and is rebuilt. Written under `locks/object-index.lock`.
 pub const OBJECT_COUNTS_FILE: &str = "object-counts.json";
 
 /// One owner's entry in the counts file.
@@ -3305,7 +3331,12 @@ impl FsStore {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{OBJECT_COUNTS_FILE}: {e}"))),
             // Missing beside existing rows is a lost file, not an empty store: rebuild it.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let rows = fs::read_dir(&self.state_dir)?.next().is_some();
+                // Only real rows (`*.json`) count: a leftover write temp file is not one, and no `state/` is no rows.
+                let rows = match fs::read_dir(&self.state_dir) {
+                    Ok(mut d) => d.any(|e| e.is_ok_and(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                };
                 if rows {
                     Err(io::Error::new(io::ErrorKind::InvalidData, format!("{OBJECT_COUNTS_FILE}: missing")))
                 } else {
@@ -7996,7 +8027,7 @@ mod objcount_tests {
 /// (Mem and Fs here, PostgreSQL from `pg::store`'s tests). Rows are written the way the host writes a
 /// binary object: stage the blob (`put_data_blob`), then the row naming it. Paths, owners and blobs are
 /// namespaced by `tag`, and each scenario deletes what it wrote. The ids (S1..S14) name the cells of
-/// the design's test matrix (design 7).
+/// ADR-0152's test matrix.
 #[cfg(test)]
 pub(crate) mod ownerbytes_scenarios {
     use super::*;
@@ -8044,7 +8075,7 @@ pub(crate) mod ownerbytes_scenarios {
     pub(crate) fn assert_storage_refusal(r: io::Result<()>, owner: &str, what: &str) {
         let e = r.expect_err(what);
         let refusal = object_quota_refusal(&e).unwrap_or_else(|| panic!("{what}: expected the typed refusal, got {e:?}"));
-        assert_eq!(refusal.dimension, "storage", "{what}: the dimension");
+        assert_eq!(refusal.dimension, QuotaDimension::Storage, "{what}: the dimension");
         assert_eq!(refusal.owner, owner, "{what}: the owner named");
     }
 
@@ -8256,7 +8287,7 @@ pub(crate) mod ownerbytes_scenarios {
             .put_attrs_batch(&[(q2.clone(), brow(tag, "y2", Some(&ob), 20.into()))])
             .expect_err("both caps are exceeded");
         let r = object_quota_refusal(&e).expect("typed");
-        assert_eq!((r.owner.as_str(), r.dimension), (ob.as_str(), "objects"), "objects is judged before storage");
+        assert_eq!((r.owner.as_str(), r.dimension), (ob.as_str(), QuotaDimension::Objects), "objects is judged before storage");
         let e = s
             .put_attrs_batch(&[
                 (q3.clone(), brow(tag, "y3", Some(&oa), 20.into())),
@@ -8264,7 +8295,7 @@ pub(crate) mod ownerbytes_scenarios {
             ])
             .expect_err("a is over the byte cap, b over the object cap");
         let r = object_quota_refusal(&e).expect("typed");
-        assert_eq!((r.owner.as_str(), r.dimension), (oa.as_str(), "storage"), "owners are judged in ascending order");
+        assert_eq!((r.owner.as_str(), r.dimension), (oa.as_str(), QuotaDimension::Storage), "owners are judged in ascending order");
         gc::finish(&*s, tag, &[q1, q2, q3]);
     }
 
@@ -8307,7 +8338,7 @@ pub(crate) mod ownerbytes_scenarios {
             assert_eq!(oks, 1, "round {i}: exactly one of two 40-byte writes fits ({rx:?} / {ry:?})");
             for r in [rx, ry] {
                 if let Err(e) = r {
-                    assert_eq!(object_quota_refusal(&e).map(|r| r.dimension), Some("storage"), "round {i}: {e:?}");
+                    assert_eq!(object_quota_refusal(&e).map(|r| r.dimension), Some(QuotaDimension::Storage), "round {i}: {e:?}");
                 }
             }
             assert_bytes(&*h2, &owner, 90, &format!("round {i}"));
@@ -8532,7 +8563,7 @@ mod ownerbytes_tests {
         assert_rebuilt(&FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap());
     }
 
-    /// The pre-#183 file is `{owner: n}`. Reading it must rebuild, not charge zero bytes.
+    /// The older-format file is `{owner: n}`. Reading it must rebuild, not charge zero bytes.
     #[test]
     fn ownerbytes_s10_an_old_format_counts_file_is_rebuilt_with_bytes() {
         let tmp = tempfile::tempdir().unwrap();

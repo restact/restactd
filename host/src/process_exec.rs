@@ -376,9 +376,9 @@ impl ProcessExecutor {
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
             // The object cap (restact#391): the same explicit hand-over of the resolved value
             // (`off` or a number), because the worker's own environment is not read for it.
-            .env("RESTACT_QUOTA_OBJECTS", crate::quota::object_cap_as_env(self.inner.store().object_cap()))
+            .env("RESTACT_QUOTA_OBJECTS", crate::quota::cap_as_env(self.inner.store().object_cap()))
             // The storage cap (ADR-0152 D6): handed over the same way; a worker without it refuses to start.
-            .env("RESTACT_QUOTA_STORAGE_BYTES", crate::quota::object_cap_as_env(self.inner.store().storage_cap()))
+            .env("RESTACT_QUOTA_STORAGE_BYTES", crate::quota::cap_as_env(self.inner.store().storage_cap()))
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single

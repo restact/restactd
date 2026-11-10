@@ -532,6 +532,7 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
     cmd.env_remove("TRACEPARENT")
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .env("RESTACT_JS_RUNNER_WASM", &runner)
         .stdin(std::process::Stdio::piped())

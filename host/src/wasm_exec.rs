@@ -1571,9 +1571,9 @@ fn commit_locked(ctx: &ExecCtx, keys: &[&str], body: &mut dyn FnMut() -> std::re
 }
 
 /// The operator log line of a commit the object-count cap discarded.
-fn log_object_cap_discard(what: &str, dimension: &str) {
+fn log_object_cap_discard(what: &str, dimension: crate::store::QuotaDimension) {
     let what = crate::egress::escape_field(what);
-    let var = if dimension == "storage" { "RESTACT_QUOTA_STORAGE_BYTES" } else { "RESTACT_QUOTA_OBJECTS" };
+    let var = dimension.env_var();
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_GUEST_WASM,
         "warning: {dimension} quota discarded the invocation's writes: {what} would carry an owner past {var}"
@@ -1773,7 +1773,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         return Err(e);
                     }
                     if matches!(&e, InvokeError::Quota(_)) {
-                        log_object_cap_discard(&format!("creating {}", p.key), "objects");
+                        log_object_cap_discard(&format!("creating {}", p.key), crate::store::QuotaDimension::Objects);
                         return Err(e);
                     }
                     // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
@@ -4439,7 +4439,9 @@ fn invoke_core_resolved(
                     }
                 }
                 if let Some(d) = store.data().data.as_ref() {
-                    call_stack.end_frame(&d.blob_holds, &landed_blobs(ctx, &d.blob_holds));
+                    // A failed frame landed nothing, so there is nothing to read back.
+                    let landed = if r.is_ok() { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
+                    call_stack.end_frame(&d.blob_holds, &landed);
                 }
                 (r, store)
             });
@@ -5269,11 +5271,19 @@ impl CallStack {
 
     /// A conditional `set-bytes-at` replaced `path`'s blob. If the tree had committed that blob it stays
     /// pinned but is no longer the path's committed one, so it goes back into `through`; the write's own
-    /// blob is not recorded (it is freed when replaced).
+    /// blob is not recorded (it is freed when replaced). The commit also took the pre-tree blob out of
+    /// `held`, so a frame still staging the path loses its credit for it (released once: the frame's
+    /// later landing and release find a zero base).
     fn superseded_by_conditional(&self, path: &str) {
         let mut l = self.inflight.lock_safe();
         if let Some((o, old)) = l.committed.remove(path) {
             *l.through.entry(o).or_insert(0) += old;
+        }
+        if let Some(h) = l.paths.get_mut(path) {
+            let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
+            if let Some(c) = l.credit.get_mut(&booked) {
+                *c = c.saturating_sub(base);
+            }
         }
     }
 

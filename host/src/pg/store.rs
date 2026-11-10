@@ -241,7 +241,7 @@ pub struct PgStore {
 }
 
 /// The charge rule of `crate::store::row_charge` as a SQL expression over a column named `attrs`
-/// (design 4.1; migration 0015 seeds with the same text). S1 runs both over one vector table.
+/// (ADR-0152 D1; migration 0015 seeds with the same text). S1 runs both over one vector table.
 pub(crate) const ROW_CHARGE_SQL: &str = "CASE WHEN jsonb_typeof(attrs->'$owner') = 'string' \
       AND jsonb_typeof(attrs->'$blob') = 'string' \
       AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$' \
@@ -278,7 +278,7 @@ impl PgStore {
     fn write_rows(&self, writes: &[(String, crate::store::Attrs)], caps: (Option<u64>, Option<u64>)) -> io::Result<()> {
         let (cap, storage_cap) = caps;
         // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
-        // Each row: path, owner, the bytes it charges that owner (design 4.1), the value.
+        // Each row: path, owner, the bytes it charges that owner (ADR-0152 D1), the value.
         let rows: Vec<(String, Option<String>, i64, serde_json::Value)> = writes
             .iter()
             .map(|(k, a)| {

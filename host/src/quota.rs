@@ -87,19 +87,16 @@ pub(crate) fn object_cap_from_env() -> Result<Option<u64>, String> {
     parse_object_cap(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
 }
 
-/// The value a process-isolation worker receives from its parent: `off` or a number, always set.
-/// A worker without it is a broken spawn and refuses to start.
-pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, String> {
+/// The value a process-isolation worker receives from its parent for the cap `var`: `off` or a number,
+/// always set. A worker without it is a broken spawn and refuses to start.
+pub(crate) fn cap_for_worker(var: &str, unit: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
     match raw.map(str::trim) {
-        None | Some("") => Err(
-            "RESTACT_QUOTA_OBJECTS is not set; a worker takes the object cap from its parent and refuses to start without it"
-                .to_string(),
-        ),
-        Some(v) => parse_object_cap(Some(v)),
+        None | Some("") => Err(format!("{var} is not set; a worker takes its cap from its parent and refuses to start without it")),
+        Some(v) => parse_cap(var, unit, Some(v)),
     }
 }
 
-/// Parse a `RESTACT_QUOTA_STORAGE_BYTES` value (restactd#183): the same rules as [`parse_object_cap`].
+/// Parse a `RESTACT_QUOTA_STORAGE_BYTES` value: the same rules as [`parse_object_cap`].
 pub(crate) fn parse_storage_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
     parse_cap("RESTACT_QUOTA_STORAGE_BYTES", "bytes", raw)
 }
@@ -107,17 +104,6 @@ pub(crate) fn parse_storage_cap(raw: Option<&str>) -> Result<Option<u64>, String
 /// The ONE reader of `RESTACT_QUOTA_STORAGE_BYTES` for the server: the boot refusal for an unusable value.
 pub(crate) fn storage_cap_from_env() -> Result<Option<u64>, String> {
     parse_storage_cap(std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
-}
-
-/// The value a process-isolation worker receives from its parent; a worker without it refuses to start.
-pub(crate) fn storage_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, String> {
-    match raw.map(str::trim) {
-        None | Some("") => Err(
-            "RESTACT_QUOTA_STORAGE_BYTES is not set; a worker takes the storage cap from its parent and refuses to start without it"
-                .to_string(),
-        ),
-        Some(v) => parse_storage_cap(Some(v)),
-    }
 }
 
 /// Parse a `RESTACT_QUOTA_VERBS` value (restactd#988): the same rules as [`parse_object_cap`].
@@ -140,7 +126,7 @@ pub(crate) fn verb_cap_from_env() -> Result<Option<u64>, String> {
 }
 
 /// The text a parent hands a worker for a resolved cap.
-pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
+pub(crate) fn cap_as_env(cap: Option<u64>) -> String {
     cap.map_or_else(|| "off".to_string(), |n| n.to_string())
 }
 
@@ -170,7 +156,10 @@ impl QuotaHit {
 
     /// The quota hit for a store refusal's dimension (`"storage"` or `"objects"`).
     pub(crate) fn from_refusal(r: &crate::store::ObjectQuotaRefusal) -> Self {
-        if r.dimension == "storage" { Self::storage() } else { Self::objects() }
+        match r.dimension {
+            crate::store::QuotaDimension::Storage => Self::storage(),
+            crate::store::QuotaDimension::Objects => Self::objects(),
+        }
     }
 
     /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
@@ -249,12 +238,6 @@ pub struct Quotas {
     max_egress_calls: Option<u64>,
     max_egress_bytes: Option<u64>,
     max_egress_wall_ms: Option<u64>,
-    /// Per-owner stored-bytes cap (`RESTACT_QUOTA_STORAGE_BYTES`). Held only to echo in the posture
-    /// line: the tally and the cap live in the store (restactd#183).
-    max_storage: Option<u64>,
-    /// Per-owner stored-object cap (`RESTACT_QUOTA_OBJECTS`). Held here only to echo in the posture
-    /// line: the count and the cap live in the store, which is what enforces it.
-    max_objects: Option<u64>,
     /// Accounting window for fuel/calls (`RESTACT_QUOTA_WINDOW_SECS`), ADR-0057.
     /// `None` (unset/`0`) → lifetime cumulative, the original behavior. Applies only
     /// to the in-process tally; a cross-node `backend` judges expiry itself (by the
@@ -302,8 +285,6 @@ impl Quotas {
             max_egress_calls: parse("RESTACT_QUOTA_EGRESS_CALLS"),
             max_egress_bytes: parse("RESTACT_QUOTA_EGRESS_BYTES"),
             max_egress_wall_ms: parse("RESTACT_QUOTA_EGRESS_WALL_MS"),
-            max_storage: storage_cap_from_env().ok().flatten(),
-            max_objects: object_cap_from_env().ok().flatten(),
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -410,7 +391,7 @@ impl Quotas {
     /// window warning (WARN) visible — a pin already asserts this
     /// (`adr0100_b6_c7b_final_sites.rs`'s
     /// `b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning`).
-    pub fn log_config(&self) {
+    pub fn log_config(&self, storage_cap: Option<u64>, object_cap: Option<u64>) {
         if let Err(raw) = window_secs_from_env() {
             // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
             // layout constraint) — the runtime bytes are unchanged, since a
@@ -421,15 +402,15 @@ impl Quotas {
                 "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
             );
         }
-        if self.enabled() || self.max_storage.is_some() || self.max_objects.is_some() {
+        if self.enabled() || storage_cap.is_some() || object_cap.is_some() {
             let show = |v: Option<u64>| v.map_or("off".to_string(), |n| n.to_string());
             tracing::info!(
                 target: crate::telemetry::facade::TARGET_BOOT,
                 "quota: fuel={} calls={} storage_bytes={} objects={} window={}",
                 show(self.max_fuel),
                 show(self.max_calls),
-                show(self.max_storage),
-                show(self.max_objects),
+                show(storage_cap),
+                show(object_cap),
                 self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs())),
             );
         }
@@ -461,8 +442,6 @@ impl Quotas {
             max_egress_calls: None,
             max_egress_bytes: None,
             max_egress_wall_ms: None,
-            max_storage: None,
-            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -646,8 +625,6 @@ mod tests {
             max_egress_wall_ms: None,
             max_fuel,
             max_calls,
-            max_storage: None,
-            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -791,8 +768,8 @@ mod tests {
     #[test]
     fn windowed_calls_cap_rolls_over() {
         // The calls dimension through a rollover. (The storage half of this test pinned the
-        // in-memory write meter; stored bytes are now the store's residency tally, restactd#183,
-        // which a window never touches by construction.)
+        // in-memory write meter; stored bytes are the store's residency tally, which a
+        // window never touches by construction.)
         let q = Quotas { window: Some(Duration::from_millis(50)), ..quotas(None, Some(2)) };
         q.debit("alice", 0);
         q.debit("alice", 0);
