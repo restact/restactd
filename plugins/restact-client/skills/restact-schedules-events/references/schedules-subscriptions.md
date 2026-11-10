@@ -47,7 +47,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   absent and unreadable; create the object first). A topic you can read but your subject-only
   registrant cannot (readable only via a role/group/scope/claim matcher) is `403`. Every delivery
   re-checks read access; a refused delivery is skipped, never retried, and not visible to you.
-  An `onDelete` is checked against the pre-delete state (skipped on PostgreSQL hosts for now).
+  An `onDelete` is checked against the read policy the object had when it was deleted.
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
 
