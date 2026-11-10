@@ -5143,6 +5143,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     }
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
+    ondelete_stream_gate_checks(r, &ah, &bh);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
@@ -5343,11 +5344,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         Ok(())
     });
 
-    // Deletion is gated on the authorization the object had BEFORE removal. On a
-    // multi-node PostgreSQL host this case fails closed (ADR-0110 residual 1:
-    // the pre-delete snapshot does not cross the event transport); the
-    // conformance runner targets one node, so it asserts the single-node
-    // behaviour.
+    // Deletion is gated on the authorization the object had BEFORE removal.
     r.run("AUTHZ/SUBDELIVER-DELETE", opt, |c| {
         for t in ["confrg/d1", "confrg/d2"] {
             put_obj_as(c, ah, t, &format!(r#"{{"v":"0",{GRANT}}}"#))?;
@@ -5375,6 +5372,75 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         }
         Ok(())
     });
+}
+
+/// ADR-0159: an `onDelete` on a client's event stream is gated on who could read the object BEFORE it was
+/// deleted. The stream opens first, so the event can only arrive live; the owner is delivered, a principal
+/// never granted is not, and a principal whose read was revoked before the delete is not.
+fn ondelete_stream_gate_checks(r: &mut Runner, ah: &str, bh: &str) {
+    let tok = "event-subscriptions";
+    let opt = Level::Optional(tok);
+    const READ_BOB: &str = r#""$policy":{"read":["owner","sub:bob"]}"#;
+    const OWNER_ONLY: &str = r#""$policy":{"read":["owner"]}"#;
+    // Open `stream_path` as `who`, run `act` once it is open, and report whether an
+    // onDelete arrives or the deadline passes.
+    fn ondelete_seen(c: &Client, who: &str, stream_path: &str, act: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+        let frames = c.sse_frames(
+            stream_path,
+            &[("authorization", who)],
+            Duration::from_secs(8),
+            || {
+                let _ = act();
+            },
+            |fs| evt_has(fs, "onDelete"),
+        )?;
+        Ok(evt_has(&frames, "onDelete"))
+    }
+    let del = |c: &Client, p: &str| status(&c.send("DELETE", &format!("/v1/{p}"), &[("authorization", ah)], None)?, 204);
+    if gate(r, "OPT/EVENT-ONDELETE-TOPIC-GATE", tok) {
+        r.run("OPT/EVENT-ONDELETE-TOPIC-GATE", opt, |c| {
+            for t in ["confod/t1", "confod/t2"] {
+                put_obj_as(c, ah, t, &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            }
+            if !ondelete_seen(c, ah, "/v1/confod/t1", || del(c, "confod/t1"))? {
+                return Err("the owner's exact-topic stream did not receive the onDelete of her object".into());
+            }
+            // Negative: bob may read t2 when his stream opens, then loses the read BEFORE the delete; the
+            // onDelete must not reach him (the set is captured at the delete, not at his subscription).
+            put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"1",{READ_BOB}}}"#))?;
+            let revoke_then_delete = || {
+                let _ = put_obj_as(c, ah, "confod/t2", &format!(r#"{{"v":"2",{OWNER_ONLY}}}"#));
+                let _ = del(c, "confod/t2");
+            };
+            let frames = c.sse_frames("/v1/confod/t2", &[("authorization", bh)], Duration::from_secs(5), revoke_then_delete, |fs| evt_has(fs, "onDelete"))?;
+            if evt_has(&frames, "onDelete") {
+                return Err("an onDelete reached a stream whose principal lost read before the delete".into());
+            }
+            Ok(())
+        });
+    }
+    if gate(r, "OPT/EVENT-ONDELETE-SUBTREE-GATE", tok) {
+        r.run("OPT/EVENT-ONDELETE-SUBTREE-GATE", opt, |c| {
+            // The subtree anchor is an object both may read; the streams open on it.
+            put_obj_as(c, ah, "confod/s", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            // The owner's subtree stream receives the delete of an owner-only object under it.
+            put_obj_as(c, ah, "confod/s/2", &format!(r#"{{"v":"0",{OWNER_ONLY}}}"#))?;
+            if !ondelete_seen(c, ah, "/v1/confod/s?scope=subtree", || del(c, "confod/s/2"))? {
+                return Err("the owner's subtree stream did not receive the onDelete of an object under it".into());
+            }
+            // bob reads s/1 when his subtree stream opens, loses it, and then s/1 is deleted: no onDelete.
+            put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"0",{READ_BOB}}}"#))?;
+            let revoke_then_delete = || {
+                let _ = put_obj_as(c, ah, "confod/s/1", &format!(r#"{{"v":"1",{OWNER_ONLY}}}"#));
+                let _ = del(c, "confod/s/1");
+            };
+            let frames = c.sse_frames("/v1/confod/s?scope=subtree", &[("authorization", bh)], Duration::from_secs(5), revoke_then_delete, |fs| evt_has(fs, "onDelete"))?;
+            if evt_has(&frames, "onDelete") {
+                return Err("an onDelete reached bob's subtree stream after his read of the object was revoked".into());
+            }
+            Ok(())
+        });
+    }
 }
 
 // ---- ADR-0109 D1/D2: delegation grants API -------------------------------

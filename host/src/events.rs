@@ -124,6 +124,9 @@ pub struct Event {
     /// subject}`, unchanged).
     #[serde(skip, default)]
     pub delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
+    /// ADR-0159: for an `onDelete` only, the read policy the object had at deletion. Never serialized.
+    #[serde(skip, default)]
+    pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
 }
 
 struct Topic {
@@ -560,7 +563,7 @@ impl Rings {
 pub trait EventTransport: Send + Sync {
     /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq. 0 means the event was
     /// NOT recorded (a failed append); [`EventBus::publish_delete_checked`] relies on that to fail closed.
-    fn publish(&self, topic: &str, name: &str, data: &str) -> u64;
+    fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64;
     /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
     /// cut to stay in those bounds (zero without a cursor).
@@ -704,13 +707,13 @@ impl EventBus {
     /// append to the ring, fan out to live subscribers, and (when durable) persist.
     /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, false)
+        self.publish_inner(topic, name, data, None, None, false)
     }
 
     /// [`Self::publish`] for an event a verb published (`event.publish`): a worker records it as the
     /// verb's, which is what the parent holds to the per-invocation total and caps.
     pub fn publish_by_verb(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, true)
+        self.publish_inner(topic, name, data, None, None, true)
     }
 
     /// Publish an `onDelete` event carrying the object's PRE-DELETE attrs snapshot
@@ -725,9 +728,9 @@ impl EventBus {
         topic: &str,
         name: &str,
         data: &str,
-        pre_attrs: std::sync::Arc<crate::store::Attrs>,
+        pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Event {
-        self.publish_inner(topic, name, data, Some(pre_attrs), false)
+        self.publish_inner(topic, name, data, None, Some(pre_delete_read), false)
     }
 
     /// A deletion-boundary publish (carrying the pre-delete attrs for the subtree read-gate pin) for a boundary that must be recorded before the delete proceeds
@@ -742,7 +745,7 @@ impl EventBus {
         pre_attrs: std::sync::Arc<crate::store::Attrs>,
     ) -> Result<Event, ()> {
         let capturing = self.capture.lock_safe().is_some();
-        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), false);
+        let ev = self.publish_inner(topic, name, data, Some(pre_attrs), None, false);
         if !capturing && ev.seq == 0 && self.transport.get().is_some() {
             return Err(());
         }
@@ -755,6 +758,7 @@ impl EventBus {
         name: &str,
         data: &str,
         delete_pre_attrs: Option<std::sync::Arc<crate::store::Attrs>>,
+        pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
         by_verb: bool,
     ) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
@@ -773,6 +777,7 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 delete_pre_attrs,
+                pre_delete_read,
             };
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -780,13 +785,14 @@ impl EventBus {
         // this one — via the LISTEN loop → `publish_local`, so we do NOT fan out here
         // (uniform delivery, no self-vs-peer double-send).
         if let Some(t) = self.transport.get() {
-            let seq = t.publish(topic, name, data);
+            let seq = t.publish(topic, name, data, None);
             return Event {
                 seq,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
                 delete_pre_attrs,
+                pre_delete_read,
             };
         }
         // In-process: a local monotonic seq + immediate fan-out.
@@ -797,6 +803,7 @@ impl EventBus {
             name: name.to_string(),
             data: data.to_string(),
             delete_pre_attrs,
+            pre_delete_read,
         };
         self.fan_out(ev.clone());
         ev
@@ -1289,27 +1296,56 @@ mod tests {
         assert!(replay.is_empty(), "the ancestor-walk must not fabricate ring entries");
     }
 
+    fn read_set(atoms: Vec<crate::policy::ReadAtom>) -> std::sync::Arc<crate::policy::PreDeleteRead> {
+        std::sync::Arc::new(crate::policy::PreDeleteRead::from_atoms(atoms))
+    }
+
+    /// ADR-0159 D2: the set rides the live topic channel, the subtree channel and the global tap, and
+    /// nothing a replay or the durable log can hand out holds it.
     #[tokio::test]
-    async fn publish_delete_carries_the_pre_delete_snapshot_only_in_memory() {
-        use std::collections::BTreeMap;
+    async fn publish_delete_carries_the_read_set_live_and_never_into_replay() {
+        use crate::policy::ReadAtom::Sub;
         let bus = EventBus::new();
-        let mut attrs = BTreeMap::new();
-        attrs.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["owner"]}"#.to_string()));
-        let snapshot = std::sync::Arc::new(attrs);
-        let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, snapshot.clone());
-        assert!(
-            ev.delete_pre_attrs.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&snapshot)),
-            "the returned event carries the exact snapshot"
-        );
-        // It never reaches (de)serialization — the durable log round-trips as if the
-        // field were never set (an old durable entry deserializes with `None`).
+        let set = read_set(vec![Sub("alice".into())]);
+        let (_replay, mut topic_rx) = bus.subscribe("ws/w1/secret", 0);
+        let mut subtree_rx = bus.subscribe_subtree("ws");
+        let mut tap = bus.tap_subscribe();
+        let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, set.clone());
+        let same = |e: &Event| e.pre_delete_read.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&set));
+        assert!(same(&ev), "the returned event carries the exact set");
+        for (what, got) in
+            [("topic", topic_rx.try_recv()), ("subtree", subtree_rx.try_recv()), ("tap", tap.try_recv())]
+        {
+            let got = got.unwrap_or_else(|e| panic!("the {what} receiver got no event: {e:?}"));
+            assert!(same(&got), "the {what} receiver must get the set, as the gate reads it there");
+        }
+        let (replay, _rx) = bus.subscribe("ws/w1/secret", 0);
+        assert_eq!(replay.len(), 1, "control: the ring holds the onDelete");
+        assert!(replay[0].pre_delete_read.is_none(), "the ring must not hold the set");
+        let (replay, _rx, _gap) = bus.subscribe_with_gap("ws/w1/secret", 0);
+        assert!(replay.iter().all(|e| e.pre_delete_read.is_none()), "a gap-aware replay carries none either");
         let json = serde_json::to_string(&ev).unwrap();
-        assert!(
-            !json.contains("delete_pre_attrs") && !json.contains("\"read\""),
-            "the pre-delete snapshot must never be serialized: {json}"
-        );
+        assert!(!json.contains("pre_delete_read") && !json.contains("alice"), "the set is never serialized: {json}");
         let back: Event = serde_json::from_str(&json).unwrap();
-        assert!(back.delete_pre_attrs.is_none(), "deserializing never resurrects it");
+        assert!(back.pre_delete_read.is_none(), "deserializing never resurrects it");
+    }
+
+    /// The durable log never serializes the set, and a bus rebuilt from it replays none.
+    #[tokio::test]
+    async fn the_durable_log_never_holds_the_read_set() {
+        use crate::policy::ReadAtom::Sub;
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store.clone());
+        let mut tap = bus.tap_subscribe();
+        bus.publish_delete("ws/w1/d", "onDelete", r#"{"event":"onDelete"}"#, read_set(vec![Sub("zed-the-subject".into())]));
+        let live = tap.try_recv().expect("the tap got the event");
+        assert!(live.pre_delete_read.is_some(), "control: the live event carries the set");
+        let raw = store.get_attrs(DURABLE_KEY).expect("durable attrs");
+        let log = raw.str_of("log").expect("the log is written");
+        assert!(log.contains("onDelete"), "control: the event is in the log");
+        assert!(!log.contains("zed-the-subject") && !log.contains("pre_delete_read"), "{log}");
+        let (replay, _rx) = EventBus::with_store(store).subscribe("ws/w1/d", 0);
+        assert!(replay.iter().all(|e| e.pre_delete_read.is_none()), "a restarted bus replays no set");
     }
 
     #[tokio::test]
@@ -1465,10 +1501,7 @@ mod tests {
     // ---- restact#645 review round 2: the budget counts the topic and the delete snapshot ----
 
     fn counted(e: &Event) -> usize {
-        e.data.len()
-            + e.name.len()
-            + e.topic.len()
-            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len().saturating_add(crate::store::value_size(v))).fold(0usize, usize::saturating_add)).unwrap_or(0)
+        e.data.len() + e.name.len() + e.topic.len()
     }
 
     #[test]
@@ -1484,17 +1517,21 @@ mod tests {
         assert!(!replay.is_empty(), "the newest event is kept");
     }
 
+    /// ADR-0159 D2: the set is not part of what the ring retains, so it is not part of what the ring
+    /// charges: an `onDelete` with a huge set costs what the same event with none costs.
     #[test]
-    fn the_ring_budget_counts_the_delete_snapshot() {
-        let bus = EventBus::new();
-        let snap: crate::store::Attrs =
-            [("k".to_string(), "v".repeat(512 * 1024))].into_iter().map(|(k, v)| (k, serde_json::Value::from(v))).collect();
-        for _ in 0..256 {
-            bus.publish_delete("evb/del", "onDelete", "{}", std::sync::Arc::new(snap.clone()));
+    fn the_ring_budget_does_not_count_the_read_set() {
+        use crate::policy::ReadAtom::Sub;
+        let huge = read_set((0..5_000).map(|i| Sub(format!("subject-{i:05}"))).collect());
+        let (with_set, without) = (EventBus::new(), EventBus::new());
+        for _ in 0..40 {
+            with_set.publish_delete("evb/del", "onDelete", "{}", huge.clone());
+            without.publish("evb/del", "onDelete", "{}");
         }
-        let (replay, _rx) = bus.subscribe("evb/del", 0);
-        let held: usize = replay.iter().map(counted).sum();
-        assert!(held <= RING_BUDGET, "the ring holds {held} counted bytes; budget is {RING_BUDGET}");
+        assert_eq!(with_set.retained_bytes(), without.retained_bytes(), "the ring charges topic, name and data only");
+        let (replay, _rx) = with_set.subscribe("evb/del", 0);
+        assert_eq!(replay.len(), 40, "control: the events are retained");
+        assert!(replay.iter().all(|e| e.pre_delete_read.is_none()), "and hold no set");
     }
 
     // ---- the global budget across every topic ----

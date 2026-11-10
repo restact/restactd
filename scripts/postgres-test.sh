@@ -342,6 +342,36 @@ for cur in none 0; do
   case "$o983" in *alice*|*"event: onDelete"*|*"event: onChange"*) bad "983 ($cur): an earlier incarnation's event crossed the deletion (got: $o983)";; *) ok "983 ($cur): nothing of alice's incarnation (subject, onChange, onDelete) in mallory's replay";; esac
 done
 
+# 5c. ADR-0159: an onDelete reaches a peer node's SSE subscriber on the exact topic and on the subtree,
+# gated by the read set the deleting node captured. Alice (owner) is delivered; bob (never granted) is not.
+# The stream opens on B before alice deletes on A, so the event can only arrive live through the transport.
+BOBT=$(mint bob)
+PGPOL159='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+for spath in belld/1 bellt/x/1; do
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$PGPOL159}" "$A/v1/$spath" -o /dev/null || bad "159 setup: PUT $spath"
+done
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"anchor"}' "$A/v1/bellt/x" -o /dev/null || bad "159 setup: PUT subtree anchor"
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/belld/1" || bad "159 setup: belld/1 not visible on B"
+S159A=$(mktemp "${TMPDIR:-/tmp}/pg159a.XXXXXX"); S159B=$(mktemp "${TMPDIR:-/tmp}/pg159b.XXXXXX"); S159T=$(mktemp "${TMPDIR:-/tmp}/pg159t.XXXXXX")
+curl -gsN -m 6 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$B/v1/belld/1" >"$S159A" 2>/dev/null &
+curl -gsN -m 6 -H "Authorization: Bearer $BOBT" -H 'Accept: text/event-stream' "$B/v1/belld/1" >"$S159B" 2>/dev/null &
+curl -gsN -m 6 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$B/v1/bellt/x?scope=subtree" >"$S159T" 2>/dev/null &
+sleep 1.5
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/belld/1"); [ "$c" = 204 ] || bad "159: delete belld/1 returned HTTP $c"
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/bellt/x/1"); [ "$c" = 204 ] || bad "159: delete bellt/x/1 returned HTTP $c"
+wait
+grep -aq '^event: onDelete' "$S159A" && ok "159: alice's own stream on node B receives the onDelete" || bad "159: no onDelete on alice's exact-topic stream on B (got: $(tr '\n' ' ' <"$S159A" | cut -c1-300))"
+grep -aq '^event: onDelete' "$S159T" && ok "159: alice's subtree stream on node B receives the onDelete" || bad "159: no onDelete on alice's subtree stream on B (got: $(tr '\n' ' ' <"$S159T" | cut -c1-300))"
+grep -aq '^event: onDelete' "$S159B" && bad "159: bob's stream on B received alice's private onDelete" || ok "159: bob's stream on B receives no onDelete of alice's private object"
+rm -f "$S159A" "$S159B" "$S159T"
+# Storage: the set is held only on onDelete rows, and never in the event data.
+ndel=$(pg_sql "SELECT count(*) FROM event_log WHERE name='onDelete' AND topic IN ('belld/1','bellt/x/1') AND pre_delete_read IS NOT NULL")
+[ "$ndel" = "2" ] && ok "159: both onDelete rows hold their read set in event_log" || bad "159: onDelete rows with a set: '$ndel' (want 2)"
+nother=$(pg_sql "SELECT count(*) FROM event_log WHERE name<>'onDelete' AND pre_delete_read IS NOT NULL")
+[ "$nother" = "0" ] && ok "159: no other event row holds a read set" || bad "159: non-onDelete rows with a set: '$nother' (want 0)"
+nleak=$(pg_sql "SELECT count(*) FROM event_log WHERE topic IN ('belld/1','bellt/x/1') AND data LIKE '%sub:alice%'")
+[ "$nleak" = "0" ] && ok "159: the set is not in any event's data" || bad "159: event data leaking the set: '$nleak'"
+
 # 6a. Anonymous callers and async operations on the shared store (#980). With auth configured
 # every anonymous caller shares one owner namespace; the rules (list empty, GET 404, DELETE 401
 # before the id lookup, respond-async ignored) must hold on the PostgreSQL op_list/op_get/op_cancel
@@ -817,9 +847,8 @@ if [ -n "$h2rev" ]; then
     || bad "skip log lines across both nodes: $skiplines (want exactly 1)"
 fi
 
-# ADR-0110 residual 1 (known behaviour, pinned on purpose): the pre-delete snapshot does not
-# cross the PostgreSQL event transport, so EVERY node fails closed on an onDelete delivery.
-# A future snapshot-transport fix flips this assertion deliberately.
+# ADR-0159: the pre-delete read set crosses the PostgreSQL event transport, so the onDelete is decided
+# by the gate on every node against the set the deleting node captured, and delivered exactly once.
 DELBUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
   --data-binary "$DELBUMP" "$A/v1/modules?verb=subdel:bump&kind=action&lang=text/javascript&$WALL"
@@ -837,15 +866,40 @@ done
 [ -n "$ready" ] || bad "H2 setup: the onDelete subscription did not propagate to B"
 hreq -X DELETE -H "$AH" "$A/v1/bell/3"
 hdel=1; setup_ok "H2 setup: bell/3 DELETE" || hdel=""
-sleep 3
-dn=$(curl -sf -m 10 -H "$AH" "$A/v1/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
-if [ -n "$hdel" ]; then   # a lost DELETE would make the count=0 and the log checks meaningless
-  [ "$dn" = "0" ] && ok "onDelete is skipped on every node over PostgreSQL (count=$dn)" || bad "onDelete delivered over PostgreSQL (count=$dn; want 0 until the snapshot crosses the transport)"
+dcount() { curl -sf -m 10 -H "$AH" "$A/v1/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+if [ -n "$hdel" ]; then   # a lost DELETE would make the count checks meaningless
+  poll_ge 1 dcount >/dev/null; sleep 2; dn=$(dcount)
+  [ "$dn" = "1" ] && ok "onDelete is delivered exactly once cluster-wide over PostgreSQL (count=$dn)" || bad "onDelete count=$dn over PostgreSQL (want 1; 0 = the set did not cross the transport)"
   if grep -q 'reason=no-pre-delete-snapshot' "$LOGA" "$LOGB" 2>/dev/null; then
-    ok "the skip is logged with reason=no-pre-delete-snapshot"
+    bad "a node still withheld the onDelete as no-pre-delete-snapshot"
   else
-    bad "no 'reason=no-pre-delete-snapshot' line in either node's log"
+    ok "no node logged reason=no-pre-delete-snapshot for the onDelete"
   fi
+fi
+
+# ADR-0159 negative: bob's subscription on alice's object is revoked BEFORE the delete; the set captured at
+# the delete excludes him, so no node delivers the onDelete to bob, and the skip is logged once.
+nlog4=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "registrant 'bob', reason=not-readable")
+hreq -X POST -H "$BH" -H 'Content-Type: text/javascript' \
+  --data-binary "$DELBUMP" "$A/v1/modules?verb=subdelbob:bump&kind=action&lang=text/javascript&$WALL"
+setup_ok "H2 setup: subdelbob:bump deploy"
+hreq -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"k":"v","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/4"
+setup_ok "H2 setup: bell/4 PUT (bob may read)"
+bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+  -d '{"target":"subdelbob:bump","topic":"bell/4","event":"onDelete"}' "$A/v1/subscriptions")
+[ "$bsub" = "201" ] && ok "bob registers an onDelete subscription while he may read bell/4 (201)" || bad "bob's onDelete registration: $bsub (want 201)"
+hreq -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"k":"v","$policy":{"read":["owner"]}}' "$A/v1/bell/4"
+rev4=1; setup_ok "H2 setup: bell/4 revoke PUT" || rev4=""
+hreq -X DELETE -H "$AH" "$A/v1/bell/4"
+del4=1; setup_ok "H2 setup: bell/4 DELETE" || del4=""
+sleep 3
+if [ -n "$rev4" ] && [ -n "$del4" ]; then
+  bn=$(curl -sf -m 10 -H "$BH" "$A/v1/subdelbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+  [ "$bn" = "0" ] && ok "revoked before the delete: no node delivered the onDelete to bob (count=$bn)" || bad "bob received an onDelete after his read was revoked (count=$bn; want 0)"
+  n4=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "registrant 'bob', reason=not-readable")
+  [ "$n4" -eq $((nlog4 + 1)) ] && ok "the withheld delivery is logged once with reason=not-readable" || bad "not-readable lines for bob grew by $((n4 - nlog4)) over the delete (want 1; 0 = the gate did not decide it, e.g. no-pre-delete-snapshot)"
 fi
 
 # ADR-0110 (added after review): a delivery SKIPPED by the read gate takes the same claim a
@@ -1014,11 +1068,12 @@ if [ -n "$h5" ]; then
     curl -s -m 10 -o /dev/null -X PUT -H "$AH" -H 'content-type: application/json' -d '{"v":"x"}' "$A/v1/grow/1"
   done
   sleep 3
-  if grep -q 'reason=no-pre-delete-snapshot' "$LOGA" "$LOGB" 2>/dev/null; then
-    ok "H5: the cycles produced read-gate skips (so the claim path ran)"
-  else
-    bad "H5: no 'reason=no-pre-delete-snapshot' line in either node's log (the loop proved nothing)"
-  fi
+  # Each delete's onDelete is delivered to the four subscriptions (the registrant reads the object), so the
+  # counter moving proves the claim path ran; a withheld event would leave it at 0.
+  poll_ge 4 h_count subgrow >/dev/null
+  g5=$(h_count subgrow)
+  [ "$g5" -ge 4 ] && ok "H5: the cycles produced onDelete deliveries (count=$g5), so the claim path ran" \
+    || bad "H5: the cycles delivered nothing (count=$g5; the loop proved nothing)"
   mine=$(pg_sql "SELECT count(*) FROM subscription_cursors WHERE sub_id IN (${h5ids%,})")
   [ "$mine" = "4" ] && ok "H5: the four subscriptions hold four cursors after 100 cycles (count=$mine)" \
     || bad "H5: cursors for the four subscriptions: '$mine' (want 4)"
