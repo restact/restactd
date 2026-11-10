@@ -176,9 +176,14 @@ impl InProcessSharedState {
     }
 }
 
-/// The principal label of an idempotency cache key: its first NUL-delimited field.
+/// The principal label of an idempotency cache key: its first NUL-delimited field. A label
+/// never holds a control character (auth.rs `classify` refuses one), so the split is exact.
 fn idem_principal(ck: &str) -> &str {
-    ck.split('\0').next().unwrap_or(ck)
+    ck.split('\0').next().unwrap_or_default()
+}
+
+fn is_done(e: &IdemEntry) -> bool {
+    matches!(e, IdemEntry::Done(_))
 }
 
 impl SharedState for InProcessSharedState {
@@ -192,14 +197,11 @@ impl SharedState for InProcessSharedState {
             None => {
                 // Like the operations table: evict only settled entries, never
                 // an in-flight claim, whose eviction would let a second run start.
-                let is_done = |e: &IdemEntry| matches!(e, IdemEntry::Done(_));
                 if cache.count_non_evictable(is_done) >= MAX_IDEMPOTENCY_ENTRIES {
                     return IdemOutcome::Saturated;
                 }
                 // One principal may hold only a share of the in-flight claims, so it
                 // cannot fill the table and refuse everyone else's keyed requests.
-                // The label is the cache key's first NUL-delimited field; principal labels
-                // never hold a control character (auth.rs `classify` refuses one).
                 let principal = idem_principal(ck);
                 let held = cache
                     .entries()
@@ -219,7 +221,7 @@ impl SharedState for InProcessSharedState {
         // when dropping a full table's insert loses nothing a retry needs.
         self.idempotency
             .lock_safe()
-            .insert_evicting_fair(ck.to_string(), IdemEntry::Done(result), |e| matches!(e, IdemEntry::Done(_)), idem_principal);
+            .insert_evicting_fair(ck.to_string(), IdemEntry::Done(result), is_done, idem_principal);
     }
 
     fn idem_release(&self, ck: &str) {
@@ -248,13 +250,14 @@ impl SharedState for InProcessSharedState {
             self.op_counter.fetch_add(1, Ordering::Relaxed),
             crate::invoke::random_op_suffix()
         );
-        ops.insert_evicting(
+        ops.insert_evicting_fair_by(
             id.clone(),
             Operation {
                 owner: owner.to_string(),
                 ..Operation::default()
             },
             |op| op.done,
+            |_, op| op.owner.as_str(),
         );
         OpCreate::Created(id)
     }

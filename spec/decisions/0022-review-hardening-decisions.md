@@ -42,7 +42,7 @@ together rather than as one ADR each.
    logically corrupt on panic.
 
 6. **Bounded idempotency and operations caches; route-scoped idempotency key (SEC-M1).** Both maps
-   are `BoundedMap` (FIFO eviction at a fixed cap) so attacker-chosen keys or async POSTs cannot
+   are `BoundedMap` (a fixed cap; at the cap the oldest settled entry of the principal holding the most settled entries is evicted, so one principal's churn spends its own entries first and a lone principal still uses the whole table; in-flight entries are never evicted; a caller with k identities still pushes a victim down to about 1/(k+1) of the table) so attacker-chosen keys or async POSTs cannot
    grow host memory without limit. The idempotency key is scoped to `principal\0route\0key`, so a
    key reused on a *different* route re-executes instead of replaying an unrelated verb's result.
    The body is intentionally not part of the key: the same key on the same route replays, per the

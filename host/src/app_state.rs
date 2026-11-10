@@ -3,7 +3,7 @@
 //! `AppState` is the axum shared state: the execution backend (behind the
 //! `Executor` seam), the optional JWT secret, and the `SharedState` handle behind
 //! which the idempotency cache + async-operations table live (ADR-0050).
-//! `BoundedMap` is the FIFO-evicting map that backs the in-process `SharedState`,
+//! `BoundedMap` is the size-bounded map (largest-holder eviction, ADR-0022 #6) that backs the in-process `SharedState`,
 //! keeping those two attacker-influenced tables from growing without bound
 //! (SEC-M1). Fields/methods are `pub(crate)` so the sibling HTTP handler modules
 //! (`discovery`, `management`, `invoke`, `data_plane`) and the dispatcher can
@@ -46,6 +46,7 @@ impl<V> BoundedMap<V> {
     /// worker later finds its entry gone). If nothing is evictable the insert is dropped, so
     /// the map never exceeds `cap`; callers gate on `count_non_evictable` first to refuse
     /// new work instead (e.g. `start_async`).
+    #[cfg(test)]
     pub(crate) fn insert_evicting(&mut self, k: String, v: V, can_evict: impl Fn(&V) -> bool) {
         if !self.map.contains_key(&k) {
             self.order.push_back(k.clone());
@@ -74,13 +75,9 @@ impl<V> BoundedMap<V> {
         }
         self.map.insert(k, v);
     }
-    /// `insert_evicting` for a table shared by many owners: at `cap` the victim is the oldest
-    /// evictable entry of the owner holding the MOST evictable entries (ties: the owner whose
-    /// oldest entry is older), so one owner's churn spends its own entries before anyone
-    /// else's, while a lone owner can still use the whole table. `owner` maps a key to its
-    /// owner. Nothing evictable drops the insert, as in `insert_evicting`. The count is a scan
-    /// under the caller's lock (the table is small and bounded) rather than a second structure
-    /// that every insert, remove and commit would have to keep in step with the map.
+    /// `insert_evicting` for a table shared by owners: at `cap` it evicts the oldest evictable
+    /// entry of the owner holding the most of them (ADR-0022 #6). `owner` reads an entry's owner.
+    /// Counted by a scan under the caller's lock, not a second structure kept in step.
     pub(crate) fn insert_evicting_fair(
         &mut self,
         k: String,
@@ -88,13 +85,24 @@ impl<V> BoundedMap<V> {
         can_evict: impl Fn(&V) -> bool,
         owner: for<'a> fn(&'a str) -> &'a str,
     ) {
+        self.insert_evicting_fair_by(k, v, can_evict, |kk, _| owner(kk));
+    }
+    /// `insert_evicting_fair` for an owner stored in the value rather than the key.
+    pub(crate) fn insert_evicting_fair_by(
+        &mut self,
+        k: String,
+        v: V,
+        can_evict: impl Fn(&V) -> bool,
+        owner: impl for<'a> Fn(&'a str, &'a V) -> &'a str,
+    ) {
         if !self.map.contains_key(&k) {
             if self.order.len() >= self.cap {
                 // owner -> (evictable count, position of its oldest evictable entry)
                 let mut held: HashMap<&str, (usize, usize)> = HashMap::new();
                 for (pos, kk) in self.order.iter().enumerate() {
-                    if self.map.get(kk).map(&can_evict).unwrap_or(true) {
-                        held.entry(owner(kk)).or_insert((0, pos)).0 += 1;
+                    let Some(v0) = self.map.get(kk) else { continue };
+                    if can_evict(v0) {
+                        held.entry(owner(kk, v0)).or_insert((0, pos)).0 += 1;
                     }
                 }
                 let Some(pos) = held
