@@ -1,0 +1,332 @@
+//! restact#204: create-only deploy and verb policy writes are atomic ACROSS PostgreSQL nodes.
+//!
+//! Two nodes = two `connect_serialized` backends (own pools, own `PgCoordinator`) over one
+//! database. No LISTEN loop runs, so a node's in-memory registry stays stale on purpose: every
+//! decision must re-read the committed route under the cluster lock. In one test process both
+//! nodes share the static `with_verb_key` map, so these cells prove the RE-READ, not the advisory
+//! lock itself; the lock's cross-process exclusion is `scripts/postgres-test.sh` Phase D.
+//! Components are runner-free WAT, so this runs before the JS runner is built.
+//! Skips without `RESTACT_DATABASE_URL`; fails under `RESTACT_TEST_REQUIRE_PG`.
+// The feature gate lives here so lib.rs can declare the module with the exact `#[cfg(test)]` the
+// ADR-0100 B.6 print-allowlist guard recognizes as test code.
+#![cfg(feature = "postgres")]
+
+// The PG_SHARED read guard is held across awaits on purpose (it only excludes the exclusive
+// off-switch test), as in object_count_tests.
+#![allow(clippy::await_holding_lock, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use serde_json::json;
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::grants_tests::{token, uniq, PG_SHARED};
+use crate::link_at_deploy_tests::verb_component;
+use crate::store::Store;
+
+struct Node {
+    st: Arc<AppState>,
+    store: Arc<dyn Store>,
+}
+
+fn node(budget: crate::pg::test_support::Budget, url: &str, native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Node {
+    let pg = crate::pg::test_support::connect_in(budget, url).expect("connect the PostgreSQL test backend");
+    let st = crate::anchored_definitions_tests::shared_coordinator_state_on(pg.store.clone(), pg.coordinator.clone(), native, binding);
+    Node { st, store: pg.store }
+}
+
+/// Two nodes over one database, or `None` (skip) without a URL. Holds the shared PG guard.
+fn two_nodes(native: Option<(&str, &str)>) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node)> {
+    two_nodes_bound(native, crate::policy::ObjectBinding::Implicit)
+}
+
+fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node)> {
+    let url = match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg_vcr: RESTACT_DATABASE_URL unset");
+            return None;
+        }
+    };
+    let g = PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    use crate::pg::test_support as ts;
+    let mut budget = ts::reserve(2 * ts::POOLS_WEIGHT);
+    Some((g, node(budget.split(ts::POOLS_WEIGHT), &url, native, binding), node(budget.split(ts::POOLS_WEIGHT), &url, native, binding)))
+}
+
+/// A unique object part (alphanumeric) for this run.
+fn obj() -> String {
+    let t: String = uniq("vcr").chars().filter(char::is_ascii_alphanumeric).collect();
+    format!("vcr{}", t.to_lowercase())
+}
+
+fn route() -> String {
+    format!("{}:go", obj())
+}
+
+async fn send(n: &Node, method: &str, uri: &str, tok: &str, ctype: Option<&str>, extra: &[(&str, &str)], body: Vec<u8>) -> (StatusCode, HeaderMap, String) {
+    let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    if let Some(c) = ctype {
+        b = b.header(header::CONTENT_TYPE, c);
+    }
+    for (k, v) in extra {
+        b = b.header(*k, *v);
+    }
+    let resp = crate::grants::test_router(&n.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let (status, h) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    (status, h, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// POST /v1/modules for `route` with `bytes`; `create_only` adds `If-None-Match: *`.
+async fn deploy(n: &Node, route: &str, tok: &str, create_only: bool, bytes: Vec<u8>) -> (StatusCode, String) {
+    let inm: &[(&str, &str)] = if create_only { &[("if-none-match", "*")] } else { &[] };
+    let (s, _, b) = send(n, "POST", &format!("/v1/modules?verb={route}"), tok, Some("application/wasm"), inm, bytes).await;
+    (s, b)
+}
+
+fn sha_of(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body).expect("201 body is JSON")["sha256"].as_str().expect("sha256 in body").to_string()
+}
+
+fn stored(n: &Node, route: &str) -> crate::store::DeploymentRecord {
+    n.store.deployment(route).expect("store read").unwrap_or_else(|| panic!("no stored deployment for {route}"))
+}
+
+fn v1() -> Vec<u8> {
+    verb_component("")
+}
+fn v2() -> Vec<u8> {
+    verb_component("(core module)")
+}
+
+async fn policy_put(n: &Node, route: &str, tok: &str, if_match: Option<&str>, body: serde_json::Value) -> StatusCode {
+    let im: Vec<(&str, &str)> = if_match.map(|e| vec![("if-match", e)]).unwrap_or_default();
+    send(n, "PUT", &format!("/v1/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes()).await.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_create_only_sequential() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    let (sa, ba) = deploy(&a, &route, &alice, true, v1()).await;
+    assert_eq!(sa, StatusCode::CREATED, "{ba}");
+    let (sb, bb) = deploy(&b, &route, &alice, true, v2()).await;
+    assert_eq!(sb, StatusCode::PRECONDITION_FAILED, "node B answered from its stale registry, not the committed route: {bb}");
+    assert_eq!(stored(&a, &route).sha256, sha_of(&ba), "the refused create-only must change nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_create_only_concurrent() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    for i in 0..8 {
+        let r = format!("{}x{i}:go", obj());
+        let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
+        let mut got = [sa, sb];
+        got.sort();
+        assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "route {r}: exactly one 201 and one 412 ({ba} / {bb})");
+        let winner = if sa == StatusCode::CREATED { sha_of(&ba) } else { sha_of(&bb) };
+        assert_eq!(stored(&a, &r).sha256, winner, "route {r}: the stored code is the winner's");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_policy_put_keeps_peer_reupload() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    b.st.exec.reload_route(&route); // B now holds v1 and keeps it: no LISTEN loop runs
+    let (s, body) = deploy(&a, &route, &alice, false, v2()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(policy_put(&b, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
+    let rec = stored(&a, &route);
+    assert_eq!(rec.sha256, sha_of(&body), "B's policy write re-persisted the code B last saw and dropped A's re-upload");
+    assert!(rec.execute.iter().any(|e| e == "public"), "the policy write itself applied: {:?}", rec.execute);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_reupload_keeps_peer_policy() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    b.st.exec.reload_route(&route);
+    assert_eq!(policy_put(&b, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
+    let (s, body) = deploy(&a, &route, &alice, false, v2()).await; // owner re-upload keeps the policy (D3)
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let rec = stored(&a, &route);
+    assert_eq!(rec.sha256, sha_of(&body));
+    assert!(rec.execute.iter().any(|e| e == "public"), "A kept the policy it last saw and dropped B's write: {:?}", rec.execute);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_stale_if_match_refused() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice) = (route(), token("alice"));
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    b.st.exec.reload_route(&route);
+    let (s, h, t) = send(&b, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    let e1 = h.get(header::ETAG).expect("policy ETag").to_str().unwrap().to_string();
+    assert_eq!(policy_put(&a, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
+    let s = policy_put(&b, &route, &alice, Some(&e1), json!({"execute": "owner"})).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "B compared If-Match with its stale local policy tag");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_plain_post_cannot_take_peer_route() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice, bob) = (route(), token("alice"), token("bob"));
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    let (s, body) = deploy(&b, &route, &bob, false, v2()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "B treated A's fresh route as free: {body}");
+    assert_eq!(stored(&a, &route).owner, "alice", "the stored owner must stay alice");
+}
+
+/// Control (green before and after): a native default is never dropped by the route refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_native_default_survives_refresh() {
+    let r = route();
+    let Some((_g, _a, b)) = two_nodes(Some((&r, "alice"))) else { return };
+    let alice = token("alice");
+    let (s, body) = deploy(&b, &r, &alice, true, v1()).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "a native default counts as existing: {body}");
+    let (s, _, t) = send(&b, "GET", &format!("/v1/{r}"), &alice, None, &[], vec![]).await;
+    assert_eq!(s, StatusCode::OK, "the native default must still resolve: {t}");
+}
+
+/// Coupled binding: the deploy takes the anchor's object lock AND the verb key in one `with_locks`
+/// call on PgCoordinator; one create-only wins and the backing object is made once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_create_only_auto_create_two_keys() {
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::AutoCreate) else { return };
+    let alice = token("alice");
+    let o = obj();
+    let r = format!("{o}:go");
+    let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
+    let mut got = [sa, sb];
+    got.sort();
+    assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "exactly one 201 and one 412 ({ba} / {bb})");
+    assert!(
+        a.store.list_objects().expect("list objects").iter().any(|p| p.trim_matches('/') == o),
+        "the winner's backing object exists"
+    );
+}
+
+/// #1169: under a coupled binding reown takes the anchor's cluster lock, like every other management write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_reown_waits_for_the_anchor_lock() {
+    use crate::reown::{reown_verb_record, Env, MoveVerb, Progress, RecordMove, ReownRequest};
+    struct Mover<'a>(&'a dyn Store);
+    impl MoveVerb for Mover<'_> {
+        fn move_verb(&self, route: &str, from: &str, to: &str) -> Option<Result<crate::executors::ReownVerbOutcome, crate::wasm_exec::DeployError>> {
+            match reown_verb_record(self.0, route, from, to) {
+                RecordMove::NotSelected => None,
+                RecordMove::Refused(e) | RecordMove::Uncertain(e) => Some(Err(e)),
+                RecordMove::Moved { outcome, .. } => Some(Ok(outcome)),
+            }
+        }
+    }
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
+    let anchor = format!("ws/{}", obj());
+    let route = format!("{anchor}:go");
+    let mut rec: crate::store::DeploymentRecord = serde_json::from_value(json!({
+        "route": route, "kind": "action", "sha256": "", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1,
+    }))
+    .expect("record");
+    rec.owner = "bob".into();
+    rec.sha256 = crate::store::sha256_hex(route.as_bytes());
+    a.store.put_blob(&rec.sha256, route.as_bytes()).expect("blob");
+    a.store.put_deployment(&rec).expect("deployment");
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (a_co, anchor2) = (a.st.coordinator.clone(), anchor.clone());
+    let holder = std::thread::spawn(move || {
+        a_co.with_locks(&[anchor2.as_str()], &mut || {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            Ok(())
+        })
+        .expect("hold the anchor on node A");
+    });
+    held_rx.recv().expect("node A holds the anchor");
+
+    let (b_store, b_co, path) = (b.store.clone(), b.st.coordinator.clone(), anchor.clone());
+    let mover_thread = std::thread::spawn(move || {
+        let mover = Mover(b_store.as_ref());
+        let env = Env { store: b_store.as_ref(), coordinator: b_co.as_ref(), verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: true };
+        let req = ReownRequest::new("bob", "alice", &path, true, false).expect("request");
+        crate::reown::run(&env, &req, &mut Progress::default(), &mut |_| Ok(())).expect("reown");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(stored(&a, &route).owner, "bob", "reown on node B moved the verb while node A held the anchor lock");
+    release_tx.send(()).unwrap();
+    holder.join().expect("holder");
+    mover_thread.join().expect("reown finishes after the release");
+    assert_eq!(stored(&a, &route).owner, "alice");
+}
+
+/// #1167: an instance-path write authorizes against the definition the STORE resolves, not this node's stale registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_instance_write_sees_peer_specific_definition() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (o, alice, bob) = (obj(), token("alice"), token("bob"));
+    let generic = format!("{o}/{{id}}:go");
+    assert_eq!(deploy(&a, &generic, &alice, false, v1()).await.0, StatusCode::CREATED);
+    assert_eq!(policy_put(&a, &generic, &alice, None, json!({"write": ["sub:bob"]})).await, StatusCode::NO_CONTENT);
+    b.st.exec.reload_route(&generic); // B holds the generic definition and nothing more
+    assert_eq!(deploy(&a, &format!("{o}/{{id}}/b/{{id}}:go"), &alice, false, v1()).await.0, StatusCode::CREATED); // owner-only
+    let (s, _, body) = send(&b, "PUT", &format!("/v1/{o}/x/b/y:go/code"), &bob, Some("application/wasm"), &[], v1()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "B authorized against its stale generic definition: {body}");
+    assert!(b.store.deployment(&format!("{o}/x/b/y:go")).expect("store read").is_none(), "a refused write must store nothing");
+}
+
+// ---- restact#1168: property declarations are checked against the store, under a per-pattern lock ----
+
+async fn props_put(n: &Node, route: &str, tok: &str) -> (StatusCode, String) {
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{route}/props"), tok, Some("application/json"), &[], br#"[{"name":"count"}]"#.to_vec()).await;
+    (s, b)
+}
+
+/// `o:a` and `o:b` deployed through A, both loaded on B (no declaration yet).
+async fn two_verbs(a: &Node, b: &Node, o: &str, tok: &str) {
+    for v in ["a", "b"] {
+        let r = format!("{o}:{v}");
+        assert_eq!(deploy(a, &r, tok, false, v1()).await.0, StatusCode::CREATED);
+        b.st.exec.reload_route(&r);
+    }
+}
+
+fn declared(n: &Node, o: &str) -> usize {
+    ["a", "b"].iter().map(|v| stored(n, &format!("{o}:{v}")).data_properties.len()).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_props_conflict_across_nodes() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    // Sequential: B's registry is stale (no LISTEN loop), the store holds A's declaration.
+    let o = obj();
+    two_verbs(&a, &b, &o, &alice).await;
+    let (s, body) = props_put(&a, &format!("{o}:a"), &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let (s, body) = props_put(&b, &format!("{o}:b"), &alice).await;
+    assert_eq!(s, StatusCode::CONFLICT, "node B checked its stale registry, not the stored declarations: {body}");
+    assert_eq!(declared(&a, &o), 1, "the refused declaration must store nothing");
+    // Concurrent: exactly one of two simultaneous declarations commits.
+    for i in 0..8 {
+        let o = format!("{}p{i}", obj());
+        two_verbs(&a, &b, &o, &alice).await;
+        let (ra, rb) = (format!("{o}:a"), format!("{o}:b"));
+        let ((sa, ba), (sb, bb)) = tokio::join!(props_put(&a, &ra, &alice), props_put(&b, &rb, &alice));
+        let mut got = [sa, sb];
+        got.sort();
+        assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "object {o}: exactly one 204 and one 409 ({ba} / {bb})");
+        assert_eq!(declared(&a, &o), 1, "object {o}: the store declares count once");
+    }
+}

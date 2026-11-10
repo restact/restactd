@@ -234,7 +234,9 @@ fn a_fifo_in_the_store_is_refused_without_hanging() {
         });
         let got = rx.recv_timeout(Duration::from_secs(10));
         // Unblock a copy that did open the FIFO, so a failure does not leave a thread behind.
-        let _ = fs::OpenOptions::new().write(true).custom_flags(0o4000).open(&fifo);
+        // The platform's O_NONBLOCK: a literal is Linux's value only, and a blocking open hangs here.
+        let nonblock = rustix::fs::OFlags::NONBLOCK.bits() as i32;
+        let _ = fs::OpenOptions::new().write(true).custom_flags(nonblock).open(&fifo);
         let r = got.unwrap_or_else(|_| panic!("{label}: the checkpoint hung on a FIFO"));
         let e = r.expect_err("a FIFO must be refused");
         assert!(e.to_string().contains("planted"), "{label}: the error names the path: {e}");

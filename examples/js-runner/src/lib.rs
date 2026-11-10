@@ -61,7 +61,7 @@ fn err(code: &str, message: impl Into<String>) -> InvocationError {
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
 /// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
 /// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// the message in an `internal` `InvocationError`. The host's `frame()` is the
 /// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
 /// runner has `parse_frame_*` below).
 fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
@@ -122,9 +122,9 @@ const BACKSTOP_EXIT: i32 = 97;
 /// `BACKSTOP_CALLS` more times after the trip. Builtins that loop natively without polling (for
 /// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
 /// a host with no fuel still needs its own wall-clock bound.
-fn new_runtime(max_ticks: u32) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
-    let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
-    rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
+fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
+    let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;
+    rt.set_memory_limit(heap); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
     // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
@@ -183,7 +183,7 @@ fn forged_sentence(code: &str, message: &str) -> String {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "script-runtime", "script-frame"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
 
 thread_local! {
     /// The tagged messages `throw` built for a runner code, so a script that types the tag itself
@@ -772,15 +772,25 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
     run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)
 }
 
+/// `run` with an explicit heap (the seam the engine-setup test drives with a tiny one).
+#[cfg(test)]
+fn run_with_heap(script: &[u8], input: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
+    run_with_limits(script, input, MAX_INTERRUPT_TICKS, heap)
+}
+
 /// `run` with an explicit interrupt cap (the seam the unit tests drive with a small one).
 fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
-    let (rt, tripped) = new_runtime(max_ticks)?;
-    let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
+    run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)
+}
+
+fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> Result<Vec<u8>, InvocationError> {
+    let (rt, tripped) = new_runtime(max_ticks, heap)?;
+    let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
 
     let result = ctx.with(|ctx| {
-        install_globals(&ctx).map_err(|e| err("script-runtime", e.to_string()))?;
+        install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
         // Defining `invoke` does not execute it; only the script's top level runs.
         ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
         let invoke: Function = ctx
@@ -812,8 +822,12 @@ fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS)?;
-    let ctx = Context::full(&rt).map_err(|e| err("script-runtime", e.to_string()))?;
+    validate_with_heap(script, SCRIPT_HEAP_BYTES)
+}
+
+fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
+    let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
+    let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
     ctx.with(|ctx| match Module::declare(ctx.clone(), "verb", script).catch(&ctx) {
         Ok(_declared) => Ok(Vec::new()), // parsed; deliberately not evaluated
@@ -823,11 +837,11 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
             FRAME_RUN => run(script, input),
             FRAME_VALIDATE => validate(script),
-            _ => Err(err("script-frame", "unknown script frame mode")),
+            _ => Err(err("internal", "unknown script frame mode")),
         }
     }
 }
@@ -867,6 +881,38 @@ mod tests {
         let empty = frame(FRAME_RUN, b"", b"");
         let (_, script, input) = parse_frame(&empty).unwrap();
         assert!(script.is_empty() && input.is_empty());
+    }
+
+    /// #1088: a payload the host would never build is a host fault, so the runner answers
+    /// `internal` (the detail keeps saying which part failed), never a runner-private code.
+    #[test]
+    fn a_malformed_frame_answers_internal() {
+        use super::{Component, Guest};
+        let mut oob = vec![0x52, 0x41, FRAME_RUN];
+        oob.extend_from_slice(&100u32.to_le_bytes());
+        oob.extend_from_slice(b"short");
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("empty", Vec::new()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
+            ("length out of bounds", oob),
+            ("unknown mode", frame(0x7f, b"code", b"")),
+        ];
+        for (label, payload) in cases {
+            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            assert_eq!(e.code, "internal", "{label}");
+            assert!(!e.message.is_empty(), "{label}: the message names the fault");
+        }
+    }
+
+    /// An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
+    /// A heap below what a fresh context needs makes `Context::full` (or else `install_globals`) fail.
+    #[test]
+    fn an_engine_that_cannot_be_set_up_answers_internal() {
+        use super::{run_with_heap, validate_with_heap};
+        let r = run_with_heap(b"function invoke(i){ return 1; }", b"", 1024).expect_err("run");
+        assert_eq!(r.code, "internal");
+        let v = validate_with_heap(b"function invoke(i){ return 1; }", 1024).expect_err("validate");
+        assert_eq!(v.code, "internal");
     }
 
     #[test]

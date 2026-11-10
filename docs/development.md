@@ -267,6 +267,7 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
 | `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
+| `RESTACT_GUESTS_PREBUILT=1` | exported by `lanes.sh` to every suite: they skip their example (`cargo component build` and SDK) and runner builds and exit 2 if a `.wasm` is missing, so no lane rewrites a file another lane reads. Unset (a standalone run), suites build their own guests. |
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each

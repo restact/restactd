@@ -102,7 +102,7 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
-`GET` returns the properties the caller may read; `PUT` merges its members, each stored typed (feature `typed-values`: a string, number, boolean, array or object, returned as sent), and a top-level `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`). Numbers follow I-JSON: finite, and a whole-number value within ±(2^53−1), so `1e21` is `400` `invalid-input` (an integral double folds to an integer and `-0` to `0`; send a larger value as a string). Nesting deeper than 64 levels is `400`. `$` members keep their shapes: `$policy` may be a JSON object (stored and served as a JSON string via `?meta=policy`), a non-string `$owner` or any other `$` member is `400`. The `ETag` is over the RFC 8785 canonical form of the readable map, so it is unchanged for an all-string object (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
+`GET` returns the properties the caller may read; `PUT` merges its members, each stored typed (feature `typed-values`: a string, number, boolean, array or object, returned as sent), and a top-level `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`). Numbers follow I-JSON: finite, and a whole-number value within ±(2^53−1), so `1e21` is `400` `invalid-input` (an integral double folds to an integer and `-0` to `0`; send a larger value as a string). Nesting deeper than 64 levels is `400`. `$` members keep their shapes: `$policy` may be a JSON object (stored and served as a JSON string via `?meta=policy`), a non-string `$owner` or any other `$` member is `400`. The `ETag` is an opaque keyed tag over the readable map plus the object's own stored `$owner` and `$policy`, so a policy write, a policy removal or an owner reassignment changes it (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
 per-property write ACL and `final`. A string or member name holding U+0000 (in a value or as a property name) is `400` `invalid-input`, on every store, and nothing is written. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. A `PUT` that creates the object answers `201 Created` and one that replaces or merges into an existing object answers `204 No Content`; neither carries a body. `DELETE` removes the object (`204`); with events enabled it is refused `503` when the event log cannot record the deletion (PostgreSQL), and nothing is deleted. A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
@@ -119,7 +119,7 @@ Boundaries:
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
-    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
+    `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty). The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /v1/<obj>` and keep its `ETag`, then `GET /v1/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
   - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
@@ -168,15 +168,15 @@ object's representation then *is* those bytes:
 # store bytes (write-ACL/`final`/size checked like any property write)
 curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
      localhost:8080/v1/users/alice/avatar
-# GET serves them back, byte-identical, with the stored Content-Type + a content-hash ETag
+# GET serves them back, byte-identical, with the stored Content-Type + an opaque ETag
 curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/png)
 ```
 
 - A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
-  content-hash `ETag` so `If-None-Match` → `304`, and `nosniff`) — there is no JSON view of it.
+  opaque `ETag` so `If-None-Match` → `304`, and `nosniff`; the tag is not the content hash: it also covers the stored content type, any readable JSON members, `$owner` and `$policy`, and is bound to the path) — there is no JSON view of it.
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
   `Vary: Authorization` (blob reads are ACL-gated per principal, so only a browser cache may hold
-  them, keyed on the bearer token; the content-hash `ETag` makes staleness harmless and the `304`
+  them, keyed on the bearer token; the `ETag` makes staleness harmless and the `304`
   refreshes both headers).
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
@@ -282,7 +282,7 @@ anything else is refused `invalid-input` at publish (a verb surfaces it as `422`
 one JSON object with no top-level member whose name starts with `$` (else `invalid-input`); the host adds the
 `$publisher` member and leaves the rest of the text as the verb wrote it. The topic is at most 1024 bytes
 (else `invalid-input`, `422` from a verb); the stored data, stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`, and one
-invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 object-too-large`
+invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 payload-too-large`
 with nothing stored or broadcast. A verb that publishes to a topic
 others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
@@ -297,15 +297,19 @@ Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
 ```
 
+A query parameter outside this list is refused `400 invalid-input`, naming it in `detail`, and nothing is
+deployed. Names are case-sensitive (`Kind` is unknown) and are matched after percent-decoding. A
+caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
+query parameters, so any there is refused the same way.
+
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
 1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. (The `verb` route is likewise bounded: 1024 decoded bytes by default, `RESTACT_MAX_ROUTE_BYTES`; over it is `400 invalid-input`, `route exceeds N bytes (got M)`.) Absent or empty
 → none declared. Reflected verbatim (never redacted) in discovery, `:verb/meta`,
 `/openapi.json`'s `x-restact-verb`, and the `/mcp` facet's `list_verbs`. A POST replacement
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
-preserve the currently-registered one. The KEY is matched literally — a percent-encoded spelling
-of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
-ignored as an unrelated query parameter; only the *value* is percent-decoded.
+preserve the currently-registered one. The KEY is percent-decoded before it is
+matched, so `%64escription=…` is `description`; decoding the key is lossy, so a key that is not valid UTF-8 matches nothing and is refused `400`.
 
 `calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
@@ -375,9 +379,8 @@ non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`).
 only if the route is free: when a registration already exists at that exact route (the reference
 host refuses an object path with an empty segment, `400`, and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
-you could not have replaced that verb. Of concurrent create-only requests for one route, handled by
-one host process, at most one succeeds (the serialization is per node; see the paragraph on
-conditional management writes below). It is
+you could not have replaced that verb. Of concurrent create-only requests for one route, at most one succeeds (on PostgreSQL
+across all nodes; see the paragraph on conditional management writes below). It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
 
@@ -426,7 +429,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`) | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`, never truncated; a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a wrapper member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the
@@ -466,11 +469,18 @@ reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `
 `POST …/rollback` (compared with the current code tag: use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read); a stale tag is `412 precondition-failed` and
 nothing changes. Successful `PUT`s return the new tag. Preconditions are checked only after
-authorization: a caller without the right gets its `401`/`403`, never a `412`. Within one host process, the reference host runs every
+authorization: a caller without the right gets its `401`/`403`, never a `412`. The reference host runs every
 write to a verb, and every `POST /v1/modules` to the same exact path pattern and verb name (a write to an instance
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
-facet cannot both succeed and a policy write is never lost to a concurrent re-upload. That serialization is per node:
-on a multi-node PostgreSQL deployment it does not span nodes. An `If-Match` or `If-None-Match`
+facet cannot both succeed and a policy write is never lost to a concurrent re-upload. On PostgreSQL the step is cluster-wide: it
+holds a `verb:`-namespaced advisory lock, and re-reads the route from the store before the gate, precondition and write;
+if that re-read fails, or the stored verb cannot be loaded on that node, the answer is `503` and nothing is written. A write to an
+instance path of a wildcard verb is authorized against the definition the store holds, not this node's possibly stale copy; if its
+exact key was deleted while the write waited for the lock, the answer is `503` and nothing is written. A stored definition this node cannot load fails the write only if it could be the one that resolves, and then the `503` says an operator must repair it (a transient read error says to retry). `PUT …/props` takes a
+per-object-pattern lock on every backend, and on PostgreSQL a name that another verb of the same object already declares, on any
+node, is `409` (`503` when the stored declarations cannot be read); this check assumes every node registers the same native
+verbs. In-process and filesystem hosts serialize within the
+process. An `If-Match` or `If-None-Match`
 value that is not visible ASCII is `400`, never ignored.
 Without the token,
 only `PUT …/code` honours `If-Match`.
@@ -587,8 +597,8 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `413` | oversized module or input |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
-| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap (no `Retry-After`), or the caller already has its maximum number of verbs executing (`Retry-After: 1`) |
+| `500` | the guest trapped (`trap`), the store failed (`store-error`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
@@ -627,7 +637,7 @@ the host and is not covered, which includes the `POST` and `PATCH` bodies an acc
 curl -i -X GET -H 'If-None-Match: *' localhost:8080/v1/docs:summarize/code   # -> 304
 ```
 
-A failed `If-Match` precondition returns `412`. On the object data plane (`GET` and `PUT /v1/<obj>`) both
+The object tag covers the object's own stored `$owner` and `$policy` as well as its members (a governing anchor's policy is not included), so an `If-Match` also fails when the policy or owner changed since the read. The tag is opaque and keyed to the store and the path: do not derive it from content. A failed `If-Match` precondition returns `412`. On the object data plane (`GET` and `PUT /v1/<obj>`) both
 headers go through one parser: repeated header lines combine as one comma list, `*` cannot be mixed with
 entity-tags, and a value that is not a quoted entity-tag or contains bytes outside visible ASCII is
 `400 invalid-input`. `If-Match` compares strongly (a `W/` validator never matches) and `If-None-Match`
@@ -649,7 +659,7 @@ answer, and `404` comes only after it. `If-None-Match: *` makes the write create
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
 step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
 `412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none
-matches. For a binary value the `ETag` is the content hash that `GET` serves. With both headers, `If-Match`
+matches. For a binary value the `ETag` is the opaque tag that `GET` serves (not the content hash). With both headers, `If-Match`
 is evaluated first. A secrets-mount value is never readable and has no `ETag`, so there only
 `If-None-Match: *` is accepted (`412` when the slot exists, with the backend untouched); a malformed header,
 `If-Match` or any other `If-None-Match` is `400 invalid-input`, answered after the authority check.
@@ -660,7 +670,7 @@ the caller can read.
 
 `DELETE /v1/<obj>` follows the same rule, evaluated in the delete's critical section after the existence
 and delete-authority checks: `If-Match` with a stale validator is `412` and the object stays, a binary
-value compares against the content hash `GET` serves, repeated `If-Match` lines combine, and
+value compares against the tag `GET` serves, repeated `If-Match` lines combine, and
 `If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
@@ -689,6 +699,10 @@ Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
 
+On the four registration paths (`/v1/schedules`, `/v1/subscriptions` and their `/{id}` items) `HEAD` behaves as `GET`, `OPTIONS` answers `204` without authentication, and any other method is `405` with `Allow: GET, HEAD, POST, OPTIONS` (collections) or `Allow: GET, HEAD, DELETE, OPTIONS` (items).
+
+These fixed routes also answer `OPTIONS` `204` and a `405` problem whose `Allow` is that list: `/v1` (`GET, HEAD, OPTIONS`), `/v1/modules` (`POST, OPTIONS`), `/operations` (`GET, HEAD, OPTIONS`), `/operations/{id}` (`GET, HEAD, DELETE, OPTIONS`), `/v1/tokens/sub` (`POST, OPTIONS`; present only while `RESTACT_SUB_TOKENS` is on, else `404` for every method), and the grants routes (present only while delegation is live; collection `POST, GET, HEAD, OPTIONS`, item `GET, HEAD, PATCH, DELETE, OPTIONS`, `/v1/tokens/exchange` and `/v1/tokens/grants/redeem` `POST, OPTIONS`, all `no-store`). `/.well-known/restact`, `/openapi.json`, `/healthz` and `/readyz` (`GET, HEAD, OPTIONS`) and `/admin/reset`, `/admin/reown` and `/admin/checkpoint` (`POST, OPTIONS`) do the same; an admin route that is not enabled answers a `404` `not-found` problem with no `Allow` to every method, `OPTIONS` included.
+
 On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
 need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
 [Deploy a verb](#deploy-a-verb)).
@@ -712,7 +726,7 @@ DELETE /operations/{id}      # cancel
 ```
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
-absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts the oldest settled operations past a bound of 1024, never an in-flight one (an evicted id is `404`): in memory the bound covers the whole host, which keeps at most 1024 operations; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts the oldest settled operations past a bound of 1024, never an in-flight one (an evicted id is `404`): in memory the bound covers the whole host, which keeps at most 1024 operations; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. The listing can also answer `503` `unavailable` while the retention prune holds an at-cap caller's old settled rows, until that prune commits (or, if it fails, until the caller's next accepted create or the next prune tick); retry. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
 A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
 `status` `200` ([Errors](reference/errors.md)).
 
@@ -743,6 +757,33 @@ These routes are brief here; the guides carry the worked examples.
 | `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
+
+### Registration firing outcome
+
+A schedule or subscription record carries the outcome of its last firing, as read-only members the
+host writes. A caller cannot set them: `POST` ignores them and there is no `PATCH`.
+
+| Member | Meaning |
+|---|---|
+| `lastOutcome` | `ok`, `error` or `skipped`. Absent until the first firing is recorded. |
+| `lastError` | `{"code", "at"}` for the last `error` or `skipped` firing. `at` is the firing's start time, in unix seconds. An `ok` leaves it in place. |
+| `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
+| `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
+
+`error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
+refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota
+the target meets while running, or returns itself, is an `error` and counts.
+
+`lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
+`forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of
+its own (a guest's code, or a script runtime error), or `internal` for any other host-side failure
+(a store error, an unavailable secrets backend, a failed firing task). No message or detail text is ever stored or shown. A firing dropped because the
+queue is full, or because its registration was deleted while it waited, records nothing, and neither
+does a delivery refused by the read gate below. A record changes only when its outcome does: the first
+firing, any failure, a skip that differs from the last one, and the first `ok` after a non-`ok`. A run of `ok` firings
+writes nothing, and a repeated identical skip leaves `lastError.at` at the first skip of the run.
+When firings of one registration finish out of order, an outcome older than the newest one recorded
+is normally ignored.
 
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
 
@@ -781,6 +822,12 @@ Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_
 one that is used for nothing else. The gate matches the caller's subject, so any full bearer minted
 under that subject carries the same power, for example a user bearer that a plugin minted for it.
 Only delegated and path-scoped tokens are refused.
+
+**On PostgreSQL the reset is not atomic across the cluster.** It clears the local registry, then wipes
+the shared store, while the other nodes keep serving and writing. A management write on ANY node
+(including the resetting one, through the held refresh) can land between the two steps, and the next
+resync heals the registry. The reset waits for running invocations, not for management writes. Treat it
+as a stopped-cluster operation: stop the other nodes, make sure no management write is in flight, reset on one, then restart them.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 

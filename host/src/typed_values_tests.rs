@@ -11,10 +11,9 @@
 //! is no value to hand the function.
 
 use crate::canonical_json::{canonical_json, normalize_value};
-use crate::data_plane::object_etag;
 use crate::page_token::{PageTokenKey, QueryIdentity, TokenPlane};
 use crate::store::{
-    object_policy_from_attrs, sha256_hex, Cursor, FsStore, MemStore, Query, Store,
+    object_policy_from_attrs, Cursor, FsStore, MemStore, Query, Store,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -178,17 +177,14 @@ fn normalize_refuses_top_level_null_only() {
 
 // ---- 2. ETag: byte-identical for all-string maps -------------------------------------------
 
-/// The formula before #815, pinned inline so it survives the refactor.
-fn legacy_etag(m: &BTreeMap<String, String>) -> String {
-    format!("\"{}\"", sha256_hex(&serde_json::to_vec(m).unwrap()))
-}
-
 fn typed(m: &BTreeMap<String, String>) -> Attrs {
     m.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()
 }
 
+/// ADR-0148 (restactd#252): the tag is now keyed and path-bound, so this pin is on the CANONICAL
+/// BYTES the tag's basis is hashed over: for an all-string map they are serde_json's bytes.
 #[test]
-fn etag_of_all_string_maps_is_unchanged() {
+fn canonical_bytes_of_all_string_maps_are_unchanged() {
     let s = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     };
@@ -208,22 +204,23 @@ fn etag_of_all_string_maps_is_unchanged() {
         s(&[("long", &"x".repeat(10_000))]),
     ];
     for m in cases {
-        assert_eq!(object_etag(&typed(&m)), legacy_etag(&m), "{m:?}");
+        assert_eq!(crate::canonical_json::canonical_json_map(&typed(&m)), serde_json::to_vec(&m).unwrap(), "{m:?}");
     }
 }
 
+/// ADR-0148: asserted on the canonical bytes the tag's basis is hashed over (the tag itself is
+/// keyed, so a test cannot recompute it).
 #[test]
-fn etag_distinguishes_a_typed_value_from_its_string_and_follows_jcs_key_order() {
+fn canonical_bytes_distinguish_a_typed_value_from_its_string_and_follow_jcs_key_order() {
     let a: Attrs = BTreeMap::from([("n".to_string(), json!(3))]);
     let b: Attrs = BTreeMap::from([("n".to_string(), json!("3"))]);
-    assert_ne!(object_etag(&a), object_etag(&b));
+    assert_ne!(crate::canonical_json::canonical_json_map(&a), crate::canonical_json::canonical_json_map(&b));
     // D2: the one documented exception. UTF-16 order puts U+10000 before U+E000.
     let c: Attrs = BTreeMap::from([("\u{e000}".to_string(), json!("b")), ("\u{10000}".to_string(), json!("a"))]);
-    let want = format!(
-        "\"{}\"",
-        sha256_hex("{\"\u{10000}\":\"a\",\"\u{e000}\":\"b\"}".as_bytes())
+    assert_eq!(
+        crate::canonical_json::canonical_json_map(&c),
+        "{\"\u{10000}\":\"a\",\"\u{e000}\":\"b\"}".as_bytes()
     );
-    assert_eq!(object_etag(&c), want);
 }
 
 // ---- 3-5. stores: Mem, Fs (and PostgreSQL, gated) ------------------------------------------

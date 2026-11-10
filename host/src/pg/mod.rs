@@ -582,30 +582,55 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// `cutoff`. The event log itself is bounded on every insert, never here, and the subscription cursors are
 /// never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
-    prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
-    prune(conn, "DELETE FROM operations WHERE done AND created_at < $1", Some(cutoff)).await;
+    prune(
+        conn,
+        "DELETE FROM idempotency WHERE ck = ANY(ARRAY(\
+         SELECT ck FROM idempotency WHERE created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // SKIP LOCKED: `op_create`'s eviction deletes settled rows of the same table, and the two must
+    // neither wait on nor deadlock with each other; it skips only rows an eviction is deleting.
+    prune(
+        conn,
+        "DELETE FROM operations WHERE id = ANY(ARRAY(\
+         SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
 }
 
-/// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
-/// failure rather than aborting the loop.
+/// Rows per prune statement: each batch is its own transaction, so it stays far under
+/// `statement_timeout` and holds its rows only briefly.
+pub(crate) const PRUNE_BATCH: i64 = 1000;
+
+/// Batches per table per tick, so one tick is bounded (1000 x PRUNE_BATCH = 1M rows); a larger
+/// backlog drains over the following ticks.
+const PRUNE_MAX_BATCHES: usize = 1000;
+
+/// Delete in batches of [`PRUNE_BATCH`] (`$1` cutoff, `$2` batch size) on the leader's held connection
+/// until a batch comes up short, the per-tick cap is hit, or one fails; a failure is logged, not
+/// propagated. A short batch can mean rows another statement holds were skipped; the next tick takes them.
 ///
 /// `sql` is `&'static str` deliberately, not `&str`: sqlx 0.9's `SqlSafeStr` bound
 /// admits only literal SQL unless the caller wraps the string in `AssertSqlSafe`.
 /// Every call site above passes a literal, so taking `&'static str` here satisfies
-/// the bound WITHOUT asserting anything — and it keeps a future caller from
-/// handing this helper a runtime-built string without noticing.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: Option<i64>) {
-    let q = sqlx::query(sql);
-    let q = match bound {
-        Some(b) => q.bind(b),
-        None => q,
-    };
-    if let Err(e) = q.execute(&mut *conn).await {
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_STORE_PG,
-            "{} delete_failed sql={sql:?} err={e}",
-            crate::telemetry::facade::LOG_PG_PRUNE
-        );
+/// the bound WITHOUT asserting anything, and keeps a future caller from handing this
+/// helper a runtime-built string without noticing.
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, cutoff: i64) {
+    for _ in 0..PRUNE_MAX_BATCHES {
+        match sqlx::query(sql).bind(cutoff).bind(PRUNE_BATCH).execute(&mut *conn).await {
+            Ok(done) if (done.rows_affected() as i64) < PRUNE_BATCH => return,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE_PG,
+                    "{} delete_failed sql={sql:?} err={e}",
+                    crate::telemetry::facade::LOG_PG_PRUNE
+                );
+                return;
+            }
+        }
     }
 }
 
@@ -724,7 +749,7 @@ fn plaintext_optout() -> io::Result<bool> {
 }
 
 /// Parse the DSN and apply the host connection policy (ADR-0050): fail-safe TLS — no
-/// SILENT plaintext downgrade — plus a server-side `statement_timeout`.
+/// SILENT plaintext downgrade — plus a server-side `statement_timeout` and a `READ COMMITTED` pin.
 ///
 /// TLS (review SEC-H1): cluster state (object data, the `$owner`/`$policy` ACL fields,
 /// idempotency results) crosses this link, so we never transmit it in plaintext by
@@ -738,6 +763,12 @@ fn plaintext_optout() -> io::Result<bool> {
 /// `statement_timeout` (review SEC-H2/P-H5) bounds any single statement — a stuck body
 /// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
 /// operation can't pin a connection or stall a hot key cluster-wide forever.
+///
+/// Every connection runs `READ COMMITTED`, whatever the database or role defaults to: a
+/// transaction that waited on an advisory lock must see the rows committed while it waited
+/// (the per-owner operation cap, the grants paths), and a snapshot taken at the first
+/// statement would hide them. The pin is a startup parameter, so it holds for every pool
+/// and for the isolation worker, and `RESTACT_PG_STATEMENT_TIMEOUT_MS=0` drops only the timeout.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
@@ -759,6 +790,7 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
              certificate; use sslmode=verify-full with a CA for MITM protection"
         );
     }
+    opts = opts.options([("default_transaction_isolation", "read committed".to_string())]);
     let stmt_ms = env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000);
     if stmt_ms > 0 {
         opts = opts.options([("statement_timeout", stmt_ms.to_string())]);
@@ -897,6 +929,35 @@ pub(crate) mod tests {
         let o = connect_options("postgres://u:p@h/db").expect("opt-out permits");
         assert!(matches!(o.get_ssl_mode(), PgSslMode::Prefer));
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+    }
+
+    /// #1110: every connection carries `default_transaction_isolation=read committed` in its startup
+    /// options next to `statement_timeout`, and the pin survives `RESTACT_PG_STATEMENT_TIMEOUT_MS=0`
+    /// (which drops only the timeout). Kills: an options set that leaves the isolation to the server.
+    #[test]
+    fn connect_options_pin_read_committed_beside_statement_timeout() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        let saved = std::env::var_os("RESTACT_PG_STATEMENT_TIMEOUT_MS");
+        std::env::remove_var("RESTACT_PG_STATEMENT_TIMEOUT_MS");
+        let both = connect_options("postgres://u:p@h/db").expect("options").get_options().map(str::to_string);
+        std::env::set_var("RESTACT_PG_STATEMENT_TIMEOUT_MS", "0");
+        let pin_only = connect_options("postgres://u:p@h/db").expect("options").get_options().map(str::to_string);
+        match saved {
+            Some(v) => std::env::set_var("RESTACT_PG_STATEMENT_TIMEOUT_MS", v),
+            None => std::env::remove_var("RESTACT_PG_STATEMENT_TIMEOUT_MS"),
+        }
+        // Release the env lock before asserting, so a red assertion cannot poison it for the other tests.
+        drop(_restore);
+        drop(_g);
+        let both = both.expect("startup options are set");
+        assert!(both.contains("statement_timeout=30000"), "{both}");
+        // sqlx backslash-escapes the space in the value.
+        let pin = r"default_transaction_isolation=read\ committed";
+        assert!(both.contains(pin), "{both}");
+        let pin_only = pin_only.expect("the pin is set even with no statement timeout");
+        assert!(pin_only.contains(pin) && !pin_only.contains("statement_timeout"), "{pin_only}");
     }
 
     /// restact#416: `RESTACT_PG_ALLOW_PLAINTEXT` is parsed, not merely present.

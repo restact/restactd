@@ -2038,6 +2038,165 @@ async fn management_props_refuses_a_dollar_prefixed_name() {
     assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
+/// #1134: each declared `name` and `type` is bounded at 256 bytes and the declaration count at
+/// 256; over a bound is `400 invalid-input`, never truncated, and nothing is stored.
+#[tokio::test]
+async fn management_props_bounds_name_type_and_count() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:bound&kind=function", &demo).await;
+    let uri = "/v1/propz:bound/props";
+    let put = |body: String| {
+        let st = st.clone();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    let a = |n: usize| "a".repeat(n);
+
+    // name: 256 accepted, 257 refused (and the prior declarations survive; each leg asserts it).
+    let (s, _) = put(format!(r#"[{{"name":"{}"}}]"#, a(256))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "name at bound");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"keep"}},{{"name":"{}"}}]"#, a(257))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("name exceeds 256 bytes (got 257)"), "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused name must leave the prior declarations");
+
+    // The bound is in BYTES: 128 two-byte chars are 256 (accepted), 129 are 258 (refused).
+    let (s, b) = put(format!(r#"[{{"name":"{}"}}]"#, "é".repeat(128))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "multi-byte name at bound: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"{}"}}]"#, "é".repeat(129))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused multi-byte name must leave the prior declarations");
+
+    // type: likewise.
+    let (s, _) = put(format!(r#"[{{"name":"t","type":"{}"}}]"#, a(256))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "type at bound");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(format!(r#"[{{"name":"keep"}},{{"name":"t","type":"{}"}}]"#, a(257))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("type exceeds 256 bytes (got 257)"), "{b}");
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused type must leave the prior declarations");
+
+    // count: 256 accepted, 257 refused.
+    let many = |n: usize| format!("[{}]", (0..n).map(|i| format!(r#"{{"name":"p{i}"}}"#)).collect::<Vec<_>>().join(","));
+    let (s, b) = put(many(256)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "count at cap: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(many(257)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input") && b.contains("exceed 256 declarations (got 257)"), "{b}");
+    // Nothing written on refusal: the 256-declaration set is intact.
+    let (_, after) = get(&st, uri).await;
+    assert_eq!(stored, after, "a refused PUT must not change the stored declarations");
+}
+
+/// #1204: `scope` is exactly instance|shared; `acl.read`/`acl.write` lists are at most 64 entries of
+/// at most 512 bytes; a `default` is at most 64 KiB. Refused 400, nothing stored.
+#[tokio::test]
+async fn management_props_bounds_scope_acl_and_default() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:bound2&kind=function", &demo).await;
+    let uri = "/v1/propz:bound2/props";
+    let put = |body: String| {
+        let st = st.clone();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    // Assert a refusal naming `needle` that leaves the stored declarations equal to `stored`.
+    async fn refused(st: &Arc<AppState>, uri: &str, stored: &str, r: (StatusCode, String), needle: &str) {
+        assert_eq!(r.0, StatusCode::BAD_REQUEST, "{}", r.1);
+        assert!(r.1.contains("invalid-input") && r.1.contains(needle), "{}", r.1);
+        let (_, after) = get(st, uri).await;
+        assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
+    }
+
+    for sc in ["instance", "shared"] {
+        let (s, b) = put(format!(r#"[{{"name":"s","scope":"{sc}"}}]"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "scope {sc}: {b}");
+    }
+    let (_, stored) = get(&st, uri).await;
+    for bad in ["Shared", "global", "", r"x\u0001y"] {
+        let r = put(format!(r#"[{{"name":"s","scope":"{bad}"}}]"#)).await;
+        refused(&st, uri, &stored, r, "scope must be").await;
+    }
+    let r = put(format!(r#"[{{"name":"s","scope":"{}"}}]"#, "z".repeat(5000))).await;
+    assert!(r.1.len() < 1000, "echoed scope must be clipped: {}", r.1.len());
+    refused(&st, uri, &stored, r, "scope must be").await;
+
+    for key in ["read", "write"] {
+        let list = |n: usize, len: usize| {
+            let m = format!("\"role:{}\"", "r".repeat(len - 5));
+            format!("[{}]", vec![m; n].join(","))
+        };
+        let body = |n: usize, len: usize| format!(r#"[{{"name":"a","acl":{{"{key}":{}}}}}]"#, list(n, len));
+        let (s, b) = put(body(64, 10)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{key} 64 entries: {b}");
+        let (_, stored) = get(&st, uri).await;
+        let r = put(body(65, 10)).await;
+        refused(&st, uri, &stored, r, "65 matchers").await;
+        let (s, b) = put(body(1, 512)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{key} 512-byte matcher: {b}");
+        let (_, stored) = get(&st, uri).await;
+        let r = put(body(1, 513)).await;
+        refused(&st, uri, &stored, r, "513").await;
+    }
+
+    // default: a string counts its UTF-8 length; exactly 64 KiB accepted, one more refused.
+    let (s, b) = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "default at bound: {b}");
+    let (_, stored) = get(&st, uri).await;
+    let r = put(format!(r#"[{{"name":"d","default":"{}"}}]"#, "d".repeat(64 * 1024 + 1))).await;
+    refused(&st, uri, &stored, r, "default").await;
+}
+
+/// #1206: an unknown member in a declaration, its `acl` or the wrapper object is refused, never dropped.
+#[tokio::test]
+async fn management_props_refuses_unknown_members() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:unk&kind=function", &demo).await;
+    let uri = "/v1/propz:unk/props";
+    let put = |body: &str| {
+        let st = st.clone();
+        let body = body.to_string();
+        async move { let (s, _, b) = send(&st, put_json(uri, body.as_bytes())).await; (s, String::from_utf8_lossy(&b).into_owned()) }
+    };
+    // Every known member together, then a GET -> PUT round trip of the exact served body.
+    let all = r#"[{"name":"k","scope":"shared","final":true,"type":"string","default":"d","inherit":false,"acl":{"read":["public"],"write":["owner"]}},{"name":"i","inherit":true}]"#;
+    let (s, b) = put(all).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (_, stored) = get(&st, uri).await;
+    let (s, b) = put(&stored).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "GET->PUT round trip: {b}");
+    let (_, stored) = get(&st, uri).await;
+
+    let cases: [(&str, &str); 7] = [
+        (r#"[{"name":"x","scop":"shared"}]"#, "unknown member 'scop'"),
+        (r#"[{"name":"x","Final":true}]"#, "unknown member 'Final'"),
+        (r#"[{"name":"x","acl":{"manage":["owner"]}}]"#, "unknown acl member 'manage'"),
+        (r#"[{"name":"x","acl":{"read":["public"],"Write":["owner"]}}]"#, "unknown acl member 'Write'"),
+        (r#"{"dataProperties":[{"name":"x"}],"extra":1}"#, "unknown member 'extra'"),
+        (r#"[{"name":"x","bad\u0001":1}]"#, "unknown member 'bad\\\\u{1}'"),
+        (r#"[{"name":"x","acl":{"read":[],"write":[],"delete":[]}}]"#, "unknown acl member 'delete'"),
+    ];
+    for (body, needle) in cases {
+        let (s, b) = put(body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {b}");
+        assert!(b.contains("invalid-input") && b.contains(needle), "{body}: {b}");
+        assert!(b.contains("property 'x'") || body.contains("extra"), "{b}");
+        let (_, after) = get(&st, uri).await;
+        assert_eq!(stored, after, "a refused PUT must leave the prior declarations");
+    }
+    // Non-object declaration / acl stay 400.
+    for body in [r#"["x"]"#, r#"[{"name":"x","acl":["public"]}]"#] {
+        assert_eq!(put(body).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 /// Review fix (#816): a default nested past the bound is refused 400 and stores nothing.
 #[tokio::test]
 async fn management_props_refuses_a_default_nested_past_the_bound() {
@@ -9704,7 +9863,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 9] = [
+    let probes: [(&str, &str); 15] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
@@ -9753,6 +9912,54 @@ async fn wasm_proposal_surface_is_pinned() {
             "cm-implements-external-id",
             r#"(import "lbl" (external-id "x") (instance))"#,
         ),
+        // The rows below are off only because wasmtime's defaults leave them off, not because
+        // lifecycle.rs pins them (ADR-0082), except cm-async, which probes that pin, and
+        // cm-async-stackful, which the same pin shadows; see their notes. A shared global is the
+        // shared-everything-threads surface; it must not be accepted by a future default flip or
+        // dependency bump.
+        (
+            "shared-everything-threads",
+            "(core module (global (shared i32) (i32.const 0)))",
+        ),
+        // Component-model threading: a canonical thread builtin.
+        (
+            "cm-threading",
+            r#"(core type $ft (func (param i32)))
+               (core module $t (table (export "t") 1 funcref))
+               (core instance $ti (instantiate $t))
+               (alias core export $ti "t" (core table $tbl))
+               (core func (canon thread.new-indirect $ft (core table $tbl)))"#,
+        ),
+        // Component-model threading, a builtin with no prerequisites.
+        (
+            "cm-threading-index",
+            "(core func (canon thread.index))",
+        ),
+        // The component-model-async pin: an async lift with a callback, which only that
+        // feature gates.
+        (
+            "cm-async",
+            r#"(core module $s (func (export "f") (result i32) i32.const 0)
+                              (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "cbk") (type $at) (canon lift (core func $si "f") async (callback (core func $si "cb"))))"#,
+        ),
+        // Async-stackful: an async lift with no callback. The component-model-async pin
+        // refuses it first, since an `async` function type needs that feature, and no fixture
+        // can reach the stackful gate without it. It guards the case where both flip.
+        (
+            "cm-async-stackful",
+            r#"(core module $s (func (export "f")))
+               (core instance $si (instantiate $s))
+               (type $at (func async))
+               (func (export "stk") (type $at) (canon lift (core func $si "f") async))"#,
+        ),
+        // Stack switching: a continuation type.
+        (
+            "stack-switching",
+            "(core module (type $ft (func)) (type $ct (cont $ft)))",
+        ),
     ];
     // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
     // Without that, each would be refused 400 `invalid-component` for lacking the verb world's
@@ -9792,6 +9999,88 @@ async fn wasm_proposal_surface_is_pinned() {
             "{proposal} refusal should be a parse/compile failure: {body}"
         );
     }
+}
+
+/// restact#1067: the cap the `invalid-component` detail's wasmtime error chain is held to
+/// (characters of the whole `detail`, prefix included). The implementation mirrors it.
+const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
+
+/// The `detail` member of an RFC 9457 problem body.
+fn refusal_detail(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+    assert_eq!(v["restact_code"], "invalid-component", "{body}");
+    v["detail"].as_str().unwrap_or_else(|| panic!("no detail: {body}")).to_string()
+}
+
+/// No absolute filesystem path of this test's environment may leak into a detail.
+fn assert_no_host_paths(detail: &str, ctx: &str) {
+    let mut leaks = vec![env!("CARGO_MANIFEST_DIR").to_string(), std::env::temp_dir().display().to_string()];
+    for var in ["HOME", "CARGO_TARGET_DIR", "PWD"] {
+        if let Ok(v) = std::env::var(var) {
+            leaks.push(v);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        leaks.push(cwd.display().to_string());
+    }
+    for l in leaks.into_iter().filter(|l| l.len() > 1) {
+        assert!(!detail.contains(&l), "{ctx}: the detail leaks the host path {l}: {detail}");
+    }
+    assert!(!detail.contains("/home/") && !detail.contains("/tmp/"), "{ctx}: path-like text in the detail: {detail}");
+}
+
+/// restact#1067: a refusal for a rejected wasm feature names the feature, on every route that can
+/// produce `invalid-component` from a bad upload (POST /v1/modules, PUT /v1/<verb>/code). The
+/// rollback route replays bytes the host already accepted, so it cannot meet a refused feature.
+#[tokio::test]
+async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
+    let st = fresh_state();
+    // (probe, a substring wasmtime's validator chain carries for that proposal)
+    let probes: [(&str, &str, &str); 2] = [
+        ("exception-handling", "(core module (tag (param i32)))", "exception"),
+        ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+    ];
+    let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::link_at_deploy_tests::verb_component("")).await;
+    assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
+    for (name, extra, needle) in probes {
+        let bytes = crate::link_at_deploy_tests::verb_component(extra);
+        let (s, body) = upload(&st, "verb=dp:new&kind=function", Some("application/wasm"), &bytes).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name} deploy: {body}");
+        let d = refusal_detail(&body);
+        assert!(d.to_lowercase().contains(needle), "deploy/{name}: the detail must name the feature ({needle}): {d}");
+        assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "deploy/{name}: detail over the cap: {d}");
+        assert_no_host_paths(&d, &format!("deploy/{name}"));
+
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/dp:ok/code")
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .body(Body::from(bytes.clone()))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        let body = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name} PUT code: {body}");
+        let d = refusal_detail(&body);
+        assert!(d.to_lowercase().contains(needle), "put-code/{name}: the detail must name the feature ({needle}): {d}");
+        assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "put-code/{name}: detail over the cap: {d}");
+        assert_no_host_paths(&d, &format!("put-code/{name}"));
+    }
+}
+
+/// restact#1067: the detail is capped even when the error chain is long (wasmtime echoes an
+/// attacker-chosen 4 KiB import name into the chain: ~4.3 KB uncapped).
+#[tokio::test]
+async fn invalid_component_detail_is_capped() {
+    let st = fresh_state();
+    let label = "a".repeat(4096);
+    let extra = format!(r#"(import "[get]{label}" (func (result u32)))"#);
+    let bytes = crate::link_at_deploy_tests::verb_component(&extra);
+    let (s, body) = upload(&st, "verb=dp:cap&kind=function", Some("application/wasm"), &bytes).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    let d = refusal_detail(&body);
+    assert!(d.chars().count() <= INVALID_COMPONENT_DETAIL_CAP, "detail is {} chars", d.chars().count());
+    assert!(d.contains("failed to parse"), "a capped detail keeps the head of the chain: {d}");
+    assert_no_host_paths(&d, "cap");
 }
 
 #[tokio::test]
@@ -12744,6 +13033,122 @@ fn oidc_jwks_url_scheme_gate_unparseable_https_refused() {
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
 
+/// On these fixed routes OPTIONS and the method-mismatch 405 share one `Allow` string, the 405
+/// is a `method-not-allowed` problem, and a method answers 405 iff OPTIONS omits it (restact#1173).
+#[tokio::test]
+async fn fixed_routes_options_and_405_agree() {
+    // The admin routes are deny-by-default (404 for every method while off), so the table runs on
+    // a state with all three configured; the off state is pinned below.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(
+        with_reown_policy(with_reset_policy(fresh_state(), &["role:wizard"]), &["role:wizard"]),
+        &["role:wizard"],
+        snaps.path(),
+    );
+    let table: &[(&str, &[&str])] = &[
+        ("/v1", &["GET", "HEAD", "OPTIONS"]),
+        ("/v1/modules", &["POST", "OPTIONS"]),
+        ("/operations", &["GET", "HEAD", "OPTIONS"]),
+        ("/operations/some-id", &["GET", "HEAD", "DELETE", "OPTIONS"]),
+        ("/v1/tokens/sub", &["POST", "OPTIONS"]),
+        ("/v1/tokens/grants", &["POST", "GET", "HEAD", "OPTIONS"]),
+        ("/v1/tokens/grants/some-id", &["GET", "HEAD", "PATCH", "DELETE", "OPTIONS"]),
+        ("/v1/tokens/exchange", &["POST", "OPTIONS"]),
+        ("/v1/tokens/grants/redeem", &["POST", "OPTIONS"]),
+        ("/admin/reset", &["POST", "OPTIONS"]),
+        ("/admin/reown", &["POST", "OPTIONS"]),
+        ("/admin/checkpoint", &["POST", "OPTIONS"]),
+        ("/.well-known/restact", &["GET", "HEAD", "OPTIONS"]),
+        ("/openapi.json", &["GET", "HEAD", "OPTIONS"]),
+        ("/healthz", &["GET", "HEAD", "OPTIONS"]),
+        ("/readyz", &["GET", "HEAD", "OPTIONS"]),
+    ];
+    let allow_of = |h: &HeaderMap| {
+        h.get(header::ALLOW)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    // The ordinary router leaves the grants/exchange routes dark; `test_router` mounts them live.
+    async fn send_via(
+        st: &Arc<AppState>,
+        path: &str,
+        req: Request<Body>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let r = if path.starts_with("/v1/tokens/") && path != "/v1/tokens/sub" {
+            crate::grants::test_router(st)
+        } else {
+            router(st)
+        };
+        let resp = r.oneshot(req).await.unwrap();
+        let (s, h) = (resp.status(), resp.headers().clone());
+        (s, h, axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+    // Collect every failure so one run shows the whole gap.
+    let mut bad: Vec<String> = Vec::new();
+    for (path, expect) in table {
+        let req = |m: &str| Request::builder().method(m).uri(*path).body(Body::empty()).unwrap();
+        let (s, h, _) = send_via(&st, path, req("OPTIONS")).await;
+        let ao = allow_of(&h);
+        let grants_route = path.starts_with("/v1/tokens/") && *path != "/v1/tokens/sub";
+        let no_store = |h: &HeaderMap| {
+            h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("no-store"))
+        };
+        if grants_route && !no_store(&h) {
+            bad.push(format!("OPTIONS {path} lacks Cache-Control: no-store"));
+        }
+        for m in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            let (s, _, _) = send_via(&st, path, req(m)).await;
+            let listed = expect.contains(&m);
+            if listed == (s == StatusCode::METHOD_NOT_ALLOWED) {
+                bad.push(format!("{m} {path} -> {s}, listed in Allow: {listed}"));
+            }
+        }
+        if s != StatusCode::NO_CONTENT {
+            bad.push(format!("OPTIONS {path} -> {s}"));
+        }
+        let mut got: Vec<&str> = ao.split(", ").collect();
+        let mut want: Vec<&str> = expect.to_vec();
+        got.sort_unstable();
+        want.sort_unstable();
+        if got != want {
+            bad.push(format!("OPTIONS {path} Allow '{ao}', want set {want:?} joined with \", \""));
+        }
+        for m in ["FOO", "PUT"] {
+            let (s, h, body) = send_via(&st, path, req(m)).await;
+            if s != StatusCode::METHOD_NOT_ALLOWED {
+                bad.push(format!("{m} {path} -> {s}, want 405"));
+                continue;
+            }
+            if grants_route && !no_store(&h) {
+                bad.push(format!("{m} {path} 405 lacks Cache-Control: no-store"));
+            }
+            if allow_of(&h) != ao {
+                bad.push(format!("{m} {path} 405 Allow '{}' != OPTIONS '{ao}'", allow_of(&h)));
+            }
+            let ct = h.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()).unwrap_or("");
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["restact_code"].as_str().map(str::to_owned));
+            if !ct.starts_with("application/problem+json") || code.as_deref() != Some("method-not-allowed") {
+                bad.push(format!("{m} {path} 405 body not a method-not-allowed problem (ct '{ct}', code {code:?})"));
+            }
+        }
+    }
+    // Off, an admin route stays indistinguishable from no route: 404 for OPTIONS and a wrong
+    // method alike, never the 405 / Allow that would reveal it exists.
+    let off = fresh_state();
+    for path in ["/admin/reset", "/admin/reown", "/admin/checkpoint"] {
+        for m in ["OPTIONS", "PUT", "GET"] {
+            let req = Request::builder().method(m).uri(path).body(Body::empty()).unwrap();
+            let (s, h, _) = send_via(&off, path, req).await;
+            if s != StatusCode::NOT_FOUND || h.contains_key(header::ALLOW) {
+                bad.push(format!("{m} {path} while off -> {s}, Allow {:?} (want bare 404)", h.get(header::ALLOW)));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "#1173 mismatches:\n{}", bad.join("\n"));
+}
+
 #[tokio::test]
 async fn options_on_verbs_and_unknown() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -13531,6 +13936,8 @@ async fn schedules_and_subscriptions_register_and_fire() {
     );
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &bob).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = op_request(&st, "HEAD", &format!("/v1/schedules/{sched_id}"), Some(&bob)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "HEAD as a non-owner is as absent as GET");
     let (s, _) = get_as(&st, &format!("/v1/schedules/{sched_id}"), &alice).await;
     assert_eq!(s, StatusCode::OK);
 
@@ -14518,6 +14925,7 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
         created_at_unix: 0,
         last_fired_unix: 0,
         grant: None,
+        outcome: Default::default(),
     };
     st.regs.store.put_registration(&rec).unwrap();
     st.regs.live.write_safe().insert(rec.id.clone(), rec);
@@ -15170,6 +15578,7 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
             created_at_unix: 0,
             last_fired_unix: 0,
             grant: None,
+            outcome: Default::default(),
         };
         st.regs.store.put_registration(&rec).unwrap();
         st.regs.live.write_safe().insert(rec.id.clone(), rec);
@@ -15186,6 +15595,8 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
         assert_eq!(body.replace(' ', ""), format!(r#"{{"{key}":[]}}"#), "{noun} list: {body}");
         let (s, body) = op_request(&st, "GET", &format!("/v1/{noun}/{id}"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item GET: {body}");
+        let (s, body) = op_request(&st, "HEAD", &format!("/v1/{noun}/{id}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{noun} item HEAD: {body}");
         let (s, _) = op_request(&st, "GET", &format!("/v1/{noun}/no-such"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{noun} made-up id");
         let (s, body) = op_request(&st, "DELETE", &format!("/v1/{noun}/{id}"), None).await;
@@ -15200,6 +15611,8 @@ async fn anonymous_callers_own_no_registrations_when_auth_is_configured() {
     assert!(body.contains("sch-anon"), "{body}");
     let (s, _) = op_request(&open, "GET", "/v1/schedules/sch-anon", None).await;
     assert_eq!(s, StatusCode::OK);
+    let (s, body) = op_request(&open, "HEAD", "/v1/schedules/sch-anon", None).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, ""), "HEAD behaves as GET, no body");
 }
 
 // =========================================================================
@@ -18703,6 +19116,7 @@ fn rg_insert_pre_gate(
         created_at_unix: crate::store::now_unix(),
         last_fired_unix: crate::store::now_unix(),
         grant: None,
+        outcome: Default::default(),
     };
     st.regs.live.write().unwrap().insert(id.into(), rec);
 }
@@ -19031,9 +19445,15 @@ async fn delivery_tracks_revocation_and_regrant() {
 
 /// A coordinator that records every `claim_subscription_fire` call and otherwise defers to the in-process
 /// one.
-struct ClaimRecorder {
+pub(crate) struct ClaimRecorder {
     inner: crate::coordinator::InProcessCoordinator,
-    claims: std::sync::Mutex<Vec<(String, u64)>>,
+    pub(crate) claims: std::sync::Mutex<Vec<(String, u64)>>,
+    /// Each `claim_subscription_fires` call's ids, in call order.
+    pub(crate) batches: std::sync::Mutex<Vec<Vec<String>>>,
+    /// Subscription ids whose claims this "node" loses (a peer won them).
+    pub(crate) lose: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The next this-many `claim_subscription_fires` calls lose every id.
+    pub(crate) lose_batches: std::sync::Mutex<usize>,
 }
 
 impl crate::coordinator::Coordinator for ClaimRecorder {
@@ -19052,7 +19472,17 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
         self.claims.lock().unwrap().push((id.to_string(), seq));
-        self.inner.claim_subscription_fire(id, seq)
+        self.inner.claim_subscription_fire(id, seq) && !self.lose.lock().unwrap().contains(id)
+    }
+    fn claim_subscription_fires(&self, ids: &[&str], seq: u64) -> Vec<bool> {
+        self.batches.lock().unwrap().push(ids.iter().map(|s| s.to_string()).collect());
+        let lose_all = {
+            let mut n = self.lose_batches.lock().unwrap();
+            let lose = *n > 0;
+            *n = n.saturating_sub(1);
+            lose
+        };
+        ids.iter().map(|id| self.claim_subscription_fire(id, seq) && !lose_all).collect()
     }
     fn notify_registry_change(&self, route: &str) {
         self.inner.notify_registry_change(route)
@@ -19062,6 +19492,76 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     }
 }
 
+/// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
+pub(crate) fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
+    let rec = Arc::new(ClaimRecorder {
+        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
+        claims: Default::default(),
+        batches: Default::default(),
+        lose: Default::default(),
+        lose_batches: Default::default(),
+    });
+    let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    s.coordinator = rec.clone();
+    (Arc::new(s), rec)
+}
+
+/// restact#691: one event claims every matching subscription in ONE coordinator call, read-gate skips and
+/// deliveries alike, so the claim cost per event does not grow with one tenant's subscription count.
+/// Kills: a per-subscription claim call in `deliver_event`; a skip claimed outside the batch.
+#[tokio::test]
+async fn one_event_claims_its_subscriptions_in_one_batch() {
+    let Some(st) = rg_state(false) else { return };
+    let (st, rec) = with_claim_recorder(st);
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+    let mut ids = Vec::new();
+    for (who, target) in [(&bob, "bobw:mark"), (&alice, "alicew:mark")] {
+        let (s, b) = rg_subscribe(&st, who, "alice/shared", target, Some("onChange")).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        ids.push(serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string());
+    }
+    // Bob can no longer read the topic: his is a skip, alice's a delivery.
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 7)).await;
+    st.regs.firings_idle().await;
+    assert_eq!(fired, 1, "alice's delivery only");
+    let mut batches = rec.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "one claim call for the event: {batches:?}");
+    batches[0].sort();
+    ids.sort();
+    assert_eq!(batches[0], ids, "the one call carried both subscriptions");
+}
+
+/// restact#691: a subscription whose claim a peer won does not fire here, the one this node won does, and
+/// the loser's reserved queue room is released (the pool goes idle).
+/// Kills: claim results zipped against the wrong pending entry (the lost one fires: a cross-node duplicate);
+/// a loser's reservation kept (`firings_idle` never returns).
+#[tokio::test]
+async fn a_lost_claim_does_not_fire_and_releases_its_room() {
+    let Some(st) = rg_state(false) else { return };
+    let (st, rec) = with_claim_recorder(st);
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let bob_sub = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+    let (s, b) = rg_subscribe(&st, &alice, "alice/shared", "alicew:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    rec.lose.lock().unwrap().insert(bob_sub);
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 8)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), st.regs.firings_idle())
+        .await
+        .expect("the pool went idle: no reservation was leaked");
+    assert_eq!(fired, 1, "only the won claim fires");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the lost claim's target was not invoked");
+    assert_eq!(rg_n(&st, "alicew", &alice).await, 1, "the won claim's target was");
+}
+
 /// A delivery the read gate skips still takes the subscription's claim, with that subscription's id and the
 /// event's seq: the claim is what makes the skip final on a cluster (a peer that evaluates the event later
 /// cannot deliver it). No invocation happens.
@@ -19069,12 +19569,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 #[tokio::test]
 async fn subscription_skip_takes_the_claim() {
     let Some(st) = rg_state(false) else { return };
-    let rec = Arc::new(ClaimRecorder { inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())), claims: Default::default() });
-    let st = {
-        let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-        s.coordinator = rec.clone();
-        Arc::new(s)
-    };
+    let (st, rec) = with_claim_recorder(st);
     let (alice, bob, _, _) = rg_tokens();
     rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
     rg_upload_mark(&st, "bobw:mark", "", &bob).await;
@@ -28818,6 +29313,47 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     assert!(ok.is_ok(), "{ok:?}");
 }
 
+/// ADR-0148 cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
+/// conditional rules. Its `GET` tag is not the blob hash and (the new part, red today) not the
+/// bare sha256 of the readable map either; `If-Match` on the slot's mediated `PUT` and on `DELETE`
+/// is `400`; `If-None-Match: *` is `412` while the slot exists.
+#[tokio::test]
+async fn adr0148_mount_slot_keeps_its_conditional_rules_and_a_keyed_tag() {
+    let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let (s, h, body) = send(&st, Request::builder().method("GET").uri(&uri).header(header::AUTHORIZATION, format!("Bearer {alice}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a slot GET carries an ETag").to_string();
+    assert_ne!(tag, format!("\"{}\"", crate::store::sha256_hex(PRE_MOUNT_BLOB)), "not the blob hash");
+    let readable: crate::store::Attrs = serde_json::from_slice(&body).expect("the slot's readable map");
+    assert_ne!(
+        tag,
+        format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&readable))),
+        "ADR-0148 D2: the slot's tag is keyed, not a bare hash of its readable map"
+    );
+    let with = |method: &str, hdr: (&str, &str), body: &'static [u8]| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(hdr.0, hdr.1.to_string());
+        if !body.is_empty() {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        b.body(Body::from(body)).unwrap()
+    };
+    for (what, req) in [
+        ("PUT If-Match", with("PUT", ("if-match", &tag), br#"{"value":"rotated"}"#)),
+        ("DELETE If-Match", with("DELETE", ("if-match", &tag), b"")),
+    ] {
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: a slot has no ETag to match: {}", String::from_utf8_lossy(&b));
+    }
+    let (s, _, b) = send(&st, with("PUT", ("if-none-match", "*"), br#"{"value":"rotated"}"#)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "If-None-Match: * on an existing slot: {}", String::from_utf8_lossy(&b));
+}
+
 // =========================================================================
 // restact#816 (ADR-0136 D2, D4-D7): typed property values on the data plane, feature `typed-values`.
 // Every cell here fails on a host that still refuses a non-string member with 400.
@@ -28928,32 +29464,31 @@ async fn issue_816_dollar_members() {
     }
 }
 
-/// Cell 4 (D2): the ETag is sha256 of the JCS of the readable map; an all-string object's ETag is
-/// the legacy serde_json encoding.
+/// Cell 4 (D2), rewritten for ADR-0148 (restactd#252): the tag is keyed and path-bound, so it can
+/// no longer be recomputed from the readable map. What D2 still pins is that the tag is over the
+/// CANONICAL map: two writes at one path that normalize to the same canonical map keep one tag.
+/// The hand-written JCS check stays, on `canonical_json_map`.
 #[tokio::test]
 async fn issue_816_etag_is_over_the_canonical_map() {
     let st = crate::grants_tests::state_on(crate::grants_tests::backends().remove(0).store);
-    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5.0}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let t1 = t816_get(&st, "/v1/t816/etag").await.headers.get(header::ETAG).cloned().expect("ETag");
+    let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5}"#).await;
     assert!(r.status.is_success(), "{} {}", r.status, r.text);
     let g = t816_get(&st, "/v1/t816/etag").await;
+    assert_eq!(g.json["n"], serde_json::json!(5), "{}", g.text);
+    assert_eq!(g.headers.get(header::ETAG), Some(&t1), "`5.0` and `5` normalize to one canonical map, so one tag");
+
+    // Hand-written JCS for typed members.
+    let r = t816_put(&st, "/v1/t816/etag-h", r#"{"n":5,"a":"x","z":[true,{"k":1.5}]}"#).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let g = t816_get(&st, "/v1/t816/etag-h").await;
     let m: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(g.json.clone()).unwrap();
-    assert_eq!(m["n"], serde_json::json!(5), "{}", g.text);
-    let want = format!("\"{}\"", crate::store::sha256_hex(&crate::canonical_json::canonical_json_map(&m)));
-    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(want.as_str()), "{}", g.text);
-    // Hand-written JCS for the typed members only (the read view also carries `$owner`).
-    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
     let sub: std::collections::BTreeMap<String, serde_json::Value> =
         m.iter().filter(|(k, _)| !k.starts_with('$')).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let hand = r#"{"a":"x","n":5,"z":[true,{"k":1.5}]}"#;
     assert_eq!(String::from_utf8(crate::canonical_json::canonical_json_map(&sub)).unwrap(), hand);
-
-    // All-string: unchanged from the legacy encoding. (Written after the typed PUT so this test is
-    // red on the typed half; the legacy half pins that nothing regresses.)
-    let r = t816_put(&st, "/v1/t816/etag-s", r#"{"a":"x","b":"y"}"#).await;
-    assert!(r.status.is_success(), "{}", r.text);
-    let g = t816_get(&st, "/v1/t816/etag-s").await;
-    let sm: std::collections::BTreeMap<String, String> = serde_json::from_value(g.json.clone()).unwrap();
-    let legacy = format!("\"{}\"", crate::store::sha256_hex(&serde_json::to_vec(&sm).unwrap()));
-    assert_eq!(g.headers.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(legacy.as_str()));
 }
 
 /// Cell 5 (D4): `filter=key=literal` matches a string byte for byte, a non-string by canonical JSON.
@@ -29613,6 +30148,36 @@ mod issue_999_blob_read_fault {
         assert!(log.contains(&sha), "the log line must name the sha: {log}");
         assert!(log.contains("media/a\\x20b"), "the log line must name the path, escaped: {log}");
         assert!(!log.contains("media/a b"), "the path must be escaped in the log: {log}");
+    }
+
+    /// A dangling blob reached through `getBytesAt` traps and answers 500 `internal`, while a
+    /// script that types the same tag is refused `invalid-input` naming it. The fault store lives
+    /// in this process only, so this runs in-process.
+    #[tokio::test]
+    async fn a_script_verb_traps_to_internal_but_cannot_forge_it() {
+        if !artifact(JS_RUNNER).exists() {
+            require_js_or_skip("js-runner unavailable (ADR-0137)");
+            return;
+        }
+        let (st, fs, sha) = seeded();
+        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+        let alice = token("alice");
+        let q = "kind=action&lang=text/javascript&exec=public&object=allow";
+        let peek = r#"function invoke(i){ return String(obj.getBytesAt("media/logo") !== undefined); }"#;
+        let forge = r#"function invoke(i){ throw new Error("\u0001restact-host-error\u0001internal\u0001forged by the script"); }"#;
+        let (s, b) = upload_src_as(&st, &format!("verb=peek999:read&{q}"), &alice, "text/javascript", peek).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let (s, b) = upload_src_as(&st, &format!("verb=peek999:forge&{q}"), &alice, "text/javascript", forge).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let (s, b) = post_as(&st, "/v1/peek999:read", &alice, b"").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "true"), "control: the blob reads before the fault");
+        fs.hide_blob(&sha);
+        let (s, b) = post_as(&st, "/v1/peek999:read", &alice, b"").await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "a trapped blob read is the host's internal: {b}");
+        assert!(b.contains("\"restact_code\":\"internal\""), "{b}");
+        let (s, b) = post_as(&st, "/v1/peek999:forge", &alice, b"").await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(b.contains("\"restact_code\":\"invalid-input\"") && b.contains("internal"), "{b}");
     }
 
     /// 404 stays 404: absent, and not readable by the caller, even with every blob fault armed

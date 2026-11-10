@@ -1070,9 +1070,9 @@ async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
     }
 }
 
-/// M1: the framework-generated 405 on a live route carries `no-store` too.
+/// M1: the fallback 405 on a live route carries `no-store` too.
 #[tokio::test(flavor = "multi_thread")]
-async fn m1_framework_405_on_live_routes_is_no_store() {
+async fn m1_fallback_405_on_live_routes_is_no_store() {
     let b = backends().into_iter().next().expect("a backend");
     let st = state_on(b.store.clone());
     let at = token(&uniq("alice"));
