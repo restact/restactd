@@ -32,9 +32,9 @@ HTTP frame's deferred events).
 edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under ADR-0116 (the
 `request` and `response` interfaces and the four worlds of D24, which the draft's WIT text,
 stackumi/restact PR #90, names in place of its ten), the names below, replay identities that
-survive a restart (D21), and the sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The x-restact schema
-members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on
-a maintainer, and each readiness flip waits until PR #90 carries its token's sentences (D2).
+survive a restart (D21), webhook verification only over a durable store (D1, D21), and the
+sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The
+x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on a maintainer, and each readiness flip waits until PR #90 carries its token's sentences (D2).
 
 **Names.** The tokens `verb-http-handler` and `webhook-verification`; the draft's variables
 `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
@@ -84,14 +84,16 @@ Several of the draft's rules meet the engine as it stands:
   - `AppState.http_verbs: Option<HttpVerbsConfig>` is `Some` exactly when the first switch is on.
   - Its `webhooks: Option<WebhookConfig>` is `Some` exactly when both are on and a secrets mount is
     configured.
-  - Discovery advertises the two tokens from those fields, as it already does for
-    `secrets-management` and `mediated-egress`. Every gate below reads the same fields.
+  - Verification is offered only over a filesystem or PostgreSQL store (D21); the switch on with the
+    in-memory store refuses boot.
+  - Discovery advertises the two tokens from those fields, as for `secrets-management` and
+    `mediated-egress`; every gate below reads them.
   - Webhook verification switched on with no mount is not an error. The token is not advertised, and
     boot logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so
     webhook verification is not offered`.
   - **Dependent variables.** `RESTACT_VERB_HTTP_REQUEST_HEADERS`, `_REDIRECT_ORIGINS` and the three
     webhook limits are always parsed, and an invalid value refuses boot whatever the switches say,
-    so a typo shows at boot and not on the day the switch goes on. A valid one with no effect logs
+    so a typo shows at boot, not on the day the switch goes on. A valid one with no effect logs
     `warning: <VAR> has no effect while <SWITCH> is off` (under the release gate: `… has no effect:
     webhook verification is not in this release`), as does `RESTACT_WEBHOOK_VERIFICATION=on` with
     HTTP verbs off.
@@ -626,33 +628,30 @@ Several of the draft's rules meet the engine as it stands:
         node is Residual risk.
     - No special case remains for a disabled request timeout, since no lapse reads it.
   - **One behaviour on every store.** One table of cap semantics (host cap, owner cap, full,
-    retention) runs against Mem, Fs and PostgreSQL on an injected clock, so the stores can't drift
-    apart unnoticed.
-  - **Mem.** Memory only. A Mem host's deployments don't survive a restart either.
+    retention) runs against Mem, Fs and PostgreSQL on an injected clock, so the stores can't drift.
+    Mem is memory only, so verification is refused on it at boot (D1).
   - **Fs.** Accepted identities go to one append-only file of fixed-size records,
     `webhook-replay.log` at the store root. Each record holds the identity, the owner tag, the
     retain-until time and a state byte.
-    - `webhook_accept` runs on the blocking pool, appends under the guard's mutex and calls
-      `fdatasync` before the response is sent.
-    - The file is compacted at boot and when it reaches twice its live size, through a temporary
-      file renamed over it. Only the parent loads, compacts and cleans it (D13).
-    - Pending claims stay in memory.
+    - `webhook_accept` runs on the blocking pool, appends under the guard's mutex and calls `fdatasync`
+      before the response is sent.
+    - Compacted at boot and at twice its live size, through a temporary file renamed over it. Only
+      the parent loads, compacts and cleans it (D13). Pending claims stay in memory.
   - **A store artifact.** The file joins `STORE_ARTIFACTS` as a plain file, so `checkpoint_plan`
     takes it with the index files. A checkpoint copies it before `state/`; an identity is appended
     only after its delivery commits, so an identity in a snapshot always has its writes there too.
     The reverse can happen: a delivery committing during the copy may reach `state/` without its
-    identity and, after a restore, run once more, as after a crash. A restore replaces the file.
-    - An admin reset leaves the guard alone, on every store. A reset wipes the deployments and the
+    identity and run once more after a restore, as after a crash. A restore replaces the file.
+    - An admin reset leaves the guard alone, on Fs and PostgreSQL. A reset wipes the deployments and the
       reference objects, but the secret values and the senders remain, so a route redeployed with the
       same secret would otherwise accept old deliveries again; this also matches the reset contract,
-      "as a restart would". `wipe_all` skips the file as it skips the format stamp, so no store path
-      unlinks a file the guard holds open.
+      "as a restart would". `wipe_all` skips the file as it skips the format stamp.
   - **PostgreSQL.** A new table modelled on `idempotency`, with the owner tag, the holder token and
     `lapse_at` in each row, and indexes on `(owner, retain_until)` and on `retain_until`. Its
     migration takes the next free number when it is written, checked again against `main` when it
     merges, since the migration runner applies a late lower number without complaint.
     - Claims use `INSERT … ON CONFLICT` with the `lapse_at` test folded in, expired rows go in the
-      existing prune job, and every call runs in blocking context, as the other store calls do.
+      existing prune job, and every call runs in blocking context.
     - The caps test counts refreshed at most every 10 seconds, plus this node's claims since, so
       other nodes' claims can carry an owner or the host past a cap between refreshes. Mem and Fs
       count exactly.

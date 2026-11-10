@@ -40,7 +40,7 @@ T27 adds the `restact` CLI. Where this plan says "board item N", N is a consolid
 Amended a third time 2026-11-10 for the maintainer rulings above. **Unblocked by the rulings:** T1's
 merge (the `wit/` approval), T5a onward (ADR-0161 accepted), the Fs half of T17 (item 5), T22's
 switch-on (no longer waits on item 7), and T23's result shape. **Sizes changed:** T19 (+20, the
-default), T21a (+5, the `503` case), T23 (+10, the envelope), T17 (+5, the rename), T22 (+5, the
+default), T21a (+5, the `503` case), T23 (+10, the envelope), T17 (+5, the rename; +30, the durable-store rule), T22 (+5, the
 rows and cell), T1 and T14 (each -5, four worlds).
 
 Wording: a token is **switched on** when its task (T16 or T22) sets its readiness constant, which
@@ -660,6 +660,9 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
   - an accept or release with a token that is not the holder's changes nothing;
   - the fill gauge, and the 80% warning firing once per crossing;
   - `reset` keeps an accepted identity and clears an idempotency entry.
+  - **Durable store only (maintainer ruling 2026-11-10, ADR-0161 D1 and D21).**
+    - Boot with `RESTACT_WEBHOOK_VERIFICATION=on` on the in-memory store (no `RESTACT_DATA_DIR`, no PostgreSQL) refuses to start, naming the variable and the stores that keep identities; the same switch on Fs or PostgreSQL boots.
+    - On Fs and PostgreSQL an accepted identity is still `Accepted` after an operator reset (`wipe_all` plus restore of the data directory; the PostgreSQL reset), so a redeployed route with the same secret refuses the old delivery.
   - Fs:
     - an identity accepted before a simulated restart is `Accepted` after it, and a pending one is `Claimed`;
     - a torn last record is ignored, and a leftover `.tmp` is removed at boot;
@@ -675,6 +678,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
     - the prune removes an expired row whatever cutoff the leader passes;
     - with the refresh interval forced to zero, the owner cap gives `Full(Owner)` at its count.
   - **Inert variables.** `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` are parsed and validated on every boot, so a bad value refuses boot with the switch off; a valid one logs `warning: <VAR> has no effect while RESTACT_WEBHOOK_VERIFICATION is off`. Under the release gate (T26) the wording is `warning: <VAR> has no effect: webhook verification is not in this release`.
+  - **Host work for the durable-store rule (about 30 turns, test-engineer then host-engineer, inside this task).** Gate `WebhookConfig` construction in T3's `HttpVerbsConfig` on the store type (boot refusal above). Check that Fs `wipe_all` skips `webhook-replay.log` and that the PostgreSQL reset leaves `webhook_replay` alone (T17's commit `fd7478a7` does both; the tests above pin them). Give the T22 and m13 webhook legs and the `scripts/webhook-test.sh` cells a data directory. Docs: the `RESTACT_WEBHOOK_VERIFICATION` row in `docs/configuration.md` states the requirement and the refusal; the webhook cheat-sheet (T25) gets one line.
 - **Done when:** the cargo and postgres tests are green.
 
 ### T18: schemes and the MAC, pure
@@ -846,7 +850,7 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 - **Scope:**
   - Conformance checks gated on `webhook-verification`. They need a secret under the mount, so skip with a reason when setup can't write one. They cover each scheme's happy path and the main refusals.
   - Fill `service.httpVerbs.webhookSchemes`.
-  - Add the Fs restart cell to `scripts/webhook-test.sh`: an accepted github delivery stays a replay after a restart.
+  - Add the Fs restart cell to `scripts/webhook-test.sh`: an accepted github delivery stays a replay after a restart. Every webhook leg starts its host with `RESTACT_DATA_DIR` (T17's durable-store rule).
   - Add a PG leg, and the PostgreSQL cells in `scripts/postgres-test.sh`.
   - A conformance leg with a secrets mount, so these checks run in CI rather than skip; `hmac` and `sha2` in `conformance/Cargo.toml`, cleared by cargo-deny.
   - Set the token's readiness constant (T26), which turns `RESTACT_WEBHOOK_VERIFICATION` on by default.
@@ -1005,8 +1009,8 @@ Tests first, Done when, Touches (`wit/`, schema, SDK, runners, conformance, plug
 
 - **Implementer:** about 3,100 turns across 33 or 34 dispatches (30 tasks; T17, T21 and T23 take
   two each, and T19 may). The board's additions are T23's growth to about 170 and T27's 90 to 100;
-  T5's split keeps its 150. The rulings add about 35 (T19's default 20, T23's envelope 10, T21a's
-  `503` 5, T17's rename 5, T22's rows and cell 5, less 5 each on T1 and T14 for four worlds). The
+  T5's split keeps its 150. The rulings add about 65 (T19's default 20, T23's envelope 10, T21a's
+  `503` 5, T17's rename 5, T17's durable-store rule 30, T22's rows and cell 5, less 5 each on T1 and T14 for four worlds). The
   largest single dispatch is T21b (150).
 - **test-engineer:** about 1,000 turns. **Review and fix rounds:** about 1,300 turns, plus the
   A-security-14 review before T22.
