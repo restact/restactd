@@ -951,9 +951,74 @@ fn every_vector_keeps_its_accept_or_refuse_result_and_accepted_rows_are_sent_as_
                     assert!(ok, "{value:?} under {grant:?} was accepted");
                     assert!(!out.is_empty() && out.len() <= 2048, "{value:?}: {out:?}");
                     assert!(!out.contains('\\') && !out.bytes().any(|b| b < 0x20 || b == 0x7f), "{out:?}");
+                    assert_eq!(sent(&out, grant, &[PARTNER]), out, "{value:?} under {grant:?}: the sent value re-checks to itself");
                 }
                 Err(r) => assert!(!ok, "{value:?} under {grant:?}: {}", r.detail),
             }
         }
     }
+}
+
+#[test]
+fn a_path_that_resolves_to_a_network_path_reference_is_refused_under_every_grant() {
+    // Dot segments leave an empty first segment, so the serialization would read `//evil.example/x`.
+    for bad in [
+        "/.//evil.example/x",
+        "/..//evil.example/x",
+        "/a/..//evil.example/x",
+        "/%2e//evil.example/x",
+        "/a/%2e%2e//evil.example/x",
+        "/.//",
+    ] {
+        for grant in [NoGrant, SameOrigin, ListedOrigins] {
+            let r = check_location(bad, grant, &[PARTNER]);
+            assert!(r.is_err(), "{bad:?} under {grant:?} was sent as {r:?}");
+        }
+    }
+}
+
+#[test]
+fn dot_segment_rows_and_their_accepted_neighbours_serialize_to_themselves() {
+    for raw in [
+        "/a/./b/../c",
+        "/a/%2e%2e/b",
+        "/a/%2E%2E/b",
+        "/a/%2e/b",
+        "/a/b/..",
+        "/../x",
+        "/a/../../b?q=1#f",
+        "/./a//b",
+        "/a//b",
+        "/a/.//b",
+    ] {
+        let once = sent(raw, SameOrigin, &[]);
+        assert!(!once.starts_with("//"), "{raw:?} -> {once:?}");
+        assert_eq!(sent(&once, SameOrigin, &[]), once, "{raw:?}");
+    }
+    assert_eq!(sent("/./a//b", SameOrigin, &[]), "/a//b");
+}
+
+#[test]
+fn every_generated_path_is_refused_or_sent_as_a_stable_single_origin_path() {
+    let segs = [".", "..", "%2e", "%2E%2e", "", "a", "evil.example"];
+    let mut accepted = 0usize;
+    let mut stack: Vec<Vec<&str>> = segs.iter().map(|s| vec![*s]).collect();
+    while let Some(parts) = stack.pop() {
+        let value = format!("/{}", parts.join("/"));
+        for grant in [NoGrant, SameOrigin, ListedOrigins] {
+            if let Ok(out) = check_location(&value, grant, &[PARTNER]) {
+                accepted += 1;
+                assert!(out.starts_with('/') && !out.starts_with("//"), "{value:?} -> {out:?}");
+                assert_eq!(check_location(&out, grant, &[PARTNER]).as_deref(), Ok(out.as_str()), "{value:?} -> {out:?}");
+            }
+        }
+        if parts.len() < 4 {
+            for s in segs {
+                let mut next = parts.clone();
+                next.push(s);
+                stack.push(next);
+            }
+        }
+    }
+    assert!(accepted > 1000, "the sweep reached the accepting rows: {accepted}");
 }
