@@ -823,7 +823,6 @@ mod tests {
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        use sqlx::Connection as _;
         let Some(url) = op_url(what) else { return };
         let _lockers = with_lockers();
         let (base, query) =
@@ -1045,7 +1044,6 @@ mod tests {
         seed: &'static str,
         keys: &'static str,
     ) -> (Vec<i64>, Vec<String>) {
-        use sqlx::Connection as _;
         let mut c = crate::pg::test_support::raw_connect(url).await.expect("connect");
         sqlx::query("CREATE TABLE delete_log (n bigint NOT NULL)").execute(&mut c).await.expect("log table");
         sqlx::query(

@@ -306,7 +306,26 @@ struct Leg {
     _pg: Option<std::sync::RwLockReadGuard<'static, ()>>,
 }
 
+#[cfg(feature = "postgres")]
+type NodeScope = Option<crate::pg::test_support::Scope>;
+#[cfg(not(feature = "postgres"))]
+type NodeScope = Option<()>;
+
 fn legs() -> Vec<Leg> {
+    legs_with(false).0
+}
+
+/// [`legs`] for a test that also opens a second PostgreSQL node: both nodes' connections are reserved at
+/// once, after the shared lock is held (units held while waiting for the lock could deadlock against a
+/// writer of it). Keep the returned scope alive for the test.
+#[cfg(feature = "postgres")]
+fn legs_two_nodes() -> (Vec<Leg>, NodeScope) {
+    legs_with(true)
+}
+
+fn legs_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] two_nodes: bool) -> (Vec<Leg>, NodeScope) {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut scope: NodeScope = None;
     let mut v = vec![Leg {
         name: "mem",
         store: Arc::new(MemStore::new()),
@@ -327,6 +346,10 @@ fn legs() -> Vec<Leg> {
         Ok(url) if !url.is_empty() => {
             // Shared with the other suites' PostgreSQL legs: this test deletes only its own rows.
             let guard = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+            if two_nodes {
+                use crate::pg::test_support as ts;
+                scope = Some(ts::scope(ts::reserve(2 * ts::POOLS_WEIGHT)));
+            }
             let pg = crate::pg::test_support::connect(&url).expect("connect the PostgreSQL test backend");
             v.push(Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: Some(guard) });
         }
@@ -338,7 +361,7 @@ fn legs() -> Vec<Leg> {
             eprintln!("SKIP postgres leg of the schedule-delete tests: RESTACT_DATABASE_URL unset");
         }
     }
-    v
+    (v, scope)
 }
 
 async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<&str>, body: &str) -> (StatusCode, String) {
@@ -764,21 +787,14 @@ fn second_node(leg: &Leg, runner: &str, keep: &str) -> Option<Fx> {
     Some(b)
 }
 
-/// Reserve both nodes' connections before either connects, so two such tests cannot hold one each and wait on the other's.
-#[cfg(feature = "postgres")]
-fn reserve_two_nodes() -> Option<crate::pg::test_support::Scope> {
-    use crate::pg::test_support as ts;
-    std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()).map(|_| ts::scope(ts::reserve(2 * ts::POOLS_WEIGHT)))
-}
-
 /// A schedule that node B claimed, parked on B's wasm permit, is deleted (204) on node A. B must
 /// not start the firing: the check made just before the invoke reads the shared store.
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
     let Some(runner) = have_runner() else { return };
-    let _two_nodes = reserve_two_nodes();
-    for leg in legs() {
+    let (all_legs, _two_nodes) = legs_two_nodes();
+    for leg in all_legs {
         if leg.name != "postgres" {
             continue;
         }
@@ -821,8 +837,8 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
 #[tokio::test]
 async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
     let Some(runner) = have_runner() else { return };
-    let _two_nodes = reserve_two_nodes();
-    for leg in legs() {
+    let (all_legs, _two_nodes) = legs_two_nodes();
+    for leg in all_legs {
         if leg.name != "postgres" {
             continue;
         }

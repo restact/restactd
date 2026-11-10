@@ -67,27 +67,35 @@ enum PgGuard {
 pub(crate) static PG_SHARED: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub(crate) fn backends() -> Vec<Backend> {
-    backends_with(false, None)
+    backends_with(false, 0).0
 }
 
 /// As [`backends`], but the PostgreSQL backend is held exclusively (for a test
 /// that does something database-wide, such as an off-switch boot).
 pub(crate) fn backends_exclusive() -> Vec<Backend> {
-    backends_with(true, None)
+    backends_with(true, 0).0
 }
 
-/// As [`backends_exclusive`], with the PostgreSQL backend built over units the test already reserved
-/// (a test that also opens a second node reserves both at once).
+/// As [`backends_exclusive`], for a test that also opens `spare_nodes` more PostgreSQL nodes: the units for
+/// all of them are reserved in one request, AFTER the exclusive lock is held (a test holding units while it
+/// waits for the lock would deadlock against the readers that hold the lock and wait for units). The
+/// spare units are returned for the extra nodes.
 #[cfg(feature = "postgres")]
-pub(crate) fn backends_exclusive_in(budget: crate::pg::test_support::Budget) -> Vec<Backend> {
-    backends_with(true, Some(budget))
+pub(crate) fn backends_exclusive_with_spare(spare_nodes: u32) -> (Vec<Backend>, Option<crate::pg::test_support::Budget>) {
+    backends_with(true, spare_nodes)
 }
+
+#[cfg(feature = "postgres")]
+type Spare = Option<crate::pg::test_support::Budget>;
+#[cfg(not(feature = "postgres"))]
+type Spare = Option<()>;
 
 fn backends_with(
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool,
-    #[cfg(feature = "postgres")] mut pg_budget: Option<crate::pg::test_support::Budget>,
-    #[cfg(not(feature = "postgres"))] _pg_budget: Option<()>,
-) -> Vec<Backend> {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] spare_nodes: u32,
+) -> (Vec<Backend>, Spare) {
+    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
+    let mut spare: Spare = None;
     let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None, #[cfg(feature = "postgres")] _pg: None }];
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open(dir.path()).expect("open FsStore");
@@ -96,16 +104,15 @@ fn backends_with(
     {
         match std::env::var("RESTACT_DATABASE_URL") {
             Ok(url) if !url.is_empty() => {
+                use crate::pg::test_support as ts;
                 let guard = if exclusive {
                     PgGuard::Exclusive(PG_SHARED.write().unwrap_or_else(|e| e.into_inner()))
                 } else {
                     PgGuard::Shared(PG_SHARED.read().unwrap_or_else(|e| e.into_inner()))
                 };
-                let pg = match pg_budget.take() {
-                    Some(b) => crate::pg::test_support::connect_in(b, &url),
-                    None => crate::pg::test_support::connect(&url),
-                }
-                .expect("connect the PostgreSQL test backend");
+                let mut all = ts::reserve((1 + spare_nodes) * ts::POOLS_WEIGHT);
+                let pg = ts::connect_in(all.split(ts::POOLS_WEIGHT), &url).expect("connect the PostgreSQL test backend");
+                spare = Some(all);
                 v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard) });
             }
             _ => {
@@ -117,7 +124,7 @@ fn backends_with(
             }
         }
     }
-    v
+    (v, spare)
 }
 
 pub(crate) fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {

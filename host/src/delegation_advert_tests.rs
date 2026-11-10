@@ -1022,13 +1022,10 @@ fn second_pg_store(budget: crate::pg::test_support::Budget) -> Option<Arc<dyn St
 /// PostgreSQL database. SKIPs (loudly) without `RESTACT_DATABASE_URL`.
 #[cfg(feature = "postgres")]
 fn two_nodes() -> Option<(crate::grants_tests::Backend, Arc<dyn Store>)> {
-    // Both nodes are reserved before either connects, so two-node tests cannot hold one each and wait on the other's.
-    use crate::pg::test_support as ts;
-    let mut hold = ts::reserve(2 * ts::POOLS_WEIGHT);
-    let pg = crate::grants_tests::backends_exclusive_in(hold.split(ts::POOLS_WEIGHT))
-        .into_iter()
-        .find(|b| b.name == "postgres")?;
-    let other = second_pg_store(hold)?;
+    // Both nodes' units come from one reservation made under the exclusive lock, so two-node tests cannot hold one each and wait on the other's.
+    let (backends, spare) = crate::grants_tests::backends_exclusive_with_spare(1);
+    let pg = backends.into_iter().find(|b| b.name == "postgres")?;
+    let other = second_pg_store(spare?)?;
     Some((pg, other))
 }
 

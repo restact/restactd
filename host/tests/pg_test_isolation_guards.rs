@@ -22,6 +22,7 @@ const PLAINTEXT_WRITE_ALLOWED: &[(&str, &str)] = &[
     ("host/src/pg/mod.rs", "drop"),
     ("host/src/pg/mod.rs", "the_connect_audit_test_restores_the_plaintext_optout"),
     ("host/src/pg/mod.rs", "connect_options_default_require_then_optout_prefer"),
+    ("host/src/pg/mod.rs", "connect_options_pin_read_committed_beside_statement_timeout"),
     ("host/src/pg/mod.rs", "plaintext_optout_is_parsed_not_just_present"),
 ];
 

@@ -744,13 +744,15 @@ mod tests {
         scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, bounds(B, 10_000)), node(&url, bounds(B, 10_000)));
             let done = Arc::new(AtomicBool::new(false));
+            // Opened here, not in the task: a worker thread has no budget scope and would wait on the gate.
+            let mut sampler_conn = conn(&url).await;
             let sampler = {
-                let (done, url) = (done.clone(), url.clone());
+                let done = done.clone();
                 tokio::spawn(async move {
-                    let mut c = conn(&url).await;
+                    let c = &mut sampler_conn;
                     let (mut worst, mut reads) = (0i64, 0u32);
                     while !done.load(Ordering::SeqCst) {
-                        worst = worst.max(log_totals(&mut c).await.0);
+                        worst = worst.max(log_totals(c).await.0);
                         reads += 1;
                     }
                     (worst, reads)
@@ -1234,7 +1236,7 @@ mod tests {
     async fn pg_batched_subscription_claim_has_one_winner_across_two_nodes() {
         const ROUNDS: usize = 100;
         const IDS: [&str; 3] = ["s691x", "s691y", "s691z"];
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             for id in IDS {
                 a.store.put_registration(&sub_rec(id, "pgev/c691w")).expect("put");
@@ -1605,7 +1607,7 @@ mod tests {
     /// Kills: a node skipping the write from its own stale copy; an ok that does not reset the streak.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_an_ok_after_a_peers_error_is_recorded_though_this_nodes_copy_says_ok() {
-        scratch(|url| async move {
+        scratch_nodes(2, |url| async move {
             let mut c = conn(&url).await;
             let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
             let rec = sub_rec("s1002c", "pgev/outc");
