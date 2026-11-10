@@ -106,15 +106,15 @@ pub(crate) struct PgBackend {
 
 /// The per-pool connection caps of one backend.
 #[derive(Clone, Copy)]
-pub(crate) struct PoolSizes {
-    pub query: u32,
-    pub lock: u32,
-    pub listener: u32,
+struct PoolSizes {
+    query: u32,
+    lock: u32,
+    listener: u32,
 }
 
 impl PoolSizes {
     /// What a server uses: the env-tunable query and lock pools and a small listener pool.
-    pub(crate) fn from_env() -> Self {
+    fn from_env() -> Self {
         Self {
             query: env_u64("RESTACT_PG_POOL_SIZE", 16).max(1) as u32,
             lock: env_u64("RESTACT_PG_LOCK_POOL_SIZE", 16).max(1) as u32,
@@ -142,7 +142,7 @@ impl PgBackend {
     /// Connect to `url`, build the dedicated runtime, and run migrations. Safe to
     /// call from an async context: it bridges via [`run_blocking`] (never `block_on`
     /// on the caller), and on failure shuts the runtime down non-blocking.
-    pub(crate) fn connect_sized(url: &str, sizes: PoolSizes) -> io::Result<Arc<Self>> {
+    fn connect_sized(url: &str, sizes: PoolSizes) -> io::Result<Arc<Self>> {
         // Headroom for the concurrent load the parent drives: each object write runs
         // an advisory-lock holder + its query tasks, and every publish adds an
         // INSERT/NOTIFY + the LISTEN loop's catch-up SELECT (ADR-0050). Pool sizes are
@@ -251,6 +251,12 @@ impl PgBackend {
     #[cfg(test)]
     pub(crate) fn attach_budget(&self, budget: test_support::Budget) {
         let _ = self.budget.set(budget);
+    }
+
+    /// Units this backend holds.
+    #[cfg(test)]
+    pub(crate) fn budget_units(&self) -> u32 {
+        self.budget.get().map_or(0, |b| b.units())
     }
 
     /// A cloneable handle to the query pool (cheap — `PgPool` is an `Arc` inside).

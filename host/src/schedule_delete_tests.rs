@@ -351,8 +351,7 @@ fn legs_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] two
             // Shared with the other suites' PostgreSQL legs: this test deletes only its own rows.
             let guard = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
             if two_nodes {
-                use crate::pg::test_support as ts;
-                scope = Some(ts::scope(ts::reserve(2 * ts::POOLS_WEIGHT)));
+                scope = Some(crate::pg::test_support::scope_for(2, 0));
             }
             let pg = crate::pg::test_support::connect(&url).expect("connect the PostgreSQL test backend");
             v.push(Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: Some(guard) });

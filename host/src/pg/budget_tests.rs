@@ -2,10 +2,10 @@
 //!
 //! CI's postgres is a service container whose `max_connections` (100) cannot be raised, so the
 //! tests cap themselves. The shared test builder (`pg::test_support`) caps every pool at
-//! `TEST_POOL_MAX_CONNECTIONS`, and a process-wide permit count (`TEST_CONN_PERMITS`) limits how
-//! many tests hold a backend at once. `MAX_EXTRA_LOCKERS` is the most single connections
-//! (advisory-lock holders, raw `PgConnection`s) one permit holder may open beside its pools.
-//! The fix creates `test_support`; this file only states the contract.
+//! `TEST_POOL_MAX_CONNECTIONS` and holds connection units from a process-wide budget for the life
+//! of each backend. `TEST_CONN_PERMITS` sizes that budget (`TOTAL_UNITS`) in default backends.
+//! `MAX_EXTRA_LOCKERS` is the most single connections (advisory-lock holders, raw `PgConnection`s)
+//! a default backend's reservation covers beside its pools. This file states the contract.
 
 use super::test_support::{BACKEND_POOLS, MAX_EXTRA_LOCKERS, TEST_CONN_PERMITS, TEST_POOL_MAX_CONNECTIONS};
 

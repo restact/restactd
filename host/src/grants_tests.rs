@@ -80,15 +80,20 @@ pub(crate) fn backends_exclusive() -> Vec<Backend> {
 /// all of them are reserved in one request, AFTER the exclusive lock is held (a test holding units while it
 /// waits for the lock would deadlock against the readers that hold the lock and wait for units). The
 /// spare units are returned for the extra nodes.
+/// As [`backends`], reserving `spare_nodes` more nodes' units with the first (see below).
+pub(crate) fn backends_with_spare(spare_nodes: u32) -> (Vec<Backend>, Spare) {
+    backends_with(false, spare_nodes)
+}
+
 #[cfg(feature = "postgres")]
 pub(crate) fn backends_exclusive_with_spare(spare_nodes: u32) -> (Vec<Backend>, Option<crate::pg::test_support::Budget>) {
     backends_with(true, spare_nodes)
 }
 
 #[cfg(feature = "postgres")]
-type Spare = Option<crate::pg::test_support::Budget>;
+pub(crate) type Spare = Option<crate::pg::test_support::Budget>;
 #[cfg(not(feature = "postgres"))]
-type Spare = Option<()>;
+pub(crate) type Spare = Option<()>;
 
 fn backends_with(
     #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool,

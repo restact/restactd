@@ -30674,11 +30674,7 @@ async fn adv_inherit(st: Arc<AppState>, t: &str) {
 #[cfg(feature = "postgres")]
 fn pg_inherit_state() -> Option<Arc<AppState>> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())?;
-    let pg = {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        crate::pg::connect(&url).expect("connect postgres")
-    };
+    let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
     let mut exec = WasmtimeExecutor::new(pg.store).expect("exec");
     exec.set_policy_inheritance(true);
     let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());

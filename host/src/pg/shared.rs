@@ -591,15 +591,8 @@ mod tests {
         crate::pg::test_support::backend(url).expect("connect postgres")
     }
 
-    /// A scratch backend drawing its pools from the test's reserved scope.
-    fn lock_test_backend(url: &str) -> Arc<PgBackend> {
-        crate::pg::test_support::backend(url).expect("connect postgres")
-    }
-
-    /// Reserve one backend plus the locker allowance for a test that also opens raw connections.
     fn with_lockers() -> crate::pg::test_support::Scope {
-        use crate::pg::test_support as ts;
-        ts::scope(ts::reserve(ts::nodes_weight(1)))
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
     }
 
     fn op_url(what: &str) -> Option<String> {
@@ -867,7 +860,7 @@ mod tests {
             "pg_connections_pin_read_committed_on_a_repeatable_read_database",
             Some("default_transaction_isolation = 'repeatable read'"),
             |url| async move {
-                let backend = lock_test_backend(&url);
+                let backend = op_backend(&url);
                 let pool = backend.pool();
                 let level: String = backend
                     .block(async move {
@@ -894,7 +887,7 @@ mod tests {
         use sqlx::Connection as _;
         let Some(url) = op_url("pg_op_create_eviction_does_not_wait_on_locked_rows") else { return };
         let _lockers = with_lockers();
-        let backend = lock_test_backend(&url);
+        let backend = op_backend(&url);
         let s = Arc::new(PgSharedState::new(backend.clone()));
         let tag = random_op_suffix();
         let owner = format!("evict-lock-{tag}");
@@ -945,7 +938,7 @@ mod tests {
         use sqlx::Connection as _;
         let Some(url) = op_url("pg_op_create_eviction_ranks_held_rows_and_locks_only_targets") else { return };
         let _lockers = with_lockers();
-        let backend = lock_test_backend(&url);
+        let backend = op_backend(&url);
         let s = Arc::new(PgSharedState::new(backend.clone()));
         let tag = random_op_suffix();
         let owner = format!("evict-rank-{tag}");
@@ -995,7 +988,7 @@ mod tests {
     async fn pg_prune_does_not_wait_on_locked_rows() {
         use sqlx::Connection as _;
         with_scratch("pg_prune_does_not_wait_on_locked_rows", None, |url| async move {
-            let backend = lock_test_backend(&url);
+            let backend = op_backend(&url);
             let tag = random_op_suffix();
             let owner = format!("prune-lock-{tag}");
             let old = format!("pol-{tag}-");
@@ -1077,7 +1070,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_prune_operations_deletes_in_bounded_batches() {
         with_scratch("pg_prune_operations_deletes_in_bounded_batches", None, |url| async move {
-            drop(lock_test_backend(&url));
+            drop(op_backend(&url));
             // 3000 old settled rows, one old in-flight row, one recent settled row.
             let (sizes, left) = prune_logging_statements(
                 &url,
@@ -1103,7 +1096,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_prune_idempotency_deletes_in_bounded_batches() {
         with_scratch("pg_prune_idempotency_deletes_in_bounded_batches", None, |url| async move {
-            drop(lock_test_backend(&url));
+            drop(op_backend(&url));
             let (sizes, left) = prune_logging_statements(
                 &url,
                 "idempotency",

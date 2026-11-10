@@ -65,8 +65,20 @@ impl Gate {
         let mut st = self.lock();
         let ticket = st.next_ticket;
         st.next_ticket += 1;
+        let deadline = Instant::now() + GATE_WAIT;
         while st.serving != ticket || st.free < units {
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            let left = deadline.saturating_duration_since(Instant::now());
+            // A ticket abandoned by this panic would stall `serving`, but a timeout means the budget is leaked or
+            // held in pieces, and every later test is stuck behind it either way.
+            assert!(
+                !left.is_zero(),
+                "a PG test waited {GATE_WAIT:?} for {units} connection units: {} free of {}, ticket {ticket} \
+                 with {} being served; some test holds units it is not releasing (restact#1166)",
+                st.free,
+                self.total,
+                st.serving
+            );
+            st = self.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         st.free -= units;
         st.serving += 1;
@@ -79,6 +91,9 @@ impl Gate {
         self.cv.notify_all();
     }
 }
+
+/// Longer than any test holds a backend, so only a leak or a hold-and-wait reaches it.
+const GATE_WAIT: Duration = Duration::from_secs(300);
 
 static GATE: Gate = Gate::new(TOTAL_UNITS);
 
@@ -96,6 +111,10 @@ impl Drop for Budget {
 }
 
 impl Budget {
+    pub(crate) fn units(&self) -> u32 {
+        self.held
+    }
+
     /// Move `units` of this budget into a new one, for one more backend of the same test.
     pub(crate) fn split(&mut self, units: u32) -> Budget {
         assert!(
@@ -153,11 +172,6 @@ fn backend_budget() -> Budget {
 /// panics instead of waiting forever.
 pub(crate) fn reserve(units: u32) -> Budget {
     GATE.acquire(units)
-}
-
-/// Units for `nodes` backends and the locker allowance: what a test with several nodes reserves.
-pub(crate) fn nodes_weight(nodes: u32) -> u32 {
-    nodes * POOLS_WEIGHT + MAX_EXTRA_LOCKERS
 }
 
 fn test_sizes() -> PoolSizes {
@@ -254,17 +268,19 @@ pub(crate) fn backend_in(budget: Budget, url: &str) -> io::Result<Arc<PgBackend>
     Ok(b)
 }
 
-/// A raw connection to `url`, counted against the thread's scope (a test's locker allowance), or
-/// reserved alone when no scope is open (a test with no backend).
+/// A raw connection to `url`, counted against the thread's scope (a test's locker allowance). A connection
+/// outlives this call, so units reserved here would be released too early: open a [`scope`] first.
 pub(crate) async fn raw_connect(url: &str) -> sqlx::Result<sqlx::PgConnection> {
-    let _alone = AMBIENT.with(|a| match a.borrow_mut().as_mut() {
-        Some(b) => {
-            b.spend_one();
-            None
-        }
-        None => Some(reserve(1)),
+    AMBIENT.with(|a| match a.borrow_mut().as_mut() {
+        Some(b) => b.spend_one(),
+        None => panic!("a raw PG connection needs a test_support::scope reserved up front (restact#1166)"),
     });
     sqlx::PgConnection::connect(url).await
+}
+
+/// Reserve, and make the thread's scope, `nodes` backends plus `lockers` raw connections.
+pub(crate) fn scope_for(nodes: u32, lockers: u32) -> Scope {
+    scope(reserve(nodes * POOLS_WEIGHT + lockers))
 }
 
 #[cfg(test)]
@@ -303,9 +319,18 @@ mod tests {
         assert_eq!(G.lock().free, 6);
     }
 
+    /// A backend keeps its units for its whole life: without `attach_budget` they would return as soon as the
+    /// connect did, and the budget would bound nothing.
     #[test]
-    fn the_default_budget_fits_the_ceiling() {
-        assert_eq!(TOTAL_UNITS, TEST_CONN_PERMITS * BACKEND_WEIGHT);
-        assert!(BACKEND_WEIGHT >= nodes_weight(1));
+    fn a_backend_holds_its_units() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP a_backend_holds_its_units: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let b = backend(&url).expect("connect postgres");
+        assert!(b.budget_units() >= POOLS_WEIGHT, "the backend holds {} units", b.budget_units());
+        let pg = connect(&url).expect("connect postgres");
+        assert!(pg.event_transport.backend().budget_units() >= POOLS_WEIGHT);
     }
 }

@@ -2167,14 +2167,12 @@ mod tests {
 
     /// Reserve two backends up front for a two-node test.
     fn two_nodes() -> crate::pg::test_support::Scope {
-        use crate::pg::test_support as ts;
-        ts::scope(ts::reserve(2 * ts::POOLS_WEIGHT))
+        crate::pg::test_support::scope_for(2, 0)
     }
 
     /// Reserve a backend plus the locker allowance for a test that also opens raw connections.
     fn with_lockers() -> crate::pg::test_support::Scope {
-        use crate::pg::test_support as ts;
-        ts::scope(ts::reserve(ts::nodes_weight(1)))
+        crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS)
     }
 
     /// Every node of a `FORMAT JSON` plan tree, depth first.

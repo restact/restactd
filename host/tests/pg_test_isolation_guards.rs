@@ -11,38 +11,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The ONE place allowed to write `RESTACT_PG_ALLOW_PLAINTEXT` to a value of its own choosing,
-/// and to open PostgreSQL backends for tests. The fix creates it (`pg::test_support`, cfg(test)
-/// and postgres): it sets the opt-out only when unset (via `crate::env_switch`) and takes the
-/// process-wide connection permit before building a pool.
+/// and to open PostgreSQL backends for tests (`pg::test_support`, cfg(test) and postgres): it sets
+/// the opt-out only when unset and reserves connection units from the process-wide budget before
+/// building a pool.
 const SHARED_TEST_HELPER: &str = "host/src/pg/test_support.rs";
 
 /// `(file suffix, enclosing fn)` pairs that save, restore or deliberately vary the opt-out to
 /// test the refusal logic itself, rather than turning it on for a database-backed test.
 const PLAINTEXT_WRITE_ALLOWED: &[(&str, &str)] = &[
-    ("host/src/pg/mod.rs", "drop"),
+    ("host/src/pg/mod.rs", "PlaintextEnvRestore::drop"),
     ("host/src/pg/mod.rs", "the_connect_audit_test_restores_the_plaintext_optout"),
     ("host/src/pg/mod.rs", "connect_options_default_require_then_optout_prefer"),
     ("host/src/pg/mod.rs", "connect_options_pin_read_committed_beside_statement_timeout"),
     ("host/src/pg/mod.rs", "plaintext_optout_is_parsed_not_just_present"),
+    ("host/src/pg/mod.rs", "connect_options_refuses_plaintext_without_optout"),
+    ("host/src/pg/mod.rs", "connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret"),
 ];
+
+/// Tests that call a connect entry point with a URL it refuses before any connection opens.
+const CONNECT_REFUSAL_ALLOWED: &[(&str, &str)] =
+    &[("host/src/pg/mod.rs", "connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret")];
 
 /// Calls that open a PostgreSQL pool or connection. Matched on the blanked text.
 const CONNECT_PATTERNS: &[&str] = &[
     "PgPoolOptions",
     "PgPool::connect",
     "PgConnection::connect",
-    "pg::connect(",
-    "pg::connect_with_event_bounds(",
-    "pg::connect_with_object_cap(",
-    "pg::connect_worker(",
-    "pg::connect_audit(",
-    "pg::connect_reown(",
-    "PgBackend::connect(",
-    "PgBackend::connect_worker(",
-    "super::connect(",
-    "super::connect_with_event_bounds(",
-    "super::connect_with_object_cap(",
-    "connect_serialized(",
+    "PgListener::connect",
+    "connect_lazy",
+    "connect_sized(",
+    "connect_inner(",
+    "connect_with_object_cap(",
+    "connect_worker(",
+    "connect_audit(",
+    "connect_reown(",
 ];
 
 fn repo_root() -> PathBuf {
@@ -188,7 +190,8 @@ fn regions(blanked: &str) -> Regions {
         if !attr.contains("test") || attr.contains("not(") {
             continue;
         }
-        // Skip any further attributes, then read the item header up to `{` or `;`.
+        // Skip any further attributes, then read the item header up to a `{` or `;` outside parens and
+        // brackets (an array type's `;` is not a terminator).
         let mut p = from;
         loop {
             let rest = blanked[p..].trim_start();
@@ -199,7 +202,30 @@ fn regions(blanked: &str) -> Regions {
                 break;
             }
         }
-        let Some(end) = blanked[p..].find(['{', ';']).map(|e| p + e) else { continue };
+        // Only an item takes the region: a cfg'd field, initializer or statement does not open one.
+        let mut words = blanked[p..].split_whitespace();
+        let mut w = words.next().unwrap_or("");
+        if w.starts_with("pub") {
+            w = words.next().unwrap_or("");
+        }
+        const ITEMS: &[&str] = &["fn", "mod", "impl", "struct", "enum", "trait", "const", "static", "type", "use", "async", "unsafe", "extern", "macro_rules!"];
+        if !ITEMS.contains(&w) {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut end = None;
+        for (k, &c) in b.iter().enumerate().skip(p) {
+            match c {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'{' | b';' if depth == 0 => {
+                    end = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { continue };
         let header = blanked[p..end].trim();
         if header.starts_with("use ") || header.contains(" use ") || header.starts_with("pub use") {
             continue;
@@ -280,6 +306,15 @@ fn enclosing_fn(text: &str, off: usize) -> String {
             best = name;
         }
     }
+    // `drop` is in every guard type: name the impl so one allowlist entry cannot cover them all.
+    if best == "drop" {
+        if let Some(i) = head.rfind("impl") {
+            let hdr = &head[i..head[i..].find('{').map_or(head.len(), |e| i + e)];
+            if let Some(t) = hdr.split(" for ").nth(1) {
+                return format!("{}::drop", t.trim());
+            }
+        }
+    }
     best
 }
 
@@ -304,7 +339,7 @@ fn no_test_overwrites_the_plaintext_optout_outside_the_shared_helper() {
         // The variable name sits in a string literal, so look in the raw text for it and in the
         // blanked text for the call: a `set_var(` followed (after blanking) by empty quotes.
         let raw = fs::read_to_string(&s.path).unwrap();
-        for off in find_all(s, "set_var(") {
+        for off in find_all(s, "set_var(").chain(find_all(s, "remove_var(")) {
             let tail = &raw[off..(off + 120).min(raw.len())];
             if !tail.contains("\"RESTACT_PG_ALLOW_PLAINTEXT\"") {
                 continue;
@@ -333,7 +368,7 @@ fn the_plaintext_scan_sees_the_exempt_writes() {
     let raw = fs::read_to_string(repo_root().join("host/src/pg/mod.rs")).unwrap();
     assert!(raw.contains("fn the_connect_audit_test_restores_the_plaintext_optout"));
     let s = srcs.iter().find(|s| s.rel == "host/src/pg/mod.rs").expect("pg/mod.rs scanned");
-    let seen = find_all(s, "set_var(")
+    let seen = find_all(s, "set_var(").chain(find_all(s, "remove_var("))
         .filter(|&o| raw[o..(o + 120).min(raw.len())].contains("\"RESTACT_PG_ALLOW_PLAINTEXT\""))
         .count();
     assert!(seen >= 5, "the scan found only {seen} opt-out writes in pg/mod.rs; the scanner is broken");
@@ -341,7 +376,7 @@ fn the_plaintext_scan_sees_the_exempt_writes() {
 }
 
 /// restact#1166. Every PostgreSQL pool or connection a test opens goes through the shared test
-/// builder, which caps pool size and takes the process-wide permit. Production construction
+/// builder, which caps pool size and reserves connection units. Production construction
 /// (`PgBackend::connect_inner` and its callers outside cfg(test)) is out of scope by region.
 #[test]
 fn every_test_opened_postgres_pool_goes_through_the_shared_builder() {
@@ -353,6 +388,10 @@ fn every_test_opened_postgres_pool_goes_through_the_shared_builder() {
         }
         for pat in CONNECT_PATTERNS {
             for off in find_all(s, pat) {
+                let fname = enclosing_fn(&s.blanked, off);
+                if CONNECT_REFUSAL_ALLOWED.iter().any(|(f, n)| s.rel == *f && fname == *n) {
+                    continue;
+                }
                 if in_test(s, off) {
                     offenders.push(format!("{}:{} `{pat}`", s.rel, line_of(&s.blanked, off)));
                 }

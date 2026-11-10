@@ -552,7 +552,7 @@ mod tests {
         let slash = base.rfind('/').expect("database url has a database name");
         let name = format!("evlog{}", unique_suffix());
         let scratch_url = format!("{}/{name}{query}", &base[..slash]);
-        let _budget = crate::pg::test_support::scope(crate::pg::test_support::reserve(crate::pg::test_support::nodes_weight(nodes)));
+        let _budget = crate::pg::test_support::scope_for(nodes, crate::pg::test_support::MAX_EXTRA_LOCKERS);
         let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
         body(scratch_url).await;
