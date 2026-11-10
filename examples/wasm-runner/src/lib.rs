@@ -134,7 +134,12 @@ fn compile(engine: &Engine, bytes: &[u8]) -> Result<Component, InvocationError> 
 
 fn validate(bytes: &[u8]) -> Result<Vec<u8>, InvocationError> {
     let engine = engine()?;
-    compile(&engine, bytes)?;
+    let component = compile(&engine, bytes)?;
+    // The compiler build hands back the Pulley artifact for the host to store and pass to
+    // the runtime-only build's FRAME_RUN.
+    if cfg!(feature = "compiler") {
+        return component.serialize().map_err(|e| err("internal", e.to_string()));
+    }
     Ok(Vec::new())
 }
 
