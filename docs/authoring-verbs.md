@@ -175,7 +175,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
-  containing U+0000 with `invalid-input` before anything is buffered.
+  containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL. A property that is absent or not readable
   returns `None`; a store fault while reading it ends the invocation with `503`, as it does for

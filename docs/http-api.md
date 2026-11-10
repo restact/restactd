@@ -157,6 +157,16 @@ Boundaries:
   deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
   such a path as they refuse an `@` segment, and a compose target with one answers `not-found`; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
+- **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
+  character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at` and `remove-at`; the detail
+  names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
+  stored or published. A verb's `get-at` and `get-bytes-at` on such a path return none and `shape-at`
+  an empty shape; a compose target over the cap answers `not-found`, and a schedule or subscription
+  `target` or `topic` over it is `400 invalid-input` naming the cap. A deploy refuses a route whose
+  object part is over the cap, whatever `RESTACT_MAX_ROUTE_BYTES` says. The cap is the event-topic
+  cap, since an object's path is its topic. An object stored over the cap by an earlier host can no
+  longer be read or deleted over HTTP.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
@@ -482,7 +492,7 @@ curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
 A verb is an object; its facets are addressed as properties and operated on with ordinary HTTP
 methods. The conventional (RECOMMENDED, not required) names are below.
 
-`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback are not length-checked.
+`PUT …/code` and `PUT …/policy` can create a registration at the request's concrete route, so a route over `RESTACT_MAX_ROUTE_BYTES` (default 1024 bytes, counting the longer of the decoded route and its stored `{id}` form) is `400 invalid-input` there too; reads, `DELETE`, `PUT …/props` and rollback of a stored route are not checked against that bound, but no route's object part can exceed the 1024-byte object-path cap.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|

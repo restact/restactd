@@ -340,7 +340,7 @@ pub(crate) fn topic_key(topic: &str) -> [u8; 32] {
 }
 
 /// The longest topic a verb may publish to.
-pub const MAX_TOPIC_BYTES: usize = 1024;
+pub const MAX_TOPIC_BYTES: usize = crate::wasm_exec::MAX_OBJECT_PATH_BYTES;
 
 /// The default byte budget across every topic's ring.
 pub const DEFAULT_EVENT_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
