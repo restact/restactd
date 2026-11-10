@@ -255,6 +255,8 @@ const LEGACY_IDS: &[&str] = &[
     "CORE/RES-03",
     "CORE/RES-04",
     "CORE/RES-05",
+    "CORE/RESERVED-DELEG-AUD-01",
+    "CORE/RESERVED-READSET-01",
     "DISC/REFERENCE-DEPLOYMENT",
     "DISC/VERB-SUB-READ-GATE",
     "DISCOVERY/BADTOKEN-401",
@@ -298,6 +300,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/COND-01",
     "OPT/COND-02",
     "OPT/COND-03",
+    "OPT/ETAG-POLICY-01",
+    "OPT/ETAG-POLICY-02",
+    "OPT/ETAG-POLICY-03",
+    "OPT/ETAG-POLICY-BIN",
     "OPT/BINARY-01",
     "OPT/BINARY-02",
     "OPT/BINARY-03",
@@ -691,6 +697,16 @@ fn the_query_input_checks_are_core() {
     for id in ["CORE/QINPUT-01", "CORE/QINPUT-02"] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Core, "Verb invocation (the bare verb)"), "{id}");
+        assert!(Profile::Core.includes(id), "{id}");
+    }
+}
+
+/// The reserved Read-Set headers and delegated `aud` value are core rules (Extension specifications).
+#[test]
+fn the_reserved_name_checks_are_core() {
+    for id in ["CORE/RESERVED-READSET-01", "CORE/RESERVED-DELEG-AUD-01"] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, "Extension specifications"), "{id}");
         assert!(Profile::Core.includes(id), "{id}");
     }
 }

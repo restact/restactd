@@ -126,7 +126,7 @@ fn os_policy() -> OsPolicy {
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
 /// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
 /// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in a `script-frame` `InvocationError`. The host's `frame()` is the
+/// the message in an `internal` `InvocationError`. The host's `frame()` is the
 /// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
 /// runner has `parse_frame_*` below). Byte-for-byte identical to the JS runner.
 fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
@@ -154,7 +154,20 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// Wrap a host-capability error as a monty exception carrying the tagged code,
 /// to be raised into the script via `ExtFunctionResult::Error`.
 fn host_exc(code: &str, message: &str) -> MontyException {
-    MontyException::new(ExcType::RuntimeError, Some(format!("{HOST_ERR_TAG}{code}\u{1}{message}")))
+    let tagged = format!("{HOST_ERR_TAG}{code}\u{1}{message}");
+    if RUNNER_CODES.contains(&code) {
+        MINTED.with(|m| m.borrow_mut().insert(tagged.clone()));
+    }
+    MontyException::new(ExcType::RuntimeError, Some(tagged))
+}
+
+/// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
+
+thread_local! {
+    /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
+    /// itself is not mistaken for the host (ADR-0147).
+    static MINTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Map a propagating monty exception to an `InvocationError`. An uncaught host
@@ -164,7 +177,10 @@ fn exc_to_err(e: &MontyException) -> InvocationError {
     if let Some(msg) = e.message() {
         if let Some(rest) = msg.strip_prefix(HOST_ERR_TAG) {
             let (code, message) = rest.split_once('\u{1}').unwrap_or((rest, ""));
-            return InvocationError { code: code.to_string(), message: message.to_string() };
+            if !RUNNER_CODES.contains(&code) || MINTED.with(|m| m.borrow().contains(msg)) {
+                return InvocationError { code: code.to_string(), message: message.to_string() };
+            }
+            return err("invalid-input", format!("the verb raised '{code}', a code only the host may raise: {message}"));
         }
     }
     err("script-error", e.to_string())
@@ -1055,11 +1071,11 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("script-frame", m))?;
+        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
             FRAME_RUN => run(script, input),
             FRAME_VALIDATE => validate(script),
-            _ => Err(err("script-frame", "unknown script frame mode")),
+            _ => Err(err("internal", "unknown script frame mode")),
         }
     }
 }
@@ -1108,6 +1124,27 @@ mod tests {
         let empty = frame(FRAME_RUN, b"", b"");
         let (_, script, input) = parse_frame(&empty).unwrap();
         assert!(script.is_empty() && input.is_empty());
+    }
+
+    /// #1088: a payload the host would never build is a host fault, so the runner answers
+    /// `internal` (the detail keeps saying which part failed), never a runner-private code.
+    #[test]
+    fn a_malformed_frame_answers_internal() {
+        use super::{Component, Guest};
+        let mut oob = vec![0x52, 0x41, FRAME_RUN];
+        oob.extend_from_slice(&100u32.to_le_bytes());
+        oob.extend_from_slice(b"short");
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("empty", Vec::new()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
+            ("length out of bounds", oob),
+            ("unknown mode", frame(0x7f, b"code", b"")),
+        ];
+        for (label, payload) in cases {
+            let e = <Component as Guest>::invoke(payload).expect_err(label);
+            assert_eq!(e.code, "internal", "{label}");
+            assert!(!e.message.is_empty(), "{label}: the message names the fault");
+        }
     }
 
     #[test]

@@ -1344,14 +1344,9 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
     Ok(args)
 }
 
-/// Shape a successful host response body into a tool result: pretty-printed JSON text
-/// plus the raw body as `structured_content` — THE one success shape shared by a
-/// discovered verb's own `tools/call` (`bridge::call_tool`), `invoke_verb` (M8, same
-/// invocation surface by construction), and the data-plane reads
-/// (`list_objects`/`get_object`). `put_object`/`delete_object` don't use this — their
-/// host response is always an empty 2xx (201 on create, 204 on replace; see `put_object_success_result`/
-/// `delete_object_success_result` below), so their own success result instead names
-/// the object path that was written/deleted.
+/// A JSON value as a tool result: ONE text block holding its minified form, plus `structuredContent`
+/// when it is an object (D22). For the bridge's own values and the host's JSON management endpoints;
+/// a verb or object body goes through `body_result`, which keeps the body text as received.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     // M9 (D22): exactly ONE text block holding the minified body, plus
     // `structuredContent` — MCP's backwards-compatibility SHOULD for a tool with
@@ -1363,20 +1358,143 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     result
 }
 
-/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
-/// reject a result without an object `structuredContent`, so a non-object body (string, array,
-/// empty, or non-JSON as reported by the invocation's `is_json`) is a tool error. The body text is
-/// kept for debugging. An object body passes through unvalidated.
-pub(crate) fn object_output_result(body: Value, is_json: bool, route: &str) -> CallToolResult {
-    if is_json && body.is_object() {
-        return json_success_result(body);
+/// How a successful host body is presented, by media type (ADR-0153 over HTTP). Over HTTP an
+/// undeclared verb body arrives as `application/octet-stream`, indistinguishable from a declared
+/// one, so both are classified by content (SPEC-GAPS (l)).
+pub(crate) enum Body<'a> {
+    /// Parsed JSON; `text` is the body exactly as received, `mime` the Content-Type verbatim (`None` when undeclared).
+    Json { text: &'a str, value: Value, mime: Option<&'a str> },
+    /// UTF-8 text; `mime` is the response's Content-Type verbatim, `None` when undeclared.
+    Text { text: &'a str, mime: Option<&'a str> },
+    /// Everything else: `essence` is the lowercased media type (`None` when undeclared), `mime`
+    /// the Content-Type verbatim (`application/octet-stream` when undeclared).
+    Binary { essence: Option<String>, mime: &'a str },
+}
+
+pub(crate) fn classify_body<'a>(bytes: &'a [u8], content_type: Option<&'a str>) -> Body<'a> {
+    let declared = content_type.map(str::trim).filter(|c| !c.is_empty());
+    let essence = declared
+        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e != "application/octet-stream");
+    let is_json = essence.as_deref().is_none_or(|e| e == "application/json" || e.ends_with("+json"));
+    let textual = essence.as_deref().is_none_or(|e| {
+        e.starts_with("text/")
+            || is_json
+            || e == "application/xml"
+            || e.ends_with("+xml")
+            || matches!(e, "application/javascript" | "application/ecmascript" | "application/x-www-form-urlencoded")
+    });
+    let mime = declared.filter(|_| essence.is_some());
+    if textual {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if is_json {
+                if let Ok(value) = crate::mcp::strict_json::from_slice(bytes) {
+                    return Body::Json { text, value, mime };
+                }
+            }
+            return Body::Text { text, mime };
+        }
     }
-    let route = restact::output::sanitize_line(route);
+    Body::Binary { essence, mime: mime.unwrap_or("application/octet-stream") }
+}
+
+fn json_result(text: &str, value: Value) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    // MCP types `structuredContent` as an object: a string/array/number body is text only.
+    result.structured_content = value.is_object().then_some(value);
+    result
+}
+
+/// A successful host body as a tool result: JSON and text as one text block holding the body as
+/// received (`structuredContent` for a JSON object), anything else base64 of the exact bytes.
+pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -> CallToolResult {
+    let (essence, mime) = match classify_body(bytes, content_type) {
+        Body::Json { text, value, .. } => return json_result(text, value),
+        Body::Text { text, .. } => return CallToolResult::success(vec![ContentBlock::text(text)]),
+        Body::Binary { essence, mime } => (essence, mime),
+    };
+    let data = restact::cmdargs::base64_encode(bytes);
+    let block = match essence.as_deref() {
+        Some(e) if e.starts_with("image/") => ContentBlock::image(data, e),
+        Some(e) if e.starts_with("audio/") => ContentBlock::audio(data, e),
+        _ => ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime)),
+    };
+    CallToolResult::success(vec![block])
+}
+
+/// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
+/// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
+/// `/v1/` target. Any other problem, including the other 3xx, is `None`.
+pub(crate) fn redirect_success(
+    problem: &restact::problem::Problem,
+    base_url: &str,
+) -> Option<CallToolResult> {
+    let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
+    let location = problem.location.as_deref()?;
+    let mut structured = serde_json::Map::new();
+    structured.insert("status".into(), Value::from(status));
+    structured.insert("location".into(), Value::from(location));
+    structured.insert(
+        "contentType".into(),
+        problem.content_type.as_deref().map_or(Value::Null, Value::from),
+    );
+    let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
+    if let Some(path) = same_origin_object_path(location, base_url) {
+        let path = restact::output::sanitize_line(&path);
+        blocks.push(ContentBlock::text(format!("read it with get_object, path \"{path}\"")));
+    }
+    let mut result = CallToolResult::success(blocks);
+    result.structured_content = Some(Value::Object(structured));
+    Some(result)
+}
+
+/// The object path a `Location` names, when it is on the host's own origin under `{base path}/v1/`
+/// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
+fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
+    let base = reqwest::Url::parse(base_url).ok()?;
+    let target = base.join(location).ok()?;
+    if target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    let prefix = format!("{}/v1/", base.path().trim_end_matches('/'));
+    let rest = target.path().strip_prefix(&prefix).filter(|r| !r.is_empty())?;
+    restact::route::check_data_path("path", rest, "").ok()?;
+    Some(rest.to_string())
+}
+
+/// The result for a tool that advertises the verb's declared MCP `outputSchema` (ADR-0137 D8): strict clients
+/// reject a result without an object `structuredContent`, so a body that is not a JSON object under
+/// `classify_body` (a repeated member name included) is a tool error. The body text is
+/// kept for debugging. An object body passes through unvalidated.
+pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, route: &str) -> CallToolResult {
+    // The same classification as `body_result`, so a body with a repeated member name is not an object.
+    if let Body::Json { text, value, .. } = classify_body(bytes, content_type) {
+        if value.is_object() {
+            return json_result(text, value);
+        }
+    }
+    // The debug text is the body when it is UTF-8, else its size and type, never a lossy rendering.
+    let debug = match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => format!(
+            "{} bytes of {}",
+            bytes.len(),
+            restact::output::sanitize_line(content_type.unwrap_or("application/octet-stream"))
+        ),
+    };
     CallToolResult::error(vec![
         ContentBlock::text(format!(
-            "verb '{route}' returned non-object output; its declared outputSchema expects a JSON object"
+            "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
+            restact::output::sanitize_line(route)
         )),
-        ContentBlock::text(body.to_string()),
+        ContentBlock::text(debug),
     ])
 }
 
@@ -1460,8 +1578,9 @@ pub async fn get_object_impl(
         Err(err) => return host_failure(err),
     };
     match invocation {
-        Invocation::Ok { body, etag, .. } => {
-            let mut result = json_success_result(body);
+        Invocation::Ok { bytes, content_type, etag, .. } => {
+            let uri = crate::mcp::resources::build_uri(host.base_url(), &args.path);
+            let mut result = body_result(&bytes, content_type.as_deref(), &uri);
             // The host's ETag rides in `_meta.etag` so the body stays exactly the object;
             // `put_object`/`delete_object` take it back as `if_match` (restact#201).
             if let Some(etag) = etag {
@@ -4057,6 +4176,31 @@ mod tests {
     }
 
     #[test]
+    fn the_object_path_hint_needs_a_same_origin_path_get_object_accepts() {
+        let cases = [
+            ("http://h", "/v1/a/b", Some("a/b")),
+            ("http://h/api", "/api/v1/x", Some("x")),
+            ("http://h/api", "/v1/x", None),
+            ("http://h", "/v1/../admin", None),
+            ("http://h", "/v1/reports:latest", None),
+            ("http://h", "/v1/a%2Fb?x=1", None),
+            ("http://h", "https://h/v1/x", None),
+            ("http://h", "http://other/v1/x", None),
+            ("http://h", "http://u:p@h/v1/x", None),
+            ("http://h", "http://h:81/v1/x", None),
+            ("http://h", "http://h/v1/", None),
+            ("http://h", "http://h/v1/x", Some("x")),
+        ];
+        for (base, location, want) in cases {
+            assert_eq!(
+                same_origin_object_path(location, base).as_deref(),
+                want,
+                "{base} {location}"
+            );
+        }
+    }
+
+    #[test]
     fn json_success_result_is_one_minified_text_block_plus_structured_content() {
         let body = serde_json::json!({"a": 1, "nested": {"b": [1, 2, 3]}});
         let result = json_success_result(body.clone());
@@ -4078,22 +4222,169 @@ mod tests {
         assert_eq!(result.structured_content, Some(body));
     }
 
+    const URI: &str = "http://127.0.0.1:8080/v1/art/x";
+    // PNG signature then bytes that are not valid UTF-8.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
+
+    fn b64(bytes: &[u8]) -> String {
+        restact::cmdargs::base64_encode(bytes)
+    }
+
+    fn only_text(r: &CallToolResult) -> &str {
+        assert_eq!(r.content.len(), 1, "{r:?}");
+        &r.content[0].as_text().expect("a text block").text
+    }
+
+    /// The blob shape: one embedded resource whose contents are a blob of `bytes` with `mime`.
+    fn assert_blob(r: &CallToolResult, bytes: &[u8], mime: &str) {
+        assert_eq!(r.content.len(), 1, "{r:?}");
+        assert_eq!(r.structured_content, None);
+        let res = r.content[0].as_resource().expect("a resource block");
+        match &res.resource {
+            rmcp::model::ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } => {
+                assert_eq!(uri, URI);
+                assert_eq!(mime_type.as_deref(), Some(mime));
+                assert_eq!(blob, &b64(bytes));
+            }
+            other => panic!("expected blob contents, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn body_result_image_is_an_image_block_with_the_exact_bytes() {
+        let r = body_result(PNG, Some("image/png"), URI);
+        assert_eq!(r.content.len(), 1);
+        assert_eq!(r.structured_content, None);
+        let img = r.content[0].as_image().expect("an image block");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.data, b64(PNG));
+        assert_ne!(r.is_error, Some(true));
+    }
+
+    #[test]
+    fn body_result_audio_is_an_audio_block() {
+        let r = body_result(b"RIFF\xff\xfe", Some("audio/wav"), URI);
+        let a = r.content[0].as_audio().expect("an audio block");
+        assert_eq!(a.mime_type, "audio/wav");
+        assert_eq!(a.data, b64(b"RIFF\xff\xfe"));
+    }
+
+    #[test]
+    fn body_result_other_binary_is_a_blob_with_the_content_type_verbatim() {
+        let pdf = b"%PDF-1.7\xff\xfe";
+        assert_blob(&body_result(pdf, Some("application/pdf; v=1"), URI), pdf, "application/pdf; v=1");
+    }
+
+    #[test]
+    fn body_result_text_is_one_unchanged_text_block_without_structured_content() {
+        let r = body_result(b"42", Some("text/plain"), URI);
+        assert_eq!(only_text(&r), "42");
+        assert_eq!(r.structured_content, None);
+        let r = body_result(b"  {\"a\": 1}\n", Some("text/plain; charset=utf-8"), URI);
+        assert_eq!(only_text(&r), "  {\"a\": 1}\n", "text is never re-serialised");
+        assert_eq!(r.structured_content, None);
+    }
+
+    #[test]
+    fn body_result_invalid_utf8_declared_text_is_a_blob() {
+        let bad = b"caf\xe9";
+        assert_blob(
+            &body_result(bad, Some("text/plain; charset=utf-8"), URI),
+            bad,
+            "text/plain; charset=utf-8",
+        );
+    }
+
+    #[test]
+    fn body_result_json_object_is_structured_plus_one_exact_text_block() {
+        for ct in ["application/json", "application/problem+json; charset=utf-8"] {
+            let r = body_result(b"{ \"a\" : 1 }", Some(ct), URI);
+            assert_eq!(only_text(&r), "{ \"a\" : 1 }", "the body text is exactly as received: {ct}");
+            assert_eq!(r.structured_content, Some(json!({"a": 1})), "{ct}");
+        }
+    }
+
+    #[test]
+    fn body_result_unparseable_json_falls_back_to_text_then_blob() {
+        let r = body_result(b"{not json", Some("application/json"), URI);
+        assert_eq!(only_text(&r), "{not json");
+        assert_eq!(r.structured_content, None);
+        assert_blob(&body_result(b"\xff\xfe", Some("application/json"), URI), b"\xff\xfe", "application/json");
+    }
+
+    #[test]
+    fn body_result_undeclared_is_classified_by_content() {
+        for ct in [None, Some("application/octet-stream"), Some("Application/Octet-Stream; x=1"), Some("")] {
+            let r = body_result(br#"{"a":1}"#, ct, URI);
+            assert_eq!(r.structured_content, Some(json!({"a": 1})), "{ct:?}");
+            assert_eq!(only_text(&r), r#"{"a":1}"#);
+
+            let r = body_result(b"hello", ct, URI);
+            assert_eq!(only_text(&r), "hello", "{ct:?}");
+            assert_eq!(r.structured_content, None);
+
+            assert_blob(&body_result(PNG, ct, URI), PNG, "application/octet-stream");
+        }
+    }
+
+    #[test]
+    fn body_result_never_wraps_in_dollar_raw() {
+        for (bytes, ct) in [(&b"plain"[..], None), (PNG, Some("image/png")), (&b"x"[..], Some("text/plain"))] {
+            let dump = format!("{:?}", body_result(bytes, ct, URI));
+            assert!(!dump.contains("$raw"), "{dump}");
+        }
+    }
+
     #[test]
     fn a_tool_with_an_output_schema_errors_on_a_non_object_body() {
-        for body in [json!("hi"), json!([1]), json!(null), json!({"$raw": "plain"})] {
-            let r = object_output_result(body.clone(), body.get("$raw").is_none(), "demo:x");
-            assert_eq!(r.is_error, Some(true), "{body}");
+        for text in ["\"hi\"", "[1]", "null", r#"{"a":1,"a":2}"#, r#"{"x":{"a":1,"a":2}}"#] {
+            let r = object_output_result(text.as_bytes(), Some("application/json"), "demo:x");
+            assert_eq!(r.is_error, Some(true), "{text}");
             assert_eq!(r.structured_content, None);
             assert!(r.content[0].as_text().unwrap().text.contains("outputSchema"));
-            assert_eq!(r.content[1].as_text().unwrap().text, body.to_string());
+            assert_eq!(r.content[1].as_text().unwrap().text, text);
         }
+        // Non-JSON text: the debug text is the body itself.
+        let r = object_output_result(b"plain", Some("text/plain"), "demo:x");
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(r.content[1].as_text().unwrap().text, "plain");
+        // Binary: the byte count and Content-Type, not a lossy rendering.
+        let r = object_output_result(PNG, Some("image/png"), "demo:x");
+        assert_eq!(r.content[1].as_text().unwrap().text, format!("{} bytes of image/png", PNG.len()));
         // A verb whose real JSON is `{"$raw": ...}` is an object, not a non-JSON fallback.
-        let real = object_output_result(json!({"$raw": "x"}), true, "demo:x");
-        assert_ne!(real.is_error, Some(true));
-        assert_eq!(real.structured_content, Some(json!({"$raw": "x"})));
-        let ok = object_output_result(json!({"a": 1}), true, "demo:x");
-        assert_ne!(ok.is_error, Some(true));
-        assert_eq!(ok.structured_content, Some(json!({"a": 1})));
+        let r = object_output_result(br#"{"$raw": "x"}"#, None, "demo:x");
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(r.structured_content, Some(json!({"$raw": "x"})));
+        let r = object_output_result(b"{ \"a\": 1 }", Some("application/json"), "demo:x");
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(r.structured_content, Some(json!({"a": 1})));
+        assert_eq!(only_text(&r), "{ \"a\": 1 }");
+    }
+
+    #[test]
+    fn body_result_a_repeated_member_name_is_text_not_structured() {
+        for ct in [Some("application/json"), None] {
+            for text in [r#"{"a":1,"a":2}"#, r#"{"x":{"a":1,"a":2}}"#, r#"[{"a":1,"a":2}]"#] {
+                let r = body_result(text.as_bytes(), ct, URI);
+                assert_eq!(only_text(&r), text, "{ct:?}");
+                assert_eq!(r.structured_content, None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn body_result_a_non_object_json_body_is_one_exact_text_block() {
+        let r = body_result(b"[1]", Some("application/json"), URI);
+        assert_eq!(only_text(&r), "[1]");
+        assert_eq!(r.structured_content, None);
+    }
+
+    #[test]
+    fn body_result_media_type_is_case_insensitive_and_parameters_are_dropped_for_media_blocks() {
+        let r = body_result(PNG, Some("Image/PNG; x=1"), URI);
+        let img = r.content[0].as_image().expect("an image block");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.data, b64(PNG));
     }
 
     /// Only a DECLARED outputSchema marks the entry; an OpenAPI-derived one must not turn a
@@ -4419,6 +4710,14 @@ mod tests {
             "describe the declaration shape: {}",
             props["dataProperties"]
         );
+        // The host refuses unknown members (#1206), so the schema lists exactly its set.
+        let item = &props["dataProperties"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        let mut members: Vec<&str> = item["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["acl", "default", "final", "inherit", "name", "scope", "type"]);
+        assert_eq!(item["properties"]["acl"]["additionalProperties"], false);
+        assert!(item["properties"]["default"].get("type").is_none(), "default takes any non-null JSON");
     }
 
     #[test]

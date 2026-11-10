@@ -191,7 +191,7 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
 fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: Some("ws/{ws}/s/{n}"), updated_by: "restactd:reown" };
+    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: Some("ws/{ws}/s/{n}"), updated_by: "restactd:reown", lock_anchors: false };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
     let mut seen: Vec<String> = vec![];
@@ -222,7 +222,7 @@ fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
 fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: Some("ws/{ws}/s/{n}"), updated_by: "op" };
+    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: Some("ws/{ws}/s/{n}"), updated_by: "op", lock_anchors: false };
     let r = req("bob", "alice", "ws/a", true, true);
     let mut prog = Progress::default();
     let mut n = 0;
@@ -247,7 +247,7 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     let co = InProcessCoordinator::new(store.clone());
     fault.fail_put_attrs("ws/a/2");
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op" };
+    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
     let err = run(&env, &r, &mut prog, &mut |_| Ok(())).expect_err("stops");
@@ -276,7 +276,7 @@ fn the_audit_message_escapes_every_field() {
 fn an_on_item_error_stops_the_run_after_the_committed_item() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op" };
+    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
     let mut n = 0;
@@ -295,7 +295,7 @@ fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
     for dry in [true, false] {
         let (store, co) = seeded();
         let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
-        let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op" };
+        let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false };
         let r = req("bob", "alice", "ws/a", true, dry);
         let mut prog = Progress::default();
         let mut objects_offered = 0;
@@ -327,4 +327,63 @@ fn move_object_owner_moves_the_count_past_the_cap() {
     assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op"), Ok(true));
     assert_eq!(store.owner_object_count("alice").expect("count"), 2);
     assert_eq!(store.owner_object_count("bob").expect("count"), 0);
+}
+
+// ---- #1169: the coupled anchor's lock ----
+
+fn verb_owner(store: &dyn Store) -> String {
+    store.deployments_where(&|r| r == "ws/a:z").expect("list").pop().expect("the verb").owner
+}
+
+/// A thread holds the anchor `ws/a` lock; `run` (bob -> alice) is driven on this thread. The holder reports
+/// the owner of `ws/a:z` after `hold` (or, with `until_done`, whether `run` returned while it held the lock).
+fn run_while_anchor_held(lock_anchors: bool, until_done: bool) -> (String, String, bool) {
+    use std::sync::mpsc::channel;
+    // Verb only: an object move takes its own write lock on `ws/a`, which would block the control too.
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    put_verb(store.as_ref(), "ws/a:z", "bob", false, false);
+    let co = InProcessCoordinator::new(store.clone());
+    let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
+    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors };
+    let (held_tx, held_rx) = channel::<()>();
+    let (done_tx, done_rx) = channel::<()>();
+    let (seen_tx, seen_rx) = channel::<(String, bool)>();
+    std::thread::scope(|s| {
+        let (co, store) = (&co, &store);
+        s.spawn(move || {
+            use crate::coordinator::Coordinator;
+            co.with_locks(&["ws/a"], &mut || {
+                held_tx.send(()).unwrap();
+                let finished = if until_done {
+                    done_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    false
+                };
+                seen_tx.send((verb_owner(store.as_ref()), finished)).unwrap();
+                Ok(())
+            })
+            .expect("hold the anchor");
+        });
+        held_rx.recv().expect("the anchor lock is held");
+        let mut prog = Progress::default();
+        run(&env, &req("bob", "alice", "ws/a", true, false), &mut prog, &mut |_| Ok(())).expect("run");
+        let _ = done_tx.send(());
+    });
+    let (during, finished) = seen_rx.recv().unwrap();
+    (during, verb_owner(store.as_ref()), finished)
+}
+
+#[test]
+fn run_takes_the_anchor_lock_when_lock_anchors() {
+    let (during, after, _) = run_while_anchor_held(true, false);
+    assert_eq!(during, "bob", "the verb moved while another holder had the anchor lock");
+    assert_eq!(after, "alice", "the move completes once the anchor is released");
+}
+
+#[test]
+fn run_without_lock_anchors_takes_no_object_lock() {
+    let (during, after, finished) = run_while_anchor_held(false, true);
+    assert!(finished, "run must complete while the anchor lock is held (it takes no object lock)");
+    assert_eq!((during.as_str(), after.as_str()), ("alice", "alice"));
 }

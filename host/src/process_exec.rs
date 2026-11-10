@@ -1026,6 +1026,12 @@ impl Executor for ProcessExecutor {
         // invocation), so cross-node reload targets `inner` (ADR-0050).
         self.inner.reload_route(route)
     }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_held(route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_definitions(route)
+    }
     fn reload_all(&self) {
         self.inner.reload_all()
     }
@@ -1144,13 +1150,6 @@ impl Executor for ProcessExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         self.inner.object_put_blob_origin(object_path, principal, content_type, bytes, pre, origin)
     }
-    fn object_get_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<(String, Vec<u8>)> {
-        self.inner.object_get_blob(object_path, principal)
-    }
     fn object_get_blob_checked(
         &self,
         object_path: &str,
@@ -1174,7 +1173,7 @@ impl Executor for ProcessExecutor {
     }
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         // A policy check over already-committed shared-store state, not verb
-        // execution — safe to answer in-process, exactly like `object_get_blob`.
+        // execution — safe to answer in-process, exactly like `object_get_blob_checked`.
         self.inner.object_directly_readable(object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {
@@ -1215,6 +1214,9 @@ impl Executor for ProcessExecutor {
         pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
         self.inner.object_delete(object_path, principal, cascade, pre)
+    }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        self.inner.verb_creation_gate(route, owner)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)

@@ -9,6 +9,7 @@ sources:
   - path: host/src/wasm_exec/manage.rs
   - path: host/src/wasm_exec/frame.rs
   - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/clocks.rs
   - path: host/src/wasm_exec/native.rs
   - path: host/src/registry.rs
   - path: wit/world.wit
@@ -36,11 +37,11 @@ later capability additively in its own file (`wit/object.wit`, `wit/identity.wit
 The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
 which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,
 then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
-`not-found`), `invoke_core_resolved` (execute-policy check against the real caller, the `runs_as=owner`
+`not-found`, and a host-reserved code a verb may not raise survives only if the host minted it in this tree, else it is `invalid-input` naming the code; ADR-0147), `invoke_core_resolved` (execute-policy check against the real caller, the `runs_as=owner`
 switch AFTER that check, limits, then dispatch — component or native) and `run_tree`
-(one composition tree under one shared fuel budget). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
+(one composition tree under one shared fuel budget, and the tree's record of the codes the host minted: `TreeScope` makes it the thread's current record so `ie` can note every error the host hands a guest, and the root judges its result against it). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
 rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
-shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. `HostState` is the per-store state carrying the
+shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. The wall-clock deadline is one instant for the whole composition tree, created by `run_tree` from the root verb's limit (a tree started inside another, a lifecycle hook fired by a write in that tree, is also capped by that tree's deadline: `DeadlineScope` makes the deadline the thread's current one, as `TreeScope` does for the record) and started when the root frame is armed (so a wasm root's compile and snapshot load don't spend it), carried in `HostState`: each frame arms the lesser of its own limit and what remains, and a frame that would start after it returns a timeout. `clocks.rs` also caps a `wasi:random` call at 64 KiB. `instantiate_and_call` caps the live component handles per verb store at 10,000, and the linker shadows `wasi:io/streams` `write` and `blocking-write-and-flush` and `wasi:io/poll.poll` so the guest's list length is checked (64 KiB, 4096 bytes, 10,000 pollables) before it is lifted into host memory. `HostState` is the per-store state carrying the
 principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
 cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
 

@@ -6,16 +6,8 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
-use crate::http_util::{is_single_media_type, media_base};
+use crate::http_util::{is_json_media_type, is_single_media_type};
 use crate::preconditions::ReadPrecondition;
-
-/// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
-/// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
-/// JSON noun (property-merge), not a binary blob.
-fn is_json_media_type(ct: &str) -> bool {
-    let base = media_base(ct);
-    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
-}
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
 /// is refused here. Call it after authentication, before any authority or lookup decision.
@@ -34,37 +26,20 @@ pub(crate) fn refuse_repeated_member(
     crate::strict_json::repeat_refusal(body, path)
 }
 
-/// The object data plane (the noun; ADR-0023, feature `data-plane`). `GET`
-/// returns the object's stored representation as a JSON object (the properties
-/// the caller may read); `PUT` merges a JSON object of string-valued properties,
-/// honoring per-property write ACL and `final`. Values are strings until typed
-/// values land (ADR-0136 D8). Object-level ownership/policy is intentionally minimal in v1
-/// (reads filtered by per-property ACL; undeclared properties are public).
-/// A weak ETag over an object's representation: the sha256 of its RFC 8785
-/// canonical JSON. Stable for a given stored state + caller view, so it
-/// drives `If-None-Match` (304) caching and `If-Match` (412) optimistic
-/// concurrency on the data plane (ADR-0013 `conditional` level).
-pub(crate) fn object_etag(attrs: &crate::store::Attrs) -> String {
-    // RFC 8785 bytes (ADR-0136 D2): for an all-string map these equal serde_json's output.
-    // `canonical_json` is total (it never refuses a value), so every state gets its own hash.
-    let canonical = crate::canonical_json::canonical_json_map(attrs);
-    format!("\"{}\"", crate::store::sha256_hex(&canonical))
-}
-
-/// Does the `If-Match` header value `want` admit the object's `current` state?
+/// Does the `If-Match` header value `want` admit the object's current tag? `current` is
+/// `ExecCtx::current_etag`'s answer (`None` when absent or unreadable).
 /// MIN-7: accept `*` (any existing object) OR a COMMA-LIST of validators (RFC 9110
 /// §13.1.1), consistent with the management `:code` path — the data plane previously
 /// compared a single exact ETag only. An absent object satisfies no `If-Match`.
 pub(crate) fn if_match_satisfied(
-    current: &Option<crate::store::Attrs>,
+    current: &Option<String>,
     want: &str,
 ) -> bool {
     match current {
-        Some(attrs) => {
+        Some(tag) => {
             if want.trim() == "*" {
                 return true;
             }
-            let tag = object_etag(attrs);
             want.split(',').any(|t| t.trim() == tag)
         }
         None => false,
@@ -143,13 +118,10 @@ pub(crate) fn data_plane_op(
     let mount_match = crate::secrets::is_mount_path(state, object_path);
     match *method {
         Method::GET => {
-            // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
-            // branches on `$blob` instead of `object_get_blob` (which re-read for every
-            // JSON object) followed by `object_get`. Same ACL gates as before.
+            // One `get_attrs` → binary | JSON | absent: a single read branches on `$blob`.
             use crate::executors::ObjectRepr;
             match state.exec.object_get_repr(object_path, principal) {
-                ObjectRepr::Binary { content_type: ct, bytes } => {
-                    let etag = format!("\"{}\"", store::sha256_hex(&bytes));
+                ObjectRepr::Binary { content_type: ct, bytes, etag } => {
                     // Blob reads are ACL-gated per principal, so only a PRIVATE
                     // (browser) cache may hold them; the ETag revalidates after
                     // max-age. Without this a browser re-downloads every image on
@@ -205,10 +177,9 @@ pub(crate) fn data_plane_op(
                     }
                     resp
                 }
-                ObjectRepr::Json(attrs) => {
-                    // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
-                    // representation; an `If-None-Match` hit is a 304 (cache revalidation).
-                    let etag = object_etag(&attrs);
+                ObjectRepr::Json(attrs, etag) => {
+                    // Conditional GET (ADR-0013 `conditional`): the ADR-0148 tag; an
+                    // `If-None-Match` hit is a 304 (cache revalidation).
                     match pre.evaluate_read(Some(&etag)) {
                         Ok(()) => {}
                         Err(ReadPrecondition::Invalid(m)) => {

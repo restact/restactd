@@ -39,6 +39,10 @@ impl PgCoordinator {
 }
 
 impl Coordinator for PgCoordinator {
+    fn spans_nodes(&self) -> bool {
+        true
+    }
+
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.locks.lock_for(key)
     }
@@ -222,6 +226,102 @@ impl Coordinator for PgCoordinator {
             );
             false
         })
+    }
+
+    /// The single claim above over a set of subscriptions, statement for statement with `= ANY`: the
+    /// UPDATE, then the presence check for the ids it did not move, then the insert arm for any with no
+    /// cursor row. Same lock order, same per-id outcome, at most six round trips (restact#691).
+    ///
+    /// The UPDATE commits on its own, so its winners are decided even if a later step fails: an error
+    /// fails closed only for the ids still undecided, which, as in the single claim, wrote no row.
+    fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
+        use std::collections::HashSet;
+        if sub_ids.is_empty() {
+            return Vec::new();
+        }
+        let pool = self.backend.pool();
+        let ids: Vec<String> = sub_ids.iter().map(|s| s.to_string()).collect();
+        let seq = ev_seq as i64;
+        let (won, err): (HashSet<String>, Option<io::Error>) = self.backend.block(async move {
+            // Rows are locked in `sub_id` order, so two nodes' batches over overlapping id sets take
+            // their row locks in the same order and cannot deadlock. A plain multi-row UPDATE locks
+            // in scan order. Under READ COMMITTED a row a peer moved meanwhile is re-checked
+            // against `seq < $2` after its lock frees, and drops out.
+            let updated: Vec<String> = match sqlx::query_scalar(
+                "WITH locked AS (SELECT sub_id FROM subscription_cursors \
+                   WHERE sub_id = ANY($1) AND seq < $2 ORDER BY sub_id FOR UPDATE) \
+                 UPDATE subscription_cursors c SET seq = $2 FROM locked \
+                 WHERE c.sub_id = locked.sub_id AND c.seq < $2 RETURNING c.sub_id",
+            )
+            .bind(&ids)
+            .bind(seq)
+            .fetch_all(&pool)
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return Ok((HashSet::new(), Some(to_io(e)))),
+            };
+            let mut won: HashSet<String> = updated.into_iter().collect();
+            let rest: Vec<String> = ids.into_iter().filter(|i| !won.contains(i)).collect();
+            if rest.is_empty() {
+                return Ok((won, None));
+            }
+            let tail: io::Result<Vec<String>> = async {
+                let present: HashSet<String> =
+                    sqlx::query_scalar("SELECT sub_id FROM subscription_cursors WHERE sub_id = ANY($1)")
+                        .bind(&rest)
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(to_io)?
+                        .into_iter()
+                        .collect();
+                // A present cursor the UPDATE didn't move loses, as in the single claim.
+                let absent: Vec<String> = rest.into_iter().filter(|i| !present.contains(i)).collect();
+                if absent.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut tx = pool.begin().await.map_err(to_io)?;
+                // Load-bearing, not dead: it locks `registrations` BEFORE the INSERT locks the cursor
+                // table, TRUNCATE's order (see the single claim), so the two cannot deadlock.
+                sqlx::query("SELECT id FROM registrations WHERE id = ANY($1) AND kind = 'subscription'")
+                    .bind(&absent)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                let inserted: Vec<String> = sqlx::query_scalar(
+                    "INSERT INTO subscription_cursors (sub_id, seq) \
+                     SELECT r.id, $2 FROM registrations r WHERE r.id = ANY($1) AND r.kind = 'subscription' ORDER BY r.id \
+                     ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
+                     WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
+                )
+                .bind(&absent)
+                .bind(seq)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(to_io)?;
+                tx.commit().await.map_err(to_io)?;
+                Ok(inserted)
+            }
+            .await;
+            match tail {
+                Ok(inserted) => {
+                    won.extend(inserted);
+                    Ok((won, None))
+                }
+                Err(e) => Ok((won, Some(e))),
+            }
+        })
+        .unwrap_or_else(|e| (HashSet::new(), Some(e)));
+        if let Some(e) = err {
+            // Fail CLOSED for the undecided ids: a missed delivery beats a duplicate across nodes.
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "warning: subscription-fire claim failed for a batch of {} subscription(s), {} already won: {e}",
+                sub_ids.len(),
+                won.len()
+            );
+        }
+        sub_ids.iter().map(|id| won.contains(*id)).collect()
     }
 
     fn notify_registry_change(&self, route: &str) {

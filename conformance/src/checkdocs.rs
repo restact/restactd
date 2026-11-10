@@ -224,6 +224,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/RES-03" Core "Verb Resolution and Inheritance";
     "CORE/RES-04" Core "Verb Resolution and Inheritance";
     "CORE/RES-05" Core "Verb Resolution and Inheritance";
+    "CORE/RESERVED-DELEG-AUD-01" Core "Extension specifications";
+    "CORE/RESERVED-READSET-01" Core "Extension specifications";
     "DISC/REFERENCE-DEPLOYMENT" Core "Verb declaration (deployment profile)";
     "DISC/VERB-SUB-READ-GATE" Events "Verb subscriptions";
     "DISCOVERY/BADTOKEN-401" Core "Discovery";
@@ -267,6 +269,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/COND-01" Core "Consistency";
     "OPT/COND-02" Core "Consistency";
     "OPT/COND-03" Core "Consistency";
+    "OPT/ETAG-POLICY-01" Core "Consistency";
+    "OPT/ETAG-POLICY-02" Core "Consistency";
+    "OPT/ETAG-POLICY-03" Core "Consistency";
+    "OPT/ETAG-POLICY-BIN" Core "Consistency";
     "OPT/DATAPLANE-01" Core "Object data (the noun)";
     "OPT/BINARY-01" Objects "Relationship to REST:ACT";
     "OPT/BINARY-02" Objects "Relationship to REST:ACT";

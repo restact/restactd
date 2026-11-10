@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [45]
 summary: >-
   A schedule or subscription record shows its last firing: lastOutcome (ok, error, skipped), lastError {code, at},
@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0146 — Registration representation and firing outcomes
 
-**Status.** Proposed 2026-11-04. Amends [ADR-0045](0045-schedules-and-subscriptions.md). Later work on the
+**Status.** Accepted 2026-11-08 by Chris Byrd. Proposed 2026-11-04. Amends [ADR-0045](0045-schedules-and-subscriptions.md). Later work on the
 registration representation extends this record.
 
 A registrant could not tell a schedule that works from one that has failed every run since it was made.

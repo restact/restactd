@@ -211,26 +211,112 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// Convert a host HTTP response into an MCP tool result (D6.3: host refusals
 /// surface as tool errors carrying the `problem+json` machinery's own
 /// information, never fabricated success or silent empties) — the ONE
-/// conversion used for every tool (`invoke_verb`'s `invoke_op`/`invoke_action`
-/// response, `list_objects_op`'s, `data_plane_op`'s, and an `authenticate_request`
-/// failure alike), so they can never drift from each other.
-async fn response_to_tool_result(resp: axum::response::Response) -> CallToolResult {
+/// conversion used for every tool, so they can never drift from each other.
+///
+/// A success body is returned exactly as the verb produced it. A declared `Content-Type` classifies it;
+/// an undeclared one (the host's octet-stream fallback, marked `UndeclaredMediaType`) is classified by
+/// content: strict JSON, else valid UTF-8 as text, else a blob.
+/// A JSON type (`application/json`, `+json`) whose body parses with no repeated member name
+/// (U+0000 is admitted) and that the negotiated revision admits (an object; any value from
+/// `2026-07-28`) is `structuredContent` plus one text block of the body bytes. Any other
+/// valid-UTF-8 body of a textual or absent type is that text block alone. Everything else
+/// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
+/// `audio` block for those types, otherwise an embedded blob resource at `uri`, the URL of the
+/// equivalent HTTP request. A failure whose body is a JSON object is a structured tool error;
+/// any other failure body is a text error.
+async fn response_to_tool_result(
+    resp: axum::response::Response,
+    version: Option<&ProtocolVersion>,
+    uri: &str,
+) -> CallToolResult {
     let status = resp.status();
+    let undeclared = resp.extensions().get::<crate::invoke::UndeclaredMediaType>().is_some();
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
-    let value: Option<Value> = serde_json::from_slice(&bytes).ok();
-    match (status.is_success(), value) {
-        (true, Some(v)) => CallToolResult::structured(v),
-        (true, None) => CallToolResult::success(vec![ContentBlock::text(
-            String::from_utf8_lossy(&bytes).into_owned(),
-        )]),
-        (false, Some(v)) => CallToolResult::structured_error(v),
-        (false, None) => CallToolResult::error(vec![ContentBlock::text(format!(
+    if status.is_success() {
+        return success_result(&bytes, content_type.as_deref(), undeclared, version, uri);
+    }
+    match serde_json::from_slice::<Value>(&bytes).ok() {
+        Some(v) if v.is_object() => CallToolResult::structured_error(v),
+        _ => CallToolResult::error(vec![ContentBlock::text(format!(
             "HTTP {status}: {}",
             String::from_utf8_lossy(&bytes)
         ))]),
     }
+}
+
+fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
+    use base64::Engine as _;
+    // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
+    let content_type = if undeclared { None } else { content_type };
+    let essence = content_type
+        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+    let is_json = undeclared || essence.as_deref().is_some_and(|e| e == "application/json" || e.ends_with("+json"));
+    let textual = match essence.as_deref() {
+        None => true,
+        Some(e) => {
+            e.starts_with("text/")
+                || is_json
+                || e == "application/xml"
+                || e.ends_with("+xml")
+                || matches!(e, "application/javascript" | "application/ecmascript" | "application/x-www-form-urlencoded")
+        }
+    };
+    if textual {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            // Repeated keys only: the NUL refusal protects storage, and output is not stored.
+            if is_json {
+                if let Ok(v) = crate::strict_json::from_slice_allow_nul(bytes) {
+                    if v.is_object() || admits_any_structured(version) {
+                        let mut result = CallToolResult::structured(v);
+                        result.content = vec![ContentBlock::text(text)];
+                        return result;
+                    }
+                }
+            }
+            return CallToolResult::success(vec![ContentBlock::text(text)]);
+        }
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mime = essence.as_deref().unwrap_or("application/octet-stream");
+    let block = if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
+        ContentBlock::image(data, mime)
+    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
+        ContentBlock::audio(data, mime)
+    } else {
+        // The resource keeps the response's own Content-Type, parameters included.
+        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
+        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
+    };
+    CallToolResult::success(vec![block])
+}
+
+/// Percent-encode a route or object path for a resource uri: everything a URL path cannot carry
+/// raw, keeping `/` and `:` (the verb separator).
+fn encode_path(path: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+    const SET: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}');
+    utf8_percent_encode(path, SET).to_string()
+}
+
+/// `http://<Host of the /mcp request>`, the origin of the URL a tool's equivalent HTTP request has.
+fn request_origin(headers: &axum::http::HeaderMap) -> String {
+    let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    format!("http://{host}")
+}
+
+/// Whether the negotiated revision admits a non-object JSON value as `structuredContent`
+/// (SEP-2106, `2026-07-28` onward). An absent version counts as older; dated versions compare
+/// lexically, as rmcp's own revision checks do.
+fn admits_any_structured(version: Option<&ProtocolVersion>) -> bool {
+    version.is_some_and(|v| *v >= ProtocolVersion::V_2026_07_28)
 }
 
 /// `{"type":"object","properties":{...},"required":[...],"additionalProperties":false}` —
@@ -442,6 +528,7 @@ impl RestactMcpServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let headers = extract_headers(&context.extensions);
+        let version = context.protocol_version();
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
@@ -453,14 +540,14 @@ impl RestactMcpServer {
         .await
         {
             Ok(p) => p,
-            Err(resp) => return Ok(response_to_tool_result(resp).await),
+            Err(resp) => return Ok(response_to_tool_result(resp, version.as_ref(), &format!("{}/mcp", request_origin(&headers))).await),
         };
 
         // ADR-0109 D7: the remote MCP facet is refused under delegation, for
         // every tool, whatever the grant (the consumer's agents use the
         // `restact mcp` bridge over HTTP instead).
         if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
-            return Ok(response_to_tool_result(resp).await);
+            return Ok(response_to_tool_result(resp, version.as_ref(), &format!("{}/mcp", request_origin(&headers))).await);
         }
 
         // D3/D6: a path-scoped sub-token (ADR-0092) is refused centrally, for
@@ -487,10 +574,13 @@ impl RestactMcpServer {
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         match name {
-            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg).await,
+            INVOKE_VERB_TOOL => {
+                let origin = request_origin(&headers);
+                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin).await
+            }
             LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
-            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal).await),
+            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
+            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers)).await),
             other => Err(McpError::invalid_params(
                 format!("unknown tool '{other}'"),
                 None,
@@ -504,6 +594,8 @@ impl RestactMcpServer {
         principal: Principal,
         headers: axum::http::HeaderMap,
         deleg: Option<crate::delegation::Delegation>,
+        version: Option<&ProtocolVersion>,
+        origin: &str,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -571,7 +663,7 @@ impl RestactMcpServer {
         } else {
             invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
         };
-        Ok(response_to_tool_result(resp).await)
+        Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
 
     fn list_verbs(&self, principal: &Principal) -> CallToolResult {
@@ -587,7 +679,7 @@ impl RestactMcpServer {
         CallToolResult::structured(serde_json::json!({ "verbs": verbs }))
     }
 
-    async fn list_objects(&self, args: JsonObject, principal: &Principal) -> CallToolResult {
+    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
         let prefix = args
             .get("prefix")
             .and_then(Value::as_str)
@@ -616,7 +708,7 @@ impl RestactMcpServer {
             None,
             (!head.is_empty()).then_some(head),
         );
-        let result = response_to_tool_result(resp).await;
+        let result = response_to_tool_result(resp, version, &format!("{origin}/v1")).await;
         if tail.is_empty() {
             result
         } else {
@@ -624,7 +716,7 @@ impl RestactMcpServer {
         }
     }
 
-    async fn get_object(&self, args: JsonObject, principal: &Principal) -> CallToolResult {
+    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
@@ -644,7 +736,7 @@ impl RestactMcpServer {
             false,
             crate::ancestry_guard::CreateOrigin::REQUEST,
         );
-        response_to_tool_result(resp).await
+        response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')))).await
     }
 }
 
@@ -930,7 +1022,9 @@ mod tests {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let handler: NativeHandler =
-            Arc::new(|_ctx| Ok(serde_json::to_vec(&json!({"ok": true})).unwrap()));
+            Arc::new(|_ctx| {
+                Ok(serde_json::to_vec(&json!({"ok": true})).unwrap())
+            });
         exec.register_native_verb(route, NativeVerbSpec::new(kind, policy), handler);
         with_mcp_enabled(mk_state(Arc::new(exec), jwt, Default::default()))
     }
@@ -1024,6 +1118,485 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["isError"], false);
         assert_eq!(body["result"]["structuredContent"]["ok"], true);
+    }
+
+    /// A native verb whose handler returns exactly `body` (odd spacing kept on purpose, so a
+    /// re-serialisation is visible), as the facet's `invoke_verb` and the HTTP plane both see it.
+    fn state_with_raw_body(route: &str, body: &'static str) -> Arc<AppState> {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let handler: NativeHandler = Arc::new(move |_ctx| {
+            Ok(body.as_bytes().to_vec())
+        });
+        exec.register_native_verb(
+            route,
+            NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
+            handler,
+        );
+        with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()))
+    }
+
+    /// The verb's own HTTP body, via the data plane, for the byte-for-byte comparison.
+    async fn http_body(state: &Arc<AppState>, route: &str) -> String {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/{route}"))
+            .header(header::HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A `2026-07-28` `tools/call`: the version rides the header and the per-request `_meta`.
+    async fn mcp_call_2026(state: &Arc<AppState>, route: &str) -> (StatusCode, Value) {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "invoke_verb", "arguments": {"route": route},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "invoke_verb")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        send(state, req).await
+    }
+
+    /// On the revisions that type `structuredContent` as an object (2025-06-18, 2025-11-25) a
+    /// non-object JSON success, or a body with repeated keys, is text only: the field is absent
+    /// and the text is the HTTP body unchanged.
+    async fn assert_non_object_result_is_text(route: &'static str, body: &'static str) {
+        let state = state_with_raw_body(route, body);
+        let http = http_body(&state, route).await;
+        assert_eq!(http, body, "the HTTP plane must carry the handler's bytes");
+        let (status, resp) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "invoke_verb", json!({"route": route})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert!(resp["result"].get("structuredContent").is_none(), "structuredContent must be absent: {resp}");
+        let content = resp["result"]["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 1, "one text block: {resp}");
+        assert_eq!(content[0]["type"], "text", "{resp}");
+        assert_eq!(content[0]["text"], http.as_str(), "text is the HTTP body byte for byte: {resp}");
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_array_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:arr", "[1, 2,  {\"a\" : 3}]").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_string_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:str", "\"hello\"").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_number_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:num", "42").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_null_result_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:nul", "null").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_repeated_key_object_is_text_not_structured() {
+        assert_non_object_result_is_text("demo:dup", "{\"a\":1,\"a\":2}").await;
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_object_result_is_structured_exactly() {
+        let state = state_with_raw_body("demo:obj", "{\"a\": [1, 2], \"b\": null}");
+        let (status, resp) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "invoke_verb", json!({"route": "demo:obj"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert_eq!(resp["result"]["structuredContent"], json!({"a": [1, 2], "b": null}), "{resp}");
+        assert_eq!(resp["result"]["content"][0]["text"], "{\"a\": [1, 2], \"b\": null}", "{resp}");
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_2026_07_28_non_object_results_are_structured() {
+        for (route, body, want) in [
+            ("demo:arr", "[1,  2]", json!([1, 2])),
+            ("demo:str", "\"hi\"", json!("hi")),
+            ("demo:num", "42", json!(42)),
+            ("demo:nul", "null", Value::Null),
+        ] {
+            let state = state_with_raw_body(route, body);
+            let (status, resp) = mcp_call_2026(&state, route).await;
+            assert_eq!(status, StatusCode::OK, "{resp}");
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            assert_eq!(resp["result"].get("structuredContent"), Some(&want), "{resp}");
+            assert_eq!(resp["result"]["content"][0]["text"], body, "{resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_2026_07_28_repeated_key_object_is_text_only() {
+        let state = state_with_raw_body("demo:dup", "{\"a\":1,\"a\":2}");
+        let (_, resp) = mcp_call_2026(&state, "demo:dup").await;
+        assert!(resp["result"].get("structuredContent").is_none(), "{resp}");
+        assert_eq!(resp["result"]["content"][0]["text"], "{\"a\":1,\"a\":2}", "{resp}");
+    }
+
+    // ---- restactd#1142: a success body is classified by Content-Type and never rewritten ----
+
+    use base64::Engine as _;
+
+    /// A native verb answering exactly `body` under `content_type` (none: the host's default).
+    fn state_with_typed_body(route: &str, content_type: Option<&'static str>, body: Vec<u8>) -> Arc<AppState> {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let handler: NativeHandler = Arc::new(move |ctx| {
+            if let Some(ct) = content_type {
+                ctx.set_content_type(ct);
+            }
+            Ok(body.clone())
+        });
+        exec.register_native_verb(
+            route,
+            NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
+            handler,
+        );
+        with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()))
+    }
+
+    /// A native verb that declares `produces` (no runtime `set_content_type`) and returns `body`.
+    fn state_with_produces(route: &str, produces: &str, body: Vec<u8>) -> Arc<AppState> {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("build executor");
+        let handler: NativeHandler = Arc::new(move |_ctx| Ok(body.clone()));
+        let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous"));
+        spec.produces = Some(produces.to_string());
+        exec.register_native_verb(route, spec, handler);
+        with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()))
+    }
+
+    /// A verb with no declared type and a JSON object body is structured, with the text block.
+    #[tokio::test]
+    async fn undeclared_json_object_is_structured_with_text() {
+        let body = r#"{ "a" : 1 }"#;
+        let state = state_with_raw_body("demo:u", body);
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:u").await;
+        assert_eq!(result["structuredContent"], json!({"a": 1}), "{result}");
+        assert_eq!(result["content"][0]["text"], body, "{result}");
+    }
+
+    /// An undeclared UTF-8 body that is not JSON is one text block.
+    #[tokio::test]
+    async fn undeclared_utf8_non_json_is_text() {
+        let state = state_with_raw_body("demo:t", "hello, world");
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:t").await;
+        assert!(result.get("structuredContent").is_none(), "{result}");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(result["content"][0]["text"], "hello, world", "{result}");
+    }
+
+    /// An undeclared body that is not UTF-8 is an octet-stream blob with the exact bytes.
+    #[tokio::test]
+    async fn undeclared_invalid_utf8_is_an_octet_stream_blob() {
+        let state = state_with_typed_body("demo:b", None, NON_UTF8.to_vec());
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:b").await;
+        let (_, mime, bytes) = sole_blob(&result);
+        assert_eq!(bytes, NON_UTF8, "{result}");
+        assert_eq!(mime, "application/octet-stream");
+    }
+
+    /// A verb whose definition declares `produces: application/json` is structured by media type.
+    #[tokio::test]
+    async fn declared_produces_json_is_structured() {
+        let state = state_with_produces("demo:p", "application/json", br#"{"k":true}"#.to_vec());
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:p").await;
+        assert_eq!(result["structuredContent"], json!({"k": true}), "{result}");
+        assert_eq!(result["content"][0]["text"], r#"{"k":true}"#, "{result}");
+    }
+
+    /// A declared `text/plain` body that parses as JSON stays text: the declared type decides.
+    #[tokio::test]
+    async fn declared_text_plain_json_looking_body_stays_text() {
+        let state = state_with_produces("demo:tp", "text/plain", br#"{"k":true}"#.to_vec());
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:tp").await;
+        assert!(result.get("structuredContent").is_none(), "{result}");
+        assert_eq!(result["content"][0]["text"], r#"{"k":true}"#, "{result}");
+    }
+
+    /// The resource uri percent-encodes the object path (space, `#`) and keeps `/`.
+    #[tokio::test]
+    async fn blob_resource_uri_is_percent_encoded() {
+        let state = state_with_raw_body("demo:unused", "{}");
+        let put = Request::builder()
+            .method("PUT")
+            .uri("/v1/files/q3%20report%232.bin")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(NON_UTF8.to_vec()))
+            .unwrap();
+        assert!(router(&state).oneshot(put).await.unwrap().status().is_success(), "blob PUT");
+        let (status, resp) = mcp_call(&state, None, tools_call_body(1, "get_object", json!({"path": "files/q3 report#2.bin"}))).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let (uri, _, bytes) = sole_blob(&resp["result"]);
+        assert_eq!(bytes, NON_UTF8);
+        assert_eq!(uri, "http://localhost/v1/files/q3%20report%232.bin");
+    }
+
+    /// A `tools/call` of `invoke_verb` under `version` (`None`: no `MCP-Protocol-Version` header,
+    /// which rmcp records as 2025-03-26). `2026-07-28` also rides the per-request `_meta`.
+    async fn invoke_under(state: &Arc<AppState>, version: Option<&str>, route: &str) -> Value {
+        let mut params = json!({"name": "invoke_verb", "arguments": {"route": route}});
+        if version == Some("2026-07-28") {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+                "io.modelcontextprotocol/clientCapabilities": {}
+            });
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(v) = version {
+            b = b.header("mcp-protocol-version", v);
+            if v == "2026-07-28" {
+                b = b.header("mcp-method", "tools/call").header("mcp-name", "invoke_verb");
+            }
+        }
+        let (status, resp) = send(state, b.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        resp["result"].clone()
+    }
+
+    /// The one embedded `resource` block of `result`: `(uri, mimeType, decoded blob bytes)`.
+    fn sole_blob(result: &Value) -> (String, String, Vec<u8>) {
+        let content = result["content"].as_array().expect("content array");
+        assert_eq!(content.len(), 1, "exactly one block, no U+FFFD text twin: {result}");
+        assert_eq!(content[0]["type"], "resource", "{result}");
+        let r = &content[0]["resource"];
+        assert!(r.get("text").is_none(), "a blob, not text: {result}");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(r["blob"].as_str().expect("blob")).unwrap();
+        (r["uri"].as_str().expect("uri").to_string(), r["mimeType"].as_str().expect("mimeType").to_string(), bytes)
+    }
+
+    const NON_UTF8: [u8; 6] = [0x89, 0x00, 0xFF, 0xFE, 0x80, 0xC3];
+
+    /// a `$blob` object comes back as the exact bytes.
+    #[tokio::test]
+    async fn get_object_of_a_blob_object_is_a_resource_block_with_the_exact_bytes() {
+        let state = state_with_raw_body("demo:unused", "{}");
+        let put = Request::builder()
+            .method("PUT")
+            .uri("/v1/files/raw")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(NON_UTF8.to_vec()))
+            .unwrap();
+        assert!(router(&state).oneshot(put).await.unwrap().status().is_success(), "blob PUT");
+        let (status, resp) = mcp_call(&state, None, tools_call_body(1, "get_object", json!({"path": "files/raw"}))).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert!(resp["result"].get("structuredContent").is_none(), "{resp}");
+        let (uri, mime, bytes) = sole_blob(&resp["result"]);
+        assert_eq!(bytes, NON_UTF8, "bytes must round-trip exactly: {resp}");
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(uri, "http://localhost/v1/files/raw");
+    }
+
+    /// an octet-stream verb output is a resource block with the exact bytes.
+    #[tokio::test]
+    async fn invoke_verb_octet_stream_output_is_a_resource_block_with_the_exact_bytes() {
+        let state = state_with_typed_body("demo:bin", Some("application/octet-stream"), NON_UTF8.to_vec());
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:bin").await;
+        let (uri, mime, bytes) = sole_blob(&result);
+        assert_eq!(bytes, NON_UTF8, "{result}");
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(uri, "http://localhost/v1/demo:bin");
+    }
+
+    /// `image/png` bytes are an `image` block, base64-exact.
+    #[tokio::test]
+    async fn invoke_verb_image_output_is_an_image_block_base64_exact() {
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF];
+        let state = state_with_typed_body("demo:img", Some("image/png"), png.clone());
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:img").await;
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{result}");
+        assert_eq!(content[0]["type"], "image", "{result}");
+        assert_eq!(content[0]["mimeType"], "image/png", "{result}");
+        assert_eq!(content[0]["data"], base64::engine::general_purpose::STANDARD.encode(&png), "{result}");
+    }
+
+    /// a `text/plain` `42` is text on 2026-07-28 (the media type, not the parse, decides).
+    #[tokio::test]
+    async fn text_plain_number_is_text_only_on_2026_07_28() {
+        let state = state_with_typed_body("demo:n", Some("text/plain"), b"42".to_vec());
+        let result = invoke_under(&state, Some("2026-07-28"), "demo:n").await;
+        assert!(result.get("structuredContent").is_none(), "{result}");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+        assert_eq!(result["content"][0]["type"], "text", "{result}");
+        assert_eq!(result["content"][0]["text"], "42", "{result}");
+    }
+
+    /// an `application/json` `42` stays structured on 2026-07-28.
+    #[tokio::test]
+    async fn json_number_is_structured_on_2026_07_28() {
+        let state = state_with_typed_body("demo:n", Some("application/json"), b"42".to_vec());
+        let result = invoke_under(&state, Some("2026-07-28"), "demo:n").await;
+        assert_eq!(result["structuredContent"], json!(42), "{result}");
+        assert_eq!(result["content"][0]["text"], "42", "{result}");
+    }
+
+    /// a JSON object holding U+0000 is structured content with the body as the text block.
+    #[tokio::test]
+    async fn json_object_with_nul_is_structured_on_both_revisions() {
+        let body = r#"{"s":"a\u0000b"}"#;
+        let state = state_with_typed_body("demo:nul", Some("application/json"), body.as_bytes().to_vec());
+        for v in ["2025-06-18", "2026-07-28"] {
+            let result = invoke_under(&state, Some(v), "demo:nul").await;
+            assert_eq!(result["structuredContent"], json!({"s": "a\u{0}b"}), "[{v}] {result}");
+            assert_eq!(result["content"][0]["text"], body, "[{v}] {result}");
+        }
+    }
+
+    /// repeated keys in an `application/json` object are text only.
+    #[tokio::test]
+    async fn json_object_with_repeated_keys_is_text_only_by_media_type() {
+        let body = r#"{"a":1,"a":2}"#;
+        let state = state_with_typed_body("demo:dup", Some("application/json"), body.as_bytes().to_vec());
+        for v in ["2025-11-25", "2026-07-28"] {
+            let result = invoke_under(&state, Some(v), "demo:dup").await;
+            assert!(result.get("structuredContent").is_none(), "[{v}] {result}");
+            assert_eq!(result["content"][0]["text"], body, "[{v}] {result}");
+        }
+    }
+
+    /// no `MCP-Protocol-Version` header records 2025-03-26, so only an object is structured.
+    #[tokio::test]
+    async fn a_call_without_the_version_header_gets_the_object_only_rule() {
+        let state = state_with_typed_body("demo:arr", Some("application/json"), b"[1]".to_vec());
+        let result = invoke_under(&state, None, "demo:arr").await;
+        assert!(result.get("structuredContent").is_none(), "{result}");
+        assert_eq!(result["content"][0]["text"], "[1]", "{result}");
+        let obj = state_with_typed_body("demo:obj", Some("application/json"), br#"{"a":1}"#.to_vec());
+        let result = invoke_under(&obj, None, "demo:obj").await;
+        assert_eq!(result["structuredContent"], json!({"a": 1}), "an object stays structured: {result}");
+    }
+
+    /// a latin-1 `text/plain` body is a blob, never lossily decoded.
+    #[tokio::test]
+    async fn invalid_utf8_text_plain_is_a_blob_with_the_exact_bytes() {
+        let state = state_with_typed_body("demo:l1", Some("text/plain; charset=iso-8859-1"), vec![b'c', b'a', b'f', 0xE9]);
+        let result = invoke_under(&state, Some("2025-11-25"), "demo:l1").await;
+        let (_, mime, bytes) = sole_blob(&result);
+        assert_eq!(bytes, vec![b'c', b'a', b'f', 0xE9], "{result}");
+        assert_eq!(mime, "text/plain; charset=iso-8859-1");
+    }
+
+    fn typed_response(content_type: Option<&str>, body: Vec<u8>) -> axum::response::Response {
+        let mut b = axum::response::Response::builder().status(StatusCode::OK);
+        if let Some(ct) = content_type {
+            b = b.header(header::CONTENT_TYPE, ct);
+        }
+        b.body(Body::from(body)).unwrap()
+    }
+
+    /// The media-type matrix, driven straight at the conversion (uri threaded as the last argument).
+    async fn convert(content_type: Option<&str>, body: &[u8], version: &rmcp::model::ProtocolVersion) -> Value {
+        let resp = typed_response(content_type, body.to_vec());
+        serde_json::to_value(super::response_to_tool_result(resp, Some(version), "http://h.example/v1/x").await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn media_type_matrix_blob_kinds() {
+        let v = rmcp::model::ProtocolVersion::V_2025_11_25;
+        let bytes: &[u8] = &[0xFF, 0x00, 0x80];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let r = convert(Some("audio/mpeg"), bytes, &v).await;
+        assert_eq!(r["content"][0]["type"], "audio", "{r}");
+        assert_eq!(r["content"][0]["mimeType"], "audio/mpeg", "{r}");
+        assert_eq!(r["content"][0]["data"], b64.as_str(), "{r}");
+        // No Content-Type: octet-stream blob, and the uri is the one passed in.
+        let r = convert(None, bytes, &v).await;
+        assert_eq!(r["content"][0]["resource"]["uri"], "http://h.example/v1/x", "{r}");
+        assert_eq!(r["content"][0]["resource"]["mimeType"], "application/octet-stream", "{r}");
+        assert_eq!(r["content"][0]["resource"]["blob"], b64.as_str(), "{r}");
+        // A non-textual type is a blob even when its bytes happen to be valid UTF-8.
+        let r = convert(Some("application/pdf"), b"%PDF-1.7", &v).await;
+        assert_eq!(r["content"][0]["type"], "resource", "{r}");
+        assert_eq!(r["content"][0]["resource"]["mimeType"], "application/pdf", "{r}");
+        assert_eq!(r["content"][0]["resource"]["blob"], base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7").as_str(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn media_type_matrix_textual_kinds_stay_text() {
+        let v = rmcp::model::ProtocolVersion::V_2026_07_28;
+        for ct in [
+            Some("text/html; charset=utf-8"),
+            Some("application/xml"),
+            Some("application/atom+xml"),
+            Some("application/javascript"),
+            Some("application/x-www-form-urlencoded"),
+            Some("text/plain"),
+            None,
+        ] {
+            let r = convert(ct, b"1", &v).await;
+            assert!(r.get("structuredContent").is_none(), "[{ct:?}] {r}");
+            assert_eq!(r["content"].as_array().unwrap().len(), 1, "[{ct:?}] {r}");
+            assert_eq!(r["content"][0]["type"], "text", "[{ct:?}] {r}");
+            assert_eq!(r["content"][0]["text"], "1", "[{ct:?}] {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn media_type_matrix_json_kinds_ignore_case_and_parameters() {
+        let v = rmcp::model::ProtocolVersion::V_2025_11_25;
+        for ct in ["Application/JSON; charset=utf-8", "application/ld+json", "application/problem+json"] {
+            let r = convert(Some(ct), br#"{"a":1}"#, &v).await;
+            assert_eq!(r["structuredContent"], json!({"a": 1}), "[{ct}] {r}");
+        }
+        // An unparseable JSON-typed body falls back to text, unchanged.
+        let r = convert(Some("application/json"), b"{nope", &v).await;
+        assert!(r.get("structuredContent").is_none(), "{r}");
+        assert_eq!(r["content"][0]["text"], "{nope", "{r}");
+    }
+
+    #[tokio::test]
+    async fn non_object_failure_body_is_a_text_error_on_an_older_revision() {
+        let resp = axum::response::Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("[1]"))
+            .unwrap();
+        let r = serde_json::to_value(super::response_to_tool_result(resp, Some(&rmcp::model::ProtocolVersion::V_2025_11_25), "http://h.example/v1/x").await).unwrap();
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r.get("structuredContent").is_none(), "{r}");
+        assert_eq!(r["content"][0]["text"], "HTTP 500 Internal Server Error: [1]", "{r}");
     }
 
     #[tokio::test]
@@ -1379,6 +1952,24 @@ mod tests {
         // Every method on /mcp, unlike the data plane (a safe GET is checked here too).
         let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("origin", "http://evil.example")]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "GET /mcp with a foreign Origin: {b}");
+    }
+
+    /// With the facet off `/mcp` is an ordinary path: a cross-origin GET is an absent route
+    /// (404), not a guard refusal; an unsafe method keeps the every-route 403.
+    #[tokio::test]
+    async fn cross_origin_get_mcp_with_facet_off_is_404() {
+        let state = fresh_state();
+        let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "GET /mcp, facet off, foreign Origin: {b}");
+        let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("sec-fetch-site", "cross-site")]).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "GET /mcp, facet off, cross-site: {b}");
+    }
+
+    #[tokio::test]
+    async fn cross_origin_post_mcp_with_facet_off_is_403() {
+        let state = fresh_state();
+        let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "POST /mcp, facet off, foreign Origin: {b}");
     }
 
     #[tokio::test]

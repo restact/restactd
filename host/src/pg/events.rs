@@ -431,9 +431,15 @@ mod tests {
         Some(crate::pg::connect(&url).expect("connect postgres"))
     }
 
-    fn unique_topic(tag: &str) -> String {
+    /// `<pid>x<nanos>x<seq>`: the counter keeps parallel tests apart, since macOS clocks tick in microseconds (restact#1209).
+    fn unique_suffix() -> String {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        format!("pgev{}x{n}/{tag}", std::process::id())
+        format!("{}x{n}x{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn unique_topic(tag: &str) -> String {
+        format!("pgev{}/{tag}", unique_suffix())
     }
 
     /// restact#983: an append that PostgreSQL rejects (a NUL byte is invalid in `text`) is reported as seq 0 and
@@ -530,7 +536,7 @@ mod tests {
         };
         let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
-        let name = format!("evlog{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let name = format!("evlog{}", unique_suffix());
         let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
@@ -1168,6 +1174,91 @@ mod tests {
         .await;
     }
 
+    /// restact#691: the batched claim gives each id the single claim's answer, in the caller's order: a cursor
+    /// below the seq wins, one at it loses, a live subscription with no cursor row wins through the insert arm,
+    /// and an id that is no live subscription loses and leaves no row.
+    /// Kills: a batch that answers in the database's row order; the insert arm dropped; the
+    /// `kind`/`registrations` filter dropped. (Dropping the presence check is not caught here: the insert arm's
+    /// `ON CONFLICT … WHERE seq <` still refuses an at-seq cursor. The check keeps the common losing path out of
+    /// a transaction.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_batched_subscription_claim_matches_the_single_claim() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            for id in ["s691a", "s691b", "s691c"] {
+                pg.store.put_registration(&sub_rec(id, "pgev/c691")).expect("put");
+            }
+            assert!(claim(&pg, "s691b", 9), "setup: b's cursor at 9");
+            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691c'").execute(&mut c).await.expect("delete");
+            let won = pg.coordinator.claim_subscription_fires(&["s691c", "nope", "s691b", "s691a"], 9);
+            assert_eq!(won, vec![true, false, false, true]);
+            assert_eq!(cursor(&mut c, "s691a").await, Some(9));
+            assert_eq!(cursor(&mut c, "s691c").await, Some(9), "the insert arm created c's cursor");
+            assert_eq!(cursor(&mut c, "nope").await, None, "no row for a non-subscription");
+            assert_eq!(
+                pg.coordinator.claim_subscription_fires(&["s691a", "s691b", "s691c"], 9),
+                vec![false, false, false],
+                "a decided event is never claimed twice"
+            );
+            assert!(pg.coordinator.claim_subscription_fires(&[], 10).is_empty());
+        })
+        .await;
+    }
+
+    /// Two nodes race batched claims over the same subscriptions for each seq: every (subscription, seq) has
+    /// exactly one winner. Before each round one id's cursor row is deleted, so its insert arm races too.
+    /// Kills: a batch whose statements let both nodes take the same id, on the UPDATE or on the insert arm
+    /// (`WHERE subscription_cursors.seq < EXCLUDED.seq` dropped).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_batched_subscription_claim_has_one_winner_across_two_nodes() {
+        const ROUNDS: usize = 100;
+        const IDS: [&str; 3] = ["s691x", "s691y", "s691z"];
+        scratch(|url| async move {
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            for id in IDS {
+                a.store.put_registration(&sub_rec(id, "pgev/c691w")).expect("put");
+            }
+            let mut admin = Some(conn(&url).await);
+            let coords: Vec<_> = (0..8).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let wins: Vec<Vec<Vec<bool>>> = tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Handle::current();
+                let hs: Vec<_> = coords
+                    .into_iter()
+                    .enumerate()
+                    .map(|(t, co)| {
+                        let (barrier, rt) = (barrier.clone(), rt.clone());
+                        let mut admin = if t == 0 { admin.take() } else { None };
+                        std::thread::spawn(move || {
+                            (1..=ROUNDS)
+                                .map(|seq| {
+                                    // Everyone finished the previous round; one thread drops z's cursor; go.
+                                    barrier.wait();
+                                    if let Some(c) = admin.as_mut() {
+                                        rt.block_on(sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's691z'").execute(c))
+                                            .expect("delete cursor");
+                                    }
+                                    barrier.wait();
+                                    co.claim_subscription_fires(&IDS, seq as u64)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().expect("claimer")).collect()
+            })
+            .await
+            .expect("claimers");
+            for seq in 0..ROUNDS {
+                for (i, id) in IDS.iter().enumerate() {
+                    let n = wins.iter().filter(|w| w[seq][i]).count();
+                    assert_eq!(n, 1, "{id} seq {} was won {n} times", seq + 1);
+                }
+            }
+        })
+        .await;
+    }
+
     /// A claim for a subscription that has been deleted loses and leaves no row behind; a claim for a schedule's
     /// id never wins and never touches the schedule.
     /// Kills: an upsert with no join to `registrations`; no `ON DELETE CASCADE`; the `kind` filter dropped.
@@ -1392,8 +1483,9 @@ mod tests {
 
     /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
     /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
-    /// Kills: a claim that locks `subscription_cursors` then `registrations` against a TRUNCATE that takes
-    /// them in the other order, on the hot path or on the insert arm (the registrations read removed).
+    /// Kills: a claim, single or batched, that locks `subscription_cursors` then `registrations` against a
+    /// TRUNCATE that takes them in the other order, on the hot path or on the insert arm (the registrations
+    /// read removed).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_wipe_races_claims_without_deadlock() {
         use std::sync::atomic::AtomicU64;
@@ -1412,16 +1504,24 @@ mod tests {
             let next = Arc::new(AtomicU64::new(1));
             let started = std::time::Instant::now();
             let claimers: Vec<_> = (0..8)
-                .map(|_| {
+                .map(|t| {
                     let (co, stop, next, layer) = (pg.coordinator.clone(), stop.clone(), next.clone(), layer.clone());
                     std::thread::spawn(move || {
                         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
                         let mut n = 0u64;
                         while !stop.load(Ordering::SeqCst) {
                             let seq = next.fetch_add(1, Ordering::SeqCst);
+                            let live = format!("s683k{}", (seq / 2) % 4);
+                            if t % 2 == 1 {
+                                // Half the claimers take the batched claim (restact#691), always with an
+                                // unregistered id beside a live one, so its insert arm races the TRUNCATE too.
+                                co.claim_subscription_fires(&[&live, "s683gone"], seq);
+                                n += 1;
+                                continue;
+                            }
                             // Every second claim names a subscription that is never registered, so the insert arm
                             // (no cursor row) races the TRUNCATE too.
-                            let id = if seq % 2 == 0 { "s683gone".to_string() } else { format!("s683k{}", (seq / 2) % 4) };
+                            let id = if seq % 2 == 0 { "s683gone".to_string() } else { live };
                             co.claim_subscription_fire(&id, seq);
                             n += 1;
                         }
@@ -1451,7 +1551,9 @@ mod tests {
             assert!(wipes.is_empty(), "every reset completes: {wipes:?}");
             let text = layer.all_text();
             assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
-            assert!(started.elapsed() < Duration::from_secs(25), "took {:?}", started.elapsed());
+            // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
+            // failed" line above. Generous because CI runs the `pg_` tests in parallel.
+            assert!(started.elapsed() < Duration::from_secs(90), "took {:?}", started.elapsed());
         })
         .await;
     }

@@ -61,7 +61,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
@@ -89,7 +89,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 | `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
-| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 object-too-large` |
+| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
 | `subject()` / `is_anonymous()` / `roles()` / `scopes()` / `groups()` / `claim(name)` | run-as-caller identity |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |
@@ -119,7 +119,7 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default; a federation route verifies its own signatures and picks the principal.
+public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal.
 
 A `(path, method)` collision with a built-in route panics at startup. On a default
 `HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they
