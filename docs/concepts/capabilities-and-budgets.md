@@ -12,7 +12,7 @@ The interfaces live in [`wit/`](../../wit/). Some are ambient, granted to every 
 |---|---|---|
 | `host` (`log`) | ambient | Write a structured log record. Rate limited per tenant. |
 | `identity` | ambient | Read the caller: `subject`, `is-anonymous`, `roles`, `scopes`, `groups`, `claim` and `actor`. `invoker` is also in the interface but is not ambient: it returns a value only for a verb deployed with `?invoker=1`. It grants no authority the verb does not already have. |
-| `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values, run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
+| `object` | gated | Read and write the data of the object the verb is bound to, read and write other objects by path, list an object's shape, read binary values (and write them, from a compiled verb), run a paged `query`, and use `set-at-if` for compare-and-swap writes. |
 | `compose` | gated | Call another verb by route. |
 | `event` | gated | Publish an event to a topic. |
 | `llm` | gated | Request one bounded text completion through a connector object, a stored record that names the endpoint and a secret. The model credential never reaches the verb. |

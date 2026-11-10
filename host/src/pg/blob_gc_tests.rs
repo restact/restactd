@@ -5,7 +5,7 @@
 
 use crate::blob_gc_tests::sc;
 use crate::store::{Attrs, Store};
-use sqlx::{Connection, Executor, Row};
+use sqlx::{Executor, Row};
 use std::sync::Arc;
 
 fn url(what: &str) -> Option<String> {
@@ -31,18 +31,19 @@ fn tag(kind: &str) -> String {
     )
 }
 
-/// One node: a store on its own pool over the database at `url`.
+/// One node: a store on its own pool over the database at `url`, drawing from the test's scope.
 fn node(url: &str, cap: Option<u64>) -> Arc<dyn Store> {
-    let backend = {
-        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-        super::PgBackend::connect(url).expect("connect postgres")
-    };
+    let backend = super::test_support::backend(url).expect("connect postgres");
     Arc::new(super::store::PgStore::from_backend_with_object_cap(backend, cap))
 }
 
 async fn raw(url: &str) -> sqlx::PgConnection {
-    sqlx::PgConnection::connect(url).await.expect("connect")
+    super::test_support::raw_connect(url).await.expect("connect")
+}
+
+/// Up front, for a test of `nodes` nodes plus its raw connections.
+fn scope(nodes: u32) -> super::test_support::Scope {
+    super::test_support::scope_for(nodes, super::test_support::MAX_EXTRA_LOCKERS)
 }
 
 /// Whether `sha` has a row in `blobs`.
@@ -60,6 +61,7 @@ macro_rules! shared_cells {
         #[tokio::test(flavor = "multi_thread")]
         async fn $name() {
             let Some(url) = url(stringify!($name)) else { return };
+            let _scope = scope(2);
             sc::$scenario(&|cap| node(&url, cap), &tag($kind));
         }
     )*};
@@ -95,6 +97,7 @@ fn url_with_db(url: &str, db: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_u14_wipe_all_clears_reference_counts_and_pins() {
     let Some(base) = url("pg_u14_wipe_all_clears_reference_counts_and_pins") else { return };
+    let _scope = scope(3);
     let db = format!("u14_{}", tag("d").to_lowercase());
     let mut admin = raw(&base).await;
     admin.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))).await.unwrap();
@@ -132,6 +135,7 @@ async fn pg_u14_wipe_all_clears_reference_counts_and_pins() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_u15_migration_backfills_refs_and_code_from_existing_rows() {
     let Some(url) = url("pg_u15_migration_backfills_refs_and_code_from_existing_rows") else { return };
+    let _scope = scope(1);
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
     let mut files: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(&dir)
         .unwrap()
@@ -208,6 +212,7 @@ async fn pg_u15_migration_backfills_refs_and_code_from_existing_rows() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_u16_trigger_moves_references_for_raw_sql_writers() {
     let Some(url) = url("pg_u16_trigger_moves_references_for_raw_sql_writers") else { return };
+    let _scope = scope(1);
     let t = tag("u16");
     let s = node(&url, None);
     let (h1, h2, absent) = (sc::blob(&t, "h1"), sc::blob(&t, "h2"), sc::blob(&t, "absent"));
@@ -257,6 +262,7 @@ async fn pg_u16_trigger_moves_references_for_raw_sql_writers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_r4_two_nodes_never_dangle_a_reference_and_keep_exact_counts() {
     let Some(url) = url("pg_r4_two_nodes_never_dangle_a_reference_and_keep_exact_counts") else { return };
+    let _scope = scope(2);
     let t = tag("r4");
     let (a, b) = (node(&url, None), node(&url, None));
     let end = sc::r2_stress(vec![a.clone(), b], 4, 200, &t, None);
@@ -300,6 +306,7 @@ fn is_deadlock(e: &std::io::Error) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_r5_batches_swapping_two_blobs_in_opposite_order_never_deadlock() {
     let Some(url) = url("pg_r5_batches_swapping_two_blobs_in_opposite_order_never_deadlock") else { return };
+    let _scope = scope(2);
     let t = tag("r5");
     let (a, b) = (node(&url, None), node(&url, None));
     let (h1, h2) = (sc::blob(&t, "h1"), sc::blob(&t, "h2"));
@@ -346,6 +353,7 @@ async fn pg_d1_delete_against_a_batch_write_on_one_owner_and_one_blob_never_dead
     else {
         return;
     };
+    let _scope = scope(2);
     let t = tag("d1");
     let (a, b) = (node(&url, None), node(&url, None));
     let h = sc::blob(&t, "h");
@@ -384,6 +392,7 @@ async fn pg_d1_delete_against_a_batch_write_on_one_owner_and_one_blob_never_dead
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_r6_an_expired_pin_lets_the_blob_go_and_the_late_commit_is_refused() {
     let Some(url) = url("pg_r6_an_expired_pin_lets_the_blob_go_and_the_late_commit_is_refused") else { return };
+    let _scope = scope(1);
     let t = tag("r6");
     let s = node(&url, None);
     let h = sc::blob(&t, "h");
