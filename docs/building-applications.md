@@ -254,7 +254,7 @@ queryable. The same primitive backs `GET /v1` object listing
 
 ### Binary / media values
 
-A property's value can be binary (an avatar, a header image, post media), stored as a
+An object can hold a binary value beside its properties (an avatar, a header image, post media), stored as a
 content-addressed blob with a tiny `$blob` reference in the attribute map, not base64 in JSON
 (features `binary-values` + `object-binary`):
 
@@ -262,6 +262,7 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
   `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
+- A binary write fires the same hooks and events as a JSON write: `onCreate` for a new object, `onChange` otherwise, with the payload unchanged. This holds for the data plane and for `object_put_blob`.
 - Verbs: a native verb reads bytes with `ctx.get_bytes(path)`; an uploaded wasm verb with the
   additive `object.get-bytes` / `get-bytes-at` methods (SDK: `object::get_bytes()`).
 - A store fault while reading a binary value answers `503`, and a `$blob` reference whose bytes are
@@ -270,8 +271,9 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 
 Because a verb's output is already binary, the canonical pattern is a read-time transform: an
 `avatar:get` accessor that reads the stored image, transforms it by caller/time/locale, and returns
-the new bytes, with no second stored copy and no write capability needed. (Verb-persisted binary,
-`set-bytes`, and streaming are not available.)
+the new bytes, with no second stored copy and no write capability needed. (An uploaded wasm verb can also persist binary with `set-bytes` / `set-bytes-at`, see
+[Acting on object data](authoring-verbs.md#acting-on-object-data); a native verb has no binary write,
+and a custom route stores one with `rc.exec.object_put_blob`. Streaming is not available.)
 
 ### Representation negotiation
 

@@ -168,13 +168,14 @@ An object's value can be **binary** — an avatar, post media — not just JSON 
 object's representation then *is* those bytes:
 
 ```sh
-# store bytes (write-ACL/`final`/size checked like any property write)
+# store bytes (the object's write policy and the size cap apply; property ACLs and `final` do not)
 curl -X PUT -H 'Content-Type: image/png' --data-binary @avatar.png \
      localhost:8080/v1/users/alice/avatar
 # GET serves them back, byte-identical, with the stored Content-Type + an opaque ETag
 curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/png)
 ```
 
+- A binary `PUT` fires the same lifecycle hooks and publishes the same events as a JSON `PUT`: `onCreate` for a new object, `onChange` for an existing one, and the payload is unchanged (no content type, size or hash). A refused write fires nothing.
 - A `GET` of a binary object **always serves the bytes** (with the stored `Content-Type`, a
   opaque `ETag` so `If-None-Match` → `304`, and `nosniff`; the tag is not the content hash: it also covers the stored content type, any readable JSON members, `$owner` and `$policy`, and is bound to the path) — there is no JSON view of it.
   The response is **privately cacheable**: `Cache-Control: private, max-age=3600` +
@@ -184,13 +185,16 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   Internally the bytes live in the dedup'd blob store and the object keeps a tiny
   `$blob`/`$blob-type`/`$blob-size` reference, so the per-object size cap bounds the reference, not the
   media.
+- A binary value sits beside the object's JSON properties. A binary `PUT` replaces the binary value and
+  leaves the properties as they are, and a JSON `PUT` merges properties and leaves the binary value in
+  place. A verb still reads the properties with `get` and `get-at`.
 - **Active content is neutralized.** Because the bytes *and* the `Content-Type` are caller-controlled
   and served on the host's own origin (default policy is public-read; the site + API are same-origin),
   a served blob carries the same restrictive `Content-Security-Policy` as every verb response, and a
   **script-capable** type (`text/html`, `image/svg+xml`, `application/xml`, `text/xml`, `text/xsl`, `multipart/x-mixed-replace`, any `*+xml`) is additionally served
   `Content-Disposition: attachment` — i.e. it **downloads instead of rendering inline**, so a stored
   HTML/SVG object value can't run script same-origin. Images (`image/png`, …) still display inline.
-  Conversely, a `Content-Type` in the JSON family (`application/json` or any `+json` suffix, e.g.
+  Conversely, a `Content-Type` in the JSON family (`application/json`, `text/json`, or any `+json` suffix, e.g.
   `application/activity+json`) is **not** binary — it is stored as a queryable JSON noun (property
   merge), not a blob.
 - A store error while reading a binary value is never a `404`. An error reading the object's
@@ -212,8 +216,24 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
-  the script heap) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) is
-  not available.
+  the script heap) — the read-time media-transform pattern.
+- A compiled verb can also write a binary value with `set-bytes(content-type, data)` and
+  `set-bytes-at(path, content-type, data)` (feature `object-binary-write`); the script tiers can only
+  read. A verb's write is authorized as a binary `PUT` of that object by the principal the verb runs as (its caller, or its owner for a `runs_as=owner` verb) would be:
+  the object's `write` policy decides. As with `set-at`, `set-bytes-at` can write only where that
+  principal could have written directly, so a verb is never a confused deputy.
+  A principal who may not read an existing object gets the answer a free
+  path would give. Property ACLs do not apply, and the object's properties are left as they are.
+  - The media type must be a single type with no control character, else `invalid-input`; an empty one
+    stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
+    `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
+  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take that
+    principal past the storage quota is refused `quota`.
+  - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
+  - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
+    the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
+  - A `function` verb that calls either gets `forbidden-side-effect`. Under process isolation with
+    `RESTACT_QUOTA_STORAGE_BYTES` set, the write is refused `unavailable` rather than written unmetered.
 
 ### Object collection (`GET /v1`) and queries
 
@@ -634,7 +654,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
-| `408` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
+| `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
@@ -645,6 +665,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full, including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
+| `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
@@ -801,17 +822,30 @@ These routes are brief here; the guides carry the worked examples.
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). Creating or renewing a grant from a credential whose roles, groups, scopes or claims contain U+0000 is `400`. |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 
+### Registration bodies and the schedule firing input
+
+A registration body is strict. `POST /v1/schedules` takes `target` and `intervalSeconds`;
+`POST /v1/subscriptions` takes `target`, `topic` and `event`. An unknown member (host-owned ones such as
+`id`, `createdAt`, `lastFiredAt` and `lastOutcome` included) or one of the wrong type is `400 invalid-input`, and
+nothing is created. `PUT` and `PATCH` on an item are `405 method-not-allowed` with an `Allow` that names `GET` and
+`DELETE` and neither `PUT` nor `PATCH`. The per-owner cap (`RESTACT_MAX_SCHEDULES`, `RESTACT_MAX_SUBSCRIPTIONS`)
+answers `429` `quota` without a `Retry-After`, since the cap does not reset with time.
+
+`lastFiredAt` is absent until a schedule's first firing; a subscription has none. Each schedule firing's input is
+members `event` (`"schedule"`), `schedule`, `target`, `firedAt` and `dueAt`: `dueAt` is when the firing was due, so a late firing shows
+both. `registration-outcomes` is advertised alongside `schedules` or `verb-subscriptions` and promises the members below.
+
 ### Registration firing outcome
 
 A schedule or subscription record carries the outcome of its last firing, as read-only members the
-host writes. A caller cannot set them: `POST` ignores them and there is no `PATCH`.
+host writes. A caller cannot set them: a `POST` body naming one is `400 invalid-input`, and `PUT` and `PATCH` on an item are `405`.
 
 | Member | Meaning |
 |---|---|
 | `lastOutcome` | `ok`, `error` or `skipped`. Absent until the first firing is recorded. |
 | `lastError` | `{"code", "at"}` for the last `error` or `skipped` firing. `at` is the firing's start time, in unix seconds. An `ok` leaves it in place. |
 | `consecutiveFailures` | Firings in a row that ended `error`. `ok` resets it to `0`; `skipped` leaves it unchanged. Present once `lastOutcome` is. |
-| `nextFireAt` | Schedules only: `lastFiredAt + intervalSeconds`, unix seconds (a new schedule counts from its creation). Computed when read, never stored. |
+| `nextFireAt` | Schedules only: the next due time in unix seconds, one interval after the last firing (after creation, before the first). Computed when read, never stored. |
 
 `error` means the target ran and failed, or the firing task itself failed. `skipped` means the server
 refused the firing before the target ran, for quota (`quota`) or delegation (`delegation-bound`). A quota

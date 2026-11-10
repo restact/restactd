@@ -8,6 +8,7 @@ summary: >-
 ---
 # ADR-0110 — Verb subscriptions are read-gated, at registration and at every delivery
 
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a late PostgreSQL delivery behind the authorization floor is skipped as `not-readable`.
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `onDelete` deliveries are gated on PostgreSQL too, and an exact-topic `onDelete` takes the same gate (residuals 1 and 3).
 
 Feature token `verb-subscriptions-read-gate`: advertised exactly when `verb-subscriptions` is, and the draft

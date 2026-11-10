@@ -1346,6 +1346,45 @@ mod tests {
         .await;
     }
 
+    fn sched_rec(id: &str, interval: Option<u64>, last_fired: u64) -> crate::store::RegistrationRecord {
+        crate::store::RegistrationRecord {
+            id: id.into(),
+            kind: "schedule".into(),
+            owner: "alice".into(),
+            target: "root:act".into(),
+            interval_seconds: interval,
+            topic: None,
+            event: None,
+            created_at_unix: 1_700_000_000,
+            last_fired_unix: last_fired,
+            grant: None,
+            outcome: Default::default(),
+        }
+    }
+
+    /// The claim for a schedule `rec` at `now`: the caller has advanced `last_fired` to `now`.
+    fn claim_sched(pg: &crate::pg::PgBackends, rec: &crate::store::RegistrationRecord, now: u64) -> Option<u64> {
+        let mut r = rec.clone();
+        r.last_fired_unix = now;
+        pg.coordinator.claim_schedule(&r, 0).expect("claim")
+    }
+
+    /// An interval claim reports the row's previous `last_fired`, whatever the claiming node believed, so the
+    /// firing's due time is the row's.
+    /// Kills: returning the caller's `prev`; returning the new value; a bool-only result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_interval_claim_reports_the_rows_previous_last_fired() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let every = sched_rec("s1004i", Some(60), 1_000);
+            pg.store.put_registration(&every).expect("put");
+            assert_eq!(claim_sched(&pg, &every, 1_059), None, "not yet due");
+            assert_eq!(claim_sched(&pg, &every, 1_100), Some(1_000), "wins, reporting the stored last-fired");
+            assert_eq!(claim_sched(&pg, &every, 1_130), None, "a stale node's claim 30 s later loses");
+            assert_eq!(claim_sched(&pg, &every, 1_160), Some(1_100), "the next winner reports the row's 1100, not 1000");
+        })
+        .await;
+    }
+
     /// A new subscription's cursor starts at the log head: an event published before it was registered never
     /// wins a claim, one published after does.
     /// Kills: a cursor initialised at 0; at `min(seq)` or `trimmed_to`; no cursor row at registration.

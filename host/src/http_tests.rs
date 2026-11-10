@@ -437,7 +437,7 @@ async fn upload(
 
 /// Deploy a wasm component under `verb` (+ optional extra query like
 /// `&calls=…&kind=…`), asserting a 201. `wall_ms=30000` (restact#281): the fuel
-/// tests must be ended by fuel (429), never by the 2 s default wall clock (408) on a loaded box.
+/// tests must be ended by fuel (429), never by the 2 s default wall clock (504) on a loaded box.
 async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
     let (s, body) = upload(state, &format!("{verb_query}&wall_ms=30000"), Some("application/wasm"), bytes).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
@@ -450,7 +450,7 @@ async fn deploy_demo_as(state: &Arc<AppState>, verb_query: &str, token: &str, by
 }
 
 /// Authenticated source upload (M3), e.g. a `text/javascript`/`text/x-python` verb.
-/// restact#342: `wall_ms=30000` on every deploy here; none asserts timing and the 2 s default 408s on a loaded runner.
+/// restact#342: `wall_ms=30000` on every deploy here; none asserts timing and the 2 s default 504s on a loaded runner.
 async fn upload_src_as(
     state: &Arc<AppState>,
     query: &str,
@@ -4666,8 +4666,8 @@ async fn sse_replay_does_not_cross_an_objects_deletion() {
     }
 }
 
-/// restact#983 (round 2): a BINARY re-create publishes no `onCreate` (data plane, non-JSON PUT), so the only
-/// thing separating mallory's object from alice's history is alice's `onDelete` boundary. Her replay must show
+/// restact#983: a BINARY re-create publishes mallory's own `onCreate` (data plane, non-JSON PUT); alice's
+/// `onDelete` boundary is what separates mallory's object from alice's history. Her replay must show
 /// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
 #[tokio::test]
 async fn sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object() {
@@ -19510,7 +19510,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     ) -> Result<(), crate::wasm_exec::InvokeError> {
         self.inner.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
@@ -27469,7 +27469,7 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
     fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
         Err(crate::wasm_exec::InvokeError::Trap(R3P_INTERNAL_TEXT.to_string()))
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {

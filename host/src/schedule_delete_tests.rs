@@ -156,9 +156,9 @@ impl Coordinator for HoldCoord {
         self.hold();
         self.inner.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         let won = self.inner.claim_schedule(rec, prev)?;
-        if won {
+        if won.is_some() {
             // The FIRST claim: claims precede firings, and the first claimed is the one firing
             // (and holding a write lock) when the hold point runs, so the victim is the other.
             self.last_claimed.lock().unwrap().get_or_insert_with(|| rec.id.clone());
