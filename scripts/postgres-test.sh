@@ -456,6 +456,8 @@ PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")"
 start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" || exit 2
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
+# The line is logged after the listener binds, so /healthz answering does not imply it is there.
+for _ in $(seq 1 100); do grep -q "postgresql-backed" "$LOGA" && break; sleep 0.1; done
 if grep -q "postgresql-backed" "$LOGA"; then
   ok "host selected the postgresql-backed isolation worker path"
 else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; fi
@@ -1414,6 +1416,12 @@ else
   # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
   # own LISTEN connection was re-established can heal it.
   for sub in reconnect periodic; do
+    # Under process isolation each request's worker reads the deployment from the store, so B
+    # serves the unnotified revoke at once and the case's "not applied yet" premise cannot hold.
+    if [ "$sub" = reconnect ] && [ "${RESTACT_ISOLATION:-}" = process ]; then
+      echo "  (skip) P/reconnect: needs the in-process registry cache; RESTACT_ISOLATION=process reads the store per request"
+      continue
+    fi
     truncate_all
     if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi
     start_two RESTACT_PG_RESYNC_INTERVAL_SECS=$iv || exit 2
