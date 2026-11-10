@@ -398,6 +398,19 @@ mod tests {
         assert!(m.get("a").is_none());
         assert_eq!(m.get("c"), Some(&3));
     }
+
+    /// The key being inserted is never its own eviction victim: with every other entry held,
+    /// the map and its order list must stay the same size and within the cap.
+    #[test]
+    fn insert_evicting_never_evicts_the_key_it_inserts() {
+        let mut m: BoundedMap<bool> = BoundedMap::new(2);
+        m.insert_evicting("held-1".into(), false, |settled| *settled);
+        m.insert_evicting("held-2".into(), false, |settled| *settled);
+        m.insert_evicting("new".into(), true, |settled| *settled);
+        assert_eq!(m.map.len(), m.order.len(), "a map entry is missing from the eviction order");
+        assert!(m.map.len() <= 2, "the map grew past its cap: {}", m.map.len());
+        assert!(m.get("held-1").is_some() && m.get("held-2").is_some(), "a held entry was evicted");
+    }
 }
 
 /// The one admin-operation lock (ADR-0125 D5). `POST /admin/reset` and every checkpoint take it;

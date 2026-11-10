@@ -44,10 +44,18 @@ fn state() -> Arc<AppState> {
 }
 
 fn call(st: &Arc<AppState>, method: &str, uri: &str, key: Option<&str>, ct: Option<&str>, body: &str) -> impl std::future::Future<Output = (StatusCode, String)> {
+    call_with(st, "alice", method, uri, key, ct, body)
+}
+
+fn call_as(st: &Arc<AppState>, who: &str, method: &str, uri: &str, key: Option<&str>, body: &str) -> impl std::future::Future<Output = (StatusCode, String)> {
+    call_with(st, who, method, uri, key, None, body)
+}
+
+fn call_with(st: &Arc<AppState>, who: &str, method: &str, uri: &str, key: Option<&str>, ct: Option<&str>, body: &str) -> impl std::future::Future<Output = (StatusCode, String)> {
     let mut b = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")));
+        .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
     if let Some(k) = key {
         b = b.header("idempotency-key", k);
     }
@@ -224,6 +232,85 @@ mod bounded {
         assert!(matches!(s.idem_claim("done-1"), IdemOutcome::Replay(_)), "a newer settled entry is kept");
         assert!(matches!(s.idem_claim("done-0"), IdemOutcome::Claimed), "the oldest settled entry is evicted");
     }
+}
+
+// ---- one principal cannot fill the shared table with held claims ----
+
+/// The per-principal ceiling on held claims: a quarter of the table, like the per-principal
+/// wasm cap. The implementer adds `MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL` with this value.
+const PENDING_SUB_CAP: usize = crate::shared_state::MAX_IDEMPOTENCY_ENTRIES / 4;
+
+/// The cache key the invoke path builds: principal, route, key.
+fn ck(principal: &str, i: impl std::fmt::Display) -> String {
+    format!("{principal}\u{0}demo:run\u{0}k-{i}")
+}
+
+mod per_principal {
+    use super::{ck, PENDING_SUB_CAP};
+    use crate::shared_state::{IdemOutcome, InProcessSharedState, SharedState};
+
+    fn fill(s: &InProcessSharedState, principal: &str) {
+        for i in 0..PENDING_SUB_CAP {
+            assert!(matches!(s.idem_claim(&ck(principal, i)), IdemOutcome::Claimed), "{principal} claim {i}");
+        }
+    }
+
+    #[test]
+    fn a_principal_at_its_pending_sub_cap_is_refused_a_new_claim() {
+        let s = InProcessSharedState::new();
+        fill(&s, "alice");
+        assert!(matches!(s.idem_claim(&ck("alice", "one-more")), IdemOutcome::Saturated), "alice's claim past her sub-cap must be refused");
+        assert!(matches!(s.idem_claim(&ck("alice", 0)), IdemOutcome::InProgress), "a held claim was evicted");
+        s.idem_release(&ck("alice", 0));
+        assert!(matches!(s.idem_claim(&ck("alice", "one-more")), IdemOutcome::Claimed), "a released claim frees alice's slot");
+    }
+
+    /// The point of the sub-cap: one principal's held claims leave room for everyone else.
+    #[test]
+    fn another_principal_still_claims_while_one_is_at_its_sub_cap() {
+        let s = InProcessSharedState::new();
+        fill(&s, "alice");
+        assert!(matches!(s.idem_claim(&ck("alice", "x")), IdemOutcome::Saturated), "alice must be at her cap for this to mean anything");
+        assert!(matches!(s.idem_claim(&ck("bob", 0)), IdemOutcome::Claimed), "bob was refused because of alice's claims");
+        // Each further principal is capped on its own too.
+        fill(&s, "carol");
+        fill(&s, "dave");
+        for p in ["alice", "carol", "dave"] {
+            assert!(matches!(s.idem_claim(&ck(p, "y")), IdemOutcome::Saturated), "{p}");
+        }
+    }
+
+    /// Settled results are best-effort and evictable, so they do not count toward the held-claim cap.
+    #[test]
+    fn a_principals_done_entries_do_not_count_toward_its_pending_sub_cap() {
+        let s = InProcessSharedState::new();
+        for i in 0..PENDING_SUB_CAP * 2 {
+            let k = ck("alice", format!("done-{i}"));
+            assert!(matches!(s.idem_claim(&k), IdemOutcome::Claimed), "done {i}");
+            s.idem_commit(&k, b"x".to_vec());
+        }
+        // Her full sub-cap of held claims still fits beside her settled entries.
+        fill(&s, "alice");
+        assert!(matches!(s.idem_claim(&ck("alice", "done-0")), IdemOutcome::Replay(_)), "a settled entry was evicted by held claims below the cap");
+    }
+}
+
+/// End to end: one principal's held claims get it 503, and another principal's keyed call runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_keyed_call() {
+    use crate::shared_state::IdemOutcome;
+    let Some(wasm) = clock() else { return };
+    let st = state();
+    deploy(&st, "idem:subcap", "&wall_ms=30000", &wasm).await;
+    for i in 0..PENDING_SUB_CAP {
+        assert!(matches!(st.shared.idem_claim(&format!("alice\u{0}idem:subcap\u{0}held-{i}")), IdemOutcome::Claimed));
+    }
+    let (status, body) = call(&st, "POST", "/v1/idem:subcap", Some("k-alice"), None, "sleep:10").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "alice is past her held-claim cap: {body}");
+    assert!(matches!(st.shared.idem_claim("alice\u{0}idem:subcap\u{0}held-0"), IdemOutcome::InProgress), "a held claim was evicted");
+
+    let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:subcap", Some("k-bob"), "sleep:10").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "bob must not be refused because of alice's claims: {body}");
 }
 
 /// End to end: with the cache full of held claims a keyed call is refused 503, not run.
