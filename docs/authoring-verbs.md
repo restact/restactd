@@ -177,7 +177,10 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
   containing U+0000 with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL.
+  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
+  `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
+  bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
   data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
   its caller could not. Each `set-at` commits when it is called.
@@ -555,7 +558,10 @@ which source languages a host accepts; an unsupported one returns `415`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
 - Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
-  matching data-plane requests on their object instead of being ordinary verbs.
+  matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
+  read boundary: its `execute` policy governs only the method it serves, and every other read of the
+  object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
+  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)).
 - Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 

@@ -381,6 +381,7 @@ fn budget_err(e: InvokeError) -> LlmError {
             };
             EgressError::new(static_code, detail)
         }
+        InvokeError::Unavailable(m) => EgressError::new("budget-internal-error", m),
         other => EgressError::new(
             "budget-internal-error",
             format!("the budget plane faulted unexpectedly: {other:?}"),
@@ -575,7 +576,17 @@ fn dispatch(
     // point (secret resolution, splice, send) is confined to what's left once
     // a reservation IS open, so a budget-exhausted call never reaches the
     // credential.
-    let connector_owner = ctx.object_owner(&req.connector).filter(|o| o != crate::store::UNMATCHABLE_OWNER).ok_or_else(|| {
+    // A store fault refuses the call (fail closed) under its own code; it is not an unowned connector.
+    let connector_owner = ctx
+        .object_owner(&req.connector)
+        .map_err(|_| {
+            EgressError::new(
+                "budget-internal-error",
+                "the connector's record could not be read from the object store".to_string(),
+            )
+        })?
+        .filter(|o| o != crate::store::UNMATCHABLE_OWNER)
+        .ok_or_else(|| {
         EgressError::new(
             budget::BUDGET_UNCONFIGURED,
             format!(

@@ -146,6 +146,17 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'
 
 To list one subtree over HTTP, add `prefix=` (feature `object-listing-prefix`). From inside a verb, use `obj.query`, below.
 
+### Accessor verbs and privacy
+
+A `get` or `list` accessor changes what `GET /v1/<object>` returns; it does not make the object private. Its `execute` policy applies to that one request. A verb's `get-at` and `query`, the `GET /v1` listing, event subscriptions and `?meta=` still read under the object's own `$policy` and property ACLs, and an object with no `$policy` is readable by everyone. To keep notes private, set a `$policy` on the parent (or on an anchor above it) first, then deploy the accessor:
+
+```sh
+echo '{"$policy":{"read":"owner","write":"owner"}}' | restact put notes --content-type application/json
+restact deploy get.js --verb 'notes/{id}:get' --kind function
+```
+
+If the accessor's `execute` is narrower than the read it fronts, the deploy prints a `warning:` line. See [HTTP API](../http-api.md#deploy-a-verb).
+
 ## Let a verb act on its object
 
 An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `pages/home:view` acts on `pages/home`. The `object` capability is how it reads and writes that data. Everything is checked against the caller's permissions: a verb never reads or writes what its caller could not.
