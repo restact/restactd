@@ -10,7 +10,7 @@ summary: >-
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
 **Status.** Accepted 2026-11-09 by Nathan Byrd (proposed the same day), who approved the decisions and
-the trade-offs below. **Open:** the name of the D7 skip reason (`pre-delete` proposed).
+the trade-offs below, and the D7 skip-reason name `pre-delete`.
 Amends [ADR-0143](0143-sse-replay-stops-at-deletion.md) (D3: the in-process bus can fail; D1: replay
 also drops by seq), [ADR-0039](0039-lifecycle-hooks-and-events.md) (when onCreate and onChange are
 recorded; the `RESTACT_DISABLE_EVENTS` contract), [ADR-0045](0045-schedules-and-subscriptions.md) (the
@@ -126,7 +126,7 @@ that was running when the boundary was recorded.
   nothing reaches it from the next one before the boundary.
 
 - **D7 — A new subscription skip reason** (amends ADR-0110 D3). An event below its topic's deletion floor
-  is a delivery skip with reason **`pre-delete`** (name **open**, see below). The check runs in
+  is a delivery skip with reason **`pre-delete`** (see below). The check runs in
   `delivery_gate_refusal` before the read gate, because it is cheaper and the event belongs to a deleted
   incarnation whatever the registrant may read. It behaves exactly like the read-gate skips: it takes the
   per-event claim, is final, spends no quota or min gap, and writes the existing `warn` line once per
@@ -137,7 +137,7 @@ that was running when the boundary was recorded.
   whose event's topic has a committed onDelete with a higher seq is decided without delivery, so no node
   delivers it even when its local bus has not yet seen the deletion.
 
-  *The open name.* `pre-delete` reuses the vocabulary of `no-pre-delete-snapshot` and reads plainly in the
+  *The name.* `pre-delete` (approved with the ADR) reuses the vocabulary of `no-pre-delete-snapshot` and reads plainly in the
   log line. ADR-0146's codes (`quota`, `delegation-bound`, `application-error`, `internal`) do not apply
   because this skip is not an outcome. Also considered: `below-deletion-floor` (names the mechanism, not
   the cause) and `deleted-incarnation` (precise, longer). The log line keeps its text, "delivery skipped
@@ -247,7 +247,7 @@ then `make plugins-sync` and the lock re-blessed. **Subscriptions** (the verb ch
 3. A failed PostgreSQL replay read leaves the stream with only the local floor and a count-less `gap`.
 4. D8's database check and the republish's append are separate statements: a delete **and** a re-create
    that both commit in the milliseconds between them escape the check. Closing it needs an `event_append`
-   parameter that refuses when the topic has a newer onDelete than the mark.
+   parameter that refuses when the topic has a newer onDelete than the mark (restactd#1259).
 5. Delivery-time read gates evaluate the current object, so a reader revoked and then re-granted can still
    see the earlier incarnation (stackumi/restact#78).
 
