@@ -44,7 +44,13 @@ fn run(
 ) -> Result<(), Reason> {
     let parsed = parse(scheme, headers, now)?;
     let key = decode_key(scheme, stored_key)?;
-    verify(&key, &[&parsed.prefix, body], &parsed.candidates)
+    verify(&key, &[&parsed.prefix, body], &parsed.candidates).map(|_| ())
+}
+
+/// `decode_key` result as plain bytes; the key type itself is `Zeroizing<Vec<u8>>`.
+fn dk(scheme: Scheme, stored: &[u8]) -> Result<Vec<u8>, Reason> {
+    let k: zeroize::Zeroizing<Vec<u8>> = decode_key(scheme, stored)?;
+    Ok(k.to_vec())
 }
 
 fn expect(r: Result<(), Reason>, want: Reason) {
@@ -383,7 +389,7 @@ fn sw_key_decoding() {
 #[test]
 fn sw_an_undecodable_key_is_below_the_floor() {
     for stored in ["whsec_!!!!not base64!!!!", "whsec_", "", "@@@@@@@@@@@@@@@@@@@@@@@@"] {
-        assert_eq!(decode_key(Scheme::StandardWebhooks, stored.as_bytes()), Err(Reason::KeyTooShort), "{stored:?}");
+        assert_eq!(dk(Scheme::StandardWebhooks, stored.as_bytes()), Err(Reason::KeyTooShort), "{stored:?}");
     }
 }
 
@@ -392,17 +398,17 @@ fn sw_an_undecodable_key_is_below_the_floor() {
 #[test]
 fn key_floor_is_sixteen_bytes_for_every_scheme() {
     for s in [Scheme::Github, Scheme::Stripe, Scheme::Slack] {
-        assert_eq!(decode_key(s, &[b'k'; 15]), Err(Reason::KeyTooShort));
-        assert_eq!(decode_key(s, &[b'k'; 16]), Ok(vec![b'k'; 16]));
+        assert_eq!(dk(s, &[b'k'; 15]), Err(Reason::KeyTooShort));
+        assert_eq!(dk(s, &[b'k'; 16]), Ok(vec![b'k'; 16]));
         // A longer key is never refused for its length.
-        assert_eq!(decode_key(s, &[b'k'; 4096]).map(|k| k.len()), Ok(4096));
-        assert_eq!(decode_key(s, b""), Err(Reason::KeyTooShort));
+        assert_eq!(dk(s, &[b'k'; 4096]).map(|k| k.len()), Ok(4096));
+        assert_eq!(dk(s, b""), Err(Reason::KeyTooShort));
     }
     let sw_key = |n: usize, prefix: &str| format!("{prefix}{}", b64(&vec![1u8; n])).into_bytes();
-    assert_eq!(decode_key(Scheme::StandardWebhooks, &sw_key(15, "")), Err(Reason::KeyTooShort));
-    assert_eq!(decode_key(Scheme::StandardWebhooks, &sw_key(16, "")), Ok(vec![1u8; 16]));
-    assert_eq!(decode_key(Scheme::StandardWebhooks, &sw_key(15, "whsec_")), Err(Reason::KeyTooShort));
-    assert_eq!(decode_key(Scheme::StandardWebhooks, &sw_key(18, "whsec_")).map(|k| k.len()), Ok(18));
+    assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(15, "")), Err(Reason::KeyTooShort));
+    assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(16, "")), Ok(vec![1u8; 16]));
+    assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(15, "whsec_")), Err(Reason::KeyTooShort));
+    assert_eq!(dk(Scheme::StandardWebhooks, &sw_key(18, "whsec_")).map(|k| k.len()), Ok(18));
 }
 
 #[test]
@@ -479,9 +485,9 @@ fn verify_matches_any_candidate_over_the_parts_concatenated() {
     let key = [9u8; 20];
     let m = mac(&key, &[b"ab", b"cd", b"ef"]);
     let wrong = vec![0u8; 32];
-    assert_eq!(verify(&key, &[b"abcdef"], std::slice::from_ref(&m)), Ok(()));
-    assert_eq!(verify(&key, &[b"ab", b"cd", b"ef"], &[wrong.clone(), m.clone()]), Ok(()));
-    assert_eq!(verify(&key, &[b"", b"abcdef", b""], std::slice::from_ref(&m)), Ok(()));
+    assert_eq!(verify(&key, &[b"abcdef"], std::slice::from_ref(&m)).map(|t| t.to_vec()), Ok(m.clone()));
+    assert_eq!(verify(&key, &[b"ab", b"cd", b"ef"], &[wrong.clone(), m.clone()]).map(|t| t.to_vec()), Ok(m.clone()));
+    assert_eq!(verify(&key, &[b"", b"abcdef", b""], std::slice::from_ref(&m)).map(|t| t.to_vec()), Ok(m.clone()));
     assert_eq!(verify(&key, &[b"abcdeg"], std::slice::from_ref(&m)), Err(Reason::Mismatch));
     assert_eq!(verify(&key, &[b"abcdef"], &[wrong]), Err(Reason::Mismatch));
     assert_eq!(verify(&key, &[b"abcdef"], &[]), Err(Reason::Mismatch));
@@ -520,4 +526,22 @@ fn parsed_prefix_is_the_scheme_signed_content_before_the_body() {
     assert_eq!(p.prefix, b"v0:1531420618:");
     let p = parse(Scheme::StandardWebhooks, &sw(SW_ID, SW_TS, SW_SIG), NOW).unwrap();
     assert_eq!(p.prefix, format!("{SW_ID}.{SW_TS}.").into_bytes());
+}
+
+#[test]
+fn verify_returns_the_computed_mac_not_a_candidate() {
+    let key = [9u8; 20];
+    let m = mac(&key, &[b"ab", b"cd"]);
+    let clean: [u8; 32] = verify(&key, &[b"ab", b"cd"], std::slice::from_ref(&m)).unwrap();
+    assert_eq!(clean.as_slice(), m.as_slice());
+    // A bogus candidate ahead of the real one changes nothing the caller can see.
+    let bogus = vec![0xeeu8; 32];
+    let mixed = verify(&key, &[b"ab", b"cd"], &[bogus.clone(), m.clone()]).unwrap();
+    assert_eq!(mixed, clean);
+    assert_ne!(mixed.as_slice(), bogus.as_slice());
+    // The same delivery through the scheme path yields the same identity input.
+    let p = parse(Scheme::Github, &github(GH_SIG), NOW).unwrap();
+    let k = decode_key(Scheme::Github, GH_KEY).unwrap();
+    let tag = verify(&k, &[&p.prefix, b"Hello, World!"], &p.candidates).unwrap();
+    assert_eq!(hex(&tag), GH_SIG["sha256=".len()..]);
 }
