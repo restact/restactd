@@ -17,8 +17,10 @@ cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-LOGA="${TMPDIR:-/tmp}/restact-pg-A.log"
-LOGB="${TMPDIR:-/tmp}/restact-pg-B.log"
+# One directory per run: concurrent suites on one machine must not share log or scratch files.
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg.XXXXXX") || exit 2
+LOGA="$RUN_DIR/A.log"
+LOGB="$RUN_DIR/B.log"
 PASS=0
 FAIL=0
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
@@ -138,6 +140,7 @@ cleanup() {
   stop_hosts
   [ -n "$PHASE_C_DATA" ] && rm -rf "$PHASE_C_DATA"
   [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1
+  if [ "${FAIL:-0}" -gt 0 ]; then echo "logs kept in $RUN_DIR"; else rm -rf "$RUN_DIR"; fi
 }
 trap cleanup EXIT
 
@@ -307,7 +310,7 @@ curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: applic
 # The topic is visible on B (the bare-object SSE GET streams only an existing object).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/room/9" \
   || bad "cross-node SSE setup: room/9 not visible on B (last HTTP '$POLL_GOT')"
-SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"; : > "$SSEF"
+SSEF="$RUN_DIR/sse.txt"; : > "$SSEF"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "$SSEF" ) &
 sse=$!
 # B's stream is established once the shared-log REPLAY (onCreate) arrives; only then publish, so
@@ -476,7 +479,7 @@ if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"coun
 else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 / stored 2)"; fi
 
 # Worker-published events are captured and republished to the parent's SSE bus.
-SSEC="${TMPDIR:-/tmp}/restact-pg-iso-sse.txt"
+SSEC="$RUN_DIR/iso-sse.txt"
 : > "$SSEC"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/v1/counters/iso" > "$SSEC" ) &
 ssec=$!
@@ -1158,7 +1161,7 @@ for i in 1 2 3 4 5 6; do
     -d "{\"n\":\"$i\"}" "$A/v1/kpr$$/1" -o /dev/null
 done
 # B replays exactly the newest 3 at once: no waiting for a tick (the default interval is 300 s).
-PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"
+PF="$RUN_DIR/prune-sse.txt"
 sse_events() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
 sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
@@ -1554,6 +1557,19 @@ else
     # The revoke: reaches the store, sends no notification.
     n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record, '{execute}', '[\"owner\"]') WHERE route = 'resync:echo'")
     [ "$n" = "UPDATE 1" ] && ok "P/$sub: execute grant revoked in the store ($n)" || { bad "P/$sub: store edit did not hit one row: '$n'"; continue; }
+    if [ "${RESTACT_ISOLATION:-}" = process ]; then
+      # Each request's worker reads the deployment from the store, so B enforces the stored revoke at
+      # once and never lags it: assert that, and skip only the parent-convergence half, which has
+      # no lag to heal.
+      c=$(resync_code "$B")
+      [ "$c" = 403 ] && ok "P/$sub: B's worker applied the stored revoke at once (HTTP $c)" \
+        || bad "P/$sub: B's worker served bob HTTP $c after the store edit (want 403)"
+      c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1/resync:echo")
+      [ "$c" = 200 ] && ok "P/$sub: the owner still invokes the verb on B (HTTP $c)" \
+        || bad "P/$sub: the owner got HTTP $c on B (want 200)"
+      echo "  (skip) P/$sub: parent-registry convergence; process isolation reads the store per request"
+      continue
+    fi
     # The edit sent no notification, so B has not applied it (this fails loudly if a later
     # change makes the edit notify, which would turn the case into a vacuous pass).
     sleep 1
@@ -2074,7 +2090,7 @@ for kind in plain anchor; do
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d "$body" "$A/v1/$wp")
   [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
   # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
-  PF="${TMPDIR:-/tmp}/restact-pg-wcap.txt"; : > "$PF"
+  PF="$RUN_DIR/wcap.txt"; : > "$PF"
   ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
   sleep 0.5
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
