@@ -10,6 +10,11 @@ pub(crate) type ReplayId = [u8; 32];
 pub(crate) type OwnerTag = [u8; 16];
 
 pub(crate) const DEFAULT_HOST_CAP: usize = 262_144;
+/// The two cap variables; every read and every message names them through these.
+pub(crate) const HOST_CAP_VAR: &str = "RESTACT_WEBHOOK_MAX_REPLAY_IDS";
+pub(crate) const OWNER_CAP_VAR: &str = "RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER";
+/// PostgreSQL: how long a cached count is reused (ADR-0161 D21).
+const COUNT_REFRESH_SECS: u64 = 10;
 
 /// 128 random bits naming whoever holds a pending claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,10 +74,10 @@ pub(crate) struct ReplayCaps {
 }
 
 impl ReplayCaps {
-    /// `RESTACT_WEBHOOK_REPLAY_MAX` and `RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER`, raw. An error names the variable.
+    /// `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER`, raw. An error names the variable.
     pub(crate) fn parse(host: Option<&str>, per_owner: Option<&str>) -> Result<ReplayCaps, String> {
-        const HOST_VAR: &str = "RESTACT_WEBHOOK_REPLAY_MAX";
-        const OWNER_VAR: &str = "RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER";
+        const HOST_VAR: &str = HOST_CAP_VAR;
+        const OWNER_VAR: &str = OWNER_CAP_VAR;
         let whole = |v: &str, var: &str| -> Result<usize, String> {
             if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!("{var} must be a whole number, got {v:?}"));
@@ -107,6 +112,37 @@ pub(crate) struct ReplayConfig {
     pub lease_secs: u64,
     /// PostgreSQL: the longest a cached count is reused. Zero re-counts on every claim.
     pub count_refresh_secs: u64,
+}
+
+impl ReplayConfig {
+    /// The boot configuration from the environment. An error names the bad variable and refuses boot.
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let get = |k: &str| std::env::var(k).ok();
+        let caps = ReplayCaps::parse(get(HOST_CAP_VAR).as_deref(), get(OWNER_CAP_VAR).as_deref())?;
+        // A valid cap that nothing reads says so, rather than passing silently.
+        let verifying = get(crate::http_verb::ENV_WEBHOOK).is_some_and(|v| crate::parse_switch(crate::http_verb::ENV_WEBHOOK, &v) == Ok(true));
+        if !verifying {
+            for var in [HOST_CAP_VAR, OWNER_CAP_VAR] {
+                if get(var).is_some() {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_BOOT,
+                        "warning: {var} has no effect while {} is off",
+                        crate::http_verb::ENV_WEBHOOK
+                    );
+                }
+            }
+        }
+        let pg_op_ms = crate::env_u64(
+            "RESTACT_PG_OP_TIMEOUT_MS",
+            crate::env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000),
+        );
+        let lease_secs = lease_secs(
+            crate::env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+            pg_op_ms,
+            crate::process_exec::worker_timeout_ms_from_env(),
+        );
+        Ok(Self { caps, lease_secs, count_refresh_secs: COUNT_REFRESH_SECS })
+    }
 }
 
 /// The lease: max(wall + PG op timeout, worker timeout) + 30 s.
@@ -202,7 +238,7 @@ impl ReplayTable {
         }
     }
 
-    fn prune(&mut self, now: u64) {
+    pub(crate) fn prune(&mut self, now: u64) {
         while let Some(&(at, id)) = self.expiry.first() {
             if at >= now {
                 break;
@@ -229,14 +265,14 @@ impl ReplayTable {
             };
             return (c, None);
         }
-        // Host first: when both are full the host cap is the broader truth.
-        if self.entries.len() >= self.caps.host {
-            return (WebhookClaim::Full(FullScope::Host), None);
-        }
+        // The caller's own cap first: when both are full the owner is told it is the one at its limit.
         if let Some(cap) = self.caps.per_owner {
             if self.per_owner.get(owner).copied().unwrap_or(0) >= cap {
                 return (WebhookClaim::Full(FullScope::Owner), None);
             }
+        }
+        if self.entries.len() >= self.caps.host {
+            return (WebhookClaim::Full(FullScope::Host), None);
         }
         let Some(token) = HolderToken::random() else {
             // No entropy, no claim: refuse rather than mint a guessable token.
@@ -274,6 +310,38 @@ impl ReplayTable {
             }
             _ => false,
         }
+    }
+
+    /// An accepted identity read back from the Fs log at boot. Caps are not tested: what was
+    /// accepted stays accepted, even under a cap lowered since.
+    pub(crate) fn load_accepted(&mut self, id: ReplayId, owner: OwnerTag, retain_until: u64) {
+        if self.entries.contains_key(&id) {
+            return;
+        }
+        self.entries.insert(id, Entry { owner, state: EntryState::Accepted, retain_until });
+        self.expiry.insert((retain_until, id));
+        *self.per_owner.entry(owner).or_insert(0) += 1;
+        self.recheck(&owner);
+    }
+
+    /// The owner and expiry of an accepted identity, for the Fs log's record.
+    pub(crate) fn accepted_record(&self, id: &ReplayId) -> Option<(OwnerTag, u64)> {
+        match self.entries.get(id) {
+            Some(Entry { owner, state: EntryState::Accepted, retain_until }) => Some((*owner, *retain_until)),
+            _ => None,
+        }
+    }
+
+    /// Every accepted identity still within its retention, for a compaction.
+    pub(crate) fn accepted_records(&mut self, now: u64) -> Vec<(ReplayId, OwnerTag, u64)> {
+        self.prune(now);
+        self.expiry.iter().filter_map(|(at, id)| self.entries.get(id).map(|e| (*id, e.owner, *at))).collect()
+    }
+
+    /// How many accepted identities are live, after pruning the aged-out ones.
+    pub(crate) fn accepted_len(&mut self, now: u64) -> usize {
+        self.prune(now);
+        self.expiry.len()
     }
 
     pub(crate) fn fill(&mut self, now: u64, owner: &OwnerTag) -> ReplayFill {

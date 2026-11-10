@@ -4407,7 +4407,7 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                } else if name != FORMAT_FILE {
+                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4528,8 +4528,20 @@ pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
 /// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
 /// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
 /// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
-pub(crate) const STORE_ARTIFACTS: [&str; 7] =
-    ["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", FORMAT_FILE];
+pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
+    "blobs",
+    "state",
+    "deployments.json",
+    "objects.json",
+    "registrations.json",
+    "grants.json",
+    WEBHOOK_REPLAY_LOG,
+    FORMAT_FILE,
+];
+
+/// The webhook replay guard's append-only log (ADR-0161 D21). A reset never unlinks it: the open guard
+/// appends to it, and forgetting accepted identities would reopen replay.
+pub(crate) const WEBHOOK_REPLAY_LOG: &str = "webhook-replay.log";
 
 /// Whether an artifact is a directory of content files (`blobs/`, `state/`).
 pub(crate) fn is_dir_artifact(name: &str) -> bool {

@@ -10,6 +10,10 @@ sources:
   - path: host/src/pg/mod.rs
   - path: host/src/pg/store.rs
   - path: host/src/pg/coordinator.rs
+  - path: host/src/pg/shared.rs
+  - path: host/src/shared_state.rs
+  - path: host/src/webhook_replay.rs
+  - path: host/src/webhook_replay_fs.rs
   - path: spec/decisions/0019-process-isolation-backend.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
   - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
@@ -74,3 +78,21 @@ class, because a killed worker cannot report what it wrote.
 - **Mem:** a `blob_meta` map under its mutex.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+
+## The webhook replay guard (ADR-0161 D21)
+
+The guard sits behind `SharedState` (`webhook_claim`, `webhook_start`, `webhook_accept`,
+`webhook_release`, `webhook_replay_fill`) and follows the store type. `host/src/webhook_replay.rs` holds
+the shared rules: the holder token, the caps, and `ReplayTable`, the exact in-memory count. The owner's
+own cap is tested before the host's, and an identity already present answers before either.
+
+- **Mem:** a `ReplayTable` under a mutex. A pending claim never lapses; it ends with its outcome.
+- **Fs:** the same table plus `webhook-replay.log` (`host/src/webhook_replay_fs.rs`), loaded and
+  compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
+  Pending claims are not written, so a restart forgets them.
+- **PostgreSQL:** the `webhook_replay` table (migration 0019). Every time is the database's `now()`:
+  a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
+  finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
+  prune job deletes on the row's own `retain_until`.
+
+`reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.

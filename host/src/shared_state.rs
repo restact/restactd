@@ -121,30 +121,15 @@ pub(crate) trait SharedState: Send + Sync {
 
     /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
     /// already present (answered before either cap is tested), or `Full`.
-    #[allow(unused_variables)]
-    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
-        unimplemented!("T17")
-    }
+    fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim;
     /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
-    #[allow(unused_variables)]
-    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart {
-        unimplemented!("T17")
-    }
+    fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart;
     /// Accept for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
-    #[allow(unused_variables)]
-    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
-        unimplemented!("T17")
-    }
+    fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool;
     /// Release for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
-    #[allow(unused_variables)]
-    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
-        unimplemented!("T17")
-    }
+    fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool;
     /// Fill of the guard for `owner` and for the host (node-local on Mem and Fs).
-    #[allow(unused_variables)]
-    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
-        unimplemented!("T17")
-    }
+    fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill;
 }
 
 /// An idempotency-cache entry (M4 single-flight): a key is claimed `Pending` before
@@ -176,6 +161,12 @@ impl Operation {
     }
 }
 
+/// The in-memory claim table and, on a filesystem store, the log that makes accepted identities survive a restart.
+struct ReplayGuard {
+    table: crate::webhook_replay::ReplayTable,
+    log: Option<crate::webhook_replay_fs::ReplayLog>,
+}
+
 /// The default single-node shared state: the process-local `BoundedMap`s that used
 /// to live directly on `AppState`. Selecting it keeps the host byte-identical to
 /// its pre-ADR-0050 self.
@@ -183,7 +174,7 @@ pub(crate) struct InProcessSharedState {
     idempotency: Mutex<BoundedMap<IdemEntry>>,
     operations: Mutex<BoundedMap<Operation>>,
     op_counter: AtomicU64,
-    replay: Mutex<crate::webhook_replay::ReplayTable>,
+    replay: Mutex<ReplayGuard>,
     replay_clock: std::sync::Arc<dyn ReplayClock>,
 }
 
@@ -209,20 +200,26 @@ impl InProcessSharedState {
             idempotency: Mutex::new(BoundedMap::new(MAX_IDEMPOTENCY_ENTRIES)),
             operations: Mutex::new(BoundedMap::new(MAX_OPERATIONS)),
             op_counter: AtomicU64::new(0),
-            replay: Mutex::new(crate::webhook_replay::ReplayTable::new(cfg.caps)),
+            replay: Mutex::new(ReplayGuard { table: crate::webhook_replay::ReplayTable::new(cfg.caps), log: None }),
             replay_clock: clock,
         }
     }
 
-    #[allow(dead_code)]
     /// A state whose replay guard is the file `webhook-replay.log` under the store root `root`:
     /// loaded and compacted here, never in `FsStore::open`.
     pub(crate) fn with_replay_fs(
-        _root: &std::path::Path,
-        _cfg: ReplayConfig,
-        _clock: std::sync::Arc<dyn ReplayClock>,
+        root: &std::path::Path,
+        cfg: ReplayConfig,
+        clock: std::sync::Arc<dyn ReplayClock>,
     ) -> std::io::Result<Self> {
-        unimplemented!("T17: Fs guard")
+        let state = Self::with_replay(cfg, clock);
+        {
+            let mut g = state.replay.lock_safe();
+            let now = state.replay_clock.now_secs();
+            let log = crate::webhook_replay_fs::ReplayLog::open(root, &mut g.table, now)?;
+            g.log = Some(log);
+        }
+        Ok(state)
     }
 }
 
@@ -346,7 +343,7 @@ impl SharedState for InProcessSharedState {
 
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
         let now = self.replay_clock.now_secs();
-        let (claim, warn) = self.replay.lock_safe().claim(now, id, owner, retention);
+        let (claim, warn) = self.replay.lock_safe().table.claim(now, id, owner, retention);
         if let Some(w) = warn {
             crate::webhook_replay::audit_near_full(&w);
         }
@@ -359,7 +356,20 @@ impl SharedState for InProcessSharedState {
     }
 
     fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool {
-        let ok = self.replay.lock_safe().accept(id, token);
+        let ok = {
+            let mut g = self.replay.lock_safe();
+            let g = &mut *g;
+            let ok = g.table.accept(id, token);
+            if ok {
+                if let Some(log) = g.log.as_mut() {
+                    // The identity stays accepted in memory if the disk refuses; only a restart would forget it.
+                    if let Err(e) = log.append_accepted(&mut g.table, self.replay_clock.now_secs(), id) {
+                        eprintln!("webhook replay guard: cannot persist an accepted identity: {e}");
+                    }
+                }
+            }
+            ok
+        };
         if !ok {
             crate::webhook_replay::audit_claim_lost("accept");
         }
@@ -367,7 +377,7 @@ impl SharedState for InProcessSharedState {
     }
 
     fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool {
-        let ok = self.replay.lock_safe().release(id, token);
+        let ok = self.replay.lock_safe().table.release(id, token);
         if !ok {
             crate::webhook_replay::audit_claim_lost("release");
         }
@@ -375,7 +385,7 @@ impl SharedState for InProcessSharedState {
     }
 
     fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill {
-        self.replay.lock_safe().fill(self.replay_clock.now_secs(), owner)
+        self.replay.lock_safe().table.fill(self.replay_clock.now_secs(), owner)
     }
 }
 

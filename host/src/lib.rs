@@ -162,6 +162,7 @@ mod store;
 mod sub_tokens;
 mod sync;
 mod webhook_replay;
+mod webhook_replay_fs;
 #[cfg(test)]
 mod webhook_replay_tests;
 #[doc(hidden)]
@@ -565,7 +566,23 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
-    let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
+    // The replay guard's store follows the store type: a file under the data directory on a filesystem
+    // store, memory otherwise (ADR-0161 D21). A bad cap refuses boot.
+    let replay_cfg = match webhook_replay::ReplayConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let clock = Arc::new(webhook_replay::SystemClock);
+    let shared: Arc<dyn SharedState> = match fs_dir {
+        Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
+            Ok(s) => Arc::new(s),
+            Err(e) => fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}")),
+        },
+        None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
+    };
     let quotas = Arc::new(Quotas::from_env());
     Backends {
         store,

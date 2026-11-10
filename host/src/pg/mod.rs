@@ -328,6 +328,7 @@ pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result
 
 fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds, sizes: PoolSizes) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
+    let replay = crate::webhook_replay::ReplayConfig::from_env().map_err(io::Error::other)?;
     let backend = PgBackend::connect_sized(url, sizes)?;
     spawn_prune_loop(&backend);
     // The log head at connect: this node's listener starts here, so it attempts only events committed after it
@@ -344,7 +345,7 @@ fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds, siz
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())),
-        shared: Arc::new(PgSharedState::new(backend.clone())),
+        shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
         )))),
@@ -603,6 +604,16 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
         conn,
         "DELETE FROM operations WHERE id = ANY(ARRAY(\
          SELECT id FROM operations WHERE done AND created_at < $1 LIMIT $2 FOR UPDATE SKIP LOCKED))",
+        cutoff,
+    )
+    .await;
+    // The replay guard ages out on its own `retain_until` against the database's now(), so the leader's
+    // cutoff, a different quantity, never decides it.
+    prune(
+        conn,
+        "DELETE FROM webhook_replay WHERE id = ANY(ARRAY(\
+         SELECT id FROM webhook_replay WHERE retain_until < extract(epoch FROM now())::bigint \
+         AND $1::bigint IS NOT NULL LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
     )
     .await;

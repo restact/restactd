@@ -248,12 +248,12 @@ fn the_owner_cap_is_off_for_zero_and_off() {
 #[test]
 fn a_bad_cap_refuses_boot_naming_its_variable() {
     let e = ReplayCaps::parse(Some("8"), Some("9")).unwrap_err();
-    assert!(e.contains("RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER"), "an owner cap above the host cap: {e}");
+    assert!(e.contains("RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER"), "an owner cap above the host cap: {e}");
     for bad in ["abc", "1.5", "-1", "", " "] {
         let e = ReplayCaps::parse(Some("8"), Some(bad)).unwrap_err();
-        assert!(e.contains("RESTACT_WEBHOOK_REPLAY_MAX_PER_OWNER"), "owner {bad:?}: {e}");
+        assert!(e.contains("RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER"), "owner {bad:?}: {e}");
         let e = ReplayCaps::parse(Some(bad), None).unwrap_err();
-        assert!(e.contains("RESTACT_WEBHOOK_REPLAY_MAX"), "host {bad:?}: {e}");
+        assert!(e.contains("RESTACT_WEBHOOK_MAX_REPLAY_IDS"), "host {bad:?}: {e}");
     }
 }
 

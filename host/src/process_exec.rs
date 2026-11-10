@@ -212,6 +212,14 @@ pub fn unb64(s: &str) -> Vec<u8> {
 /// composition tree's per-hop wall-clock budgets add up. Override with
 /// `RESTACT_WORKER_TIMEOUT_MS`.
 const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
+/// `RESTACT_WORKER_TIMEOUT_MS`, or the default when unset, unparsable or zero.
+pub(crate) fn worker_timeout_ms_from_env() -> u64 {
+    std::env::var("RESTACT_WORKER_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS)
+}
 /// Poll interval while waiting for the worker to exit.
 const WORKER_POLL_MS: u64 = 5;
 
@@ -288,11 +296,7 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 
 impl ProcessExecutor {
     pub fn new(inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
-        let worker_timeout_ms = std::env::var("RESTACT_WORKER_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
+        let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
         // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
