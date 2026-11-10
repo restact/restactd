@@ -497,8 +497,6 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
         assert_eq!(fx.put_bin(&fx.alice, &reference, "image/png", text.as_bytes()).await.status, StatusCode::CREATED, "[{n}] control PUT");
         let (psha, pct_, psize) = fx.blob_ref(&reference).expect("[control] a binary PUT stores a reference");
         assert_eq!(psha, sha256(text.as_bytes()), "[{n}] control: the reference is the content hash");
-        let pget = fx.get("alice", &reference).await;
-        let petag = pget.headers.get(header::ETAG).cloned().unwrap_or_else(|| panic!("[control] ETag: {} {:?} {}", pget.status, pget.headers, String::from_utf8_lossy(&pget.body)));
 
         fx.seed(&existing, json!({"a":"1"}), OPEN).await;
         let owner_before = fx.attrs(&existing).get("$owner").cloned();
@@ -511,7 +509,12 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
             assert_eq!(r.status, StatusCode::OK, "[{n}]");
             assert_eq!(r.body, text.as_bytes(), "[{n}] {path}: the GET serves the bytes");
             assert_eq!(r.headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()), Some("image/png"), "[{n}] {path}");
-            assert_eq!(r.headers.get(header::ETAG), Some(&petag), "[{n}] {path}: the ETag is the content hash's");
+            // ADR-0148 (restactd#252): a tag is keyed and bound to its path, so it is no longer the
+            // content hash and cannot be compared across paths. At ONE path, a verb write and a
+            // binary PUT of the same bytes and type (same owner, same policy) leave one tag.
+            let verb_tag = r.headers.get(header::ETAG).cloned().unwrap_or_else(|| panic!("[{n}] {path}: no ETag"));
+            assert_eq!(fx.put_bin(&fx.bob, path, "image/png", text.as_bytes()).await.status.as_u16() / 100, 2, "[{n}] {path}: control PUT");
+            assert_eq!(fx.get("alice", path).await.headers.get(header::ETAG), Some(&verb_tag), "[{n}] {path}: the verb's write and a PUT of the same bytes and type leave one tag");
         }
         assert_eq!(fx.blob_ref(&empty).expect("empty-type write").1, "application/octet-stream", "[{n}] the empty type is stored as octet-stream");
         // JSON properties survive; ownership is recorded on create only.
@@ -1096,4 +1099,85 @@ fn sb8_schema_declares_object_binary_write() {
     let schema: Value = serde_json::from_str(include_str!("../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|t| t == "object-binary-write"), "featureToken lacks object-binary-write");
+}
+
+// ---------------------------------------------------------------------------------------------
+// An object whose governing policy cannot be resolved
+// ---------------------------------------------------------------------------------------------
+
+/// A policy string a store edit can leave behind: not a policy document.
+const BAD_POLICY: &str = r#"{"read":["public"],"deny":[]}"#;
+
+/// Rewrite `path` straight in the store into one of three corrupt shapes.
+fn corrupt(fx: &Fx, path: &str, shape: &str) {
+    let mut a = fx.attrs(path);
+    match shape {
+        "bad-owner" => {
+            a.insert("$owner".into(), json!(7));
+        }
+        "bad-policy" => {
+            a.insert("$policy".into(), json!(BAD_POLICY));
+        }
+        _ => {
+            a.remove("$owner");
+            a.insert("$policy".into(), json!(BAD_POLICY));
+        }
+    }
+    fx.st.store.put_attrs(path, &a).expect("corrupt");
+}
+
+/// `set-bytes` (bound) and `set-bytes-at` on an object whose `$owner` is not a string, whose own
+/// `$policy` is unparseable, or which has no `$owner` and an unparseable own `$policy`, answer
+/// `unavailable` to the owner and to a stranger at both consistency levels. Nothing lands and
+/// `put_blob` is never reached; a JSON PUT on the same object is the control.
+#[tokio::test]
+async fn set_bytes_on_an_unresolvable_policy_is_unavailable() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let fx = Fx::new(&wasm, b.store.clone(), Opts { atomic, ..Opts::default() }).await;
+            let home = fx.p("u-home");
+            fx.seed(&home, json!({"a":"1"}), OPEN).await;
+            for shape in ["bad-owner", "bad-policy", "ownerless"] {
+                let n = format!("{} atomic={atomic} {shape}", b.name);
+                let target = fx.p(&format!("u-{shape}"));
+                fx.seed(&target, json!({"k":"v"}), OPEN).await;
+                corrupt(&fx, &target, shape);
+                let before = fx.attrs(&target);
+                let put = fx.put_json(&fx.bob, &target, r#"{"k":"w"}"#).await;
+                assert_eq!(put.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] control: the JSON PUT is 503");
+                for who in ["alice", "bob"] {
+                    let puts = fx.store.blob_puts();
+                    let bound = fx.run(who, "run", &target, "setbytes image/png x");
+                    assert_eq!(line_code(&bound[0]), "unavailable", "[{n} {who}] set-bytes: {bound:?}");
+                    let at = fx.run(who, "run", &home, &format!("setbytesat {target} image/png x"));
+                    assert_eq!(line_code(&at[0]), "unavailable", "[{n} {who}] set-bytes-at: {at:?}");
+                    assert_eq!(fx.attrs(&target), before, "[{n} {who}] nothing may land");
+                    assert_eq!(fx.store.blob_puts(), puts, "[{n} {who}] put_blob is not reached");
+                }
+            }
+        }
+    }
+}
+
+/// The reserved delegation paths refuse `set-bytes-at` at both consistency levels, whether or not
+/// the record at the path is corrupt, and nothing is created.
+#[tokio::test]
+async fn set_bytes_at_on_a_reserved_delegation_path_is_forbidden() {
+    let Some(wasm) = have_probe() else { return };
+    for atomic in [false, true] {
+        for b in backends() {
+            let fx = Fx::new(&wasm, b.store.clone(), Opts { atomic, ..Opts::default() }).await;
+            let home = fx.p("r-home");
+            fx.seed(&home, json!({"a":"1"}), OPEN).await;
+            for path in ["tokens/grants/a/b", "tokens/exchange/a/b"] {
+                let n = format!("{} atomic={atomic} {path}", b.name);
+                let puts = fx.store.blob_puts();
+                let out = fx.run("alice", "run", &home, &format!("setbytesat {path} image/png x"));
+                assert_eq!(line_code(&out[0]), "forbidden", "[{n}] {out:?}");
+                assert!(fx.attrs(path).is_empty(), "[{n}] nothing may be created");
+                assert_eq!(fx.store.blob_puts(), puts, "[{n}] put_blob is not reached");
+            }
+        }
+    }
 }

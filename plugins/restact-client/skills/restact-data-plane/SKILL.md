@@ -70,7 +70,7 @@ Anonymous writes are `401` once auth is configured.
 ## Binary values
 
 `PUT` with a non-JSON `Content-Type` stores raw bytes (avatar, media); `GET`
-serves them back byte-identical with the stored type and a content-hash ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` and writes nothing; more than one `Content-Type` line is refused whatever the body.
+serves them back byte-identical with the stored type and an opaque ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` and writes nothing; more than one `Content-Type` line is refused whatever the body.
 Server-capped size (`413`); HTML/SVG downloads instead of rendering
 (anti-XSS). Details: `references/objects.md`.
 
@@ -96,7 +96,7 @@ same-origin (reverse-proxy pattern) — `references/listing-and-sse.md`.
 ## Concurrency
 
 Use `If-Match: <etag>` on writes when racing other writers (`412` = re-GET and
-re-apply). On servers advertising `consistency: atomic-invocation`, a verb's
+re-apply). The ETag also covers the object's own `$policy` and `$owner`. To edit a policy: `GET` the object and keep its `ETag`, `GET ?meta=policy&raw=1` (no ETag of its own), `PUT` `$policy` with `If-Match`, and on `412` restart. On servers advertising `consistency: atomic-invocation`, a verb's
 whole write set commits or discards together — but *your* data-plane PUTs are
 still per-request.
 

@@ -692,6 +692,45 @@ fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
     }
 }
 
+/// restact#1167: `Store::deployment_routes` lists stored routes by byte prefix and optional verb,
+/// from the store itself, on every backend.
+#[test]
+fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let routes = [format!("{t}:a"), format!("{t}/x:a"), format!("{t}x:a"), format!("{t}/x:b"), ":a".to_string()];
+        for r in &routes {
+            let rec = serde_json::from_value(serde_json::json!({
+                "route": r, "kind": "action", "sha256": "deadbeef", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            }))
+            .expect("record");
+            b.store.put_deployment(&rec).expect("put");
+        }
+        assert_eq!(
+            b.store.deployment_routes(&t, Some("a")).expect("list"),
+            vec![format!("{t}/x:a"), format!("{t}:a"), format!("{t}x:a")],
+            "[{n}] prefix + verb, bytewise order"
+        );
+        assert_eq!(b.store.deployment_routes(&format!("{t}:"), None).expect("list"), vec![format!("{t}:a")], "[{n}] prefix with the colon, any verb");
+        assert!(b.store.deployment_routes(&format!("{t}\0"), None).expect("list").is_empty(), "[{n}] a NUL lists nothing");
+        assert!(b.store.deployment_routes("", Some("a")).expect("list").is_empty(), "[{n}] an empty prefix lists nothing");
+        // A prefix made only of U+10FFFF has no upper bound: the range is open-ended, not empty.
+        let top = format!("{}{t}", '\u{10FFFF}');
+        let top_route = format!("{top}:a");
+        let rec = serde_json::from_value(serde_json::json!({
+            "route": top_route, "kind": "action", "sha256": "deadbeef", "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+        }))
+        .expect("record");
+        b.store.put_deployment(&rec).expect("put");
+        assert!(b.store.deployment_routes("\u{10FFFF}", Some("a")).expect("list").contains(&top_route), "[{n}] a U+10FFFF-only prefix lists its routes");
+        b.store.delete_deployment(&top_route).expect("cleanup");
+        for r in &routes {
+            b.store.delete_deployment(r).expect("cleanup");
+        }
+    }
+}
+
 /// The registrants whose lifecycle hooks a process-isolation worker may charge come from the same
 /// source as the hooks the worker loads, the store: a hook a peer stored and this node's registry
 /// has not loaded yet still names its registrant. A non-hook verb's owner does not.

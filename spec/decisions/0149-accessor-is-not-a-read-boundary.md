@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [31, 37]
 summary: >-
   An accessor's execute policy governs only the data-plane method it serves; every other read and
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0149 — An accessor is not a read boundary; the deploy warns (restactd#1137)
 
-Proposed 2026-11-05. Amends ADR-0031 §3 and ADR-0037 (what an accessor's policy governs). No feature
+Accepted 2026-11-07 by Chris Byrd. Amends ADR-0031 §3 and ADR-0037 (what an accessor's policy governs). No feature
 token. **No `wit/` change.**
 
 ## Context

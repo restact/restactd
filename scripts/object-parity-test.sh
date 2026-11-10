@@ -11,7 +11,15 @@
 #   (2) a bound `get` of a member that only ANOTHER verb declares `inherit` returns the
 #       holder's value the data plane shows, and never an owner-only holder member;
 #   (3) (in-process only: the request context does not cross to the worker) a `ui+json` verb that reads an inherited value names the holder that supplied it
-#       (and only that one) in `Restact-Read-Set`.
+#       (and only that one) in `Restact-Read-Set`;
+#   (6) an object whose stored `$owner` is not a string, or whose own `$policy` is unparseable (a store edit made
+#       with the host stopped), or an object with no `$owner` and an unparseable own `$policy`, fails closed
+#       with 503 / `unavailable` on the JSON PUT (control), the binary PUT, and a verb's bound `set` and
+#       `remove`, never a landed write or a `not-found`. No secrets mount is
+#       configured here; that path is covered by the host's unit tests;
+#   (7) a declared `default` is read only for an `inherit` instance member with no stored value: a
+#       non-inherit member and a `shared` member read absent on the bound `get` and on `get-at`, and the
+#       data plane agrees (ADR-0040).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,7 +29,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
+PASS=0; FAIL=0; HOST=; DATA=; BLOB=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 UIJSON=application/vnd.restact.ui%2Bjson
 
@@ -33,7 +41,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; }
 trap cleanup EXIT
 
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
@@ -275,15 +283,118 @@ typed_matrix() {
   jbody "[$p] control: js obj.set of the text backslash-u0000 is accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
 }
 
+# ---- (6) an unresolvable governing policy fails closed on every write path ------------------------
+#
+# The stored record is rewritten with the host stopped: the data plane validates `$policy` and a verb cannot
+# write `$owner`, so the bad shapes only arise from a store edit or a restored snapshot.
+BADOP='function invoke(i){ try { if (String(i)==="rem") { obj.remove("x"); } else { obj.set("x","1"); } return "ok"; } catch(e){ return "err:" + (e.code || e.message); } }'
+
+# corrupt_store <owner7-path> <badpolicy-path> <ownerless-path>: set $owner to the number 7 on the first, an
+# unparseable $policy string on the second, and drop $owner and set an unparseable $policy on the third. A failed edit fails the suite loudly. FsStore keeps one file per object,
+# named by the sha256 of its path.
+corrupt_store() {
+  python3 -I - "$DATA/state" "$1" "$2" "$3" <<'PY' || { bad "could not rewrite the stored records"; return 1; }
+import hashlib, json, sys
+state, o7, bp, ol = sys.argv[1:5]
+def edit(path, key, val):
+    f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
+    d = json.load(open(f))
+    assert "x" in d, f
+    d[key] = val
+    json.dump(d, open(f, "w"))
+edit(o7, "$owner", 7)
+edit(bp, "$policy", '{"read":["public"],"deny":[]}')
+edit(ol, "$policy", '{"read":["public"],"deny":[]}')
+f = "%s/%s.json" % (state, hashlib.sha256(ol.encode()).hexdigest())
+d = json.load(open(f))
+assert "$owner" in d, f
+del d["$owner"]
+json.dump(d, open(f, "w"))
+PY
+}
+
+corrupt_matrix() {
+  local p="$1" A B_ AH BH
+  A="$(mint alice)"; B_="$(mint bob)"
+  AH=(-H "Authorization: Bearer $A"); BH=(-H "Authorization: Bearer $B_")
+  local J=(-H 'Content-Type: application/json')
+  say "[$p] (6) an unresolvable own policy fails closed on the blob PUT and the bound set / remove"
+  deploy "$A" 'cr/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  deploy "$A" 'cp/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  deploy "$A" 'co/{id}:op' action "$BADOP" '[{"name":"unrelated"}]'
+  # cr/1: a non-string $owner. cp/1: an unparseable own $policy. Both are public-write at birth.
+  code "[$p] alice seeds cr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/cr/1"
+  code "[$p] alice seeds cp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/cp/1"
+  # co/1 loses its $owner in the edit below: an existing ownerless object with an unparseable own $policy.
+  code "[$p] alice seeds co/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"x":"0","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/co/1"
+  body  "[$p] vacuity: before the edit bob's bound set lands on cr/1" 'ok' "${BH[@]}" -X POST --data set "$B/v1/cr/1:op"
+  [ -n "$BLOB" ] || { BLOB="$(mktemp "${TMPDIR:-/tmp}/restact-object-parity-blob.XXXXXX")"; printf 'PNG' >"$BLOB"; }
+
+  # Keep the same data directory across the restart.
+  local flags=(); case "$p" in isolation/*) flags+=(RESTACT_ISOLATION=process);; esac
+  case "$p" in */atomic-invocation) flags+=(RESTACT_CONSISTENCY=atomic-invocation);; *) flags+=(RESTACT_CONSISTENCY=conditional);; esac
+  stop_host
+  corrupt_store cr/1 cp/1 co/1 || return
+  restart_host "${flags[@]}" || return
+
+  for o in cr/1 cp/1 co/1; do
+    code "[$p] control: the GET on $o is 503" 503 "${BH[@]}" "$B/v1/$o"
+    code "[$p] control: the JSON PUT on $o is 503" 503 "${BH[@]}" -X PUT "${J[@]}" --data '{"x":"9"}' "$B/v1/$o"
+    code "[$p] the blob PUT on $o is 503" 503 "${BH[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$BLOB" "$B/v1/$o"
+    code "[$p] the guest sees the refusal at the call, not a failed commit ($o)" 200 "${BH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound set on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound set on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data set "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (stranger)" 'unavailable' "${BH[@]}" -X POST --data rem "$B/v1/$o:op"
+    body "[$p] a bound remove on $o answers unavailable (owner)" 'unavailable' "${AH[@]}" -X POST --data rem "$B/v1/$o:op"
+  done
+}
+
+# ---- (7) a declared default applies only to an `inherit` instance member --------------------------
+
+P1106='[{"name":"color","default":"red"},{"name":"tint","default":"blue","inherit":true},{"name":"tally","scope":"shared","default":0}]'
+D1106='function invoke(i){ function f(v){ return (v===null||v===undefined)?"none":JSON.stringify(v); }
+  var o=[]; ["color","tint","tally"].forEach(function(k){ o.push(k+"="+f(obj.get(k))+"/"+f(obj.getAt("w/1",k))); });
+  return o.join(","); }'
+
+default_matrix() {
+  local p="$1" A; A="$(mint alice)"
+  local AH=(-H "Authorization: Bearer $A") J=(-H 'Content-Type: application/json')
+  say "[$p] (7) a declared default is read only for an inherit instance member"
+  deploy "$A" 'w/{id}:dflt' action "$D1106" "$P1106"
+  code "[$p] alice seeds w/1 with no members" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{}' "$B/v1/w/1"
+  local R; R="$(curl -gs "${AH[@]}" -X POST "$B/v1/w/1:dflt")"
+  case "$R" in *tint=*) ok "[$p] vacuity: the verb ran and answered ($R)";; *) bad "[$p] the verb did not answer as expected: '$R'";; esac
+  case "$R" in *'tint="blue"/"blue"'*) ok "[$p] control: an inherit member reads its default (bound get and get-at)";; *) bad "[$p] inherit member default missing from '$R'";; esac
+  case "$R" in *'color=none/none'*) ok "[$p] a non-inherit member reads absent (bound get and get-at)";; *) bad "[$p] non-inherit member read a default: '$R'";; esac
+  case "$R" in *'tally=none/none'*) ok "[$p] a shared member reads absent (bound get and get-at)";; *) bad "[$p] shared member read a default: '$R'";; esac
+  local G; G="$(curl -gs "${AH[@]}" "$B/v1/w/1")"
+  case "$G" in *'"tint":"blue"'*) ok "[$p] control: the data plane shows the inherit default";; *) bad "[$p] data plane lacks the inherit default: '$G'";; esac
+  case "$G" in *'"color"'*) bad "[$p] the data plane shows a non-inherit default: '$G'";; *) ok "[$p] the data plane shows no non-inherit default";; esac
+}
+
+# restart_host <env...>: start a host on the existing data directory (start_host would wipe it).
+restart_host() {
+  stop_host
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
+      RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to restart (see $LOG)"; return 1; }
+}
+
 for CONS in conditional atomic-invocation; do
   say "In-process backend, consistency=$CONS"
   start_host RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "inproc/$CONS"
   typed_matrix "inproc/$CONS"
+  corrupt_matrix "inproc/$CONS"
+  default_matrix "inproc/$CONS"
   say "Process isolation, consistency=$CONS"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "isolation/$CONS"
   typed_matrix "isolation/$CONS"
+  corrupt_matrix "isolation/$CONS"
+  default_matrix "isolation/$CONS"
 done
 
 say "Results: $PASS passed, $FAIL failed"
