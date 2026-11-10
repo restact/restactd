@@ -91,7 +91,7 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
 pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String) {
     use InvokeError::*;
     match e {
-        Timeout => (StatusCode::REQUEST_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
+        Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout".into(), "wall-clock deadline exceeded".into()),
         OutOfMemory => (StatusCode::INSUFFICIENT_STORAGE, "memory-limit".into(), "memory limit exceeded".into()),
         OutOfFuel => (StatusCode::TOO_MANY_REQUESTS, "cpu-budget".into(), "CPU budget exhausted".into()),
         // Shared-pool exhaustion is a compute-budget condition (frozen §Errors).
@@ -190,7 +190,7 @@ pub(crate) fn restact_status_for(code: &str) -> StatusCode {
 /// status is 422 (the status of a handler-only code is a placeholder). A verb may return only the
 /// raisable rows (ADR-0147).
 pub(crate) const CODES: &[(&str, u16, bool)] = &[
-    ("timeout", 408, false),
+    ("timeout", 504, false),
     ("cpu-budget", 429, false),
     ("quota", 429, false),
     ("memory-limit", 507, false),
@@ -316,8 +316,8 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
             HeaderValue::from_static("Bearer"),
         );
     }
-    // MIN-8: a rate/budget rejection (`429`) and a server-side timeout (`408`) carry
-    // an advisory `Retry-After` (RFC 9110 §10.2.3) so a client backs off.
+    // A rate/budget rejection (`429`) and a body-read cut (`408`) carry an advisory `Retry-After`
+    // (RFC 9110 §10.2.3). A `504` does not: a deadline the server enforced recurs on retry.
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
         resp.headers_mut()
             .insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));

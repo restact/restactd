@@ -1394,7 +1394,7 @@ impl Executor for ProcessExecutor {
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.
         let result = match result {
-            Err(InvokeError::Remote { status: 408, .. })
+            Err(InvokeError::Remote { status: 504, .. })
                 if matches!(wire_outcome, Some(crate::telemetry::facade::InvokeOutcome::Timeout)) =>
             {
                 Err(InvokeError::Timeout)
@@ -2364,7 +2364,7 @@ mod tests {
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
@@ -3223,7 +3223,7 @@ mod tests {
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),

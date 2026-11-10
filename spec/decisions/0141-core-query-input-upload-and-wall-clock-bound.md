@@ -97,3 +97,5 @@ own ruling.
   runaway verb stopped by the wall-clock limit, so that a host without fuel passes (restactd#811).
 - A client that checks for `query-input` keeps working, because every server advertises it. A
   client that deploys checks for `code-management` and `verb-reference-deployment` first.
+
+> Amendment: the core draft now answers a request the server ends at its own deadline with `504` `timeout`; `408` is only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

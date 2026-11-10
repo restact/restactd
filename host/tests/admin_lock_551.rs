@@ -328,7 +328,7 @@ fn checkpoint_outlives_request_timeout(backend: &[(&str, &str)]) {
     let mut env: Vec<(&str, &str)> = backend.to_vec();
     env.push(("RESTACT_REQUEST_TIMEOUT_MS", "1000"));
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
-    // The seed runs under the same 1 s deadline and retries a 408; only the checkpoint below is
+    // The seed runs under the same 1 s deadline and retries a 504; only the checkpoint below is
     // meant to outlast the timeout.
     seed_blob(&h);
     let base = h.base.clone();

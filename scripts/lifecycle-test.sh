@@ -30,7 +30,7 @@ HOOK=examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 SECRET="lifecycle-hs256-secret-0123456789abcdef-0123456789"
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-lifecycle.log"
 

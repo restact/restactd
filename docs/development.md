@@ -272,7 +272,7 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
-lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
+lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 504
 adds a warning (a likely sign that the host was starved of CPU). The lane logs
 (`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.

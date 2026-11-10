@@ -737,3 +737,5 @@ the source of truth for the per-decision pins.
   [ADR-0109](0109-delegated-tokens.md): `caller.kind=delegated` and the actor/grant attributes.
 - External: OTLP/HTTP and the OTel SDK environment-variable and `TRACEPARENT` carrier conventions;
   W3C Trace Context (Level 2 draft, `Server-Timing` `trace`); the stable HTTP semantic conventions.
+
+> Amendment: the core draft now answers a request the server ends at its own deadline with `504` `timeout`; `408` is only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

@@ -254,7 +254,7 @@ fn deploy_js_query(base: &str, bearer: &str, route: &str, kind: &str, what: &str
 
 /// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
 /// auth-configured host). Returns the status.
-// restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+// restact#342: not a timing test; the 2 s default 504s on a loaded runner.
 pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
     deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000")], src)
 }

@@ -55,3 +55,5 @@ verdicts on the host's budget, not on the source.
   debits nothing", which left that validation work unmetered.
 - Running a source verb re-parses the source on every invoke under the verb's own run fuel (200M by
   default), so a large source needs an explicit `fuel=` at upload to run. That cost is out of scope here.
+
+> Amendment: the core draft now answers a request the server ends at its own deadline with `504` `timeout`; `408` is only for a request whose content was still arriving. Read this record's `408` for a deadline as `504`.

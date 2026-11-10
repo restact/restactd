@@ -162,9 +162,9 @@ for ((i=0; i<N; i++)); do
     fl="$(grep -E 'FAIL' "$d/$lab.log" 2>/dev/null | tail -30)"; [ -n "$fl" ] || fl="$(tail -30 "$d/$lab.log" 2>/dev/null)"
     if [ "$GH" = 1 ]; then printf '::error title=%s::%s\n' "$lab" "$(printf '%s\n' "$fl" | sed 's/%/%25/g; s/\r/%0D/g' | awk 'BEGIN{ORS="%0A"}{print}')"
     else echo "--- $lab $res; last FAIL lines:"; printf '%s\n' "$fl"; fi
-    # A FAIL line naming 408 is the restact#342 CPU-starvation signature (body-deadline's expected 408 PASS lines don't count).
-    if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])408([^0-9]|$)'; then
-      echo "::warning title=$lab::possible CPU-starvation 408 (restact#342): see the FAIL lines and the throttling column"
+    # A FAIL line naming 504 is the restact#342 CPU-starvation signature (body-deadline's expected 408 PASS lines don't count).
+    if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])504([^0-9]|$)'; then
+      echo "::warning title=$lab::possible CPU-starvation 504 (restact#342): see the FAIL lines and the throttling column"
     fi
   fi
 done

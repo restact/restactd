@@ -64,7 +64,7 @@ fn router(st: &Arc<AppState>) -> axum::Router {
 }
 
 /// Deploy a `text/javascript` source verb as `tok`; asserts 201. `wall_ms=30000`:
-/// not a timing test; the 2 s default 408s on a loaded runner (restact#342).
+/// not a timing test; the 2 s default 504s on a loaded runner (restact#342).
 async fn deploy_js(st: &Arc<AppState>, query: &str, tok: &str, src: &str) {
     let req = Request::builder()
         .method("POST")

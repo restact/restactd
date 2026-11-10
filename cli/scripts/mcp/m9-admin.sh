@@ -230,7 +230,7 @@ run_options_round() {
 run_timeout_round() {
   say "M9 — RESTACT_MCP_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
   start_host "$HOSTENV" || exit 1
-  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408,
+  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 504,
   # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
   # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
   # fire inside the 1 s window is then the bridge's.

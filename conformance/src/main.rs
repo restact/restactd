@@ -279,7 +279,7 @@ fn fixture_opt(var: &str) -> Option<Vec<u8>> {
 }
 
 /// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
-/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 408s on a loaded runner.
+/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 504s on a loaded runner.
 /// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
 /// the host interprets it via the shared runtime (ADR-0024).
 fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {

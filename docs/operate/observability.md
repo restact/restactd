@@ -133,7 +133,7 @@ Each invocation is metered for fuel (compute), wall-clock time, memory and call 
 |---|---|---|
 | Per-verb fuel exhausted | `429` | `cpu-budget` |
 | Per-tenant call, fuel or storage quota exhausted | `429` | `quota` |
-| Wall-clock deadline | `408` | `timeout` |
+| Wall-clock deadline | `504` | `timeout` |
 | Memory limit | `507` | `memory-limit` |
 | Composition depth, fan-out or cycle | `508` | `composition-cycle` |
 

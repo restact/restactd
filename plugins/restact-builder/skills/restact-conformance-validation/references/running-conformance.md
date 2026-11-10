@@ -92,7 +92,7 @@ profile or flag exits 2 before any request. Two core checks assert the reserved 
 - **Core:** addressing grammar + `404` resolution; verb resolution up the hierarchy, `{id}`
   bound-verb patterns, literal-entity-overrides-wildcard determinism, unbound `/:verb`; the
   function/action method taxonomy (`405` on mismatch); RFC 9457 Problem Details shape; the
-  required resource limits (wall-clock `408`, memory `507`); discovery + `OPTIONS` +
+  required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **`SHOULD`:** Idempotency-Key replays the original result, and a compute limit answers a runaway
   loop with `429 cpu-budget` (`CORE/LIM-02`); each is a WARN if not.

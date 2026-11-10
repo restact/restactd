@@ -2334,7 +2334,7 @@ async fn serve(
         // RESTACT_REQUEST_TIMEOUT_MS (a browser EventSource reconnects, but it
         // churns). The exemption is scoped to the actual subscribe path
         // (`is_sse_subscribe`, M2.1) so a verb invocation can't bypass the deadline
-        // by spoofing the Accept header. Everything else is bounded (408 on elapse).
+        // by spoofing the Accept header. Everything else is bounded (504 on elapse).
         let dur = std::time::Duration::from_millis(request_timeout_ms);
         // M2: only exempt the SSE subscribe path when eventing is actually ENABLED.
         // With `RESTACT_DISABLE_EVENTS` set, an `Accept: text/event-stream` GET falls
@@ -2374,7 +2374,7 @@ async fn serve(
                     match tokio::time::timeout(dur, next.run(req)).await {
                         Ok(resp) => resp,
                         Err(_) => problem(
-                            StatusCode::REQUEST_TIMEOUT,
+                            StatusCode::GATEWAY_TIMEOUT,
                             "timeout",
                             "request exceeded the deadline".into(),
                             "/v1",
