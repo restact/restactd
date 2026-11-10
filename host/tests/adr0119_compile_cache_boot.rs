@@ -396,6 +396,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
         .env_remove("RESTACT_COMPILE_CACHE_DIR")
         .stdin(Stdio::piped())
