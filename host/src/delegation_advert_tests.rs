@@ -166,7 +166,7 @@ pub(crate) async fn mine(st: &Arc<AppState>, alice_tok: &str) -> String {
         Some(json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     obj
 }
 
@@ -858,15 +858,15 @@ async fn deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subjec
 
         // CONTROL: alice's own create + change + delete.
         let own = uniq("own");
-        for (m, body) in [
-            ("PUT", Some(json!({"k": "1"}))),
-            ("PUT", Some(json!({"k": "2"}))),
-            ("DELETE", None),
+        for (m, body, want) in [
+            ("PUT", Some(json!({"k": "1"})), StatusCode::CREATED),
+            ("PUT", Some(json!({"k": "2"})), StatusCode::NO_CONTENT),
+            ("DELETE", None, StatusCode::NO_CONTENT),
         ] {
             let r = call(&st, m, &format!("/v1/{own}"), Some(&token(&alice)), body).await;
             assert_eq!(
                 r.status,
-                StatusCode::NO_CONTENT,
+                want,
                 "[{n}] control {m}: {}",
                 r.text
             );
@@ -896,7 +896,7 @@ async fn deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subjec
             let r = call(&st, m, &format!("/v1/{obj}"), Some(&dt), body).await;
             assert_eq!(
                 r.status,
-                StatusCode::NO_CONTENT,
+                if want == "onCreate" { StatusCode::CREATED } else { StatusCode::NO_CONTENT },
                 "[{n}] delegated {m}: {}",
                 r.text
             );
@@ -944,7 +944,7 @@ async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
             Some(json!({"k": "v"})),
         )
         .await;
-        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] {}", put.text);
+        assert_eq!(put.status, StatusCode::CREATED, "[{n}] {}", put.text);
         let hdrs = format!("{:?}", put.headers);
         assert!(
             !hdrs.contains(&gid) && !put.text.contains(&gid),

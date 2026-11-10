@@ -5,7 +5,9 @@ source yielding a non-anonymous principal wins:
 
 1. **Trusted forwarded-identity header** — a perimeter proxy (oauth2-proxy,
    Cloudflare Access, Authelia, …) authenticates the user and forwards
-   subject/roles/scopes/groups headers. The server trusts them at face value.
+   subject/roles/scopes/groups headers. The server trusts them at face value, so
+   the proxy must remove the client's copies of all of them; appending is not
+   enough.
 2. **OIDC/JWKS bearer JWT** — a cryptographically verified RS256/ES256 token
    from a real IdP (issuer + audience validated, fail-closed). Falls through to
    HS256 on failure.

@@ -106,7 +106,7 @@ impl Fx {
     }
     async fn must_put(&self, path: &str, body: &str) {
         let r = self.put(path, body).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "setup PUT {path}: {}", r.body);
+        assert_eq!(r.status, StatusCode::CREATED, "setup PUT {path}: {}", r.body);
     }
     async fn get(&self, uri: &str) -> Resp {
         self.call("GET", uri, Some(&self.alice), None, "").await
@@ -225,7 +225,7 @@ async fn data_plane_put_allows_names_with_a_non_leading_at() {
         let fx = Fx::new(be.store.clone(), None).await;
         let path = fx.p("obj");
         let r = fx.put(&path, r#"{"a@b":"1","b@":"2","email":"me@example.com"}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.body);
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.body);
         let got: Value = serde_json::from_str(&fx.get(&format!("/v1/{path}")).await.body).expect("json");
         assert_eq!(got["a@b"], "1", "[{}] {got}", be.name);
         assert_eq!(got["b@"], "2", "[{}] {got}", be.name);

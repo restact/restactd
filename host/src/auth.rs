@@ -337,12 +337,17 @@ pub(crate) fn names_delegated_aud(token: &str) -> bool {
         return false;
     };
     match serde_json::from_slice::<serde_json::Value>(&payload) {
-        Ok(v) => match v.get("aud") {
-            Some(serde_json::Value::String(s)) => s == DELEGATED_AUD,
-            Some(serde_json::Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(DELEGATED_AUD)),
-            _ => false,
-        },
+        Ok(v) => aud_names_delegated(&v),
         Err(_) => false,
+    }
+}
+
+/// Does a JWT claims object's `aud` (a string or an array of strings) name [`DELEGATED_AUD`]?
+pub(crate) fn aud_names_delegated(claims: &serde_json::Value) -> bool {
+    match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => s == DELEGATED_AUD,
+        Some(serde_json::Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(DELEGATED_AUD)),
+        _ => false,
     }
 }
 

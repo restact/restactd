@@ -98,8 +98,8 @@ host port mapping differs.
 
 - **`max_connections`** ≥ N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few LISTEN
   conns), plus up to `RESTACT_MAX_WASM_INFLIGHT` worker conns under `RESTACT_ISOLATION=process`.
-- **`RESTACT_PG_LOCK_POOL_SIZE`** is the per-node concurrent-object-write ceiling (each write holds
-  one lock connection for its critical section) — raise it for write-heavy clusters.
+- **`RESTACT_PG_LOCK_POOL_SIZE`** is the per-node ceiling on concurrent object writes and verb-management
+  writes (each holds one lock connection for its critical section) — raise it for write-heavy clusters.
 - **Front a large cluster with PgBouncer in *session* mode** — transaction mode breaks the session
   advisory locks the write serialization relies on.
 - **Degradation is deliberate:** the idempotency claim **fails closed** (→ `409`) and the cross-node

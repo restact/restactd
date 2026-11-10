@@ -86,7 +86,7 @@ ckpt_matrix() {
   code "[$label] OPTIONS answers when configured" 204 -X OPTIONS "$B/admin/checkpoint"
 
   # Durable value BEFORE the snapshot.
-  code "[$label] probe write lands" 204 -X PUT -H "$JA" -H "Authorization: Bearer $WIZ" \
+  code "[$label] probe write lands" 201 -X PUT -H "$JA" -H "Authorization: Bearer $WIZ" \
     --data-binary '{"v":"before"}' "$B/v1/ck/probe"
 
   # SSE listener on the host topic (background), then checkpoint.
@@ -119,6 +119,8 @@ start_host || exit 1
 nbody "discovery omits admin-checkpoint when unconfigured" 'admin-checkpoint' "$B/.well-known/restact"
 code "POST /admin/checkpoint is 404 when unconfigured" 404 -X POST "$B/admin/checkpoint"
 code "OPTIONS /admin/checkpoint is 404 when unconfigured" 404 -X OPTIONS "$B/admin/checkpoint"
+code "GET /admin/checkpoint is 404 when unconfigured (route not revealed)" 404 "$B/admin/checkpoint"
+code "PUT /admin/checkpoint is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/checkpoint"
 
 say "(2)+(3) auth gating + lifecycle events (in-process backend)"
 start_host RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" || exit 1

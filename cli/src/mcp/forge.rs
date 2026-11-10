@@ -213,17 +213,9 @@ pub async fn deploy_impl(
     // sent, and drops empty object segments.
     let route = crate::mcp::route::verb_route(&args.object, &args.verb)?;
 
-    let doc = match host.discover().await {
+    let doc = match tools::discovery_for_tool(host.discover().await)? {
         Ok(doc) => doc,
-        Err(err) if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() => {
-            return tools::host_failure(err).map(|result| (result, false));
-        }
-        Err(err) => {
-            return Err(McpError::internal_error(
-                format!("discovery failed before deploy: {}", tools::host_err_text(&err)),
-                None,
-            ));
-        }
+        Err(result) => return Ok((result, false)),
     };
     // ADR-0137: a schema is never sent to a host that does not advertise `verb-schemas` (D22).
     if [&args.input_schema, &args.output_schema].iter().any(|s| s.as_ref().is_some_and(|v| !v.is_null()))

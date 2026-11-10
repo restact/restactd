@@ -101,6 +101,14 @@ pub(crate) fn with_identity_headers(state: &AppState, mut resp: Response, authen
     resp
 }
 
+/// Is `targeted-invalidation` (ADR-0083) advertised? The ONE predicate behind both the discovery
+/// token and the `Restact-Read-Set`(`-Coarse`) headers (#1092), so they cannot diverge: eventing
+/// on (subtree delivery rides the event bus) and no process isolation (a worker's reads never
+/// reach the parent, so the read-set would always be empty).
+pub(crate) fn targeted_invalidation_advertised(state: &AppState) -> bool {
+    state.events_enabled && !state.process_isolation
+}
+
 /// The `service` object of the discovery document — the machine-readable
 /// serviceConfig (draft §Discovery + the companion OpenAPI extension). Factored
 /// out (ADR-0054) so it is the SINGLE source shared by the discovery handler and
@@ -182,6 +190,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
+        // The `object.set-bytes`/`set-bytes-at` verb capability (#227): an uploaded verb may WRITE a
+        // binary object value, authorized as a binary `PUT` by the runs-as-caller. A separate token
+        // for the same reason; advertised at every consistency level, since the write joins the
+        // atomic write set.
+        "object-binary-write",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
         // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
@@ -302,7 +315,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // "one token" text; this host now implements both.
         // Withheld under process isolation: the worker's reads never reach the
         // parent, so the read-set would always be empty.
-        if !state.process_isolation {
+        if targeted_invalidation_advertised(state) {
             features.push("targeted-invalidation");
         }
     }
@@ -668,9 +681,11 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // verbs default to `application` (role omitted).
     if crate::wasm_exec::accessor_required_kind(&vi.name).is_some() {
         desc["role"] = serde_json::Value::String("accessor".into());
-    } else if crate::wasm_exec::is_lifecycle_hook(&vi.name) {
+    } else if crate::wasm_exec::is_hook_name(&vi.name) && vi.kind == crate::wasm_exec::VerbKind::Action {
         // A reserved lifecycle-hook verb (ADR-0035): the host invokes it on the
-        // matching data-plane mutation of the bound object.
+        // matching data-plane mutation of the bound object. Only an ACTION: a hook-named
+        // function (reloaded from the store or registered natively, which skip the deploy-time
+        // kind check) stays an application verb, as the schema's lifecycle-hook branch needs `action`.
         desc["role"] = serde_json::Value::String("lifecycle-hook".into());
     } else if vi.produces.as_deref() == Some(PRESENTATION_MEDIA_TYPE) {
         // A presentation (view) verb (ADR-0056): a non-reserved-name function

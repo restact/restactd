@@ -50,6 +50,19 @@ class RebrandTest(unittest.TestCase):
         for keep in ("RESTACT_BIND", "x-restact", "restact-host"):
             self.assertIn(keep, t)
 
+    def test_check_limited_to_the_paths_given(self):
+        # A path list narrows --check to those tracked files: what the old-name self-test relies on.
+        r = self.run_tool("--set", "prose", "--check", "tag.md")
+        self.assertEqual(r.returncode, 0, r.stdout)        # no prose hit in tag.md
+        r = self.run_tool("--set", "prose", "--check", "title.md")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("title.md\t", r.stdout)
+        self.assertNotIn("README.md", r.stdout)            # outside the paths given
+        r = self.run_tool("--set", "prose", "--check", "untracked.md")
+        self.assertEqual(r.returncode, 0, r.stdout)        # untracked stays out, even when named
+        r = self.run_tool("--set", "prose", "--check")
+        self.assertIn("README.md\t", r.stdout)             # no paths: every tracked file
+
     def test_report_flags_view_for_hand_edit(self):
         self.run_tool("--set", "prose", "--apply")
         r = self.run_tool("--set", "prose", "--report")

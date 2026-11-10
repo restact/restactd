@@ -34,7 +34,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 
 | Status | When | Typical `restact_code` |
 |---|---|---|
-| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
+| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export, or one that uses a refused WebAssembly feature), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
 | `401` | The request needs authentication and has none, or the bearer token is invalid. Once any authentication is configured, an anonymous caller cannot deploy or write. | `unauthorized` |
 | `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
 | `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
@@ -42,20 +42,42 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `408` | The call ran past its wall-clock limit, or the request timed out. | `timeout` |
 | `409` | A conflict with current state: an `Idempotency-Key` that is still in progress, a write to a `final` property that is already set, a verb deployed on an object that does not exist under strict object binding, a write that would create an object above one another principal owns, or a clash with the verb already deployed. | `conflict`, `property-final`, `object-binding`, `ancestor-claim` |
 | `412` | A precondition failed: the `ETag` in `If-Match` is stale, or `If-None-Match: *` found the resource already exists. | `precondition-failed` |
-| `413` | The input is over a size limit: a module over 10 MiB, an object or value over the per-object cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `module-too-large`, `object-too-large` |
+| `413` | The input is over a size limit: a module over 10 MiB, an object or value over the per-object cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `module-too-large`, `object-too-large`, `payload-too-large` |
 | `415` | The upload names a source language the host has no runtime for, or, on a path no `:update` accessor serves, a non-empty data-plane `PUT` body carries no usable `Content-Type` (none, blank, or not a single `type/subtype`, or has a comma anywhere in it); more than one `Content-Type` line is refused whatever the body. | `unsupported-language`, `invalid-input` |
 | `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input`, `script-error` |
 | `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or the concurrency cap of a mediated outbound call. | `cpu-budget`, `quota`, `quota-exceeded`, `egress-busy` |
-| `500` | The host or the verb failed in a way the caller did not cause: a trap, a script runtime fault, a store write error, a host-side failure while serving the request, or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `script-runtime`, `script-frame`, `store-error`, `host-error`, `internal`, `verb-unlinkable` |
+| `500` | The host or the verb failed in a way the caller did not cause: a trap, a store write error, a binary value whose stored bytes are missing or corrupt, a host-side failure while serving the request, a script runner that fails (including while validating an upload, for a reason other than a syntax error or the parse exhausting its limits), or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `store-error`, `host-error`, `internal`, `verb-unlinkable` |
 | `501` | The host does not support something the request needs, such as a feature that is switched off. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
-| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), or a feature needs configuration that is missing, such as a token issuer. | `unavailable` |
+| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), a feature needs configuration that is missing, such as a token issuer, or a stored object's governing policy cannot be resolved (a non-string `$owner`, an unparseable own `$policy`); a verb's bound write gets code `unavailable`. A verb write on PostgreSQL also answers it when the stored verb cannot be loaded on this node, in which case the detail says an operator must repair it and no retry will help. | `unavailable` |
 | `507` | The call exceeded its memory limit. | `memory-limit` |
 | `508` | A composed call formed a cycle, or went deeper or wider than the host allows. | `composition-cycle` |
 
 Success and cache responses are not errors, but you will see them next to these: `200`, `201`, `202` (an action `POST` with `Prefer: respond-async`; poll the `Location: /operations/{id}`), `204`, and `304` for a matching `If-None-Match`.
 
 An operation that ends in an error carries the same problem document in its `error` member. A cancelled operation's `error` has `restact_code` `cancelled` and `status` `200`, because the cancellation itself succeeded.
+
+## An invalid component
+
+A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the engine's own explanation in `detail`, so you can see which feature was refused:
+
+```json
+{"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":":summarize","status":400,"title":"Bad Request","type":"about:blank"}
+```
+
+The host pins the WebAssembly features it accepts, and a newer proposal does not turn on by itself when a dependency is upgraded. An upload that uses a proposal outside the accepted set is refused. These are the ones a toolchain is most likely to emit:
+
+| Refused feature | Typical source |
+|---|---|
+| exception handling | C++ built with `-fwasm-exceptions`; Rust built with `-C panic=unwind` and `-C target-feature=+exception-handling` (needs a rebuilt standard library) |
+| garbage collection (GC) and typed function references | Kotlin/Wasm, Dart and other wasm-gc toolchains |
+| wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
+| threads (shared memory and atomics) | Rust built for `wasm32-wasip1-threads` or with `-C target-feature=+atomics`; C built with `-pthread` |
+| component-model async | a component that lifts or lowers with the `async` canonical option |
+| compact imports | a core module that groups imports under one module name |
+| newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
+
+The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters turned into spaces and invisible formatting characters removed. The whole `detail` is held to 512 characters, with a trailing `…` when it was cut. It never names a path on the host. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
 
 ## Resource limits
 
@@ -82,7 +104,7 @@ See [Outbound calls and secrets](../guides/egress.md).
 
 ## Errors from your own verbs
 
-A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). If the code is one of the reserved codes above, the host uses that code's status. Any other code becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
+A verb returns an error as an `invocation-error` with a `code` and a `message`; see [WIT interfaces](wit.md). Only four reserved codes are the verb's to raise: `invalid-input`, `forbidden`, `not-found` and `conflict`. They take the status above. Any other reserved code, such as `unauthorized`, `quota`, `cpu-budget`, `timeout` or an `egress-*` code, answers `422` `invalid-input` with the attempted code named in `detail`, and carries no `WWW-Authenticate` or `Retry-After`: only the host attests those. A reserved code the host itself raised somewhere in the same request, including one a verb passes up from a call it made, keeps its status and headers. Any code the host does not reserve becomes a `422` with that code in `restact_code`, so a verb can report its own failures, such as `out-of-stock`, without a new status.
 
 ## Related
 

@@ -104,7 +104,7 @@ worker inherits them); registering based on a random seed or wall-clock is not.
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota.
+tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -139,7 +139,7 @@ identical capability cores so native and wasm behavior match:
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
-| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 object-too-large` |
+| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
 | `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
 | `principal()` / `invoker()` / `actor()` | the full principal; the frame's originator, set only when the spec sets `invoker_grant`; the delegation actor id, or none when no delegation applies |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
@@ -255,7 +255,7 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 (features `binary-values` + `object-binary`):
 
 - Data plane: `PUT /v1/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
-  `GET` serves them back with that content type + a content-hash `ETag`. The object's representation
+  `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
 - Verbs: a native verb reads bytes with `ctx.get_bytes(path)`; an uploaded wasm verb with the

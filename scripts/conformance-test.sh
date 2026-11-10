@@ -57,7 +57,7 @@ mint_with() {
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-ALICE=""; BOB=""; GINA=""; CLIENT=""; OPERATOR=""; DELEG_REG=""; DELEG_DOOR=""
+ALICE=""; BOB=""; GINA=""; CLIENT=""; OPERATOR=""; DELEG_REG=""; DELEG_DOOR=""; DELEG_AUD=""
 if command -v openssl >/dev/null 2>&1; then
   ALICE="$(mint alice)"; BOB="$(mint bob)"
   GINA="$(mint_with gina '"groups":["builders"]')"
@@ -69,6 +69,8 @@ if command -v openssl >/dev/null 2>&1; then
   # restact#368: owners of their own for the two long delegation cases, so their grant writes
   # land in a fresh per-subject rate bucket (ADR-0109 D2) instead of sleeping out alice's.
   DELEG_REG="$(mint conf-deleg-reg)"; DELEG_DOOR="$(mint conf-deleg-door)"
+  # #1092: alice with the reserved `restact-delegated` aud; a host without delegated-tokens must 401 it (CORE/RESERVED-DELEG-AUD-01).
+  DELEG_AUD="$(mint_with alice '"aud":["restact-delegated"]')"
 fi
 # M3: a host with auth configured refuses ANONYMOUS mutations (so an unauthenticated
 # attacker can't seize anonymously-owned resources). So enable host auth ONLY when we
@@ -81,13 +83,14 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 say "Build host, conformance runner, and fixtures"
 cargo build -p restactd -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
-( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component word-count || { echo "word-count build failed"; exit 2; }
+build_guest component netizen --target wasm32-wasip2 || { echo "netizen build failed"; exit 2; }
 # The data-properties checks deploy a JavaScript counter fixture (source), which
 # needs the shared JS runtime registered on the host. Build the runner (the host
 # bootstraps it from the default path); if it can't be built, those checks SKIP.
 RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+guests_prebuilt && { require_guest "$RUNNER" || exit 2; }
 [ -f "$RUNNER" ] || ./scripts/build-js-runner.sh >/dev/null 2>&1 || true
 { [ -f "$RUNNER" ] && [ -f "$COUNTER" ]; } && FIX_COUNTER="$COUNTER" || FIX_COUNTER=""
 # RESTACT_REQUIRE_JS=1 (CI) refuses to "pass with skips" when the untrusted-JS TCB
@@ -99,17 +102,63 @@ fi
 # The Python (monty) runtime (ADR-0025): build it so the host registers the
 # text/x-python tier and the PY-* conformance checks run; absent → they SKIP.
 PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+guests_prebuilt && { require_guest "$PYRUNNER" || exit 2; }
 [ -f "$PYRUNNER" ] || ./scripts/build-py-runner.sh >/dev/null 2>&1 || true
 if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && [ ! -f "$PYRUNNER" ]; then
   echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable"; exit 2
 fi
 
+# One conformance run against the host `run_against` started: every fixture and token the suite
+# takes, plus any arguments (e.g. `--profile core`).
+conf() {
+  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
+    RESTACT_FIX_COUNTER="$FIX_COUNTER" \
+    RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
+    RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${CONF_REQUIRE:-}" \
+    RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
+    RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
+    RESTACT_CONFORMANCE_TOKEN="$ALICE" \
+    RESTACT_BASE_URL="http://127.0.0.1:$PORT" \
+    ./target/debug/restact-conformance "$@" || { RC=1; return 1; }
+}
+
+# `--profile core` must run only core checks, and say which it ran. The printed label is
+# `<document> §<section>`, so a core run has `core §` on every result line and no extension's
+# checks (events, delegation, objects, connectors, presentation) anywhere in the list.
+assert_core_profile() {
+  local out n bad
+  out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-profile.XXXXXX")"
+  conf --profile core >"$out" 2>&1 || { echo "FAIL ($1): --profile core exited non-zero"; cat "$out"; }
+  sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"   # -i.bak: BSD sed (macOS) reads a bare -i's next word as the suffix
+  n="$(grep -cE '^ +(PASS|FAIL|SKIP|WARN) ' "$out")"
+  bad="$(grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -v ' core §' || true)"
+  if [ "$n" -lt 10 ]; then echo "FAIL ($1): --profile core listed only $n checks (want the core's own, at least 10)"; RC=1; fi
+  if [ -n "$bad" ]; then echo "FAIL ($1): --profile core ran checks not defined by the core:"; echo "$bad"; RC=1; fi
+  grep -qE '^ +(PASS|FAIL|SKIP|WARN) CORE/DISC-01 ' "$out" || { echo "FAIL ($1): --profile core did not list CORE/DISC-01"; RC=1; }
+  # Membership is decided by the printed label alone: no result line may carry an extension's
+  # label (the id prefix says nothing, e.g. OPT/EVENT-RESERVED-NAMES is a core rule).
+  if grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out" | grep -qE ' (objects|events|delegation|connectors|presentation|restactd) §'; then
+    echo "FAIL ($1): --profile core listed a check labelled with an extension document"; RC=1
+  fi
+  for ext in AUTHZ/DELEG- OPT/ADMIN-REOWN OPT/OBJLIST OPT/OBJBIND; do
+    if grep -qE "^ +(PASS|FAIL|SKIP|WARN) $ext" "$out"; then echo "FAIL ($1): --profile core listed an extension check ($ext*)"; RC=1; fi
+  done
+  rm -f "$out"
+}
+
+# An unknown profile is a usage error (exit 2) that names the value, before any host is contacted.
+bogus="$(./target/debug/restact-conformance --profile bogus-profile 2>&1 >/dev/null)"; brc=$?
+if [ "$brc" -ne 2 ] || ! printf '%s' "$bogus" | grep -q 'bogus-profile'; then
+  echo "FAIL: --profile bogus-profile must exit 2 naming the value (exit $brc): $bogus"; exit 1
+fi
+
 # Run the SAME suite against each Executor backend to prove identical observable
 # behavior (the conformance README's goal).
 RC=0
-run_against() {
+# Start the host `"$@"` on $PORT and wait for /healthz (sets HOST); stop_host kills only that pid.
+start_host() {
   local label="$1"; shift
-  say "Backend: $label"
   # A host already answering on this port is not ours: refuse rather than taint the run's
   # assertions, and NEVER kill it (this script only ever kills the PID it started itself;
   # a by-name kill would take down every other restact host on the machine).
@@ -130,17 +179,49 @@ run_against() {
     echo "host ($label) did not start within 300s; log follows:"; cat "$LOG" 2>/dev/null
     kill "$HOST" 2>/dev/null; exit 2
   fi
-  RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
-    RESTACT_FIX_COUNTER="$FIX_COUNTER" \
-    RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
-    RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${CONF_REQUIRE:-}" \
-    RESTACT_TOKEN_OPERATOR="$OPERATOR" \
-    RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
-    RESTACT_CONFORMANCE_TOKEN="$ALICE" \
-    RESTACT_BASE_URL="http://127.0.0.1:$PORT" \
-    ./target/debug/restact-conformance || RC=1
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
+}
+stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
+
+run_against() {
+  local label="$1"; shift
+  say "Backend: $label"
+  start_host "$label" "$@"
+  conf
+  # The core profile (restact#811): the same host, only the checks whose defining document is the
+  # core. Every result line is labelled `core §...`, none names an extension check, and the run
+  # passes. Skipped on the coupled-binding legs, which pin RESTACT_CONFORMANCE_ONLY.
+  if [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ]; then
+    assert_core_profile "$label"
+  fi
+  stop_host
+}
+
+# #1092 items 1 and 2: the reserved Read-Set headers and the `restact-delegated` aud are core rules
+# that only bite on a host that advertises neither targeted-invalidation nor delegated-tokens, and
+# every other leg advertises both. This leg runs ONLY the core profile on such a host (eventing off,
+# delegation off) and requires the whole profile to pass, discovery to withdraw both tokens, and the
+# two checks to PASS (a SKIP here would mean they no longer bite). Needs the tokens (openssl).
+core_minimal() {
+  local label="$1"; shift
+  [ -n "$ALICE" ] && [ -z "${RESTACT_CONFORMANCE_ONLY:-}" ] || return 0
+  say "Core-minimal ($label)"
+  local LOG disc out bad=0   # LOG: start_host's dynamic scope, so a failure keeps THIS host's log
+  LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance-coremin.XXXXXX")"
+  start_host "core-minimal $label" env RESTACT_DISABLE_EVENTS=1 RESTACT_DELEGATION=off "$@"
+  disc="$(curl -sf "localhost:$PORT/.well-known/restact" || true)"
+  case "$disc" in *'"targeted-invalidation"'*|*'"delegated-tokens"'*) echo "FAIL ($label core-minimal): discovery still advertises targeted-invalidation or delegated-tokens"; RC=1; bad=1 ;; esac
+  out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-coremin.XXXXXX")"
+  # RESTACT_REQUIRE_JS=0 drops the delegation-era tokens from the REQUIRE list (this host withdraws some of them).
+  RESTACT_REQUIRE_JS=0 conf --profile core >"$out" 2>&1 || { echo "FAIL ($label core-minimal): --profile core exited non-zero"; bad=1; }
+  sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+  for id in CORE/RESERVED-READSET-01 CORE/RESERVED-DELEG-AUD-01; do
+    grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label core-minimal): $id did not PASS:"; grep "$id" "$out"; RC=1; bad=1; }
+  done
+  grep -E '^ +(PASS|FAIL|SKIP|WARN) CORE/RESERVED-' "$out"
+  [ "$bad" -eq 0 ] || { echo "core-minimal ($label) output follows:"; cat "$out"; }
+  rm -f "$out"
+  stop_host
+  if [ "$bad" -eq 0 ]; then rm -f "$LOG"; else echo "core-minimal host log kept: $LOG"; fi
 }
 
 # restact#1072: the delegated-schedule checks register at the host's own minimum interval (they read it from
@@ -155,6 +236,8 @@ export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:
 if leg inproc; then
 run_against "in-process executor" \
   env RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+core_minimal "in-process executor" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 fi
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
@@ -164,6 +247,11 @@ run_against "process-isolation worker" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
+DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
+core_minimal "process-isolation worker" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
+  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+rm -rf "$DATA"
 fi
 
 # Coupled binding modes (restact#214, #242). The shared fixtures deploy onto absent objects, which a
@@ -171,7 +259,7 @@ fi
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
 # strict runs in-process and auto-create under process isolation: each mode and each backend once.
 if [ -n "$ALICE" ] && leg objbind; then
-  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,CORE/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
   CONF_REQUIRE=object-binding,ancestor-creation-guard
   run_against "strict binding, in-process executor" \
     env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd

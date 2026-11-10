@@ -104,6 +104,8 @@ start_host || exit 1
 nbody "discovery omits admin-reset when unconfigured" 'admin-reset' "$B/.well-known/restact"
 code "POST /admin/reset is 404 when unconfigured" 404 -X POST "$B/admin/reset"
 code "OPTIONS /admin/reset is 404 when unconfigured" 404 -X OPTIONS "$B/admin/reset"
+code "GET /admin/reset is 404 when unconfigured (route not revealed)" 404 "$B/admin/reset"
+code "PUT /admin/reset is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/reset"
 
 say "(2)+(3) open host, public matcher: the wipe matrix (in-process backend)"
 start_host RESTACT_ADMIN_RESET=public || exit 1
@@ -111,7 +113,7 @@ wipe_matrix "in-process"
 
 say "(4) the wipe hit the disk: a restart over the same data dir is clean"
 # Leave one fresh post-reset object, restart, and verify pre-reset state stayed gone.
-code "post-reset write lands" 204 -X PUT -H "$JA" --data-binary '{"alive":"yes"}' "$B/v1/fresh/1"
+code "post-reset write lands" 201 -X PUT -H "$JA" --data-binary '{"alive":"yes"}' "$B/v1/fresh/1"
 start_host_same RESTACT_ADMIN_RESET=public || exit 1
 code "the pre-reset object stays gone across restart" 404 "$B/v1/ctr/1"
 body "the post-reset object survived the restart" '"alive"' "$B/v1/fresh/1"

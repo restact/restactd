@@ -106,7 +106,7 @@ only reach capabilities its WIT world *imports*.
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
   data viewed as the object's representation.
 - **Resource limits (the triad).** Epoch interruption (wall-clock → `408`; time a verb spends sleeping or waiting on a WASI clock counts), fuel (deterministic
-  CPU → `429`), and a `ResourceLimiter` (memory → `507`). These are normative regardless of which
+  CPU → `429`), and a `ResourceLimiter` (memory → `507`; the limit is the total across all of a verb's linear memories, and tables are capped by their total element count). These are normative regardless of which
   executor backend runs the verb.
 - **Import allow-list.** At upload the host inspects the component's imports and refuses anything
   outside the world (e.g. a verb importing `wasi:sockets` is rejected `403 disallowed-import`).
@@ -173,7 +173,7 @@ Two data-plane enablers sit on this store:
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so
   the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served
-  back with the stored `Content-Type` + a content-hash `ETag`; read by verbs via `get-bytes`.
+  back with the stored `Content-Type` + an opaque `ETag`; read by verbs via `get-bytes`.
 
 The active-active **PostgreSQL backend** (feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
 database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the

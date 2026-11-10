@@ -114,9 +114,9 @@ matrix() {
   exact "[$p] control: bound + granted reads a path" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
 
   say "[$p] the returned string is a real ADDRESS (getAt / query / setAt round-trip)"
-  code "[$p] seed note/n1"          204 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
-  code "[$p] seed note/n1/blocks/b1" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
-  code "[$p] seed note/n1/blocks/b2" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
+  code "[$p] seed note/n1"          201 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
+  code "[$p] seed note/n1/blocks/b1" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
+  code "[$p] seed note/n1/blocks/b2" 201 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
   code "[$p] deploy note/{id}:addr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$ADDR" "$B/v1/modules?verb=note/%7Bid%7D:addr&kind=function&lang=text/javascript&$WALL"
   body "[$p] getAt(self) reads the bound object's own property" '"title":"hello"' "$B/v1/note/n1:addr"
   body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/v1/note/n1:addr"
@@ -138,7 +138,7 @@ matrix() {
 
   say "[$p] a lifecycle hook reads the MUTATED object, not its registration pattern"
   code "[$p] deploy hk/{id}:onCreate" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$HOOK" "$B/v1/modules?verb=hk/%7Bid%7D:onCreate&kind=action&lang=text/javascript&$WALL"
-  code "[$p] PUT hk/z1 (fires onCreate)" 204 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
+  code "[$p] PUT hk/z1 (fires onCreate)" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
   body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/v1/hookwitness"
 }
 
