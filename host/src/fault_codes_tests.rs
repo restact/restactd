@@ -65,7 +65,7 @@ fn retired_internal_names_fall_back_to_the_plain_422() {
     assert_eq!(s("internal"), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(s("unavailable"), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(s("object-too-large"), StatusCode::PAYLOAD_TOO_LARGE);
-    for retired in ["store-error", "host-error", "budget-internal-error", "too-large"] {
+    for retired in ["store-error", "host-error", "budget-internal-error", "too-large", "quota-exceeded"] {
         assert_eq!(
             s(retired),
             StatusCode::UNPROCESSABLE_ENTITY,

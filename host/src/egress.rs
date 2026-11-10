@@ -4551,7 +4551,7 @@ mod tests {
         }
     }
 
-    // ---- the codes folded into registered ones -------------------
+    // ---- the refusals that answer registered codes -------------------
 
     /// A method outside the six the surface admits is an invalid input, not a code of its own.
     #[test]

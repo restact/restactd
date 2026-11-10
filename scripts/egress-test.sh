@@ -335,7 +335,7 @@ JSON
   has "$LABEL: ... with status 413" "$resp" "HTTP:413"
   hasnt "$LABEL: ... not rewritten to payload-too-large" "$resp" "payload-too-large"
 
-  # The refusals that folded into registered codes, read off the wire.
+  # The mediated-call refusals that answer a registered code, read off the wire.
   # A method outside the six the surface admits is `invalid-input` (422).
   resp=$(curl -s -w ' HTTP:%{http_code}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=TRACE" \
     -H "Authorization: Bearer $ALICE")

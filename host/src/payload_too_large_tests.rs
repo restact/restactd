@@ -1,8 +1,7 @@
-//! restact_code consolidation: every 413 the host answers for request content over a size
-//! cap is an `application/problem+json` document with `restact_code` `payload-too-large`.
+//! Every 413 the host answers for request content over a size cap is an `application/problem+json` document with `restact_code` `payload-too-large`.
 //!
-//! Three refusals qualify. The module cap (10 MiB) answers `payload-too-large`, not `module-too-large`; the
-//! request-body ceiling that axum applies on the `/v1` routes (12 MiB) and the custom-route body
+//! Three refusals qualify. The module cap (10 MiB) answers `payload-too-large`, not
+//! `module-too-large`; the request-body ceiling that axum applies on the `/v1` routes (12 MiB) and the custom-route body
 //! read answer it too, never a bare text 413. `object-too-large` stays the code for object
 //! data over its own cap; this is the code for the request.
 
@@ -82,7 +81,8 @@ async fn a_module_at_the_module_cap_is_not_refused_for_size() {
 }
 
 /// A body past the request-body ceiling is cut by axum's `DefaultBodyLimit` before the handler
-/// runs. The answer carries the code, never a bare text 413; the upload route is one of the places it lands.
+/// runs. The answer carries the code, never a bare text 413; the upload route is one of the
+/// places it lands.
 #[tokio::test]
 async fn an_upload_over_the_request_body_ceiling_is_payload_too_large() {
     let w = send(crate::build_router(state(), Vec::new()), upload(BODY_CAP + 1)).await;

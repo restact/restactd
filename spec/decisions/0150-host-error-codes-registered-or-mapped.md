@@ -5,7 +5,7 @@ summary: >-
   Every restact_code the host sends is a registered code or a documented host-only one. Store faults
   and capacity refusals answer 503 unavailable, other host faults 500 internal, a missing setting 501
   unsupported-feature, request content over a cap 413 payload-too-large. host-error, store-error,
-  egress-busy and six more names are gone; route-error stays host-only; quota-exceeded maps to quota.
+  egress-busy and the other names in D1 are retired; route-error stays host-only; quota-exceeded maps to quota.
 ---
 # ADR-0150 — The host's error codes are registered or mapped (restactd#1088)
 
@@ -17,7 +17,7 @@ stackumi/restact#84, merged).
 **What this ADR amends**
 
 - [ADR-0094](0094-mediated-outbound-call.md) D9, the code table: `egress-busy`, `egress-method-refused`,
-  `connector-typed-not-http`, `egress-unavailable-in-worker` and `mediated-egress-unavailable` are gone, and
+  `connector-typed-not-http`, `egress-unavailable-in-worker` and `mediated-egress-unavailable` are retired, and
   `typed-call-unavailable-under-isolation` answers `501`.
 - [ADR-0095](0095-typed-connectors-llm.md) D8, the budget plane's fault codes: `budget-internal-error` is
   `internal` or `unavailable`, and a feature-off `llm.complete` is `501 unsupported-feature`.
@@ -49,6 +49,7 @@ registered one names the condition.
 | `egress-method-refused` | `422 invalid-input` | The six admitted methods are restactd's choice, not the draft's. |
 | `connector-typed-not-http` | `422 connector-kind-mismatch` | Same fix: use the right kind of connector. |
 | `egress-unavailable-in-worker` | removed | Embedder routes run only in the parent, so the path cannot be reached; a bug there answers `internal`. |
+| `quota-exceeded` | `429 quota`, no `Retry-After` | The registered code for a per-tenant quota; only a delete frees a slot. |
 
 `typed-call-unavailable-under-isolation` answers `501`, not `503`: the condition is standing, not transient
 (Chris Byrd, 2026-11-05). `secret-unresolvable` stays `503` (a backend that may recover); `secret-not-utf8` is
@@ -56,14 +57,13 @@ registered one names the condition.
 
 **D2. The mediated-call and secret refusals keep their names.** The other 19 codes of the family
 (`egress-*`, `secret-*`, `splice-*`, `placeholder-in-caller-data`, `connector-birth-ungoverned`) are registered
-in the connectors draft with the statuses the host sends (`secret-not-utf8` moves from `503` to `422`), so a portable `llm` verb can tell a policy
+in the connectors draft with the statuses the host sends, so a portable `llm` verb can tell a policy
 refusal from a bound or an upstream failure.
 
 **D3. One code stays host-only.** `route-error` carries whatever status the embedder's handler chose, often a
-`4xx`, so no registered code names it. A registration records it as `internal`. `quota-exceeded`, the cap on one
-owner's schedules or subscriptions, maps to `quota`: `429` with no `Retry-After`, since waiting does not help. The
-host-only code is documented in one table in `docs/reference/errors.md`, with plain names: no prefix (RFC 6648) and no reserved
-registry block, so a later registration needs no rename. `script-error`, the runners' code for an uncaught
+`4xx`, so no registered code names it. A registration records it as `internal`. The host-only code is documented
+in one table in `docs/reference/errors.md`, with a plain name: no prefix (RFC 6648) and no reserved registry
+block, so a later registration needs no rename. `script-error`, the runners' code for an uncaught
 exception, is a verb's own code and answers `422`.
 
 **D4. Metering does not read the code.** The process-isolation charge for a worker reply the parent refused to
@@ -96,7 +96,7 @@ response status; the member stays because the stored problem shape carries six m
 
 HTTP, the `restact mcp` bridge (it relays the problem document), the registration firing outcomes and the
 `llm` capability's errors. The WIT `invocation-error` code stays a string. A worker's reply under
-`RESTACT_ISOLATION=process` carries the new names.
+`RESTACT_ISOLATION=process` carries the same codes.
 
 ## Residual risk
 

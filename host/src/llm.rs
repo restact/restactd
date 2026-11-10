@@ -1630,7 +1630,15 @@ mod tests {
     /// [`executor_with_budget`] over an already-built connector record, so a
     /// test can store a member as a NON-string `Value`.
     fn executor_over(connector: crate::store::Attrs, budget_extra: &[(&str, &str)]) -> Arc<WasmtimeExecutor> {
-        let store = Arc::new(MemStore::new());
+        executor_on(Arc::new(MemStore::new()), connector, budget_extra)
+    }
+
+    /// [`executor_over`] on a caller-supplied store, seeded through it.
+    fn executor_on(
+        store: Arc<dyn crate::store::Store>,
+        connector: crate::store::Attrs,
+        budget_extra: &[(&str, &str)],
+    ) -> Arc<WasmtimeExecutor> {
         store.put_attrs(CONN, &connector).expect("seed connector");
         store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
         let mut budget = budget_state();
@@ -1670,6 +1678,23 @@ mod tests {
             role: "user".to_string(),
             content: "hi".to_string(),
         }]
+    }
+
+    /// A store fault while reading the connector's owner refuses the call as 503 `unavailable`,
+    /// never an unowned-connector answer and never a retired code.
+    #[test]
+    fn a_store_fault_reading_the_connector_owner_is_503_unavailable() {
+        use crate::fault_store_tests::FaultStore;
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);
+        // The owner read is the third read of the connector's record.
+        store.fail_get_attrs_nth(CONN, 3);
+        let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("store fault refuses");
+        assert!(store.injected() >= 1, "the fault fired");
+        assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
+        assert!(err.detail.contains("could not be read"), "{}", err.detail);
+        assert!(listener.requests().is_empty(), "nothing was sent");
     }
 
     // ---- (1) the happy path: credential spliced, appears nowhere ----------
