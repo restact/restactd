@@ -121,7 +121,9 @@ impl WasmtimeExecutor {
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation
     /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`]. `pre` is the
     /// data-plane `If-Match` / `If-None-Match` pair, evaluated against the blob's
-    /// ETag under the object's write lock after the write authorization gate.
+    /// ETag under the object's write lock after the write authorization gate. Test-only: it
+    /// does not charge the storage quota; production writes go through `object_put_blob_origin`.
+    #[cfg(test)]
     pub fn object_put_blob(
         &self,
         path: &str,
@@ -133,8 +135,9 @@ impl WasmtimeExecutor {
         self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST, false)
     }
 
-    /// [`Self::object_put_blob`] with the request's operator-exemption status. The data plane's
-    /// entry: the stored bytes are charged to the writer's storage quota before the reaction runs.
+    /// `object_put_blob` with the request's creation-exemption status. The entry for the data
+    /// plane and `RouteExecutor`: the stored bytes are charged to the writer's storage quota before
+    /// the reaction runs.
     pub fn object_put_blob_origin(
         &self,
         path: &str,
