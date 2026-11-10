@@ -4533,15 +4533,17 @@ fn invoke_core_resolved(
                 // The clamp is taken here, right before the epoch deadline is armed, after the
                 // component load and snapshot above, and a frame that is already late never starts.
                 let tree_at = tree_deadline.get();
-                if worker_deadline_passed() || std::time::Instant::now() >= tree_at {
+                if worker_deadline_passed() || tree_at.is_some_and(|at| std::time::Instant::now() >= at) {
                     // Nothing ran: the store carries the whole grant back so it is refunded.
                     let mut store = Store::new(&ctx.engine, state);
                     let _ = store.set_fuel(grant);
                     return (Err(InvokeError::Timeout), store);
                 }
                 // No frame runs past the root's wall (fuel is one pool for the tree, wall is one deadline).
-                let left_ms = tree_at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
-                let tree_ticks = left_ms.div_ceil(ctx.tick_ms.max(1)).max(1);
+                let tree_ticks = tree_at.map_or(u64::MAX, |at| {
+                    let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+                    left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
+                });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
                 let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
@@ -4581,25 +4583,59 @@ fn invoke_core_resolved(
 
 /// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
 /// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
-/// it at entry) and shared by every frame.
+/// it at entry) and shared by every frame. A tree started inside another (a lifecycle hook fired by
+/// a write inside it) also ends by that tree's deadline, so a hook cannot outrun the request's wall.
 struct TreeDeadline {
     wall: std::time::Duration,
-    at: std::sync::OnceLock<std::time::Instant>,
+    /// The enclosing tree's deadline, if this tree runs inside one.
+    cap: Option<std::time::Instant>,
+    /// `None` once started means no deadline: the wall overflows an `Instant`.
+    at: std::sync::OnceLock<Option<std::time::Instant>>,
 }
 
 impl TreeDeadline {
     fn new(wall: std::time::Duration) -> Self {
-        Self { wall, at: std::sync::OnceLock::new() }
+        Self { wall, cap: None, at: std::sync::OnceLock::new() }
     }
 
     /// The deadline, starting the clock on first use (the root, before any child can run).
-    fn get(&self) -> std::time::Instant {
-        *self.at.get_or_init(|| std::time::Instant::now() + self.wall)
+    fn get(&self) -> Option<std::time::Instant> {
+        *self.at.get_or_init(|| {
+            let own = std::time::Instant::now().checked_add(self.wall);
+            match (own, self.cap) {
+                (Some(own), Some(cap)) => Some(own.min(cap)),
+                (own, cap) => own.or(cap),
+            }
+        })
     }
 
-    /// Has a started clock run out? Never starts it.
+    /// Has the deadline run out? Never starts the clock; before it starts, only the cap can pass.
     fn passed(&self) -> bool {
-        self.at.get().is_some_and(|at| std::time::Instant::now() >= *at)
+        let now = std::time::Instant::now();
+        match self.at.get() {
+            Some(at) => at.is_some_and(|at| now >= at),
+            None => self.cap.is_some_and(|cap| now >= cap),
+        }
+    }
+}
+
+thread_local! {
+    /// The deadline of the tree running on this thread; a tree started inside it is capped by it.
+    static CURRENT_DEADLINE: std::cell::RefCell<Option<Arc<TreeDeadline>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `deadline` the thread's current tree deadline, restoring the previous one on drop.
+struct DeadlineScope(Option<Arc<TreeDeadline>>);
+
+impl DeadlineScope {
+    fn enter(deadline: &Arc<TreeDeadline>) -> Self {
+        DeadlineScope(CURRENT_DEADLINE.with(|c| c.replace(Some(deadline.clone()))))
+    }
+}
+
+impl Drop for DeadlineScope {
+    fn drop(&mut self) {
+        CURRENT_DEADLINE.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 
@@ -4770,7 +4806,7 @@ fn invoke_native(
             )));
         }
     }
-    if std::time::Instant::now() >= tree_deadline.get() {
+    if tree_deadline.get().is_some_and(|at| std::time::Instant::now() >= at) {
         return Err(InvokeError::Timeout);
     }
     // A drained shared pool means an ancestor wasm frame already spent the request's
@@ -5291,7 +5327,12 @@ fn run_tree(
     let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let tree_deadline = Arc::new(TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms)));
+    let cap = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    let tree_deadline = Arc::new(TreeDeadline {
+        cap,
+        ..TreeDeadline::new(std::time::Duration::from_millis(resolved.0.limits.wall_clock_ms))
+    });
+    let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
     let call_stack = Arc::new(Mutex::new(Vec::new()));
@@ -5506,7 +5547,8 @@ mod llm_call_site_tests {
 
     /// restact#1033: after the one-shot listener has served its last connection and its thread
     /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
-    /// (and `Drop`'s wake-up connect can never reach someone else's socket).
+    /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+    /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
     #[test]
     fn a_served_listener_keeps_its_port_bound_until_drop() {
         use std::io::{Read, Write};
@@ -5523,8 +5565,6 @@ mod llm_call_site_tests {
         }
         let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        drop(l);
-        crate::test_support::assert_port_released(addr);
     }
 
     struct FakeSecretsBackend {
@@ -6360,5 +6400,19 @@ mod tree_deadline_unit_tests {
         let first = d.get();
         assert!(d.at.get().is_some(), "get() starts the clock");
         assert_eq!(d.get(), first, "a later get() returns the same instant");
+    }
+
+    /// restact#1216: a wall too large to add to an `Instant` means no tree deadline, not a panic.
+    #[test]
+    fn an_overflowing_wall_is_no_deadline_and_does_not_panic() {
+        // The largest wall a verb can declare; whether it overflows depends on the platform's `Instant`.
+        let d = TreeDeadline::new(Duration::from_millis(u64::MAX));
+        let _ = d.get();
+        assert!(!d.passed(), "a huge wall has not passed");
+        let d = TreeDeadline::new(Duration::MAX);
+        let first: Option<std::time::Instant> = d.get();
+        assert!(first.is_none(), "an overflowing wall has no deadline");
+        assert!(d.get().is_none(), "and stays that way on a later get()");
+        assert!(!d.passed(), "no deadline never passes");
     }
 }

@@ -1015,6 +1015,10 @@ impl<'a> HostCall<'a> {
 }
 
 impl HostCall<'_> {
+    pub fn base_url(&self) -> &str {
+        self.host.base_url()
+    }
+
     /// The bearer this call sends: the per-request override, else the host's own.
     pub fn bearer(&self) -> Option<&str> {
         self.bearer
