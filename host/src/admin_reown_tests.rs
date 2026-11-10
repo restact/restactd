@@ -1407,7 +1407,7 @@ impl Coordinator for RecCoord {
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         self.inner.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool { self.inner.claim_subscription_fire(id, seq) }
@@ -1502,7 +1502,7 @@ impl Executor for ConflictExec {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
     fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes, pre) }
-    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }
+    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<serde_json::Value>, InvokeError> { self.inner.object_provenance(p, who) }
     fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
     fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
@@ -1512,7 +1512,7 @@ impl Executor for ConflictExec {
     }
     fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
     fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
-    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }

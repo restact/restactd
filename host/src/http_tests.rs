@@ -437,7 +437,7 @@ async fn upload(
 
 /// Deploy a wasm component under `verb` (+ optional extra query like
 /// `&calls=…&kind=…`), asserting a 201. `wall_ms=30000` (restact#281): the fuel
-/// tests must be ended by fuel (429), never by the 2 s default wall clock (408) on a loaded box.
+/// tests must be ended by fuel (429), never by the 2 s default wall clock (504) on a loaded box.
 async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
     let (s, body) = upload(state, &format!("{verb_query}&wall_ms=30000"), Some("application/wasm"), bytes).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
@@ -450,7 +450,7 @@ async fn deploy_demo_as(state: &Arc<AppState>, verb_query: &str, token: &str, by
 }
 
 /// Authenticated source upload (M3), e.g. a `text/javascript`/`text/x-python` verb.
-/// restact#342: `wall_ms=30000` on every deploy here; none asserts timing and the 2 s default 408s on a loaded runner.
+/// restact#342: `wall_ms=30000` on every deploy here; none asserts timing and the 2 s default 504s on a loaded runner.
 async fn upload_src_as(
     state: &Arc<AppState>,
     query: &str,
@@ -4666,8 +4666,8 @@ async fn sse_replay_does_not_cross_an_objects_deletion() {
     }
 }
 
-/// restact#983 (round 2): a BINARY re-create publishes no `onCreate` (data plane, non-JSON PUT), so the only
-/// thing separating mallory's object from alice's history is alice's `onDelete` boundary. Her replay must show
+/// restact#983: a BINARY re-create publishes mallory's own `onCreate` (data plane, non-JSON PUT); alice's
+/// `onDelete` boundary is what separates mallory's object from alice's history. Her replay must show
 /// nothing of alice and no `onDelete`; a live JSON write afterwards proves the stream was open and delivering.
 #[tokio::test]
 async fn sse_replay_after_a_binary_recreate_shows_nothing_of_the_old_object() {
@@ -19517,7 +19517,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
     ) -> Result<(), crate::wasm_exec::InvokeError> {
         self.inner.with_locks(keys, body)
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
@@ -23685,6 +23685,216 @@ async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
     }
 }
 
+/// restact#1117: a ONE-SHOT fault on the object's own record (the first read errors, the next
+/// succeeds) is still a fault on the `?meta=` facets: 503, not the 404 an absent record answers.
+#[tokio::test]
+async fn meta_facets_with_a_one_shot_own_record_fault_are_503_not_404() {
+    let (st, fs, alice) = faulted_anchor().await;
+    fs.heal();
+    for facet in ["provenance", "policy"] {
+        let uri = format!("/v1/ws/p1?meta={facet}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "control {facet}");
+        fs.fail_get_attrs_nth("ws/p1", 1);
+        let before = fs.injected();
+        let (s, b) = get_as(&st, &uri, &alice).await;
+        assert_eq!(fs.injected(), before + 1, "{facet}: the one-shot get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a one-shot store error is a fault, not absent: {b}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "{facet}: the next read succeeds");
+    }
+}
+
+/// restact#1117: the inherited-value walk of a plain `GET` fails closed. A store error on the nearer
+/// ancestor answers 503 `unavailable`, never `200` with the farther holder's value.
+#[tokio::test]
+async fn inherited_value_walk_fault_on_a_nearer_ancestor_answers_503_not_the_farther_holders_value() {
+    use crate::policy::{PropAcl, Subject};
+    use crate::policy::{PropScope, PropertyDef};
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "color".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (path, body) in [
+        ("inh", r#"{"color":"red"}"#),
+        ("inh/g1", r#"{"note":"near"}"#),
+        ("inh/g1/o1", r#"{"title":"t"}"#),
+    ] {
+        assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+    }
+    let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(s == StatusCode::OK && b.contains("\"color\":\"red\""), "control: the far holder's value inherits: {s} {b}");
+
+    fs.fail_get_attrs("inh/g1");
+    let before = fs.injected();
+    let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(fs.injected() > before, "the injected ancestor fault never fired");
+    assert!(!b.contains("red"), "the farther holder's value must not answer: {b}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+    fs.heal();
+    assert_eq!(get_as(&st, "/v1/inh/g1/o1", &alice).await.0, StatusCode::OK, "healed");
+}
+
+/// The inherited-value fixture over a faultable store: `inh` holds `color=red`, `inh/g1` holds its own
+/// `color=blue`, `inh/g1/o1` is the object. Policy inheritance is off.
+async fn inherited_walk_state() -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, String) {
+    use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "color".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (path, body) in [
+        ("inh", r#"{"color":"red"}"#),
+        ("inh/g1", r#"{"color":"blue"}"#),
+        ("inh/g1/o1", r#"{"title":"t"}"#),
+    ] {
+        assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+    }
+    (st, fs, alice)
+}
+
+async fn sse_open_status(st: &Arc<AppState>, uri: &str, alice: &str) -> StatusCode {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    router(st).oneshot(req).await.unwrap().status()
+}
+
+/// A subscribe needs only "exists and readable", so a fault on a nearer ancestor of an object that
+/// declares an inherited property does not touch it, and a one-shot fault on the topic's own record is
+/// a 503 (not a 404 from a second, healthy read).
+#[tokio::test]
+async fn sse_open_ignores_an_inherited_walk_fault_and_503s_a_one_shot_own_record_fault() {
+    let (st, fs, alice) = inherited_walk_state().await;
+    assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "control");
+    fs.fail_get_attrs("inh/g1");
+    assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "the inherited walk is not run");
+    fs.heal();
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("inh/g1/o1", 1);
+    assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
+#[tokio::test]
+async fn sse_open_under_a_one_shot_anchor_fault_is_503() {
+    let (st, fs, alice) = faulted_anchor().await;
+    fs.heal();
+    assert_eq!(sse_open_status(&st, "/v1/ws/p1", &alice).await, StatusCode::OK, "control");
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("ws", 1);
+    assert_eq!(sse_open_status(&st, "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
+/// The sub-token mint's read check answers a store fault 503, not the 403 of a refused authority.
+#[tokio::test]
+async fn sub_token_mint_under_a_store_fault_is_503_not_403() {
+    let (st, fs, alice) = faulted_anchor().await;
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    fs.heal();
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("ws/p1", 1);
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
+/// `If-Match` is judged against the tag of the representation the caller would read, inherited values
+/// included. A fault on the nearer holder is a 503 and changes nothing, never a comparison against a
+/// tag built from the farther holder's value.
+#[tokio::test]
+async fn if_match_put_under_an_inherited_walk_fault_is_503_and_changes_nothing() {
+    let (st, fs, alice) = inherited_walk_state().await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/inh/g1/o1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let tag = h.get(header::ETAG).expect("etag").to_str().unwrap().to_string();
+    fs.fail_get_attrs("inh/g1");
+    let before = fs.injected();
+    let s = hb_put_if_match(&st, "/v1/inh/g1/o1", &alice, br#"{"title":"changed"}"#, &tag).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fs.injected() > before, "the injected ancestor fault never fired");
+    fs.heal();
+    let (_, d) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(d.contains("\"title\":\"t\""), "nothing may be written: {d}");
+}
+
+/// Creating a subscription reads the topic once through the requester's read gate: a store fault there
+/// is a 503 (also when it hits only once), not the 404 of an absent or unreadable topic.
+#[tokio::test]
+async fn subscription_create_under_a_store_fault_is_503_not_404() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    exec.register_native_verb(
+        "sub/{id}:run",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        ),
+        Arc::new(|_| Ok(Vec::new())),
+    );
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/tp/1", &alice, br#"{"a":"b"}"#).await, StatusCode::CREATED);
+    let body = br#"{"target":"sub/1:run","topic":"tp/1"}"#;
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::CREATED, "control: {b}");
+    fs.fail_get_attrs("tp/1");
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    fs.heal();
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("tp/1", 1);
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "one-shot: {b}");
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
 #[tokio::test]
 async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
     let (st, fs, alice) = faulted_anchor().await;
@@ -27439,7 +27649,7 @@ impl crate::coordinator::Coordinator for R3pFailingLocks {
     fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
         Err(crate::wasm_exec::InvokeError::Trap(R3P_INTERNAL_TEXT.to_string()))
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
         self.inner.claim_schedule(rec, prev)
     }
     fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {

@@ -317,6 +317,9 @@ mod blob_read_tests;
 /// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
 #[cfg(test)]
 mod blob_write_tests;
+/// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
+#[cfg(test)]
+mod binary_reaction_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
@@ -2372,7 +2375,7 @@ async fn serve(
         // RESTACT_REQUEST_TIMEOUT_MS (a browser EventSource reconnects, but it
         // churns). The exemption is scoped to the actual subscribe path
         // (`is_sse_subscribe`, M2.1) so a verb invocation can't bypass the deadline
-        // by spoofing the Accept header. Everything else is bounded (408 on elapse).
+        // by spoofing the Accept header. Everything else is bounded (504 on elapse).
         let dur = std::time::Duration::from_millis(request_timeout_ms);
         // M2: only exempt the SSE subscribe path when eventing is actually ENABLED.
         // With `RESTACT_DISABLE_EVENTS` set, an `Accept: text/event-stream` GET falls
@@ -2406,20 +2409,27 @@ async fn serve(
                 // should get the real result; the body deadline above still applies.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
                     && req.uri().path() == "/admin/checkpoint";
+                let mut outer_elapsed = false;
                 let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
                         Ok(resp) => resp,
-                        Err(_) => problem(
-                            StatusCode::REQUEST_TIMEOUT,
-                            "timeout",
-                            "request exceeded the deadline".into(),
-                            "/v1",
-                        ),
+                        Err(_) => {
+                            outer_elapsed = true;
+                            problem(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "timeout",
+                                "request exceeded the deadline".into(),
+                                "/v1",
+                            )
+                        }
                     }
                 };
-                if body_cut.load(std::sync::atomic::Ordering::Relaxed) && resp.status().is_client_error() {
+                // A body still arriving when the outer deadline also elapsed is still a body cut.
+                if body_cut.load(std::sync::atomic::Ordering::Relaxed)
+                    && (outer_elapsed || resp.status().is_client_error())
+                {
                     // Keep the CORS headers the inner layer put on the replaced response, so a
                     // browser client can read the 408.
                     let mut cut = problem(
@@ -4577,17 +4587,21 @@ fn sse_subscribe(
                 topic,
             );
         }
-    } else if state.exec.object_get(topic, principal).is_none() {
-        // restact#205: a store fault is a 503, not the denial's 404.
-        if state.exec.object_governance_fault(topic) {
-            return data_plane::store_fault_problem(topic);
+    } else {
+        // One read and one walk decide both the answer and whether it was a store fault, so a
+        // fault is a 503 and never the denial's 404.
+        match state.exec.object_directly_readable_checked(topic, principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{topic}'"),
+                    topic,
+                )
+            }
+            Err(_) => return data_plane::store_fault_problem(topic),
         }
-        return problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no readable topic at '{topic}'"),
-            topic,
-        );
     }
     // A stream has no entity-tag to compare, so a precondition is refused, after the
     // read gate above (a caller who can't read the topic is answered as without it).

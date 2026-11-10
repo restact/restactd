@@ -279,7 +279,7 @@ fn fixture_opt(var: &str) -> Option<Vec<u8>> {
 }
 
 /// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
-/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 408s on a loaded runner.
+/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 504s on a loaded runner.
 /// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
 /// the host interprets it via the shared runtime (ADR-0024).
 fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
@@ -637,6 +637,45 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
         });
     }
 
+    // A binary write is an object write (ADR-0157): its lifecycle event reaches a subscriber with the JSON write's payload.
+    if gate(r, "OPT/EVENT-BINARY", "event-subscriptions") && gate(r, "OPT/EVENT-BINARY", "binary-values") {
+        r.run("OPT/EVENT-BINARY", Level::Optional("event-subscriptions"), |c| {
+            let topic = format!("conf-evtbin/t{}", run_uid());
+            let put = |bytes: &'static [u8]| -> Result<(), String> {
+                let r = c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "image/png")], Some(bytes))?;
+                if matches!(r.status, 200 | 201 | 204) {
+                    Ok(())
+                } else {
+                    Err(format!("binary PUT answered {}; body={}", r.status, truncate(&r.body)))
+                }
+            };
+            // A stream needs an object to subscribe to, so the creating write comes first and the
+            // stream replays from the start of the object's life, then sees the live overwrite.
+            put(&[0x89, b'P', b'N', b'G', 0x00, 0xff])?;
+            let frames = evt_stream(
+                c,
+                &topic,
+                &[("last-event-id", "0")],
+                |fs| evt_has(fs, "onCreate") && evt_has(fs, "onChange"),
+                || put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff]),
+            )?;
+            let names: Vec<&str> = frames.iter().map(|f| f.event.as_str()).filter(|n| matches!(*n, "onCreate" | "onChange")).collect();
+            if names != ["onCreate", "onChange"] {
+                return Err(format!("two binary PUTs must publish onCreate then onChange, the stream carried {names:?}"));
+            }
+            for f in &frames {
+                let p = evt_publisher(f)?;
+                if pub_kind(&p) != "host" {
+                    return Err(format!("'{}' is the server's event and must carry kind host, got {p}", f.event));
+                }
+                if f.data.contains("$blob") {
+                    return Err(format!("the event of a binary write must not describe the value: {}", truncate(&f.data)));
+                }
+            }
+            Ok(())
+        });
+    }
+
     // The verb half: a verb's event carries kind verb and the route of the verb DEFINITION (its
     // `{id}` pattern), never the concrete path it was invoked on.
     if js_gate(r, has_js, "OPT/EVENT-PUBLISHER-VERB-SSE", "event-subscriptions") {
@@ -868,7 +907,7 @@ fn setup(c: &Client) -> Option<String> {
         }
     };
     // An explicit 2 s deadline (the reference default) so a runaway on a server without a compute
-    // limit ends in 408 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
+    // limit ends in 504 well inside the client's 30 s timeout (CORE/LIM-02, OPT/COMP-04).
     deploy("conf:run&calls=conf:other&wall_ms=2000", &demo);
     deploy("conf:other", &demo);
     deploy("conf:loop&calls=conf:loop", &demo);
@@ -928,7 +967,7 @@ fn setup(c: &Client) -> Option<String> {
             std::process::exit(2);
         }
     }
-    // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
+    // A short wall-clock + huge fuel verb, so the wall-clock limit (504) fires
     // before the compute budget (429).
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
     deploy("conf:fan&calls=conf:other", &demo); // fans out to exceed the fan-out bound
@@ -1015,6 +1054,13 @@ fn sorted(s: &HashSet<String>) -> Vec<String> {
 }
 
 // ---- the checks -----------------------------------------------------------
+
+/// An `Allow` that names GET and DELETE and neither PUT nor PATCH (registrations are immutable).
+fn allow_names_get_delete_only(allow: Option<&str>) -> bool {
+    let Some(a) = allow else { return false };
+    let set: Vec<&str> = a.split(',').map(str::trim).collect();
+    set.contains(&"GET") && set.contains(&"DELETE") && !set.contains(&"PUT") && !set.contains(&"PATCH")
+}
 
 fn checks(r: &mut Runner, disc: &Resp) {
     use Level::*;
@@ -1659,13 +1705,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 508).and_then(|_| contains(&r.body, "composition-cycle"))
     });
     // A runaway callee ends the whole tree: `429 cpu-budget` where the server enforces a compute
-    // limit, else `408 timeout` at the tree's wall-clock deadline (draft §Composition).
+    // limit, else `504 timeout` at the tree's wall-clock deadline (draft §Composition).
     r.run("OPT/COMP-04", Optional("composition"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"call conf:other loop"))?;
         match r.status {
             429 => contains(&r.body, "cpu-budget"),
-            408 => contains(&r.body, "timeout"),
-            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 408 timeout, got {s}: {}", truncate(&r.body))),
+            504 => contains(&r.body, "timeout"),
+            s => Err(format!("a runaway callee must end the tree with 429 cpu-budget or 504 timeout, got {s}: {}", truncate(&r.body))),
         }
     });
 
@@ -2564,6 +2610,49 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // The primary write persisted despite the hook trap.
             status(&c.send("GET", "/v1/confhookfail/1", &[], None)?, 200)
         });
+        // A binary write fires the hooks as a JSON write does (restactd#1099, ADR-0157): onCreate for
+        // the first write, onChange for the next. The hooks record on a log object outside their own
+        // pattern, so the firing is observable on a GET.
+        if gate(r, "OPT/HOOK-BINARY", "lifecycle-hooks") && gate(r, "OPT/HOOK-BINARY", "binary-values") {
+            r.run("OPT/HOOK-BINARY", Optional("lifecycle-hooks"), |c| {
+                let uid = run_uid();
+                let log = format!("confhookbinlog/{uid}");
+                for (hook, prop) in [("onCreate", "created"), ("onChange", "changed")] {
+                    let src = format!(r#"function invoke(i){{ obj.setAt("{log}","{prop}",i); return "ok"; }}"#);
+                    dp_deploy(c, &format!("confhookbin{uid}/%7Bid%7D:{hook}"), src.as_bytes())?;
+                }
+                let put = |bytes: &[u8]| -> Result<(), String> {
+                    let r = c.send("PUT", &format!("/v1/confhookbin{uid}/1"), &[("content-type", "image/png")], Some(bytes))?;
+                    if matches!(r.status, 200 | 201 | 204) {
+                        Ok(())
+                    } else {
+                        Err(format!("binary PUT answered {}; body={}", r.status, truncate(&r.body)))
+                    }
+                };
+                let saw = |prop: &str, event: &str| -> Result<bool, String> {
+                    for _ in 0..50 {
+                        let got = c.send("GET", &format!("/v1/{log}"), &[], None)?;
+                        if got.status == 200 {
+                            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+                            if v[prop].as_str().is_some_and(|s| s.contains(event)) {
+                                return Ok(true);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Ok(false)
+                };
+                put(&[0x89, b'P', b'N', b'G', 0x00, 0xff])?;
+                if !saw("created", "onCreate")? {
+                    return Err("a binary create did not fire the onCreate hook".into());
+                }
+                put(&[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff])?;
+                if !saw("changed", "onChange")? {
+                    return Err("a binary overwrite did not fire the onChange hook".into());
+                }
+                Ok(())
+            });
+        }
         // Guest event.publish (ADR-0039) via a source runner: a granted verb may
         // publish (200); the same source with ?event=deny is forbidden at publish
         // (403), proving the gated capability + the deny knob end to end. Requires
@@ -2581,7 +2670,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // MOD-T10: the hook/publish fixtures are JS source. On a host without a
         // source runtime, RECORD a SKIP for each so they appear in the report rather
         // than silently vanishing (consistent with every other gated check).
-        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER"] {
+        for id in ["OPT/HOOK-ONCREATE", "OPT/HOOK-NO-FAIL-TRIGGER", "OPT/HOOK-BINARY"] {
             r.skip(id, "no source runtime for the JS hook fixture");
         }
         r.skip("OPT/EVENT-PUBLISH", "no source runtime for the JS publish fixture");
@@ -3209,11 +3298,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
-    // Wall-clock timeout → 408 (completing the limit triad with 429/507).
+    // Wall-clock timeout → 504 (completing the limit triad with 429/507).
     // Draft §Limits.
     r.run("CORE/LIM-04", Must, |c| {
         let r = c.send("POST", "/v1/conf:slow", &[], Some(b"loop"))?;
-        status(&r, 408).and_then(|_| contains(&r.body, "timeout"))
+        status(&r, 504).and_then(|_| contains(&r.body, "timeout"))
     });
 
     // Composition depth bound → 508 (distinct from the cycle path). Draft
@@ -3344,6 +3433,128 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let why = "needs a JS source tier to author the target";
         r.skip("REG/SCHEDULE-CRUD", why);
         r.skip("REG/SUBSCRIPTION-FIRES", why);
+    }
+
+    // Strict registration bodies, immutable registrations and firing outcomes
+    // (draft §Registration resources, §Firing outcomes). Each check is gated
+    // on the token whose contract it exercises, so it skips on a server without it. All of them
+    // author their target inline, so a server with no source tier skips (as above).
+    let has_sub_reg = r.features.contains("verb-subscriptions");
+    let has_schedules = r.features.contains("schedules");
+    if has_js_for_regs {
+        r.run("REG/SCHEDULE-STRICT", Level::Optional("schedules"), |c| {
+            let js = br#"function invoke(i){ return "tick"; }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confstrict:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            let hj = [("content-type", "application/json")];
+            for bad in [
+                &br#"{"target":"confstrict:run","intervalSeconds":3600,"bogus":1}"#[..],
+                br#"{"target":"confstrict:run","intervalSeconds":3600,"createdAt":1}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":"3600"}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":null}"#,
+                br#"{"target":"confstrict:run"}"#,
+                br#"{"target":"confstrict:run","intervalSeconds":3600.0}"#,
+                br#"[1]"#,
+            ] {
+                let r = c.send("POST", "/v1/schedules", &hj, Some(bad))?;
+                status(&r, 400)?;
+                contains(&r.body, "invalid-input")?;
+            }
+            let reg = c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"confstrict:run","intervalSeconds":3600}"#))?;
+            status(&reg, 201)?;
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            if v.get("lastFiredAt").is_some() {
+                return Err("a schedule that has not fired must not carry lastFiredAt".into());
+            }
+            for m in ["PUT", "PATCH"] {
+                let r = c.send(m, &format!("/v1/schedules/{id}"), &hj, Some(br#"{"intervalSeconds":10}"#))?;
+                status(&r, 405)?;
+                contains(&r.body, "method-not-allowed")?;
+                if !allow_names_get_delete_only(r.allow.as_deref()) {
+                    return Err(format!("{m} on an item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
+                }
+            }
+            status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?, 204)?;
+            // The same item rule holds for a subscription (a host topic, which needs no backing object;
+            // a host that refuses the registration to this caller has nothing to check here).
+            if has_sub_reg {
+                let sub = c.send("POST", "/v1/subscriptions", &hj, Some(br#"{"target":"confstrict:run","topic":"@host/confstrict"}"#))?;
+                if sub.status == 201 {
+                    let v: serde_json::Value = serde_json::from_str(&sub.body).map_err(|e| format!("JSON: {e}"))?;
+                    let sid = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+                    for m in ["PUT", "PATCH"] {
+                        let r = c.send(m, &format!("/v1/subscriptions/{sid}"), &hj, Some(br#"{"event":"onChange"}"#))?;
+                        status(&r, 405)?;
+                        contains(&r.body, "method-not-allowed")?;
+                        if !allow_names_get_delete_only(r.allow.as_deref()) {
+                            return Err(format!("{m} on a subscription item must answer an Allow naming GET and DELETE and not PUT or PATCH, got {:?}", r.allow));
+                        }
+                    }
+                    status(&c.send("DELETE", &format!("/v1/subscriptions/{sid}"), &[], None)?, 204)?;
+                }
+            }
+            Ok(())
+        });
+        r.run("REG/OUTCOMES", Level::Optional("registration-outcomes"), move |c| {
+            // The token is also advertised with subscriptions alone; observing a firing needs a schedule.
+            if !has_schedules {
+                return Err(format!("{UNAVAILABLE}observing a firing here needs schedules"));
+            }
+            // A target that fails: the registration records `lastOutcome: error` with a closed code.
+            let js = br#"function invoke(i){ throw new Error("conf-secret-text"); }"#;
+            let h = [("content-type", "text/javascript")];
+            status(&c.send("POST", "/v1/modules?verb=confoutc:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
+            let hj = [("content-type", "application/json")];
+            // The shortest interval the server accepts: a firing is observed within a check, or the
+            // check is unavailable (a server whose floor is longer than a check can wait).
+            let mut reg = None;
+            for secs in [1u32, 10] {
+                let body = format!(r#"{{"target":"confoutc:run","intervalSeconds":{secs}}}"#);
+                let r = c.send("POST", "/v1/schedules", &hj, Some(body.as_bytes()))?;
+                if r.status == 201 {
+                    reg = Some(r);
+                    break;
+                }
+                if r.status == 501 {
+                    return Err(format!("{UNAVAILABLE}schedules are not available on this server"));
+                }
+                status(&r, 400)?;
+            }
+            let Some(reg) = reg else {
+                return Err(format!("{UNAVAILABLE}the server's interval floor is above 10 s, so a firing cannot be observed in a check"));
+            };
+            let v: serde_json::Value = serde_json::from_str(&reg.body).map_err(|e| format!("JSON: {e}"))?;
+            if v.get("lastOutcome").is_some() || v.get("lastError").is_some() {
+                return Err("nothing is recorded before the first firing".into());
+            }
+            let id = v["id"].as_str().ok_or("registration must return an id")?.to_string();
+            let mut got = None;
+            for _ in 0..600 {
+                let item = c.send("GET", &format!("/v1/schedules/{id}"), &[], None)?;
+                if item.status == 200 {
+                    let v: serde_json::Value = serde_json::from_str(&item.body).map_err(|e| format!("JSON: {e}"))?;
+                    if v.get("lastOutcome").is_some() {
+                        got = Some((v, item.body));
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let (v, raw) = got.ok_or("no lastOutcome within 60s of a firing")?;
+            if v["lastOutcome"] != "error" || !v["lastError"]["code"].is_string() || !v["lastError"]["at"].is_u64() {
+                return Err(format!("a failed firing records lastOutcome error and lastError {{code, at}}: {raw}"));
+            }
+            if raw.contains("conf-secret-text") {
+                return Err("the target's error text must never be returned".into());
+            }
+            let _ = c.send("DELETE", &format!("/v1/schedules/{id}"), &[], None)?;
+            Ok(())
+        });
+    } else {
+        let why = "needs a JS source tier to author the target";
+        r.skip("REG/SCHEDULE-STRICT", why);
+        r.skip("REG/OUTCOMES", why);
     }
 
     // ADR-0110 / draft §Verb subscriptions: a server that advertises
@@ -7626,7 +7837,7 @@ mod tests {
         assert!(src.contains(r#"r.run("CORE/LIM-02", Should,"#), "CORE/LIM-02 must stay a SHOULD check");
         let comp = &src[src.find(r#"r.run("OPT/COMP-04""#).expect("OPT/COMP-04 is registered")..];
         let comp = &comp[..comp.find("});").expect("the check ends")];
-        assert!(comp.contains("408 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 408 timeout and 429 cpu-budget");
+        assert!(comp.contains("504 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 504 timeout and 429 cpu-budget");
     }
 
     /// restact#582: no two checks share an id.

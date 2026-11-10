@@ -491,7 +491,7 @@ remove-test: build ## Removing an object property: a null PUT member and the ver
 	./scripts/remove-test.sh
 
 .PHONY: attested-codes-test
-attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/408/429 keep theirs, both backends
+attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
 
 .PHONY: object-parity-test

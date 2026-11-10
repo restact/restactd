@@ -147,10 +147,10 @@ Details of process isolation:
 | `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the calls and fuel caps into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. Storage bytes and the object count are levels, not rates, and are never windowed. |
 | `RESTACT_MAX_INFLIGHT` | 256 | Concurrent HTTP requests. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
-| `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408`). |
+| `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408` for a body still arriving, `504` otherwise). |
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
 
-A verb that exceeds its own limit fails with `429` (fuel), `408` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
+A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
 
 ## Backup and restore
 

@@ -415,7 +415,7 @@ pub(crate) trait Executor: Send + Sync {
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
     /// the object's current tag (ADR-0148, as `GET` serves) under the
-    /// write lock after the write authorization gate.
+    /// write lock after the write authorization gate. Does not charge the storage quota.
     fn object_put_blob(
         &self,
         object_path: &str,
@@ -425,7 +425,9 @@ pub(crate) trait Executor: Send + Sync {
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
-    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    /// [`Self::object_put_blob`] with the request's operator-exemption status. The data plane's
+    /// entry: on the in-process executor it charges the bytes to `principal`'s storage quota
+    /// before the lifecycle reaction.
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -536,12 +538,15 @@ pub(crate) trait Executor: Send + Sync {
     /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
     /// policy inheritance is enabled, `None` when the feature is off (so the handler
     /// omits the field and `?meta=policy` output stays byte-identical).
+    ///
+    /// `Err` is a store fault on the object's own record or its governing-policy walk
+    /// (`Unavailable`), never the `None` of an absent or denied object. Required, with no default.
     fn object_policy(
         &self,
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
+    ) -> std::result::Result<Option<(String, ObjectPolicyRecord, Option<String>)>, InvokeError>;
 
     /// The read-boundary advisory for a `get`/`list` accessor route: `Some` when its
     /// stored `execute` admits fewer callers than the object read it sits in front of, judged only from
@@ -562,8 +567,11 @@ pub(crate) trait Executor: Send + Sync {
     /// own `$policy.read`, or its governing anchor's (ADR-0062), exactly the first test a
     /// `GET` of it applies -- so a denial and an absent object are indistinguishable
     /// (`404`). A legacy object (written before the feature) answers `Some({})`.
+    ///
+    /// `Err` is a store fault (`Unavailable`), never the `None` of an absent or denied object.
+    /// Required, with no default.
     fn object_provenance(&self, object_path: &str, principal: &Principal)
-        -> Option<serde_json::Value>;
+        -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default
@@ -632,10 +640,6 @@ pub(crate) trait Executor: Send + Sync {
     fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> Option<QuotaHit> {
         None
     }
-
-    /// Record `bytes` of stored blob against `tenant`'s storage quota (ADR-0053). Default
-    /// no-op; the in-process executor tallies it.
-    fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
     /// is `If-None-Match: *` (restact#182): an existing slot is refused

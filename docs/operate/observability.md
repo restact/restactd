@@ -133,16 +133,16 @@ Each invocation is metered for fuel (compute), wall-clock time, memory and call 
 |---|---|---|
 | Per-verb fuel exhausted | `429` | `cpu-budget` |
 | Per-tenant call, fuel or storage quota exhausted | `429` | `quota` |
-| Wall-clock deadline | `408` | `timeout` |
+| Wall-clock deadline | `504` | `timeout` |
 | Memory limit | `507` | `memory-limit` |
 | Composition depth, fan-out or cycle | `508` | `composition-cycle` |
 
-Count `429` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
+Count `429`, `504` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
 
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
-- A rising rate of `5xx`, and of `429` with `restact_code: quota`.
+- A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.
 - On PostgreSQL, the log line `restact.pg.quota read_failed fail_open=true`: quota enforcement is degraded while the database errors.

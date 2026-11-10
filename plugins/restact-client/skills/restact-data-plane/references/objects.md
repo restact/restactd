@@ -69,7 +69,7 @@ carrying `If-Match` or `If-None-Match` is `400 invalid-input` and the verb does 
 a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) compares the headers
 with the `ETag` of the verb's output (`412` / `304` / `400` when malformed).
 
-## Binary values (features `binary-values` / `object-binary`)
+## Binary values (features `binary-values` / `object-binary` / `object-binary-write`)
 
 A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes (on a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` `invalid-input`, like a missing one, nothing written, and more than one `Content-Type` line is refused whatever the body; an accessor receives the body unparsed); the object's
 representation *is* those bytes:
@@ -81,6 +81,8 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
+- A binary value and JSON properties sit side by side on one object: a binary `PUT` leaves the properties, a JSON `PUT` leaves the binary value, and `GET` serves the binary value when one is stored. A compiled verb can write one too (`set-bytes` / `set-bytes-at`, feature `object-binary-write`), authorized as a binary `PUT` by its caller; a JSON media type is `invalid-input`, over the size cap `object-too-large`, over the storage quota `quota`. Script verbs can read but not write.
+- A binary write (`PUT` or a verb's `set-bytes`) fires the same lifecycle hooks and events as a JSON write (`onCreate` new, `onChange` existing), payload unchanged and without the bytes; a refused write fires nothing.
 - A store error reading a binary value → `503` (never `404`); a `$blob` reference whose bytes are missing or corrupt → `500`. A verb's `get-bytes`, `get`, `get-at`, `shape` and `shape-at` fail with the same status on a store fault. A read that keeps losing a race with an overwrite of the same object, or a binary write whose bytes were reclaimed before it committed, is `503` (retry). Bytes are deleted once no object references them.
 - A body-inspecting proxy in front of the host must read bodies the same way; see "Running behind a filtering proxy" in the host's `docs/operate/production.md`.
 - **Through the MCP bridge** (when the operator set `RESTACT_MCP_FILE_ROOT`; needs
