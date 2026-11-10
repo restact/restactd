@@ -672,6 +672,8 @@ deployment ends up with a hole:
 | `auto-create` | allowed | `403` | allowed; the object is minted **caller-owned** |
 | `strict` | allowed | `403` | `409 object-binding` |
 
+If the host cannot read the object's record because the store failed, the deploy is refused `503` in both coupled modes, for the owner too. A failed read is never taken as "the object does not exist", so `auto-create` makes no create attempt.
+
 **Wildcard routes are covered too.** A route with `{id}` segments is gated on its deepest **concrete
 ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageView` and
 `ws/{id}/pages/{id}/blocks/{id}:cellView` both require ownership of `ws`. A route with a *leading*

@@ -452,6 +452,15 @@ pub(crate) trait Executor: Send + Sync {
     /// exactly like `object_get_blob_checked`.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
 
+    /// [`object_directly_readable`](Self::object_directly_readable) that reports a store fault
+    /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
+    /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
+    fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError>;
+
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
     /// rather than from a policy decision? The handlers call this only on a denial,
@@ -497,7 +506,9 @@ pub(crate) trait Executor: Send + Sync {
     /// The object's owner (`$owner`), or `None` if unset / no data, or
     /// [`crate::store::UNMATCHABLE_OWNER`] when stored as a non-string (ADR-0136 D6). Host-side ACL
     /// helper for `DELETE /v1/<obj>` (ADR-0030).
-    fn object_owner(&self, object_path: &str) -> Option<String>;
+    ///
+    /// `Err` is a store fault (`Unavailable`): never read it as "absent" (restact#1082).
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError>;
 
     /// Read a bare object's effective object-level policy (`$policy`, ADR-0031) as
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the

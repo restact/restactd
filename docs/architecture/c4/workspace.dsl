@@ -341,8 +341,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses" "" "Minor"
+        r_wasm_exec_management = restactd.host.wasm_exec -> restactd.host.management "uses" "" "Minor"
         r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
+        r_wasm_exec_process_exec = restactd.host.wasm_exec -> restactd.host.process_exec "uses" "" "Minor"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses" "" "Minor"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
@@ -493,6 +495,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_telemetry
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
+            exclude r_wasm_exec_management
             autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {
@@ -529,6 +532,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_executors
+            exclude r_wasm_exec_process_exec
             autoLayout tb
         }
         component restactd.host "HostCapabilityConfinement" {
@@ -565,6 +569,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_executors
+            exclude r_wasm_exec_process_exec
             autoLayout tb
         }
         component restactd.host "HostDiscovery" {
@@ -643,6 +648,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_pg_wasm_exec
             exclude r_reown_wasm_exec
             exclude r_telemetry_wasm_exec
+            exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_quota
             exclude r_wasm_exec_reown
             exclude r_wasm_exec_sync

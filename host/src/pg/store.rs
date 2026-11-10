@@ -2638,4 +2638,71 @@ mod tests {
         );
         assert!(negative_refused, "object_counts refuses a negative count");
     }
+
+    // ---- restact#1082 / #1011: a store READ error fails closed on PostgreSQL ----
+    //
+    // The deploy gate and the verb-side reads must answer 503 for a faulting PgStore, not read the
+    // error as "absent". The fault is injected by wrapping the real PgStore in a `FaultStore` (the
+    // read path under test is the same code the in-memory cells in `wasm_exec::store_read_fault_tests`
+    // cover; this leg proves it over the PostgreSQL implementation of the same trait). Paths are
+    // namespaced by a unique tag because the CI database is shared by parallel tests.
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_deploy_gate_store_fault_is_503_not_absent() {
+        use crate::management::{object_binding_gate, GateDecision};
+        use crate::policy::ObjectBinding;
+        use crate::store::Store as _;
+        use crate::wasm_exec::store_read_fault_tests::{principal, setup_on};
+        let Some(url) = oc_url("pg_sf_deploy_gate_store_fault_is_503_not_absent") else { return };
+        let tag = ancestry_tag("sfg");
+        let obj = format!("{tag}/one");
+        let route = format!("{obj}:v");
+        let (store, exec) = setup_on(oc_store(&url, None));
+        exec.object_put(&obj, &principal("alice"), [("k".to_string(), serde_json::json!("v"))].into_iter().collect(), None)
+            .expect("seed on postgres");
+        for binding in [ObjectBinding::Strict, ObjectBinding::AutoCreate] {
+            // Control: healthy, a non-owner is refused 403 and the owner proceeds.
+            match object_binding_gate(binding, &*exec, &principal("bob"), &route, true) {
+                GateDecision::Reject { status, .. } => assert_eq!(status.as_u16(), 403, "{binding:?} control"),
+                other => panic!("{binding:?} control: {other:?}"),
+            }
+            assert!(matches!(object_binding_gate(binding, &*exec, &principal("alice"), &route, true), GateDecision::Proceed));
+            store.fail_get_attrs(&obj);
+            let before = store.injected();
+            for who in ["bob", "alice"] {
+                match object_binding_gate(binding, &*exec, &principal(who), &route, true) {
+                    GateDecision::Reject { status, detail, .. } => {
+                        assert_eq!(status.as_u16(), 503, "{binding:?} {who}: {detail}");
+                        assert!(!detail.contains("injected"), "the store error text must not reach the client: {detail}");
+                    }
+                    other => panic!("{binding:?} {who}: a store read error must refuse 503, got {other:?}"),
+                }
+            }
+            assert!(store.injected() > before, "{binding:?}: the injected get_attrs fault never fired");
+            store.heal();
+        }
+        let a = store.get_attrs(&obj).expect("healed read");
+        assert_eq!(a.get("$owner").and_then(|v| v.as_str()), Some("alice"), "ownership intact, nothing re-created");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_sf_bound_snapshot_store_fault_fails_the_invocation_503() {
+        use crate::wasm_exec::store_read_fault_tests::{invoke_status, run, snapshot_exec_on};
+        let Some(url) = oc_url("pg_sf_bound_snapshot_store_fault_fails_the_invocation_503") else { return };
+        let family = ancestry_tag("sfs");
+        let (store, exec, ran) = snapshot_exec_on(oc_store(&url, None), &family);
+        let obj = format!("{family}/o1");
+        assert_eq!(run(&exec, &obj).expect("control"), "hello|5");
+        let runs = ran.load(std::sync::atomic::Ordering::SeqCst);
+        store.fail_get_attrs(&obj);
+        let before = store.injected();
+        match run(&exec, &obj) {
+            Err(e) => assert_eq!(invoke_status(e), 503),
+            Ok(out) => panic!("a store error loading the bound object must fail the invocation, the verb saw {out:?}"),
+        }
+        assert!(store.injected() > before, "the injected get_attrs fault never fired");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), runs, "the verb must not run on a snapshot it could not load");
+        store.heal();
+        assert_eq!(run(&exec, &obj).expect("healed"), "hello|5");
+    }
 }

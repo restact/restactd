@@ -292,6 +292,9 @@ impl Executor for WasmtimeExecutor {
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
+    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
@@ -315,7 +318,7 @@ impl Executor for WasmtimeExecutor {
     fn object_own_policy_raw(&self, object_path: &str) -> Option<String> {
         WasmtimeExecutor::object_own_policy_raw(self, object_path)
     }
-    fn object_owner(&self, object_path: &str) -> Option<String> {
+    fn object_owner(&self, object_path: &str) -> std::result::Result<Option<String>, InvokeError> {
         WasmtimeExecutor::object_owner(self, object_path)
     }
     fn object_policy(
