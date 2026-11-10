@@ -67,6 +67,24 @@ fn two_nodes_spare(native: Option<(&str, &str)>, binding: crate::policy::ObjectB
     Some((g, a, b, budget))
 }
 
+/// One node plus `lockers` raw sessions, reserved in one call. Keep the returned `Scope` alive: it makes the
+/// leftover budget the thread's allowance for `raw_conn`.
+fn one_node_with_lockers(binding: crate::policy::ObjectBinding, lockers: u32) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, crate::pg::test_support::Scope)> {
+    let url = match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg_vcr: RESTACT_DATABASE_URL unset");
+            return None;
+        }
+    };
+    let g = PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    use crate::pg::test_support as ts;
+    let mut budget = ts::reserve(ts::POOLS_WEIGHT + lockers);
+    let a = node(budget.split(ts::POOLS_WEIGHT), &url, None, binding);
+    Some((g, a, ts::scope(budget)))
+}
+
 /// A unique object part (alphanumeric) for this run.
 fn obj() -> String {
     let t: String = uniq("vcr").chars().filter(char::is_ascii_alphanumeric).collect();
@@ -347,11 +365,9 @@ fn db_url() -> String {
     std::env::var("RESTACT_DATABASE_URL").expect("RESTACT_DATABASE_URL (checked by two_nodes)")
 }
 
+/// A raw session counted against the budget `one_node_with_lockers` reserved; needs its `Scope` open.
 async fn raw_conn() -> sqlx::PgConnection {
-    use sqlx::Connection;
-    use std::str::FromStr;
-    let opts = sqlx::postgres::PgConnectOptions::from_str(&db_url()).expect("database url");
-    sqlx::PgConnection::connect_with(&opts).await.expect("raw connection")
+    crate::pg::test_support::raw_connect(&db_url()).await.expect("raw connection")
 }
 
 async fn lock_key(conn: &mut sqlx::PgConnection, key: &str) {
@@ -432,7 +448,7 @@ async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
 /// the canonical key), and an unrelated advisory-lock key does not block it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_verb_lock_is_cluster_wide() {
-    let Some((_g, a, _b)) = two_nodes(None) else { return };
+    let Some((_g, a, _scope)) = one_node_with_lockers(crate::policy::ObjectBinding::Implicit, 1) else { return };
     let (alice, o) = (token("alice"), obj());
     let a = Arc::new(a);
     let defined = format!("{o}/{{id}}:go");
@@ -468,7 +484,7 @@ async fn pg_vcr_verb_lock_is_cluster_wide() {
 /// interleave with a DELETE of that object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
-    let Some((_g, a, _b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
+    let Some((_g, a, _scope)) = one_node_with_lockers(crate::policy::ObjectBinding::Strict, 1) else { return };
     let (alice, tag) = (token("alice"), obj());
     let a = Arc::new(a);
     let route = format!("{tag}:go");
