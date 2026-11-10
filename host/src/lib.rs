@@ -381,7 +381,7 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
@@ -773,7 +773,11 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
     } else {
         Err(InvocationError {
             code: "invalid-input".into(),
-            message: "object path is empty or uses the reserved '@' namespace".into(),
+            message: if path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
         })
     }
 }
@@ -4841,6 +4845,9 @@ async fn handle_v1_inner(
             "object path has a '.' or '..' segment".into(),
             "",
         );
+    }
+    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
     }
     if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
         return problem(

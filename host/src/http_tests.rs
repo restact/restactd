@@ -1170,7 +1170,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
     use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
     let store = Arc::new(MemStore::new());
     let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
-    let route = format!("{}:v", "x".repeat(1100));
+    let route = format!("{}:v", "x".repeat(1000));
     exec.deploy(
         &route,
         &component_with_no_imports(),
@@ -1196,7 +1196,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
         },
     )
     .expect("seed over-long route");
-    let st = mk_state(exec, None, Default::default());
+    let st = with_max_route_bytes(mk_state(exec, None, Default::default()), 512);
     let (s, b) = get(&st, &format!("/v1/{route}/meta")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (s, _) = get(&st, &format!("/v1/{route}/code")).await;

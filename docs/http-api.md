@@ -157,6 +157,12 @@ Boundaries:
   deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
   such a path as they refuse an `@` segment, and a compose target with one answers `not-found`; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
+- **An object path is at most 1024 bytes** (after percent-decoding, counted in bytes, so a multi-byte
+  character counts as several). A longer path is `400 invalid-input` on every data-plane method, on
+  `:verb` invocation and in a verb's `set-at`, `set-at-if`, `set-bytes-at` and `remove-at`; the detail
+  names the cap and never echoes the path, the refusal comes before any `404` or `405`, and nothing is
+  stored or published. A verb's `get-at`, `shape-at` and `get-bytes-at` on such a path return none. The
+  cap is the event-topic cap, since an object's path is its topic.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 

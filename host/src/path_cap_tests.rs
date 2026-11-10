@@ -67,6 +67,16 @@ fn the_cap_counts_bytes_not_characters() {
     assert!(!is_addressable_object_path(&"€".repeat(342)), "1026 bytes");
 }
 
+/// Every path validator agrees on the cap.
+#[test]
+fn the_mirror_validators_enforce_the_same_cap() {
+    assert!(crate::reown::is_object_path(&"a".repeat(CAP)));
+    assert!(!crate::reown::is_object_path(&"a".repeat(CAP + 1)));
+    assert!(crate::egress::valid_object_path(&"a".repeat(CAP)));
+    assert!(!crate::egress::valid_object_path(&"a".repeat(CAP + 1)));
+    assert_eq!(crate::events::MAX_TOPIC_BYTES, CAP);
+}
+
 // ---- the data plane ------------------------------------------------------------------------------
 
 fn assert_cap_refusal(n: &str, what: &str, r: &R) {
@@ -153,8 +163,8 @@ async fn a_multibyte_path_is_capped_in_bytes_over_http() {
         let uri = format!("/v1/{}/{seg}/{seg}/{seg}/{seg}/{seg}/{seg}", tag());
         let r = raw(&st, "PUT", &uri, Some(&tok), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_cap_refusal(n, "PUT of 600 two-byte characters", &r);
-        // 5 segments of 100 characters is 1004 bytes plus the tag and separators: under the cap.
-        let ok = format!("/v1/{}/{seg}/{seg}/{seg}/{seg}/{seg}", tag());
+        // 4 segments of 100 two-byte characters are 800 bytes, plus the tag and separators: under the cap.
+        let ok = format!("/v1/{}/{seg}/{seg}/{seg}/{seg}", tag());
         let r = raw(&st, "PUT", &ok, Some(&tok), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control under the cap: {}", r.text);
     }
