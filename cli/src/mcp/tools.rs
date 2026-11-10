@@ -840,6 +840,14 @@ fn deploy_verb_tool(
         }),
     );
     properties.insert(
+        "requires".to_string(),
+        serde_json::json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Feature tokens the host must advertise for this verb to run, e.g. [\"object-data-access\"]; an unadvertised token is refused 501. [] clears the list; omitted on a redeploy keeps it."
+        }),
+    );
+    properties.insert(
         "produces".to_string(),
         serde_json::json!({
             "type": "string",
@@ -4523,6 +4531,20 @@ mod tests {
                 "'{key}' leaked with the gate closed"
             );
         }
+    }
+
+    #[test]
+    fn deploy_verb_schema_declares_requires_as_a_string_array_without_any_gate() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        let requires = props.get("requires").expect("deploy_verb must declare `requires`");
+        assert_eq!(requires["type"], "array", "{requires}");
+        assert_eq!(requires["items"]["type"], "string", "{requires}");
     }
 
     #[test]

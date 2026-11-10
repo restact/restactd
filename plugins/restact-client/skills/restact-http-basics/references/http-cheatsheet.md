@@ -24,7 +24,7 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 
 | What | Request | Notes |
 |---|---|---|
-| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=` (body wins) |
+| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below |
