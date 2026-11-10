@@ -2447,9 +2447,9 @@ async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_rea
 }
 
 /// The mint's own attenuation check (`sub_tokens.rs`, "can the CALLER itself
-/// read `prefix`, against LIVE policy") runs `Executor::object_get` off the
+/// read `prefix`, against LIVE policy") runs `Executor::object_directly_readable_checked` off the
 /// reactor via a bare `spawn_blocking` — if that hop carries neither the
-/// span nor the dispatch, the `restact.policy` span `object_read_allowed`
+/// span nor the dispatch, the `restact.policy` span `object_read_allowed_checked`
 /// mints for that read never reaches this request's tree at all: it
 /// resolves the AMBIENT dispatcher on the blocking pool's own OS thread,
 /// which a thread-local-only subscriber (this test's `install_capture()`)

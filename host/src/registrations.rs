@@ -561,28 +561,37 @@ async fn create_registration(
         // their registration-side gate.
         if !is_host_topic(&topic) {
             // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
-            // already give, identical for absent and unreadable (no new oracle).
-            if !state.exec.object_directly_readable(&topic, &principal) {
-                return problem(
-                    StatusCode::NOT_FOUND,
-                    "not-found",
-                    format!("no readable topic at '{topic}'"),
-                    noun,
-                );
+            // already give, identical for absent and unreadable (no new oracle). A store
+            // fault is a 503, never that answer.
+            match state.exec.object_directly_readable_checked(&topic, &principal) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return problem(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        format!("no readable topic at '{topic}'"),
+                        noun,
+                    )
+                }
+                Err(_) => return crate::data_plane::store_fault_problem(noun),
             }
             // Stage 2, against the attenuated REGISTRANT (subject only): the
             // authority every delivery will be checked with. Runs only for a
             // requester who passed stage 1, so it discloses nothing.
-            if !state.exec.object_directly_readable(&topic, &registrant) {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!(
-                        "the registrant's subject-only authority cannot read '{topic}'; every delivery \
-                         is checked against that authority, so this subscription would never deliver"
-                    ),
-                    noun,
-                );
+            match state.exec.object_directly_readable_checked(&topic, &registrant) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return problem(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        format!(
+                            "the registrant's subject-only authority cannot read '{topic}'; every delivery \
+                             is checked against that authority, so this subscription would never deliver"
+                        ),
+                        noun,
+                    )
+                }
+                Err(_) => return crate::data_plane::store_fault_problem(noun),
             }
         }
         (None, Some(topic), event)

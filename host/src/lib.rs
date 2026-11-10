@@ -4579,17 +4579,21 @@ fn sse_subscribe(
                 topic,
             );
         }
-    } else if state.exec.object_get(topic, principal).is_none() {
-        // restact#205: a store fault is a 503, not the denial's 404.
-        if state.exec.object_governance_fault(topic) {
-            return data_plane::store_fault_problem(topic);
+    } else {
+        // One read and one walk decide both the answer and whether it was a store fault, so a
+        // fault is a 503 and never the denial's 404.
+        match state.exec.object_directly_readable_checked(topic, principal) {
+            Ok(true) => {}
+            Ok(false) => {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{topic}'"),
+                    topic,
+                )
+            }
+            Err(_) => return data_plane::store_fault_problem(topic),
         }
-        return problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no readable topic at '{topic}'"),
-            topic,
-        );
     }
     // A stream has no entity-tag to compare, so a precondition is refused, after the
     // read gate above (a caller who can't read the topic is answered as without it).
