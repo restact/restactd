@@ -1804,8 +1804,8 @@ Schemas are advisory (the host does not enforce them) and the bridge does not va
 non-object JSON body (string, array, number) carries no `structuredContent` (MCP types it as an
 object); the single text block still holds the body. A tool that advertises the verb's DECLARED `outputSchema`
 (`CatalogEntry.declared_output_schema`) is checked at call time: a body
-that is not an object (string, array, empty, or the `{"$raw":...}` wrapper for non-JSON) is a tool
-error (`isError`) saying the declared outputSchema expects an object, with the body text kept for
+that is not an object (string, array, empty, or not JSON) is a tool
+error (`isError`) saying the declared outputSchema expects an object, with the body text (UTF-8) or its byte count and Content-Type kept for
 debugging, because strict clients reject such a result. An object body passes through unvalidated.
 An OpenAPI-derived `outputSchema` does not trigger the check: the reference host's generated spec gives every operation a permissive object schema, so text/HTML/binary verbs would all fail.
 `deploy_verb` takes `null` for `input_schema`/`output_schema` to declare none (nothing is sent for
@@ -1832,6 +1832,29 @@ accepts.
 Known gap: a verb tool with a declared `outputSchema` still gets the 302/303 success
 `structuredContent` `{status, location, contentType}`, which does not match that schema. The
 bridge task of the verb-redirect program decides how to render it.
+
+### D31 — results by media type (ADR-0153, #1171)
+
+A successful verb or object body is returned byte-exact by its Content-Type, the rule the host's own
+`/mcp` facet applies (ADR-0153), shared by every call site that returns a host body: a discovered verb's
+tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`tools::body_result`,
+`resources::body_to_read_result`). Let the essence be the media type before `;`, lowercased.
+
+- JSON (`application/json`, `*+json`) that parses with no repeated member name at any depth (ADR-0153 D1):
+  one text block holding the body exactly as received plus `structuredContent` (the parsed value) for an
+  object. A repeated name, or unparseable UTF-8, falls to text, so the text and `structuredContent` never
+  disagree.
+- Text (`text/*`, XML, JavaScript, form-urlencoded) that is UTF-8: one text block, body unchanged, no
+  `structuredContent`.
+- Everything else, and non-UTF-8 text: base64 of the exact bytes as an `image` block (`image/*`), an `audio`
+  block (`audio/*`), or an embedded `resource` blob carrying the Content-Type verbatim and the request's URL.
+- An absent or `application/octet-stream` type is classified by content (JSON, then UTF-8 text, then a blob
+  typed `application/octet-stream`); see SPEC-GAPS (l).
+- `resources/read` returns JSON and text as text contents carrying the declared Content-Type verbatim
+  (`application/json` for JSON whose type was absent or octet-stream), and anything else as blob contents.
+
+No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
+tools that read the host's own JSON endpoints, are unchanged.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 

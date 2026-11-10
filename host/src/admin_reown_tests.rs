@@ -2080,3 +2080,51 @@ async fn reown_under_an_implicit_binding_takes_no_anchor_lock() {
     assert!(returned);
     assert_eq!(status, StatusCode::OK, "{text}");
 }
+
+// ---- ADR-0148 cell 5 (restactd#252): the object ETag covers `$owner` ---------------------------
+
+/// Reassigning a public-read object's `$owner` from alice to carol moves bob's tag, and the new
+/// owner's `PUT` with the pre-move tag is `412`, then succeeds with a fresh tag. Fails today: the
+/// tag is over the readable map, which never holds `$owner`, so the move leaves it unchanged.
+#[tokio::test]
+async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
+    for b in backends() {
+        let n = b.name;
+        let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
+        let (alice, bob, carol, op) = (token("alice"), token("bob"), token("carol"), token("op"));
+        let path = format!("ws{}/c5", new_tag());
+        let r = raw(&st, "PUT", &format!("/v1/{path}"), Some(&alice), Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let tag_of = |who: String| {
+            let (st, path) = (st.clone(), path.clone());
+            async move {
+                let resp = crate::grants_tests::send(crate::grants::test_router(&st), "GET", &format!("/v1/{path}"), Some(&who), None).await;
+                assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+                resp.headers.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag").to_string()
+            }
+        };
+        let (bob_before, carol_before) = (tag_of(bob.clone()).await, tag_of(carol.clone()).await);
+        let body = json!({"from": "alice", "to": "carol", "path": path, "subtree": false}).to_string();
+        let r = raw(&st, "POST", "/admin/reown", Some(&op), Some("application/json"), &body).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the operator's reown: {}", r.text);
+        assert_eq!(st.store.get_attrs(&path).unwrap().get("$owner"), Some(&json!("carol")), "[{n}] control: moved");
+        assert_ne!(tag_of(bob.clone()).await, bob_before, "[{n}] ADR-0148 D1: bob's tag changes with `$owner`");
+        let put = |tag: String, v: &'static str| {
+            let (st, path, carol) = (st.clone(), path.clone(), carol.clone());
+            async move {
+                let rb = Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/{path}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {carol}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::IF_MATCH, tag);
+                crate::grants::test_router(&st).oneshot(rb.body(Body::from(v)).unwrap()).await.unwrap().status()
+            }
+        };
+        // The new owner's PUT with the pre-move tag: refused (members are unchanged since).
+        assert_eq!(put(carol_before, r#"{"k":"x"}"#).await, StatusCode::PRECONDITION_FAILED, "[{n}] ADR-0148: the pre-move tag is refused");
+        assert_eq!(st.store.get_attrs(&path).unwrap().get("k"), Some(&json!("v")), "[{n}] nothing written");
+        let fresh = tag_of(carol.clone()).await;
+        assert_eq!(put(fresh, r#"{"k":"x"}"#).await, StatusCode::NO_CONTENT, "[{n}] a fresh tag succeeds");
+    }
+}

@@ -106,6 +106,11 @@ mod wasi_wall_tests;
 /// restact#244: one wall-clock deadline per composition tree.
 #[cfg(test)]
 mod tree_deadline_tests;
+/// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
+#[cfg(test)]
+mod tree_deadline_hook_tests;
+#[cfg(test)]
+mod wasi_alloc_tests;
 #[cfg(test)]
 mod page_token_tests;
 /// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
@@ -212,6 +217,9 @@ mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 mod put_null_tests;
+// ADR-0148: the object ETag covers $owner and $policy (restactd#252).
+#[cfg(test)]
+mod etag_policy_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 mod object_remove_tests;
@@ -2479,12 +2487,22 @@ pub(crate) fn build_router_rooted(
     repo_root: Option<std::path::PathBuf>,
 ) -> axum::Router {
     let mut router = axum::Router::new()
-        .route("/healthz", get(healthz))
+        .route(
+            "/healthz",
+            get(healthz)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
         // HTTP listener is up; `/readyz` additionally probes the store (a `SELECT 1` on
         // PostgreSQL), so an orchestrator drains a node whose DB link is down instead of
         // routing to one that would fail-open. In-memory/filesystem stores are always ready.
-        .route("/readyz", get(readyz));
+        .route(
+            "/readyz",
+            get(readyz)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        );
     // ADR-0106 D1/D3/D7: the built-in static site (10 pages, the use-case
     // route, 3 assets, 6 example sources — `site::site_routes()`) is merged
     // ONLY when the switch is on, and BEFORE the custom-route loop below, so
@@ -2515,10 +2533,20 @@ pub(crate) fn build_router_rooted(
         router = router.route("/v1/tokens/sub", axum::routing::any(site::not_found));
     }
     router = router
-        .route("/.well-known/restact", get(discovery))
+        .route(
+            "/.well-known/restact",
+            get(discovery)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
         // advertised as `service.openapi`. Unauthenticated, like discovery.
-        .route("/openapi.json", get(openapi_doc::openapi_json))
+        .route(
+            "/openapi.json",
+            get(openapi_doc::openapi_json)
+                .options(|| async { options_response(PROBE_METHODS) })
+                .fallback(|| async { not_allowed(PROBE_METHODS) }),
+        )
         // The object collection (the noun; ADR-0028): `GET /v1` lists the caller's
         // readable objects; `OPTIONS /v1` advertises the methods. Distinct from
         // `/v1/modules` and the `/v1/{*path}` catch-all (which needs ≥1 segment),
@@ -2566,33 +2594,42 @@ pub(crate) fn build_router_rooted(
         // Operator clean-reset (ADR-0047): opt-in via RESTACT_ADMIN_RESET; the
         // `off_gate` layer 404s every method when unconfigured (deny-by-default —
         // indistinguishable from no route, OPTIONS included).
-        .route(
+        // The gate wraps the method router from outside (`route_service`): a layer inside it
+        // would let axum stamp `Allow` on the 404, leaking the route while it is off.
+        .route_service(
             "/admin/reset",
-            post(admin::admin_reset)
-                .options(admin::options_admin_reset)
-                .layer(axum::middleware::from_fn_with_state(state.clone(), admin::off_gate)),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), admin::off_gate),
+                post(admin::admin_reset)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    .with_state(state.clone()),
+            ),
         )
-        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the `off_gate` layer
-        // 404s (OPTIONS included) when unconfigured.
-        .route(
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; gated the same way.
+        .route_service(
             "/admin/reown",
-            post(admin_reown::admin_reown)
-                .options(admin_reown::options_admin_reown)
-                // The body cap applies only when the route is ON (the outer gate answers 404
-                // first when it is off), so an oversized body is never buffered for it.
-                .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
-                .layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    admin_reown::off_gate,
-                )),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), admin_reown::off_gate),
+                post(admin_reown::admin_reown)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    // The body cap applies only when the route is ON (the outer gate answers
+                    // 404 first when it is off), so an oversized body is never buffered.
+                    .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
+                    .with_state(state.clone()),
+            ),
         )
-        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
-        // the `off_gate` layer 404s (OPTIONS included) when unconfigured.
-        .route(
+        // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT; gated the same way.
+        .route_service(
             "/admin/checkpoint",
-            post(checkpoint::admin_checkpoint)
-                .options(checkpoint::options_admin_checkpoint)
-                .layer(axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate)),
+            tower::Layer::layer(
+                &axum::middleware::from_fn_with_state(state.clone(), checkpoint::off_gate),
+                post(checkpoint::admin_checkpoint)
+                    .options(|| async { options_response(ADMIN_METHODS) })
+                    .fallback(|| async { not_allowed(ADMIN_METHODS) })
+                    .with_state(state.clone()),
+            ),
         )
         // Schedules + topic subscriptions as registered resources (ADR-0045):
         // owner-scoped collections, like the operations above. Static routes, so
@@ -4046,6 +4083,8 @@ async fn list_objects_handler_inner(
 // One method list per fixed route: OPTIONS and the 405 `Allow` both read it.
 const COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
 const MODULES_METHODS: &[&str] = &["POST", "OPTIONS"];
+const ADMIN_METHODS: &[&str] = &["POST", "OPTIONS"];
+const PROBE_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
 const OPS_COLLECTION_METHODS: &[&str] = &["GET", "HEAD", "OPTIONS"];
 const OPS_ITEM_METHODS: &[&str] = &["GET", "HEAD", "DELETE", "OPTIONS"];
 
