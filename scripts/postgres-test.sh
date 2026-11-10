@@ -1446,7 +1446,8 @@ for mode in "" "RESTACT_ISOLATION=process"; do
   # $D/1 was deleted after $D/2, so its arrival on bob's stream is the sentinel that B drained past $D/2.
   sleep 1
   grep -aq '^event: onDelete' "$Q2" && bad "[$lbl] 159: an onDelete reached bob's stream of $D/2 after his read was revoked" || ok "[$lbl] 159: bob's stream of $D/2 (read revoked before the delete) gets no onDelete"
-  poll_file_has "$QT" "$TR/r" && ok "[$lbl] 159: bob's subtree stream on B sees the delete of the readable $TR/r" || bad "[$lbl] 159: no onDelete of $TR/r on bob's subtree stream (got: $(tr '\n' ' ' <"$QT" | cut -c1-300))"
+  # The stream also gets r's onCreate live, so only an onDelete data line naming r proves the delete arrived.
+  poll_ge 1 sh -c "grep -a '^data:' '$QT' | grep -F '\"onDelete\"' | grep -cF '\"$TR/r\"'" && ok "[$lbl] 159: bob's subtree stream on B sees the delete of the readable $TR/r" || bad "[$lbl] 159: no onDelete of $TR/r on bob's subtree stream (got: $(tr '\n' ' ' <"$QT" | cut -c1-300))"
   grep -aq "$TR/p" "$QT" && bad "[$lbl] 159: bob's subtree stream saw the owner-only $TR/p" || ok "[$lbl] 159: bob's subtree stream does not see the owner-only $TR/p"
   kill "${QPIDS[@]}" 2>/dev/null; wait "${QPIDS[@]}" 2>/dev/null; rm -f "$QA" "$Q1" "$Q2" "$QT"
   # Storage: the set is held only on onDelete rows, as atoms, never as object content and never in the event data.
