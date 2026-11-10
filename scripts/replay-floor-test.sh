@@ -20,7 +20,12 @@
 #       events after it, an offline `restactd reown` on the stopped data directory does too, and a mark
 #       from before a non-durable restart (a new epoch, a counter back at 0) never withholds new events;
 #   (7) durable, then a boot without the log that changes a policy, then durable again: the resumed
-#       log's earlier events are still withheld.
+#       log's earlier events are still withheld;
+#   (8) deleting a marked anchor leaves a tombstone (ADR-0158 D4): its descendants' earlier events stop
+#       replaying even though the default policy now lets anyone read them, re-creating the path without
+#       a policy does not lift it, an unmarked policy leaves none, the reserved key is unreachable and
+#       unlisted, and (durable, then not) it survives a restart that retains the events and is swept by one
+#       that does not.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,6 +59,11 @@ AH="Authorization: Bearer $(mint alice)"
 BH="Authorization: Bearer $(mint bob)"
 CH="Authorization: Bearer $(mint carol)"
 OH="Authorization: Bearer $(mint op)"
+
+# on_disk <text>: some file of the data directory holds text (a key of the filesystem store's index).
+on_disk() { grep -rlF -- "$1" "$DATA" >/dev/null 2>&1; }
+# wait_gone <text>: the text leaves the data directory within 10 s (a boot sweep runs after the listener is up).
+wait_gone() { for _ in $(seq 1 100); do on_disk "$1" || return 0; sleep 0.1; done; return 1; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
@@ -200,6 +210,52 @@ matrix() {
   has "[$p] a verb's set of the mark is refused" REFUSED "$out"
 }
 
+
+tombstone_cases() {
+  local p="$1" a x e0 u ux out k
+  say "[$p] (8) deleting a marked anchor leaves a tombstone"
+  a="$p/ta"; x="$p/ta/x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  e0="$(pubid "$AH" "$x" T0)"; pub "$AH" "$x" T1-secret >/dev/null
+  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  on_disk "@replay-floor/$a" && ok "[$p] the deletion stored a tombstone" || bad "[$p] no @replay-floor/$a key in the data dir after deleting a marked anchor"
+  pub "$AH" "$x" T3-after >/dev/null
+  out="$(sse "$CH" "$x" - hdr)"
+  has "[$p] carol (public now) gets the live tail" T3-after "$out"
+  lacks "[$p] ...but nothing published before the deletion" T1-secret "$out"
+  lacks "[$p] ...nor the older history" T0 "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...and no gap" || bad "[$p] a cursorless subscribe got a gap"
+  resume "[$p] bob after the deletion" "$(sse "$BH" "$x" "$e0" hdr)" T3-after T1-secret
+  resume "[$p] bob after the deletion (?after=)" "$(sse "$BH" "$x" "$e0" after)" T3-after T1-secret
+
+  say "[$p] (8) re-creating the path without a policy does not lift it"
+  code "[$p] alice re-creates $a with no policy" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$a"
+  pub "$AH" "$x" T4-after >/dev/null
+  resume "[$p] after the re-creation" "$(sse "$AH" "$x" "$e0" hdr)" T4-after T1-secret
+
+  say "[$p] (8) an unmarked policy leaves no tombstone and cuts nothing"
+  u="$p/tu"; ux="$p/tu/x"
+  code "[$p] $u with an unmarked policy" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob)" "$B/v1/$u"
+  code "[$p] child $ux" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$ux"
+  e0="$(pubid "$AH" "$ux" U0)"; pub "$AH" "$ux" U1-kept >/dev/null
+  code "[$p] alice deletes $u" 204 -H "$AH" -X DELETE "$B/v1/$u"
+  pub "$AH" "$ux" U2 >/dev/null
+  on_disk "@replay-floor/$u" && bad "[$p] an unmarked policy's deletion left a tombstone" || ok "[$p] no tombstone for an unmarked policy"
+  out="$(sse "$AH" "$ux" "$e0" hdr)"
+  has "[$p] its descendant's history replays" U1-kept "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap after an unmarked policy's deletion"
+
+  say "[$p] (8) the reserved key is unreachable and unlisted (needs the tombstone above)"
+  for k in GET PUT PATCH DELETE; do
+    code "[$p] $k /v1/@replay-floor/$a is 400" 400 -H "$AH" -X "$k" -H "$JA" -d '{"k":"v"}' "$B/v1/@replay-floor/$a"
+  done
+  for k in "" "?prefix=@replay-floor/" "?prefix=$p/"; do
+    nbody "[$p] GET /v1$k lists no tombstone" replay-floor -H "$AH" "$B/v1$k"
+  done
+  on_disk "@replay-floor/$a" && ok "[$p] the refused requests left the tombstone" || bad "[$p] the tombstone is gone or never existed"
+}
+
 durable_cases() {
   local p="$1" env="$2" t e1 out ctl cursor old
   say "[$p] (6) a durable log: a mark survives a restart and withholds the persisted events"
@@ -244,6 +300,32 @@ durable_cases() {
   [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap from a stale-epoch mark"
 
   durable_toggle_cases "$p" "$env"
+  tombstone_durable_cases "$p" "$env"
+}
+
+
+tombstone_durable_cases() {
+  local p="$1" env="$2" a x e0 out
+  say "[$p] (8) a tombstone survives a restart that retains the events, and a restart that does not sweeps it"
+  start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  code "[$p] deploy the publisher" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  a="$p/xa"; x="$p/xa/x"
+  code "[$p] anchor $a" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 1 owner sub:bob)" "$B/v1/$a"
+  code "[$p] child $x" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$x"
+  e0="$(pubid "$AH" "$x" X0)"; pub "$AH" "$x" X1-secret >/dev/null
+  code "[$p] alice deletes the anchor" 204 -H "$AH" -X DELETE "$B/v1/$a"
+  on_disk "@replay-floor/$a" && ok "[$p] the tombstone is stored" || bad "[$p] no tombstone after deleting a marked anchor"
+  KEEP_DATA=1 start_host $env RESTACT_DURABLE_EVENTS=1 || return
+  sleep 1
+  on_disk "@replay-floor/$a" && ok "[$p] a restart that retains the events keeps the tombstone (its epoch is current)" || bad "[$p] the boot sweep removed a live tombstone"
+  pub "$AH" "$x" X3-after >/dev/null
+  out="$(sse "$BH" "$x" "$e0" hdr)"
+  resume "[$p] after the durable restart" "$out" X3-after X1-secret
+  on_disk "@replay-floor/$a" || bad "[$p] precondition: the tombstone is on disk before the non-durable restart (else the sweep check proves nothing)"
+  KEEP_DATA=1 start_host $env || return
+  wait_gone "@replay-floor/$a" && ok "[$p] a restart without the log is a new epoch: the boot sweep removes the tombstone" || bad "[$p] the foreign-epoch tombstone is still in the data dir 10 s after boot"
 }
 
 durable_toggle_cases() {
@@ -277,11 +359,13 @@ fi
 say "In-process"
 start_host || exit 1
 matrix inproc
+tombstone_cases inproc
 durable_cases inprocd ""
 
 say "Under process isolation"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
+tombstone_cases isolation
 durable_cases isolationd "RESTACT_ISOLATION=process"
 
 say "Results: $PASS passed, $FAIL failed"

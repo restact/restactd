@@ -43,6 +43,14 @@ pub(crate) fn replay_start(cursor: u64, floors: &[u64]) -> u64 {
     floors.iter().copied().fold(cursor, u64::max)
 }
 
+/// Remove the tombstones (`@replay-floor/<path>`) that can no longer withhold anything: those of another
+/// epoch than `epoch`, and those whose seq is at or below `trimmed_to`, the highest seq no longer retained
+/// (ADR-0158 D4). Returns how many it removed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sweep_tombstones(_store: &dyn Store, _epoch: &str, _trimmed_to: u64) -> std::io::Result<usize> {
+    Ok(0)
+}
+
 /// Where a mark is taken from (ADR-0158 D3). The server records from its bus, inside the write's critical
 /// section; the offline command, which has no bus, derives the same pair from what is stored.
 pub(crate) enum MarkSource<'a> {
