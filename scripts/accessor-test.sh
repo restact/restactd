@@ -328,8 +328,8 @@ suite_inherit_auth() {
 
   # A bound get on a child the verb itself creates first (an absent child inherits nothing):
   # bob is only its creator.
-  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data $'multi\nset note x\nget sec' "$B/v1/ih/7:probe"
-  body  "[$m] bob: bound get pub on ih/7 (vacuity)"      'OPEN'   "${BOB[@]}" -X POST --data $'multi\nset note y\nget pub' "$B/v1/ih/12:probe"
+  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data $'multi\nset note x\nget sec\nget pub' "$B/v1/ih/7:probe"
+  body  "[$m] bob: bound get pub on ih/7 (vacuity: same probe sees pub)" 'OPEN' "${BOB[@]}" -X POST --data $'multi\nset note y\nget sec\nget pub' "$B/v1/ih/7:probe"
   body  "[$m] alice: bound get sec on ih/13"              'S3CRET' "${A[@]}"   -X POST --data $'multi\nset note z\nget sec' "$B/v1/ih/13:probe"
 
   # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.

@@ -4818,8 +4818,8 @@ fn try_load_object_snapshot(
     let mut inherit_checked = HashSet::new();
     // An absent object (no stored data) inherits nothing; `get_value` resolves lazily
     // once the verb's own write makes it exist (restact#539).
-    for p in dv.data_properties.iter().filter(|_| !pending_create) {
-        if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+    for p in &dv.data_properties {
+        if pending_create || p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
