@@ -938,6 +938,53 @@ mod tests {
         .await;
     }
 
+    /// ADR-0156: the gap count starts after the topic's last `onDelete`, whether or not the replay bounds cut
+    /// the rows before it. The cursor is an earlier incarnation's event.
+    /// Kills: counting rows at or before the deletion; a floor that ignores the cursor being above it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_gap_count_starts_after_the_topics_last_delete() {
+        with_scratch_db(bounds(1 << 30, 100), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let a: Vec<u64> = (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"a\":{i}}}"))).collect();
+            t.publish("pgev/del", "onDelete", "{}");
+            let m: Vec<u64> = (0..3).map(|i| t.publish("pgev/del", "onChange", &format!("{{\"m\":{i}}}"))).collect();
+            // Replay bounded to 2 rows: only the one post-delete row it cuts is missed, never alice's.
+            let (rows, missed) = t.replay("pgev/del", a[0], 2, 1 << 20);
+            assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![m[1], m[2]]);
+            assert_eq!(missed, 1, "only the post-delete row the bound cut");
+            assert_eq!(t.replay("pgev/del", a[0], 1, 1 << 20).1, 2);
+            // Guard (passes before the fix): a cursor already past the deletion is unaffected.
+            assert_eq!(t.replay("pgev/del", m[0], 1, 1 << 20).1, 1);
+            assert_eq!(t.replay("pgev/del", m[0], 256, 1 << 20).1, 0);
+        })
+        .await;
+    }
+
+    /// ADR-0156: the floor survives the trimming of the `onDelete` row itself (the prune mark keeps it), and
+    /// rows trimmed after the deletion are still counted.
+    /// Kills: a floor read only from rows still in the log; a mark `n` that accumulates across the deletion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_gap_count_keeps_the_delete_floor_after_the_delete_row_is_trimmed() {
+        with_scratch_db(bounds(1 << 30, 4), |pg, url| async move {
+            let t = &pg.event_transport;
+            let a: Vec<u64> = (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"a\":{i}}}"))).collect();
+            let del = t.publish("pgev/trim", "onDelete", "{}");
+            let m: Vec<u64> = (0..4).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"m\":{i}}}"))).collect();
+            let mut c = conn(&url).await;
+            assert!(!retained_seqs(&mut c).await.contains(&del), "the onDelete row was trimmed (setup)");
+            assert_eq!(retained_seqs(&mut c).await, m, "only the topic's post-delete rows remain (setup)");
+            // Nothing after the deletion was trimmed yet: alice's trimmed rows are not mallory's gap.
+            assert_eq!(t.replay("pgev/trim", a[0], 256, 1 << 20).1, 0);
+            // Two more rows push m[0], m[1] out: exactly those two, still not alice's.
+            let n: Vec<u64> = (0..2).map(|i| t.publish("pgev/trim", "onChange", &format!("{{\"n\":{i}}}"))).collect();
+            assert_eq!(retained_seqs(&mut c).await, vec![m[2], m[3], n[0], n[1]], "setup");
+            assert_eq!(t.replay("pgev/trim", a[0], 256, 1 << 20).1, 2, "m0 and m1 only");
+            // Guard (passes before the fix): a cursor past the trimmed delete sees only later trims.
+            assert_eq!(t.replay("pgev/trim", m[0], 256, 1 << 20).1, 1, "m1");
+        })
+        .await;
+    }
+
     /// A reset empties the log and the marks, keeps the seq rising, and tells a pre-reset cursor of a gap.
     /// Kills: a wipe that leaves the ledger (a stale byte total would trim, or disagree with the rows).
     #[tokio::test(flavor = "multi_thread")]
