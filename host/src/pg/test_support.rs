@@ -45,11 +45,22 @@ struct GateState {
     free: u32,
     next_ticket: u64,
     serving: u64,
+    /// Tickets of waiters that timed out before being served; `serving` skips them.
+    abandoned: Vec<u64>,
+}
+
+impl GateState {
+    fn skip_abandoned(&mut self) {
+        while let Some(i) = self.abandoned.iter().position(|t| *t == self.serving) {
+            self.abandoned.swap_remove(i);
+            self.serving += 1;
+        }
+    }
 }
 
 impl Gate {
     const fn new(total: u32) -> Self {
-        Self { state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0 }), cv: Condvar::new(), total }
+        Self { state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }), cv: Condvar::new(), total }
     }
 
     fn lock(&self) -> MutexGuard<'_, GateState> {
@@ -68,20 +79,24 @@ impl Gate {
         let deadline = Instant::now() + GATE_WAIT;
         while st.serving != ticket || st.free < units {
             let left = deadline.saturating_duration_since(Instant::now());
-            // A ticket abandoned by this panic would stall `serving`, but a timeout means the budget is leaked or
-            // held in pieces, and every later test is stuck behind it either way.
-            assert!(
-                !left.is_zero(),
-                "a PG test waited {GATE_WAIT:?} for {units} connection units: {} free of {}, ticket {ticket} \
-                 with {} being served; some test holds units it is not releasing (restact#1166)",
-                st.free,
-                self.total,
-                st.serving
-            );
+            if left.is_zero() {
+                let (free, serving) = (st.free, st.serving);
+                // Give the ticket up so the tests queued behind it are not stalled by this panic.
+                st.abandoned.push(ticket);
+                st.skip_abandoned();
+                self.cv.notify_all();
+                drop(st);
+                panic!(
+                    "a PG test waited {GATE_WAIT:?} for {units} connection units: {free} free of {}, ticket {ticket} \
+                     with {serving} being served; some test holds units it is not releasing (restact#1166)",
+                    self.total
+                );
+            }
             st = self.cv.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         st.free -= units;
         st.serving += 1;
+        st.skip_abandoned();
         self.cv.notify_all();
         Budget { gate: self, held: units, spent: 0 }
     }
@@ -309,6 +324,13 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_ticket_does_not_stall_the_ones_behind_it() {
+        let mut st = GateState { free: 2, next_ticket: 4, serving: 1, abandoned: vec![2, 1] };
+        st.skip_abandoned();
+        assert_eq!(st.serving, 3, "tickets 1 and 2 gave up, so ticket 3 is next");
+    }
+
+    #[test]
     fn a_split_moves_units_and_each_part_releases_its_own() {
         static G: Gate = Gate::new(6);
         let mut all = G.acquire(6);
@@ -330,6 +352,7 @@ mod tests {
         };
         let b = backend(&url).expect("connect postgres");
         assert!(b.budget_units() >= POOLS_WEIGHT, "the backend holds {} units", b.budget_units());
+        drop(b);
         let pg = connect(&url).expect("connect postgres");
         assert!(pg.event_transport.backend().budget_units() >= POOLS_WEIGHT);
     }

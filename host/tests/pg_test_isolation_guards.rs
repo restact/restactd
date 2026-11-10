@@ -38,6 +38,8 @@ const CONNECT_PATTERNS: &[&str] = &[
     "PgPool::connect",
     "PgConnection::connect",
     "PgListener::connect",
+    "PgConnectOptions",
+    "Connection>::connect",
     "connect_lazy",
     "connect_sized(",
     "connect_inner(",
