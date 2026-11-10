@@ -208,7 +208,7 @@ start_two() { # $1... extra env for both hosts
     curl -sf "$A/healthz" >/dev/null 2>&1 && curl -sf "$B/healthz" >/dev/null 2>&1 && { nodes_ready "$A" "$B"; return; }
     sleep 0.1
   done
-  echo "hosts did not start; logs:"; tail -20 "$LOGA" "$LOGB"; return 1
+  echo "hosts did not start; logs:"; tail -n 20 "$LOGA" "$LOGB"; return 1
 }
 
 start_one() { # $1... extra env for the single node (A) — used for the isolation phase
