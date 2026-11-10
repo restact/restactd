@@ -2377,10 +2377,10 @@ async fn serve(
                         Err(_) => {
                             outer_elapsed = true;
                             problem(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "timeout",
-                            "request exceeded the deadline".into(),
-                            "/v1",
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "timeout",
+                                "request exceeded the deadline".into(),
+                                "/v1",
                             )
                         }
                     }

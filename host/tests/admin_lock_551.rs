@@ -148,8 +148,8 @@ fn only_snapshot(ckpt: &Path) -> PathBuf {
     snaps[0].clone()
 }
 
-/// Seeds `/v1/blobby`. A host booted with a short request timeout can refuse the PUT with 504
-/// on a loaded machine; the PUT is idempotent, so a 504 is retried for up to 30 s.
+/// Seeds `/v1/blobby`. A host booted with a short request timeout can refuse the PUT with 504, or
+/// 408 for a cut body, on a loaded machine; the PUT is idempotent, so either is retried for up to 30 s.
 fn seed_blob(h: &Host) {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
