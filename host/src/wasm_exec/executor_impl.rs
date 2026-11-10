@@ -264,16 +264,6 @@ impl Executor for WasmtimeExecutor {
             self, prefix, order_by, descending, predicate, limit, token, principal,
         )
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -301,6 +291,9 @@ impl Executor for WasmtimeExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        self.ctx.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
     }
@@ -321,8 +314,15 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
+    }
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        WasmtimeExecutor::object_provenance(self, object_path, principal)
     }
     fn accessor_read_advisory(
         &self,
@@ -331,9 +331,6 @@ impl Executor for WasmtimeExecutor {
         anonymous_only: bool,
     ) -> Option<crate::executors::AccessorAdvisory> {
         WasmtimeExecutor::accessor_read_advisory(self, route, caller, anonymous_only)
-    }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
-        WasmtimeExecutor::object_provenance(self, object_path, principal)
     }
     fn object_delete(
         &self,

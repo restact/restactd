@@ -1170,7 +1170,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
     use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
     let store = Arc::new(MemStore::new());
     let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
-    let route = format!("{}:v", "x".repeat(1100));
+    let route = format!("{}:v", "x".repeat(1000));
     exec.deploy(
         &route,
         &component_with_no_imports(),
@@ -1196,7 +1196,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
         },
     )
     .expect("seed over-long route");
-    let st = mk_state(exec, None, Default::default());
+    let st = with_max_route_bytes(mk_state(exec, None, Default::default()), 512);
     let (s, b) = get(&st, &format!("/v1/{route}/meta")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (s, _) = get(&st, &format!("/v1/{route}/code")).await;
@@ -1782,6 +1782,26 @@ fn component_importing(interface: &str) -> Vec<u8> {
 /// A component with no imports at all (a `function` that never declares `llm`).
 fn component_with_no_imports() -> Vec<u8> {
     crate::link_at_deploy_tests::verb_component("")
+}
+
+/// A raised route bound never admits a route whose object part is over the object-path cap:
+/// such a verb could be deployed but never read, managed or deleted.
+#[tokio::test]
+async fn deploy_refuses_an_object_part_over_the_path_cap_whatever_the_route_bound() {
+    let component = component_with_no_imports();
+    let st = with_max_route_bytes(fresh_state(), 4096);
+    let long = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1);
+    // `{}` is stored as `{id}`: 1024 bytes as sent, 1026 as stored.
+    let edge = format!("{}/%7B%7D", "z".repeat(1021));
+    for q in [format!("verb={long}:v"), format!("verb={long}/%7Bid%7D:v"), format!("verb={edge}:v")] {
+        let (s, body) = upload(&st, &q, Some("application/wasm"), &component).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("1024") && body.contains("invalid-input"), "{body}");
+        assert!(body.len() < 600, "the route is not echoed: {} bytes", body.len());
+    }
+    let at_cap = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES);
+    let (s, body) = upload(&st, &format!("verb={at_cap}:v"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "control at the cap: {body}");
 }
 
 #[tokio::test]
@@ -23718,6 +23738,216 @@ async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
     }
 }
 
+/// restact#1117: a ONE-SHOT fault on the object's own record (the first read errors, the next
+/// succeeds) is still a fault on the `?meta=` facets: 503, not the 404 an absent record answers.
+#[tokio::test]
+async fn meta_facets_with_a_one_shot_own_record_fault_are_503_not_404() {
+    let (st, fs, alice) = faulted_anchor().await;
+    fs.heal();
+    for facet in ["provenance", "policy"] {
+        let uri = format!("/v1/ws/p1?meta={facet}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "control {facet}");
+        fs.fail_get_attrs_nth("ws/p1", 1);
+        let before = fs.injected();
+        let (s, b) = get_as(&st, &uri, &alice).await;
+        assert_eq!(fs.injected(), before + 1, "{facet}: the one-shot get_attrs fault never fired");
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{facet}: a one-shot store error is a fault, not absent: {b}");
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "{facet}: the next read succeeds");
+    }
+}
+
+/// restact#1117: the inherited-value walk of a plain `GET` fails closed. A store error on the nearer
+/// ancestor answers 503 `unavailable`, never `200` with the farther holder's value.
+#[tokio::test]
+async fn inherited_value_walk_fault_on_a_nearer_ancestor_answers_503_not_the_farther_holders_value() {
+    use crate::policy::{PropAcl, Subject};
+    use crate::policy::{PropScope, PropertyDef};
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "color".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (path, body) in [
+        ("inh", r#"{"color":"red"}"#),
+        ("inh/g1", r#"{"note":"near"}"#),
+        ("inh/g1/o1", r#"{"title":"t"}"#),
+    ] {
+        assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+    }
+    let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(s == StatusCode::OK && b.contains("\"color\":\"red\""), "control: the far holder's value inherits: {s} {b}");
+
+    fs.fail_get_attrs("inh/g1");
+    let before = fs.injected();
+    let (s, b) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(fs.injected() > before, "the injected ancestor fault never fired");
+    assert!(!b.contains("red"), "the farther holder's value must not answer: {b}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert!(!b.contains("injected"), "the store error text must not reach the client: {b}");
+    fs.heal();
+    assert_eq!(get_as(&st, "/v1/inh/g1/o1", &alice).await.0, StatusCode::OK, "healed");
+}
+
+/// The inherited-value fixture over a faultable store: `inh` holds `color=red`, `inh/g1` holds its own
+/// `color=blue`, `inh/g1/o1` is the object. Policy inheritance is off.
+async fn inherited_walk_state() -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, String) {
+    use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    spec.data_properties = vec![PropertyDef {
+        name: "color".into(),
+        scope: PropScope::Instance,
+        final_: false,
+        ty: None,
+        default: None,
+        inherit: true,
+        acl: PropAcl { read: vec![Subject::Public], write: vec![Subject::Public] },
+    }];
+    exec.register_native_verb("inh/{g}/{id}:run", spec, Arc::new(|_| Ok(Vec::new())));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for (path, body) in [
+        ("inh", r#"{"color":"red"}"#),
+        ("inh/g1", r#"{"color":"blue"}"#),
+        ("inh/g1/o1", r#"{"title":"t"}"#),
+    ] {
+        assert_eq!(put_json_as(&st, &format!("/v1/{path}"), &alice, body.as_bytes()).await, StatusCode::CREATED, "{path}");
+    }
+    (st, fs, alice)
+}
+
+async fn sse_open_status(st: &Arc<AppState>, uri: &str, alice: &str) -> StatusCode {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    router(st).oneshot(req).await.unwrap().status()
+}
+
+/// A subscribe needs only "exists and readable", so a fault on a nearer ancestor of an object that
+/// declares an inherited property does not touch it, and a one-shot fault on the topic's own record is
+/// a 503 (not a 404 from a second, healthy read).
+#[tokio::test]
+async fn sse_open_ignores_an_inherited_walk_fault_and_503s_a_one_shot_own_record_fault() {
+    let (st, fs, alice) = inherited_walk_state().await;
+    assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "control");
+    fs.fail_get_attrs("inh/g1");
+    assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "the inherited walk is not run");
+    fs.heal();
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("inh/g1/o1", 1);
+    assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
+#[tokio::test]
+async fn sse_open_under_a_one_shot_anchor_fault_is_503() {
+    let (st, fs, alice) = faulted_anchor().await;
+    fs.heal();
+    assert_eq!(sse_open_status(&st, "/v1/ws/p1", &alice).await, StatusCode::OK, "control");
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("ws", 1);
+    assert_eq!(sse_open_status(&st, "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
+/// The sub-token mint's read check answers a store fault 503, not the 403 of a refused authority.
+#[tokio::test]
+async fn sub_token_mint_under_a_store_fault_is_503_not_403() {
+    let (st, fs, alice) = faulted_anchor().await;
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    fs.heal();
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("ws/p1", 1);
+    let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
+/// `If-Match` is judged against the tag of the representation the caller would read, inherited values
+/// included. A fault on the nearer holder is a 503 and changes nothing, never a comparison against a
+/// tag built from the farther holder's value.
+#[tokio::test]
+async fn if_match_put_under_an_inherited_walk_fault_is_503_and_changes_nothing() {
+    let (st, fs, alice) = inherited_walk_state().await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/inh/g1/o1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, b) = send(&st, req).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let tag = h.get(header::ETAG).expect("etag").to_str().unwrap().to_string();
+    fs.fail_get_attrs("inh/g1");
+    let before = fs.injected();
+    let s = hb_put_if_match(&st, "/v1/inh/g1/o1", &alice, br#"{"title":"changed"}"#, &tag).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fs.injected() > before, "the injected ancestor fault never fired");
+    fs.heal();
+    let (_, d) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
+    assert!(d.contains("\"title\":\"t\""), "nothing may be written: {d}");
+}
+
+/// Creating a subscription reads the topic once through the requester's read gate: a store fault there
+/// is a 503 (also when it hits only once), not the 404 of an absent or unreadable topic.
+#[tokio::test]
+async fn subscription_create_under_a_store_fault_is_503_not_404() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    exec.register_native_verb(
+        "sub/{id}:run",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        ),
+        Arc::new(|_| Ok(Vec::new())),
+    );
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/tp/1", &alice, br#"{"a":"b"}"#).await, StatusCode::CREATED);
+    let body = br#"{"target":"sub/1:run","topic":"tp/1"}"#;
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::CREATED, "control: {b}");
+    fs.fail_get_attrs("tp/1");
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    fs.heal();
+    let before = fs.injected();
+    fs.fail_get_attrs_nth("tp/1", 1);
+    let (s, b) = post_as(&st, "/v1/subscriptions", &alice, body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "one-shot: {b}");
+    assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
+}
+
 #[tokio::test]
 async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
     let (st, fs, alice) = faulted_anchor().await;
@@ -25957,6 +26187,9 @@ async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary
         }
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
             (Vec::new(), 0)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            Some(("test".to_string(), 0))
         }
     }
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
@@ -29412,13 +29645,13 @@ async fn executor_object_put_blob_is_refused_on_a_mount_path() {
     use crate::executors::Executor;
     let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
     let alice = crate::auth::Principal { subject: Some("alice".to_string()), ..Default::default() };
-    let r = Executor::object_put_blob(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None);
+    let r = Executor::object_put_blob_origin(&*exec, "ws/w1/secrets/new", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
     assert!(
         matches!(&r, Err(crate::wasm_exec::InvokeError::BadRequest(_))),
         "{r:?}"
     );
     assert!(store.get_attrs("ws/w1/secrets/new").unwrap().is_empty());
-    let ok = Executor::object_put_blob(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None);
+    let ok = Executor::object_put_blob_origin(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
     assert!(ok.is_ok(), "{ok:?}");
 }
 
@@ -30875,4 +31108,197 @@ async fn accessor_advisory_under_process_isolation() {
     assert_eq!(w, None);
     let w = adv_put_policy(&st, "py/%7Bid%7D:get", a, r#"{"execute":"owner"}"#).await;
     assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET), "policy write under RESTACT_ISOLATION=process");
+}
+
+/// The embedding seam charges the principal an embedder passes to `RouteExecutor`, under the
+/// data plane's rules: a write over the storage cap or past the call cap is refused `quota`
+/// before anything is stored, and an invocation counts as a call.
+mod route_executor_quota {
+    use super::*;
+    use crate::wasm_exec::VerbKind;
+
+    /// `process` wraps the executor as `RESTACT_ISOLATION=process` does: these writes still run in
+    /// the parent, so only the delegation to the in-process executor is under test.
+    fn route_for(exec: WasmtimeExecutor, requester: crate::auth::Principal, process: bool) -> crate::RouteExecutor {
+        let exec: Arc<dyn crate::executors::Executor> = if process {
+            Arc::new(crate::process_exec::ProcessExecutor::new(exec, None).expect("process executor"))
+        } else {
+            Arc::new(exec)
+        };
+        crate::RouteExecutor::new(&mk_state(exec, None, Default::default()), requester)
+    }
+
+    fn with_storage_cap(cap: u64, process: bool) -> crate::RouteExecutor {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_storage_quota(Some(cap));
+        route_for(exec, crate::auth::Principal::anonymous(), process)
+    }
+
+    fn with_call_cap(calls: u64, process: bool) -> crate::RouteExecutor {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(calls));
+        route_for(exec, crate::auth::Principal::anonymous(), process)
+    }
+
+    fn props() -> crate::store::Attrs {
+        std::collections::BTreeMap::from([("k".to_string(), serde_json::json!("v"))])
+    }
+
+    fn blob(re: &crate::RouteExecutor, who: &str, path: &str, n: usize) -> Result<bool, crate::InvocationError> {
+        re.object_put_blob(path, &subj(who), "application/octet-stream", vec![7u8; n])
+    }
+
+    fn assert_quota<T: std::fmt::Debug>(r: Result<T, crate::InvocationError>, what: &str) {
+        match r {
+            Err(e) => assert_eq!(e.code, "quota", "{what}: {e:?}"),
+            Ok(v) => panic!("{what}: expected a quota refusal, got Ok({v:?})"),
+        }
+    }
+
+    async fn blob_put_over_the_storage_cap_is_refused_and_stores_nothing(process: bool) {
+        let re = with_storage_cap(10, process);
+        assert_quota(blob(&re, "alice", "q/big", 11), "11 bytes against a 10-byte cap");
+        assert!(re.object_get_blob("q/big", &subj("alice")).unwrap().is_none(), "a refused blob stores nothing");
+    }
+
+    async fn blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused(process: bool) {
+        let re = with_storage_cap(10, process);
+        assert!(blob(&re, "alice", "q/one", 6).is_ok(), "under the cap");
+        assert_quota(blob(&re, "alice", "q/two", 6), "6 + 6 bytes against a 10-byte cap");
+        assert!(re.object_get_blob("q/two", &subj("alice")).unwrap().is_none(), "the refused write stores nothing");
+        assert!(re.object_get_blob("q/one", &subj("alice")).unwrap().is_some(), "the first write stands");
+        assert!(blob(&re, "alice", "q/three", 4).is_ok(), "exactly filling the cap still fits");
+    }
+
+    async fn blob_storage_is_charged_to_the_passed_principal_only(process: bool) {
+        let re = with_storage_cap(10, process);
+        assert!(blob(&re, "alice", "q/a1", 10).is_ok());
+        assert_quota(blob(&re, "alice", "q/a2", 1), "alice is at her cap");
+        assert!(blob(&re, "bob", "q/b1", 10).is_ok(), "bob's own budget is untouched by alice's writes");
+    }
+
+    async fn blob_storage_follows_the_passed_principal_not_the_requester(process: bool) {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_storage_quota(Some(10));
+        let re = route_for(exec, subj("bob"), process);
+        assert!(blob(&re, "alice", "q/a1", 10).is_ok());
+        assert_quota(blob(&re, "alice", "q/a2", 1), "the passed principal pays");
+        assert!(blob(&re, "bob", "q/b1", 10).is_ok(), "the requester was not charged for alice's write");
+    }
+
+    async fn blob_put_past_the_call_cap_is_refused_and_counts_per_principal(process: bool) {
+        let re = with_call_cap(2, process);
+        assert!(blob(&re, "alice", "q/c1", 1).is_ok());
+        assert!(blob(&re, "alice", "q/c2", 1).is_ok());
+        assert_quota(blob(&re, "alice", "q/c3", 1), "the third metered write");
+        assert!(re.object_get_blob("q/c3", &subj("alice")).unwrap().is_none(), "the refused write stores nothing");
+        assert!(blob(&re, "bob", "q/c4", 1).is_ok(), "bob has his own call budget");
+    }
+
+    async fn json_put_past_the_call_cap_is_refused_and_stores_nothing(process: bool) {
+        let re = with_call_cap(2, process);
+        assert!(re.object_put("q/j1", &subj("alice"), props()).is_ok());
+        assert!(re.object_put("q/j2", &subj("alice"), props()).is_ok());
+        assert_quota(re.object_put("q/j3", &subj("alice"), props()), "the third metered write");
+        assert!(re.object_get("q/j3", &subj("alice")).is_none(), "the refused write stores nothing");
+        assert!(re.object_put("q/j4", &subj("bob"), props()).is_ok(), "the charge is per passed principal");
+    }
+
+    async fn json_put_follows_the_passed_principal_not_the_requester(process: bool) {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(1));
+        let re = route_for(exec, subj("bob"), process);
+        assert!(re.object_put("q/a1", &subj("alice"), props()).is_ok());
+        assert_quota(re.object_put("q/a2", &subj("alice"), props()), "alice paid for her own write");
+        assert!(re.object_put("q/b1", &subj("bob"), props()).is_ok(), "the requester was not charged");
+    }
+
+    /// A native verb answers without a wasm build, so the call counts are the only variable.
+    fn ping_route(calls: u64, requester: crate::auth::Principal) -> crate::RouteExecutor {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(calls));
+        let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(b"pong".to_vec()));
+        exec.register_native_verb(
+            "q1287:ping",
+            crate::wasm_exec::NativeVerbSpec::new(VerbKind::Function, crate::policy::Policy::default_for("anonymous")),
+            handler,
+        );
+        route_for(exec, requester, false)
+    }
+
+    fn ping(re: &crate::RouteExecutor, who: &str) -> Result<Vec<u8>, crate::InvocationError> {
+        re.invoke("q1287:ping", Some(VerbKind::Function), &subj(who), Vec::new())
+    }
+
+    #[tokio::test]
+    async fn invoke_counts_against_the_passed_principals_call_quota() {
+        let re = ping_route(2, crate::auth::Principal::anonymous());
+        assert_eq!(ping(&re, "alice").unwrap(), b"pong");
+        assert_eq!(ping(&re, "alice").unwrap(), b"pong");
+        assert_quota(ping(&re, "alice"), "the third call");
+        assert!(ping(&re, "bob").is_ok(), "bob has his own call budget");
+    }
+
+    #[tokio::test]
+    async fn invoke_follows_the_passed_principal_not_the_requester() {
+        let re = ping_route(1, subj("bob"));
+        assert!(ping(&re, "alice").is_ok());
+        assert_quota(ping(&re, "alice"), "alice paid for her own call");
+        assert!(ping(&re, "bob").is_ok(), "the requester was not charged for alice's call");
+    }
+
+    async fn refused_writes_are_not_charged(process: bool) {
+        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        exec.set_quotas(None, Some(2));
+        let re = route_for(exec, crate::auth::Principal::anonymous(), process);
+        // Refused after the quota check: an invalid media type.
+        for _ in 0..3 {
+            let r = re.object_put_blob("q/bad", &subj("alice"), "not a media type", vec![1]);
+            assert_eq!(r.expect_err("invalid content type").code, "invalid-input");
+        }
+        assert!(blob(&re, "alice", "q/ok1", 1).is_ok(), "refused writes spent no calls");
+        assert!(re.object_put("q/ok2", &subj("alice"), props()).is_ok());
+        assert_quota(re.object_put("q/ok3", &subj("alice"), props()), "only the two accepted writes counted");
+    }
+
+    /// `RouteContext::caller()` is the principal the host verified: the bearer's subject, or
+    /// anonymous when no credential was presented.
+    #[tokio::test]
+    async fn caller_is_the_host_verified_principal() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let s2 = seen.clone();
+        let routes = crate::HostBuilder::new()
+            .register_route(
+                "GET",
+                "/probe/who",
+                Arc::new(move |rc: crate::RouteContext| {
+                    s2.lock().unwrap().push(rc.caller().subject.clone());
+                    Ok(crate::RouteResponse::json(b"{}".to_vec()))
+                }),
+            )
+            .take_routes();
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        let app = crate::build_router(st, routes);
+        let (alice, _) = alice_bob();
+        for bearer in [Some(alice), None] {
+            let mut req = Request::builder().method("GET").uri("/probe/who");
+            if let Some(t) = bearer {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].as_deref(), Some("alice"));
+        assert!(seen[1].is_none(), "no credential is the anonymous principal (no subject): {:?}", seen[1]);
+    }
+
+    macro_rules! on_both_backends {
+        ($($name:ident),* $(,)?) => {
+            mod in_process { $(#[tokio::test] async fn $name() { super::$name(false).await } )* }
+            mod process_isolation { $(#[tokio::test] async fn $name() { super::$name(true).await } )* }
+        };
+    }
+    on_both_backends!(blob_put_over_the_storage_cap_is_refused_and_stores_nothing, blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused, blob_storage_is_charged_to_the_passed_principal_only, blob_storage_follows_the_passed_principal_not_the_requester, blob_put_past_the_call_cap_is_refused_and_counts_per_principal, json_put_past_the_call_cap_is_refused_and_stores_nothing, json_put_follows_the_passed_principal_not_the_requester, refused_writes_are_not_charged);
 }

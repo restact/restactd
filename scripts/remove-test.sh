@@ -89,7 +89,7 @@ verb_cells() {
   body "[$p] discovery advertises object-remove" '"object-remove"' "$B/.well-known/restact"
   if [ ! -f "$PROBE" ]; then
     if [ -f examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm ]; then
-      bad "[$p] $PROBE is not built although the other example verbs are: it needs object.remove in wit/object.wit (scripts/build-examples.sh)"
+      bad "[$p] $PROBE is not built although the other example verbs are (run scripts/build-examples.sh)"
     else echo "  (skip) verb-tier cells: example verbs not built"; fi
     return
   fi

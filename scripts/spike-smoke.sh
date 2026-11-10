@@ -853,6 +853,19 @@ done
 check_code "management GET /v1/dots750dep/..:go/code -> 400" 400 --path-as-is "$B/v1/dots750dep/..:go/code"
 check_code "invoke on an @ object path -> 400" 400 -X POST "$B/v1/dots750dep/@x:go"
 
+# An object path is at most 1024 bytes (the bound of an event topic): one byte over is a 400
+# invalid-input naming the cap on every method, exactly 1024 is created and deleted.
+say "An object path over 1024 bytes is refused"
+pcap() { local n="$1" p="pathcap" i; for ((i = ${#p}; i + 64 <= n; i += 64)); do p="$p/$(printf 'y%.0s' $(seq 1 63))"; done; while [ ${#p} -lt "$n" ]; do p="${p}x"; done; printf '%s' "$p"; }
+PC_OVER="$(pcap 1025)"; PC_AT="$(pcap 1024)"
+check_code "PUT a 1025-byte path -> 400" 400 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_OVER"
+check_body "PUT a 1025-byte path is invalid-input naming the cap" "1024" -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_OVER"
+check_code "GET a 1025-byte path -> 400" 400 "$B/v1/$PC_OVER"
+check_code "DELETE a 1025-byte path -> 400" 400 -X DELETE "$B/v1/$PC_OVER"
+check_code "PATCH a 1025-byte path -> 400" 400 -X PATCH -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_OVER"
+check_code "control: PUT a 1024-byte path -> 201" 201 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_AT"
+check_code "control: DELETE a 1024-byte path -> 204" 204 -X DELETE "$B/v1/$PC_AT"
+
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=op/{id}:probe&kind=action&$WALL"

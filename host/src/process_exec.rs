@@ -1173,18 +1173,6 @@ impl Executor for ProcessExecutor {
         self.inner
             .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
-    fn object_put_blob(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        pre: Option<crate::Preconditions>,
-    ) -> std::result::Result<bool, InvokeError> {
-        // Data plane runs in the parent (shared store), so delegate to the in-process
-        // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
-    }
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -1228,6 +1216,10 @@ impl Executor for ProcessExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         self.inner.object_governance_fault(object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        // A stored-state read over committed shared-store state, not verb execution.
+        self.inner.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         self.inner.readers_can_read(object_path, principal)
     }
@@ -1239,8 +1231,15 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         raw: bool,
-    ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+    ) -> std::result::Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(object_path, principal, raw)
+    }
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError> {
+        self.inner.object_provenance(object_path, principal)
     }
     fn accessor_read_advisory(
         &self,
@@ -1249,9 +1248,6 @@ impl Executor for ProcessExecutor {
         anonymous_only: bool,
     ) -> Option<crate::executors::AccessorAdvisory> {
         self.inner.accessor_read_advisory(route, caller, anonymous_only)
-    }
-    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
-        self.inner.object_provenance(object_path, principal)
     }
     fn object_delete(
         &self,
