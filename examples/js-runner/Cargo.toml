@@ -40,7 +40,7 @@ path = "../../wit"
 # runner's world is the SUPERSET a verb may be granted from, never an
 # unconditional grant (`llm.complete` additionally refuses a `function` frame
 # and a process-isolation worker; see `llm::Host::complete`, host/src/wasm_exec.rs).
-world = "plugin-object-compose-event-llm"
+world = "plugin-object-compose-event-llm-http-handler"
 
 [profile.release]
 opt-level = "s"

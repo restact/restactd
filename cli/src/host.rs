@@ -1230,6 +1230,37 @@ impl HostCall<'_> {
         self.host.delete_object(path, &self.ctx()).await
     }
 
+    /// Follow the operation a 202 started: `location` (a URI reference, resolved against
+    /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    pub async fn follow_operation(
+        &self,
+        request_url: &str,
+        location: Option<&str>,
+        started: &Value,
+    ) -> anyhow::Result<Invocation> {
+        let url = match location {
+            Some(loc) => reqwest::Url::parse(request_url)?.join(loc)?,
+            None => {
+                let name = started
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| n.starts_with("operations/") && !n.contains(['?', '#', '\\']))
+                    .filter(|n| n.split('/').all(|s| s != ".." && s != "."))
+                    .ok_or_else(|| anyhow::anyhow!("the reply names no operation (no Location, no `name`)"))?;
+                let url = reqwest::Url::parse(&format!("{}/{name}", self.host.base_url))?;
+                // The parser folds `%2e%2e` and tab-split dots into dot segments; the result must still sit under the base.
+                let prefix = format!("{}/operations/", reqwest::Url::parse(&self.host.base_url)?.path().trim_end_matches('/'));
+                anyhow::ensure!(url.path().starts_with(&prefix), "operation name {name:?} leaves {prefix}");
+                url
+            }
+        };
+        let home = reqwest::Url::parse(&self.host.base_url)?;
+        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
+        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body };
+        self.host.execute(self.host.client.get(url), &ctx).await
+    }
+
     /// A request to a registrations/operations path; see
     /// `HostClient::registry_request`.
     pub async fn registry_request(

@@ -1624,7 +1624,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
             StatusCode::FORBIDDEN,
             "disallowed-import",
-            format!("module imports forbidden interface '{bad}'"),
+            crate::wasm_exec::forbidden_interface_detail(&bad),
             &p.verb,
         ),
         Err(GateOrDeploy::Deploy(DeployError::Io(e))) => {
@@ -2048,6 +2048,8 @@ fn property_op_locked(
                 }
             }
             let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            // Stored source is caller-supplied bytes served from the host origin: same hardening as verb output.
+            crate::http_util::harden_verb_output_headers(resp.headers_mut(), &ctype);
             // MIN-10: when the code is INHERITED (resolved from an ancestor, not
             // defined on this exact route), identify the defining object with
             // `Content-Location` (draft §verb-properties: GET of an inherited
@@ -2176,7 +2178,7 @@ fn property_op_locked(
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
                     StatusCode::FORBIDDEN,
                     "disallowed-import",
-                    format!("module imports forbidden interface '{b}'"),
+                    crate::wasm_exec::forbidden_interface_detail(&b),
                     route,
                 ),
                 Some(Err(DeployError::Io(e))) => {
@@ -2506,7 +2508,7 @@ fn property_op_locked(
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
                     StatusCode::FORBIDDEN,
                     "disallowed-import",
-                    format!("module imports forbidden interface '{b}'"),
+                    crate::wasm_exec::forbidden_interface_detail(&b),
                     route,
                 ),
                 Some(Err(DeployError::Io(e))) => store_error_problem("roll back", &e, route),

@@ -19,7 +19,11 @@ A world imports interfaces and exports one function, `invoke`. A host links only
 | `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | Object data, composition and events. |
 | `plugin-llm` | `host`, `llm` | Model completions only. |
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | Object data and model completions. |
-| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | Everything above. The reference host binds this world, so it can instantiate a verb built against any of the others. |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | Everything above except HTTP verbs. |
+| `plugin-http-handler` | `host`, `request`, `response` | An HTTP-shaped verb. Gated `request` and `response`, feature `verb-http-handler`. |
+| `plugin-object-http-handler` | `host`, `object`, `identity`, `request`, `response` | Object data and an HTTP response. |
+| `plugin-object-compose-event-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `request`, `response` | Object data, composition, events and an HTTP response. |
+| `plugin-object-compose-event-llm-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `llm`, `request`, `response` | Everything above. The reference host binds this world, so it can instantiate a verb built against any of the others. |
 
 No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories, so a verb has nothing to read or write. Outbound network access goes through the host, not through the guest; see [Outbound calls and secrets](../guides/egress.md).
 
@@ -103,9 +107,13 @@ Gated.
 
 Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedules.md).
 
+### request and response
+
+Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A verb that does not declare itself an HTTP verb has its setters refused (`invalid-verb-response`) and `header` answers `invalid-input`. A component that imports either interface is refused at upload (`disallowed-import`) while the host does not advertise the token.
+
 ### llm
 
-Gated. Present only in the `plugin-llm`, `plugin-object-llm` and `plugin-object-compose-event-llm` worlds.
+Gated. Present only in the `plugin-llm`, `plugin-object-llm`, `plugin-object-compose-event-llm` and `plugin-object-compose-event-llm-http-handler` worlds.
 
 | Function | Meaning |
 |---|---|

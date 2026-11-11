@@ -101,18 +101,17 @@ use frame::{
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
-// The host binds the SUPERSET world (host + compose + object + event + llm), so
-// it can instantiate verbs built against any of `plugin`, `plugin-compose`,
+// The host binds the SUPERSET world (host + compose + object + event + llm + request +
+// response), so it can instantiate verbs built against any of `plugin`, `plugin-compose`,
 // `plugin-object`, `plugin-object-compose`, `plugin-object-event`,
-// `plugin-object-compose-event`, `plugin-llm`, or `plugin-object-llm`: Wasmtime
+// `plugin-object-compose-event`, `plugin-llm`, `plugin-object-llm`, or the other `*-http-handler`
+// worlds (ADR-0161): Wasmtime
 // only wires the imports a component actually declares, so a verb that imports
 // neither `compose` nor `object` nor `event` nor `llm` simply never has them
-// linked — deny-by-default falls out for free. ADR-0095 renamed the bound
-// superset world from `plugin-object-compose-event` to
-// `plugin-object-compose-event-llm` — additive, so every
+// linked — deny-by-default falls out for free. Adding an import is additive, so every
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
-    world: "plugin-object-compose-event-llm",
+    world: "plugin-object-compose-event-llm-http-handler",
     path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
     // through a typed host error.
@@ -177,7 +176,7 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
 }
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
-type VerbPre = Arc<PluginObjectComposeEventLlmPre<HostState>>;
+type VerbPre = Arc<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>;
 
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
@@ -563,7 +562,7 @@ impl ExecCtx {
         let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
         let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.into()))?;
         let pre = Arc::new(
-            PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
+            PluginObjectComposeEventLlmHttpHandlerPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
         );
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
@@ -1065,6 +1064,9 @@ struct HostState {
     /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
+    /// The first refused `response` setter of this frame, kept so a verb that swallows the error
+    /// still ends in `500 invalid-verb-response` (ADR-0161 D6).
+    setter_refusal: Option<String>,
 }
 
 /// Loaded object-data state for one component invocation (ADR-0023).
@@ -3636,6 +3638,46 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
     None
 }
 
+/// `request` and `response` for a verb that is not an HTTP verb (ADR-0161 D6): `method()` is the
+/// kind's method, `header()` refuses every name, and a setter is refused for the rest of the frame.
+impl rest_act::plugin::request::Host for HostState {
+    fn method(&mut self) -> String {
+        self.kind.method().to_string()
+    }
+    fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
+        // The name is the guest's, so the echo is bounded: the tree keeps each distinct detail.
+        let mut end = name.len().min(64);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let shown = &name[..end];
+        Err(ie(
+            "invalid-input",
+            format!("request.header('{shown}') is available only to a verb that declares the header in request_headers"),
+        ))
+    }
+}
+
+impl HostState {
+    fn refuse_setter(&mut self, call: &str) -> InvocationError {
+        let detail = format!("{call} is available only to a verb deployed with http=true");
+        self.setter_refusal.get_or_insert_with(|| detail.clone());
+        ie("invalid-verb-response", detail)
+    }
+}
+
+impl rest_act::plugin::response::Host for HostState {
+    fn set_status(&mut self, _status: u16) -> std::result::Result<(), InvocationError> {
+        Err(self.refuse_setter("response.setStatus"))
+    }
+    fn set_header(&mut self, _name: String, _value: String) -> std::result::Result<(), InvocationError> {
+        Err(self.refuse_setter("response.setHeader"))
+    }
+    fn set_content_type(&mut self, _value: String) -> std::result::Result<(), InvocationError> {
+        Err(self.refuse_setter("response.setContentType"))
+    }
+}
+
 /// llm.complete — one bounded, synchronous, text-only model completion through a
 // governed connector object (ADR-0095). Linked only for a verb whose world
 // imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
@@ -3967,6 +4009,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     rest_act::plugin::event::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::identity::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::llm::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::request::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::response::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     linker
         .instance("rest-act:plugin/compose@0.1.0")?
         .func_wrap("invoke", compose_invoke_trampoline)?;
@@ -4063,6 +4107,13 @@ fn instantiate_and_call(
     // deadline and may return before the next epoch check. A success past the limit is a timeout.
     // A guest error after a cut wait needs no conversion: it commits nothing anyway.
     let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins.
+    let r = match (r, store.data().setter_refusal.as_ref()) {
+        (Ok(_) | Err(InvokeError::Guest { .. }), Some(detail)) => {
+            Err(InvokeError::Refused { code: "invalid-verb-response".to_string(), detail: detail.clone() })
+        }
+        (r, _) => r,
+    };
     (r, store)
 }
 
@@ -4656,6 +4707,7 @@ fn invoke_core_resolved(
                 data,
                 request,
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+                setter_refusal: None,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -5013,6 +5065,7 @@ fn invoke_native(
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+        setter_refusal: None,
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
@@ -6058,6 +6111,7 @@ mod llm_call_site_tests {
             data: None,
             request: None,
             script_heap: None,
+            setter_refusal: None,
         }
     }
 
@@ -6264,6 +6318,7 @@ mod script_blob_read_tests {
             }),
             request: None,
             script_heap,
+            setter_refusal: None,
         }
     }
 
@@ -6602,6 +6657,9 @@ mod script_blob_read_tests {
 
 #[cfg(test)]
 pub(crate) mod store_read_fault_tests;
+
+#[cfg(test)]
+mod http_world_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {
