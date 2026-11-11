@@ -1042,7 +1042,7 @@ impl EventBus {
         // subscribe/unsubscribe on a topic that stays quiet. The gauge is
         // instead kept current at subscribe/unsubscribe time —
         // `telemetry::facade::note_subscriber_connect`/`SubscriberGuard`,
-        // called from `lib.rs`'s `sse_subscribe`.
+        // called from `sse.rs`'s `sse_subscribe`.
         crate::telemetry::facade::record_events_published(crate::telemetry::facade::topic_class(&ev.topic));
         // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
         // lagging/absent receiver is fine (send just returns Err).
@@ -1052,7 +1052,7 @@ impl EventBus {
         // the lossy tap: no silent-loss mode, bounded cost, zero cost while nothing
         // has opted in). `ev` keeps its OWN seq/topic — the descendant's — so a
         // subtree subscriber tells "T itself" from "a descendant of T" via the
-        // (already-normative) payload `object` field; the render layer (`lib.rs`)
+        // (already-normative) payload `object` field; the render layer (`sse.rs`)
         // is what omits `id:` on these frames, never this layer. Only walk ancestors
         // that ALREADY have a `Topic` entry (someone has subscribed there, exact or
         // subtree) — a write under a path nobody has ever touched costs one HashMap
@@ -1884,7 +1884,7 @@ mod tests {
     /// the checked publish is an error; an ordinary publish stays best-effort and still returns its event.
     #[test]
     fn publish_delete_checked_fails_when_the_durable_log_cannot_persist() {
-        let fault = crate::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+        let fault = crate::tests::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
         let bus = EventBus::with_store(fault.clone());
         fault.fail_put_attrs(DURABLE_KEY);
         let r = bus.publish_delete_checked("rooms/r1", "onDelete", "{}", read_set(vec![]));
@@ -1915,7 +1915,7 @@ mod tests {
     /// alone, and cannot be persisted later by the next ordinary publish.
     #[test]
     fn a_failed_checked_delete_leaves_no_trace_on_the_bus() {
-        let fault = crate::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+        let fault = crate::tests::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
         let bus = EventBus::with_store(fault.clone());
         let kept = bus.publish("rooms/r2", "note", "{}").seq;
         let (_replay, mut rx) = bus.subscribe("rooms/r2", 0);
@@ -2285,7 +2285,7 @@ mod tests {
 
     #[test]
     fn the_durable_mark_fails_closed() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use crate::store::MemStore;
         let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
         assert_eq!(durable_mark(&*inner), Ok(None), "no log, nothing retained to mark");
@@ -2307,7 +2307,7 @@ mod tests {
     /// A boot whose read of the log record fails writes nothing, so a transient fault cannot wipe the log.
     #[test]
     fn a_failed_read_at_boot_does_not_overwrite_the_log() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use crate::store::MemStore;
         let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
         let first = EventBus::with_store(inner.clone());
@@ -2325,7 +2325,7 @@ mod tests {
     /// nothing loaded, and the old log is left as it was, so a mark made this boot is foreign next boot.
     #[test]
     fn a_fault_on_the_only_read_of_the_log_adopts_nothing() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use crate::store::MemStore;
         let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
         let first = EventBus::with_store(inner.clone());

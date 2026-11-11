@@ -973,7 +973,7 @@ fn b6c5_every_site_has_pinned_level_target_and_args() {
 // Facade constants — a source-text check, no compile dependency. GREEN
 // since 0ca8676 minted the three constants alongside converting this
 // cluster's seventeen sites (fix round 1, m-3: this comment previously said
-// "RED today" and that `src/spans_tests.rs`'s BEHAVIORAL export-filter half
+// "RED today" and that `src/tests/spans_tests.rs`'s BEHAVIORAL export-filter half
 // "uses bare string literals instead" — both were written BEFORE the
 // implementer ran and are stale now; `spans_tests.rs`'s cluster-5 probes
 // reference the real `facade::TARGET_WASM`/`TARGET_GUEST_WASM`/

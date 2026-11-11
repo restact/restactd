@@ -28,7 +28,7 @@ then made a `PUT`. The `object` interface now has `set-bytes(content-type, data)
 authority, which media types, which refusals, when the write commits, and what it costs against a
 quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm_exec.rs`,
 `blob_write_gate` and `check_blob_input` in `host/src/wasm_exec/data.rs`) and the tests that pin it
-(`host/src/blob_write_tests.rs`).
+(`host/src/tests/blob_write_tests.rs`).
 
 ## Decisions
 
@@ -141,7 +141,7 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   against the real locks.
 - A verb that writes in a loop pays for each call in storage quota, and its fuel and wall time bound the
   loop.
-- Tests: `host/src/blob_write_tests.rs` pins the refusal matrix, the authorization table against the
+- Tests: `host/src/tests/blob_write_tests.rs` pins the refusal matrix, the authorization table against the
   data plane's, both consistency levels, the debit, the trap reclaim and the advertised token, on both
   backends.
 - Docs: the authoring guide, the object-data guide, the HTTP API reference, the features table and the

@@ -2,7 +2,8 @@
 
 A long-running invocation returns **`202 Accepted`** with
 `Location: /operations/{id}` and the operation resource in its first state as the body
-(`{"name":"operations/{id}","done":false}`). The operation resource is AIP-151-shaped:
+(`{"name":"operations/{id}","done":false}`). Under a server's path prefix the `Location` value carries it,
+`/restact/operations/{id}`; resolve it, don't join it to the base. The operation resource is AIP-151-shaped:
 
 ```sh
 curl -gsS "$BASE/operations/$ID"

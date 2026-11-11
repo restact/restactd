@@ -5,6 +5,8 @@ sources:
   - path: host/src/executors.rs
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
+  - path: host/src/worker.rs
+  - path: host/src/boot.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -27,7 +29,7 @@ execution. Two implementations exist, and **every observable behavior must hold 
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
   The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
-  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
+  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
   until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
