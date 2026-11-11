@@ -3752,26 +3752,37 @@ impl ExecCtx {
     /// governance walk reads. Events at or below it were published under authority that has since changed.
     /// A host topic has no object and no floor. `Err` is a store fault or a walk that failed closed.
     pub(crate) fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        Ok(self.replay_floor_marked(topic)?.unwrap_or(0))
+    }
+
+    /// [`replay_floor`](Self::replay_floor), but `None` when no authorization mark governs `topic` at all, so a
+    /// caller can tell an unmarked topic from one marked at seq 0.
+    pub(crate) fn replay_floor_marked(&self, topic: &str) -> std::result::Result<Option<u64>, InvokeError> {
         if !is_addressable_object_path(topic) {
-            return Ok(0);
+            return Ok(None);
         }
         let (epoch, boot_seq) = match self.event_bus.floor_basis() {
             Some(b) => b,
             // A worker's bus has no mark and serves no subscriber.
-            None if self.event_bus.is_capturing() => return Ok(0),
+            None if self.event_bus.is_capturing() => return Ok(None),
             None => return Err(InvokeError::Unavailable("the event sequence could not be read".to_string())),
         };
         let own = self.store.get_attrs(topic).map_err(|e| store_fault(topic, "read", &e))?;
+        let mut marked = own.contains_key(crate::replay_floor::ATTR);
         let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
         if !own.contains_key("$policy") {
             // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
             // walk crosses, present or not, so a re-created anchor cannot lift it.
             let mut fault: Option<std::io::Error> = None;
             self.walk_governing_ancestors(topic, &mut |anc, a| {
+                marked |= a.contains_key(crate::replay_floor::ATTR);
                 floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
                 if fault.is_none() {
                     match self.store.get_attrs(&crate::replay_floor::tombstone_key(anc)) {
-                        Ok(t) => floor = floor.max(crate::replay_floor::mark_seq(&t, &epoch, boot_seq)),
+                        Ok(t) => {
+                            marked |= t.contains_key(crate::replay_floor::ATTR);
+                            floor = floor.max(crate::replay_floor::mark_seq(&t, &epoch, boot_seq));
+                        }
                         Err(e) => fault = Some(e),
                     }
                 }
@@ -3781,7 +3792,7 @@ impl ExecCtx {
                 return Err(store_fault(topic, "read", &e));
             }
         }
-        Ok(floor)
+        Ok(marked.then_some(floor))
     }
 
     /// Record the authorization mark into `fresh`, the map a `$policy` change is about to commit
@@ -8051,6 +8062,7 @@ mod tests {
             name: "onDelete".into(),
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
+            late: None,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");
