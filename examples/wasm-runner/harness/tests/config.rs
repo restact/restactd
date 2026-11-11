@@ -7,9 +7,7 @@ use wasm_runner_harness::fixtures::repo_root;
 use wasm_runner_harness::frame;
 
 fn json() -> serde_json::Value {
-    let path = std::env::var_os("WASM_RUNNER_JSON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("examples/wasm-runner/wasm-runner.json"));
+    let path = repo_root().join("examples/wasm-runner/wasm-runner.json");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
     serde_json::from_str(&text).expect("wasm-runner.json is JSON")
 }
@@ -89,9 +87,7 @@ fn restactd_pool(name: &str) -> u64 {
 
 /// `table_elements: N,` in the `Default` impl of restactd's `WasiLimits`.
 fn restactd_default_table_elements() -> u64 {
-    let path = std::env::var_os("WASM_RUNNER_WASI_LIMITS_RS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("host/src/wasi_limits.rs"));
+    let path = repo_root().join("host/src/wasi_limits.rs");
     let src = std::fs::read_to_string(&path).expect("wasi_limits.rs");
     let at = src.find("impl Default for WasiLimits").expect("WasiLimits has a Default impl");
     let rest = &src[at..];
