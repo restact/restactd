@@ -25,6 +25,7 @@ const HANDLES_SERVED: u32 = HANDLE_CAP - 1;
 
 fn opts() -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits { fuel: 10_000_000_000, memory_bytes: 32 << 20, wall_clock_ms: 20_000 },
         allowed_calls: Default::default(),
@@ -582,7 +583,8 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
         cmd.env("RESTACT_WORKER", "1")
             .env("RESTACT_DATA_DIR", dir.path())
             .env("RESTACT_ANCESTRY_GUARD", "off")
-            .env("RESTACT_QUOTA_OBJECTS", "off");
+            .env("RESTACT_QUOTA_OBJECTS", "off")
+            .env("RESTACT_QUOTA_STORAGE_BYTES", "off");
         for (k, v) in WasiLimits::default().as_env() {
             if k != missing {
                 cmd.env(k, v);

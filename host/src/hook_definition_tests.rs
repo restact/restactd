@@ -97,6 +97,7 @@ fn key(label: &str, object: &str) -> String {
 
 fn opts_for(owner: &str) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits::default(),
         allowed_calls: Default::default(),

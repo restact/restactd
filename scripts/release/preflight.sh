@@ -8,7 +8,7 @@
 #   version=X.Y.Z[-pre]
 #   prerelease=true|false
 # On failure exits 1 with `preflight: <reason>` on stderr and nothing on stdout. Usage errors exit 2.
-# Checks: the version is well formed; bump-version.sh --check passes; the CHANGELOG has a non-empty
+# Checks: the version is well formed; a tag run also passes check-release-gate.sh --tag; bump-version.sh --check passes; the CHANGELOG has a non-empty
 # section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
 # the workspace version, and the section is `## [X.Y.Z]` for a final, `## [Unreleased]` for a candidate.
 # A DISPATCH run is a rehearsal: only the semver shape is checked (no workspace match), and the notes
@@ -85,6 +85,11 @@ else
   BODY="$(section_body "$SECTION")"
 fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
+
+# A tag also holds what only a release may not ship: WIT for a feature the host refuses to run (ADR-0161 D2).
+if [ "$MODE" = --tag ]; then
+  GATE_OUT="$("$ROOT/scripts/check-release-gate.sh" --tag 2>&1)" || die "the release gate check failed: $(printf '%s' "$GATE_OUT" | tr '\n' ' ')"
+fi
 
 git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"
 git -C "$ROOT" merge-base --is-ancestor HEAD origin/main || die "the tagged commit is not an ancestor of origin/main"

@@ -87,16 +87,23 @@ pub(crate) fn object_cap_from_env() -> Result<Option<u64>, String> {
     parse_object_cap(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
 }
 
-/// The value a process-isolation worker receives from its parent: `off` or a number, always set.
-/// A worker without it is a broken spawn and refuses to start.
-pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, String> {
+/// The value a process-isolation worker receives from its parent for the cap `var`: `off` or a number,
+/// always set. A worker without it is a broken spawn and refuses to start.
+pub(crate) fn cap_for_worker(var: &str, unit: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
     match raw.map(str::trim) {
-        None | Some("") => Err(
-            "RESTACT_QUOTA_OBJECTS is not set; a worker takes the object cap from its parent and refuses to start without it"
-                .to_string(),
-        ),
-        Some(v) => parse_object_cap(Some(v)),
+        None | Some("") => Err(format!("{var} is not set; a worker takes its cap from its parent and refuses to start without it")),
+        Some(v) => parse_cap(var, unit, Some(v)),
     }
+}
+
+/// Parse a `RESTACT_QUOTA_STORAGE_BYTES` value: the same rules as [`parse_object_cap`].
+pub(crate) fn parse_storage_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    parse_cap("RESTACT_QUOTA_STORAGE_BYTES", "bytes", raw)
+}
+
+/// The ONE reader of `RESTACT_QUOTA_STORAGE_BYTES` for the server: the boot refusal for an unusable value.
+pub(crate) fn storage_cap_from_env() -> Result<Option<u64>, String> {
+    parse_storage_cap(std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
 }
 
 /// Parse a `RESTACT_QUOTA_VERBS` value (restactd#988): the same rules as [`parse_object_cap`].
@@ -119,7 +126,7 @@ pub(crate) fn verb_cap_from_env() -> Result<Option<u64>, String> {
 }
 
 /// The text a parent hands a worker for a resolved cap.
-pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
+pub(crate) fn cap_as_env(cap: Option<u64>) -> String {
     cap.map_or_else(|| "off".to_string(), |n| n.to_string())
 }
 
@@ -158,6 +165,14 @@ impl QuotaHit {
     /// The per-owner object-count cap refused a creation. Waiting does not help.
     pub(crate) fn objects() -> Self {
         Self { dimension: "objects", retry_after_secs: None, pre_run: false }
+    }
+
+    /// The quota hit for a store refusal's dimension (`"storage"` or `"objects"`).
+    pub(crate) fn from_refusal(r: &crate::store::ObjectQuotaRefusal) -> Self {
+        match r.dimension {
+            crate::store::QuotaDimension::Storage => Self::storage(),
+            crate::store::QuotaDimension::Objects => Self::objects(),
+        }
     }
 
     /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
@@ -218,19 +233,12 @@ struct Usage {
     /// meaningful when a window is configured.
     window_start: Option<Instant>,
     /// ADR-0094 D6 Tier-0 metering: mediated outbound calls, their bytes
-    /// (request + response) and their wall time. Tracked in-process per node,
-    /// the `storage` posture directly below and for the same reason — these are
-    /// cost dimensions, and a cross-node ledger for them is a schema change that
+    /// (request + response) and their wall time. Tracked in-process per node;
+    /// these are cost dimensions, and a cross-node ledger for them is a schema change that
     /// belongs with the operator-facing work, not with the first landing.
     egress_calls: u64,
     egress_bytes: u64,
     egress_wall_ms: u64,
-    /// Cumulative stored binary-blob bytes (ADR-0053). Tracked in-process per node — so
-    /// on a PostgreSQL cluster the storage cap is per-node (N× the configured value),
-    /// like the documented best-effort fuel/calls degradation; cross-node-exact storage
-    /// accounting (a `QuotaStore` column) is a follow-up. Storage is a cost dimension
-    /// distinct from compute, so it is NOT folded into `fuel`.
-    storage: u64,
 }
 
 pub struct Quotas {
@@ -243,11 +251,6 @@ pub struct Quotas {
     max_egress_calls: Option<u64>,
     max_egress_bytes: Option<u64>,
     max_egress_wall_ms: Option<u64>,
-    /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0057 (storage is never windowed).
-    max_storage: Option<u64>,
-    /// Per-owner stored-object cap (`RESTACT_QUOTA_OBJECTS`). Held here only to echo in the posture
-    /// line: the count and the cap live in the store, which is what enforces it.
-    max_objects: Option<u64>,
     /// Accounting window for fuel/calls (`RESTACT_QUOTA_WINDOW_SECS`), ADR-0057.
     /// `None` (unset/`0`) → lifetime cumulative, the original behavior. Applies only
     /// to the in-process tally; a cross-node `backend` judges expiry itself (by the
@@ -295,8 +298,6 @@ impl Quotas {
             max_egress_calls: parse("RESTACT_QUOTA_EGRESS_CALLS"),
             max_egress_bytes: parse("RESTACT_QUOTA_EGRESS_BYTES"),
             max_egress_wall_ms: parse("RESTACT_QUOTA_EGRESS_WALL_MS"),
-            max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
-            max_objects: object_cap_from_env().ok().flatten(),
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -403,7 +404,7 @@ impl Quotas {
     /// window warning (WARN) visible — a pin already asserts this
     /// (`adr0100_b6_c7b_final_sites.rs`'s
     /// `b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning`).
-    pub fn log_config(&self) {
+    pub fn log_config(&self, storage_cap: Option<u64>, object_cap: Option<u64>) {
         if let Err(raw) = window_secs_from_env() {
             // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
             // layout constraint) — the runtime bytes are unchanged, since a
@@ -414,15 +415,15 @@ impl Quotas {
                 "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
             );
         }
-        if self.enabled() || self.max_storage.is_some() || self.max_objects.is_some() {
+        if self.enabled() || storage_cap.is_some() || object_cap.is_some() {
             let show = |v: Option<u64>| v.map_or("off".to_string(), |n| n.to_string());
             tracing::info!(
                 target: crate::telemetry::facade::TARGET_BOOT,
                 "quota: fuel={} calls={} storage_bytes={} objects={} window={}",
                 show(self.max_fuel),
                 show(self.max_calls),
-                show(self.max_storage),
-                show(self.max_objects),
+                show(storage_cap),
+                show(object_cap),
                 self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs())),
             );
         }
@@ -454,8 +455,6 @@ impl Quotas {
             max_egress_calls: None,
             max_egress_bytes: None,
             max_egress_wall_ms: None,
-            max_storage: None,
-            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -541,21 +540,9 @@ impl Quotas {
         e.calls = e.calls.saturating_add(1);
     }
 
-    /// Would storing `additional` blob bytes push `principal` over the storage cap
-    /// (`RESTACT_QUOTA_STORAGE_BYTES`)? Checked BEFORE a blob `PUT` writes, so the write
-    /// is refused rather than rolled back. `false` when no storage cap is set. The
-    /// tally is in-process (per node) regardless of the fuel/calls backend.
-    pub fn is_storage_exceeded(&self, principal: &str, additional: u64) -> bool {
-        let Some(max) = self.max_storage else {
-            return false;
-        };
-        let cur = self.usage.lock_safe().get(principal).map(|u| u.storage).unwrap_or(0);
-        cur.saturating_add(additional) > max
-    }
-
     /// ADR-0094 D6: is `principal` at or over one of the three egress caps —
     /// checked BEFORE a mediated call runs, with the call itself counted (`+1`),
-    /// the `is_storage_exceeded` precedent. `None` when no egress cap is set:
+    /// `None` when no egress cap is set:
     /// D6 meters unconditionally but gates only what an operator capped.
     pub fn egress_exceeded(&self, principal: &str) -> Option<QuotaHit> {
         let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
@@ -615,19 +602,6 @@ impl Quotas {
         (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
     }
 
-    /// Is this a process-isolation worker holding a storage cap it cannot meter? The parent owns the
-    /// storage tally and nothing yet carries it to the worker (restact#227 dispatch b), so a worker's
-    /// binary write under a cap would go unmetered: it must be refused instead.
-    pub fn worker_storage_unmetered(&self) -> bool {
-        self.worker_hooks.is_some() && self.max_storage.is_some()
-    }
-
-    /// Test seam (#227): set the per-tenant storage-bytes cap without process-global env.
-    #[cfg(test)]
-    pub(crate) fn set_storage_cap(&mut self, max: Option<u64>) {
-        self.max_storage = max;
-    }
-
     /// Test seam: set the three egress caps without process-global env.
     #[cfg(test)]
     pub(crate) fn set_egress_caps(
@@ -639,17 +613,6 @@ impl Quotas {
         self.max_egress_calls = calls;
         self.max_egress_bytes = bytes;
         self.max_egress_wall_ms = wall_ms;
-    }
-
-    /// Record `bytes` of stored blob against `principal` (ADR-0053). No-op when no
-    /// storage cap is configured (don't tally what isn't capped).
-    pub fn debit_storage(&self, principal: &str, bytes: u64) {
-        if self.max_storage.is_none() {
-            return;
-        }
-        let mut u = self.usage.lock_safe();
-        let e = u.entry(principal.to_string()).or_default();
-        e.storage = e.storage.saturating_add(bytes);
     }
 
     /// Forget all accrued usage (the operator clean-reset, ADR-0047). The
@@ -675,8 +638,6 @@ mod tests {
             max_egress_wall_ms: None,
             max_fuel,
             max_calls,
-            max_storage: None,
-            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -726,18 +687,6 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_with_a_storage_cap_is_unmetered_and_one_without_is_not() {
-        let mut q = Quotas::for_worker(None);
-        q.set_storage_cap(None);
-        assert!(!q.worker_storage_unmetered(), "no cap: nothing to meter");
-        q.set_storage_cap(Some(1));
-        assert!(q.worker_storage_unmetered(), "a worker under a cap cannot meter it: fail closed");
-        let mut parent = Quotas::for_test(None, None);
-        parent.set_storage_cap(Some(1));
-        assert!(!parent.worker_storage_unmetered(), "the parent owns the tally: it meters");
-    }
-
-    #[test]
     fn worker_ledger_gates_hooks_on_the_remaining_allowance_and_records_usage_for_the_parent() {
         let allow = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel, calls };
         let q = Quotas::for_worker(Some(vec![
@@ -780,48 +729,6 @@ mod tests {
         got.sort_by(|a, b| a.owner.cmp(&b.owner));
         let a = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel: Some(fuel), calls: Some(calls) };
         assert_eq!(got, vec![a("bob", 40, 2), a("carol", 0, 2), a("dan", 100, 3)]);
-    }
-
-    fn quotas_storage(max_storage: Option<u64>) -> Quotas {
-        Quotas {
-            max_fuel: None,
-            max_calls: None,
-            max_egress_calls: None,
-            max_egress_bytes: None,
-            max_egress_wall_ms: None,
-            max_storage,
-            max_objects: None,
-            window: None,
-            usage: Mutex::new(HashMap::new()),
-            backend: None,
-            worker_hooks: None,
-        }
-    }
-
-    #[test]
-    fn storage_quota_blocks_before_writing_over_the_cap() {
-        let q = quotas_storage(Some(100));
-        // Under the cap: 60 bytes is fine, then debit it.
-        assert!(!q.is_storage_exceeded("alice", 60));
-        q.debit_storage("alice", 60);
-        // 60 already stored: another 60 (→120) would exceed; 40 (→100) exactly fits.
-        assert!(q.is_storage_exceeded("alice", 60));
-        assert!(!q.is_storage_exceeded("alice", 40));
-        // A different tenant is independent.
-        assert!(!q.is_storage_exceeded("bob", 100));
-        // Storage is independent of fuel/calls (no fuel cap → never fuel-exceeded).
-        assert!(!q.is_exceeded("alice"));
-        // Reset clears the storage tally.
-        q.reset();
-        assert!(!q.is_storage_exceeded("alice", 100));
-    }
-
-    #[test]
-    fn no_storage_cap_never_enforces_or_tallies() {
-        let q = quotas_storage(None);
-        assert!(!q.is_storage_exceeded("alice", u64::MAX));
-        q.debit_storage("alice", 1_000_000); // no-op (nothing capped)
-        assert!(!q.is_storage_exceeded("alice", u64::MAX));
     }
 
     #[test]
@@ -872,16 +779,11 @@ mod tests {
     }
 
     #[test]
-    fn windowed_calls_cap_rolls_over_but_storage_survives() {
-        // The calls dimension through a rollover, and the ADR-0057 invariant that
-        // a rollover restarts fuel/calls ONLY — stored bytes are a level, not a
-        // rate, and must survive the window.
-        let q = Quotas {
-            window: Some(Duration::from_millis(50)),
-            max_storage: Some(100),
-            ..quotas(None, Some(2))
-        };
-        q.debit_storage("alice", 80);
+    fn windowed_calls_cap_rolls_over() {
+        // The calls dimension through a rollover. (The storage half of this test pinned the
+        // in-memory write meter; stored bytes are the store's residency tally, which a
+        // window never touches by construction.)
+        let q = Quotas { window: Some(Duration::from_millis(50)), ..quotas(None, Some(2)) };
         q.debit("alice", 0);
         q.debit("alice", 0);
         assert!(q.is_exceeded("alice"), "2 calls >= cap 2");
@@ -889,8 +791,26 @@ mod tests {
         assert!(!q.is_exceeded("alice"), "calls tally expired with the window");
         q.debit("alice", 0); // rollover happens on this debit
         assert!(!q.is_exceeded("alice"), "1 call in the new window");
-        assert!(q.is_storage_exceeded("alice", 30), "storage survived the rollover (80+30>100)");
-        assert!(!q.is_storage_exceeded("alice", 20), "and is still the pre-rollover tally");
+    }
+
+    #[test]
+    fn parse_storage_cap_reads_unset_empty_off_zero_and_numbers() {
+        assert_eq!(parse_storage_cap(None), Ok(None), "unset: no cap");
+        assert_eq!(parse_storage_cap(Some("")), Ok(None), "empty: no cap");
+        assert_eq!(parse_storage_cap(Some("  ")), Ok(None), "blank: no cap");
+        assert_eq!(parse_storage_cap(Some("off")), Ok(None), "off: no cap");
+        assert_eq!(parse_storage_cap(Some("0")), Ok(Some(0)), "0 is a cap of zero, not no cap");
+        assert_eq!(parse_storage_cap(Some("1048576")), Ok(Some(1_048_576)));
+        assert_eq!(parse_storage_cap(Some(" 100 ")), Ok(Some(100)), "surrounding whitespace is trimmed");
+    }
+
+    #[test]
+    fn parse_storage_cap_refuses_everything_else_naming_the_variable() {
+        for bad in ["10GB", "10k", "-1", "+3", "1e4", "3.0", "abc", "18446744073709551616"] {
+            let e = parse_storage_cap(Some(bad)).expect_err(bad);
+            assert!(e.contains("RESTACT_QUOTA_STORAGE_BYTES"), "{bad}: the error names the variable: {e}");
+            assert!(e.contains("bytes"), "{bad}: and the unit: {e}");
+        }
     }
 
     #[test]

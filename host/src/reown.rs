@@ -144,6 +144,7 @@ pub(crate) fn reown_verb_record(store: &dyn Store, route: &str, from: &str, to: 
     // and the hook is paused); keeping it would leave a `boundVia` naming `from`'s actor on
     // `to`'s verb.
     rec.delegation.stamp = None;
+    crate::http_verb::stamp_record(&mut rec);
     // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
     // commit and then error, e.g. a lost COMMIT ack).
     if let Err(e) = store.put_deployment(&rec) {

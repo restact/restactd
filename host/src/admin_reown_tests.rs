@@ -1053,6 +1053,8 @@ impl Store for FailStore {
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
@@ -1351,6 +1353,8 @@ impl Store for ProbeStore {
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
     fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
@@ -1464,6 +1468,7 @@ impl Executor for ConflictExec {
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
     fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) { self.inner.set_advertised_features(features) }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> { self.inner.advertised_features() }
     fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
     fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
     fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {

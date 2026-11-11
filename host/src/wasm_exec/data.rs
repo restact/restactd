@@ -12,6 +12,32 @@ use crate::policy::Subject;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
+/// An invocation tree's in-flight binary bytes for one owner at one path (ADR-0152 D3): `net` is
+/// `through - credit`, `staged` is whether the tree already accounts the path's committed blob
+/// (staging it with the charge credited, or having committed it itself), so the base is 0.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Inflight {
+    pub(crate) net: i128,
+    pub(crate) staged: bool,
+}
+
+/// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
+pub(crate) type InflightOf<'a> = &'a dyn Fn(&str) -> Inflight;
+
+pub(crate) fn no_inflight(_: &str) -> Inflight {
+    Inflight::default()
+}
+
+/// The owner a binary write's row has after the write: the stored `$owner`, or the caller on a
+/// create; none for a legacy ownerless row, which is not counted.
+pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principal) -> Option<String> {
+    match current.str_of("$owner") {
+        Some(o) => Some(o.to_string()),
+        None if current.is_empty() => Some(principal.label().to_string()),
+        None => None,
+    }
+}
+
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
 /// call is running inside a verb invocation that has a live [`crate::request`]
 /// context. A no-op otherwise — a lifecycle hook / schedule / subscription firing
@@ -122,7 +148,7 @@ impl WasmtimeExecutor {
     /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`]. `pre` is the
     /// data-plane `If-Match` / `If-None-Match` pair, evaluated against the blob's
     /// ETag under the object's write lock after the write authorization gate. Test-only: it
-    /// does not charge the storage quota; production writes go through `object_put_blob_origin`.
+    /// passes the default creation origin; production writes go through `object_put_blob_origin`.
     #[cfg(test)]
     pub fn object_put_blob(
         &self,
@@ -132,12 +158,12 @@ impl WasmtimeExecutor {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST, false)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST)
     }
 
     /// `object_put_blob` with the request's creation-exemption status. The entry for the data
-    /// plane and `RouteExecutor`: the stored bytes are charged to the writer's storage quota before
-    /// the reaction runs.
+    /// plane and `RouteExecutor`: the store charges the stored bytes to the row's `$owner` before
+    /// the reaction runs (ADR-0152).
     pub fn object_put_blob_origin(
         &self,
         path: &str,
@@ -147,7 +173,7 @@ impl WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin, true)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin)
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated. A store fault (503)
@@ -2189,6 +2215,7 @@ impl ExecCtx {
     /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
     /// the invocation holds in a buffer; `pending` is the creations it has staged that the
     /// owner's count has not seen.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blob_write_gate(
         &self,
         path: &str,
@@ -2197,6 +2224,8 @@ impl ExecCtx {
         pre: Option<&crate::Preconditions>,
         buffered: bool,
         pending: u64,
+        blob_len: u64,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
         let caller = principal.label();
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
@@ -2239,7 +2268,7 @@ impl ExecCtx {
                         Some(p) => self.check_http_preconditions(path, principal, empty, p),
                         None => Ok(()),
                     };
-                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending));
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending, Some((blob_len, inflight))));
                 }
                 return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
             }
@@ -2256,14 +2285,56 @@ impl ExecCtx {
         self.connector_birth_check(path, current.is_empty())
     }
 
+    /// The advisory storage check (ADR-0152 D4) for a binary write of `len` bytes over `current`: refuse
+    /// when the row's owner after the write (the stored `$owner`, or the caller on a create; none for a
+    /// legacy ownerless row) would hold more than the cap. `inflight` is the invocation tree's term.
+    pub(crate) fn check_blob_storage(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        len: u64,
+        inflight: InflightOf<'_>,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(owner) = blob_row_owner(current, principal) else { return Ok(()) };
+        let inf = inflight(&owner);
+        // A path whose committed blob the tree already accounts (credited, or written by the tree) has base 0 (ADR-0152 D3).
+        let base = if inf.staged { 0 } else { crate::store::row_charge(current) };
+        self.storage_over_cap(path, &owner, base, len, inf.net)
+    }
+
+    /// `held(o) + inflight + len - replaced > cap` is a `quota` refusal; free without a cap. `inflight` is the
+    /// tree's `through - credit` (negative while it replaces committed bytes).
+    fn storage_over_cap(
+        &self,
+        path: &str,
+        owner: &str,
+        replaced: u64,
+        len: u64,
+        inflight: i128,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(cap) = self.store.storage_cap() else { return Ok(()) };
+        // A call whose rise is not positive is never refused (ADR-0152 D2/D3): an owner over the cap can
+        // always delete, shrink or rewrite at the same size. Superseded bytes are in `inflight`, so a
+        // second rewrite of a staged path is a rise.
+        let rise = inflight + i128::from(len) - i128::from(replaced);
+        if rise <= 0 {
+            return Ok(());
+        }
+        let held = self.store.owner_stored_bytes(owner).map_err(|e| store_fault(path, "read", &e))?;
+        if i128::from(held) + rise > i128::from(cap) {
+            return Err(InvokeError::Quota(crate::quota::QuotaHit::storage()));
+        }
+        Ok(())
+    }
+
     /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
     /// the bytes go to the content-addressed blob store (dedup'd), and the object's
     /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
     /// object size cap and whole-map rewrite apply only to the tiny reference, not the
     /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
     /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
-    /// whether the object was newly created. `debit_storage` charges the bytes to the writer's
-    /// storage quota before the lifecycle reaction.
+    /// whether the object was newly created.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_put_blob(
         &self,
@@ -2273,9 +2344,8 @@ impl ExecCtx {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
-        debit_storage: bool,
     ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, debit_storage)
+        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, &no_inflight)
     }
 
     /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
@@ -2290,10 +2360,9 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
         pending: u64,
-        debit_storage: bool,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
-        let len = bytes.len() as u64;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
         write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
         let caller = principal.label().to_string();
@@ -2308,9 +2377,11 @@ impl ExecCtx {
                 .map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
             let owner_existing = attrs.str_of("$owner").map(String::from);
-            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending)?;
+            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, bytes.len() as u64, inflight)?;
             // The ancestor-creation guard, before the blob lands.
             self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
+            // The advisory storage check, after the count and the ancestry probe (ADR-0129 D4's order).
+            self.check_blob_storage(path, principal, &attrs, bytes.len() as u64, inflight)?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
@@ -2339,11 +2410,6 @@ impl ExecCtx {
             );
         }
         written?;
-        // The bytes are charged before the reaction: a hook that writes bytes checks the quota
-        // against a tally that already holds this write.
-        if debit_storage {
-            self.quotas.debit_storage(principal.label(), len);
-        }
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
         fire_write_hook(self, path, created, principal.subject.as_deref());
@@ -4069,7 +4135,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0)
+            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
         } else {
             err
         }
@@ -4089,7 +4155,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, None, true, pending)
+            self.free_path_answer(object_path, principal, incoming, None, true, pending, None)
         } else {
             err
         }
@@ -4100,6 +4166,7 @@ impl ExecCtx {
     /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
     /// would succeed, so the caller is told only that there is nothing to write). `pending` is the
     /// creations the calling invocation has staged and the owner's count has not seen yet.
+    #[allow(clippy::too_many_arguments)]
     fn free_path_answer(
         &self,
         object_path: &str,
@@ -4108,6 +4175,7 @@ impl ExecCtx {
         pre: FreePre<'_>,
         buffered_mount_birth: bool,
         pending: u64,
+        blob: Option<(u64, InflightOf<'_>)>,
     ) -> InvokeError {
         let empty = BTreeMap::new();
         let has_policy = incoming.contains_key("$policy");
@@ -4143,7 +4211,11 @@ impl ExecCtx {
                 Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
                 // The creation rules end with the owner's count: at the cap, this write would be
                 // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending),
+                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                    // A binary write at a hidden object is charged to the caller, as at an empty path.
+                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
+                    None => Ok(()),
+                }),
             }
         })();
         match decided {
@@ -4568,8 +4640,8 @@ pub(crate) fn store_fault_def_key(path: &str, op: &str, e: &std::io::Error) -> I
 
 fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error) -> InvokeError {
     // The store's count check is the authoritative one: its typed refusal is the owner's cap, not a fault.
-    if crate::store::object_quota_refusal(e).is_some() {
-        return InvokeError::Quota(crate::quota::QuotaHit::objects());
+    if let Some(r) = crate::store::object_quota_refusal(e) {
+        return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
     emit_fault_record_on(
         target,
@@ -5016,6 +5088,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
             limits: Limits::default(),
@@ -5579,6 +5652,7 @@ mod tests {
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -9018,6 +9092,7 @@ mod tests {
 
     fn r2i1_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -11426,7 +11501,7 @@ mod tests {
             None,
             CreateOrigin::VerbFrame,
             0,
-            false,
+            &no_inflight,
         );
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
     }

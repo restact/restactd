@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0094 — The mediated outbound call: the host-side splice-and-send consumer of `resolve()` (feature `mediated-egress`)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `resolve`, and `SecretValue` moves to `secrets.rs`.
+
 - Env flags: `RESTACT_EGRESS_ALLOW` (the operator destination allowlist; unset by default — unset
   means the feature does not exist); `RESTACT_EGRESS_CONNECTOR_PREFIX` (required when ALLOW is
   set: where connector objects are born, D1/D8); `RESTACT_EGRESS_ALLOW_LOOPBACK` (an

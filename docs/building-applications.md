@@ -198,8 +198,8 @@ per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a s
 the request's own caller, not to the `&Principal` the call runs as. The quotas follow the
 `&Principal` the call runs as, under the data plane's rules and with no exemption for a route acting
 for the host. `invoke` and a JSON `object_put` count against its `RESTACT_QUOTA_CALLS`, and a JSON
-put is refused once the principal is over its fuel cap. `object_put_blob` is also checked and
-debited against its `RESTACT_QUOTA_STORAGE_BYTES`. To charge the request's caller, pass
+put is refused once the principal is over its fuel cap. `object_put_blob`'s stored bytes are
+held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To charge the request's caller, pass
 `rc.caller()`, the principal the host verified. A write that fires a lifecycle hook charges the
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
@@ -388,6 +388,11 @@ binary-blob cap (`RESTACT_MAX_BLOB_BYTES`). Run `RESTACT_DEMO_NATIVE=1` against 
 see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a demo custom route
 (`/.well-known/demo-webfinger`) before writing your own. These are the same registrations
 [`scripts/native-test.sh`](../scripts/native-test.sh) exercises on both backends.
+
+A feature that is not finished in a release is refused at boot when its switch is on, and the refusal
+keys on `debug_assertions`: a build without it is a release build. If your own release profile turns
+`debug-assertions` on, that build counts as a debug build and the refusal does not apply, so you
+decide for yourself which unfinished switches stay off.
 
 ## See also
 

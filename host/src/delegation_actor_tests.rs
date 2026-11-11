@@ -349,7 +349,7 @@ async fn start_op(w: &W, tok: &str, route: &str) -> String {
     assert_eq!(resp.status(), StatusCode::ACCEPTED, "respond-async start");
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let v: Value = serde_json::from_slice(&bytes).expect("202 body");
-    v["callId"].as_str().expect("callId").to_string()
+    v["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string()
 }
 
 async fn finish_op(w: &W, tok: &str, id: &str) -> Value {

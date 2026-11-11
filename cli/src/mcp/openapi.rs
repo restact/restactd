@@ -1320,6 +1320,13 @@ mod tests {
         assert_eq!(resolved, "https://spec.example.com/spec.yaml");
     }
 
+    #[test]
+    fn join_under_a_prefixed_base_keeps_the_prefix_the_server_wrote_once() {
+        let resolved =
+            join_against_discovery_url("http://host.example:8080/restact", "/restact/openapi.json").unwrap();
+        assert_eq!(resolved, "http://host.example:8080/restact/openapi.json");
+    }
+
     // --- M3: resolution chain (env > discovery-advertised > conventional probe > none) -
 
     fn discovery_with_openapi(reference: &str) -> DiscoveryDoc {

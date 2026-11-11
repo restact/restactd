@@ -397,7 +397,9 @@ impl ProcessExecutor {
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
             // The object cap (restact#391): the same explicit hand-over of the resolved value
             // (`off` or a number), because the worker's own environment is not read for it.
-            .env("RESTACT_QUOTA_OBJECTS", crate::quota::object_cap_as_env(self.inner.store().object_cap()))
+            .env("RESTACT_QUOTA_OBJECTS", crate::quota::cap_as_env(self.inner.store().object_cap()))
+            // The storage cap (ADR-0152 D6): handed over the same way; a worker without it refuses to start.
+            .env("RESTACT_QUOTA_STORAGE_BYTES", crate::quota::cap_as_env(self.inner.store().storage_cap()))
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -993,6 +995,9 @@ impl Executor for ProcessExecutor {
     fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
         self.inner.set_advertised_features(features)
     }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
+        self.inner.advertised_features()
+    }
     fn verb_paused(&self, route: &str) -> bool {
         self.inner.verb_paused(route)
     }
@@ -1284,10 +1289,6 @@ impl Executor for ProcessExecutor {
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
     }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
-        self.inner.quota_storage_exceeded(tenant, additional)
-    }
 
     // Execution is delegated to an isolated worker process.
     fn invoke(
@@ -1567,6 +1568,7 @@ mod tests {
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -2403,6 +2405,7 @@ mod tests {
 
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
@@ -3263,6 +3266,7 @@ mod tests {
     /// grant off — none of the B1 scenarios need compose/data/event/llm.
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },

@@ -55,6 +55,8 @@ pub struct DeployedVerb {
     /// declared; ADR-0095). A `function`-kind verb can never have this true in
     /// practice — deploy refuses a `function` that declares `llm` (D4).
     pub granted_llm: bool,
+    /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
     /// `application/wasm` or `text/javascript`. Surfaced in discovery.
     pub source_media_type: String,
@@ -152,6 +154,10 @@ pub struct VerbInfo {
     pub granted_data: bool,
     pub granted_event: bool,
     pub granted_llm: bool,
+    /// The HTTP-verb declaration (ADR-0161 D4), mirrored from the deployment record; nothing reads
+    /// it until discovery lists HTTP verbs.
+    #[allow(dead_code)]
+    pub http: Option<crate::http_verb::HttpDecl>,
     /// Output media type the invocation response carries (ADR-0023); `None` →
     /// the default `application/octet-stream`.
     pub produces: Option<String>,
@@ -733,6 +739,7 @@ impl Registry {
                     granted_data: e.dv.granted_data,
                     granted_event: e.dv.granted_event,
                     granted_llm: e.dv.granted_llm,
+                    http: e.dv.http.clone(),
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
                     requires: e.dv.requires.clone(),
@@ -780,6 +787,7 @@ impl Registry {
                     granted_data: e.dv.granted_data,
                     granted_event: e.dv.granted_event,
                     granted_llm: e.dv.granted_llm,
+                    http: e.dv.http.clone(),
                     produces: e.dv.produces.clone(),
                     description: e.dv.description.clone(),
                     requires: e.dv.requires.clone(),
@@ -1038,6 +1046,7 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            http: None,
             sha256: "deadbeef".into(),
             kind,
             limits: Limits { fuel: 1, memory_bytes: 1, wall_clock_ms: 1 },
