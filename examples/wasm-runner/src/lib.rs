@@ -19,6 +19,8 @@ mod frame;
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 mod limits;
 mod policy;
+#[cfg(all(test, feature = "compiler"))]
+mod pool_shapes;
 #[cfg(not(feature = "compiler"))]
 mod artifact;
 #[cfg(not(feature = "compiler"))]
@@ -75,8 +77,7 @@ fn dispatch(mut payload: Vec<u8>) -> Result<Vec<u8>, codes::Failure> {
         }
         #[cfg(not(feature = "compiler"))]
         frame::MODE_RUN => {
-            let input = payload.split_off(input_at);
-            run::run(payload, input)
+            run::run(payload, input_at)
         }
         _ => Err(frame::unsupported_mode()),
     }

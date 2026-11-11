@@ -26,5 +26,5 @@ pub use frame::{Envelope, RunHeader};
 pub use pair::Pair;
 
 /// The component shapes of `tests/pool-parity.json`, shared with the runner crate's unit tests.
-#[path = "../../tests/support/pool_shapes.rs"]
+#[path = "../../src/pool_shapes.rs"]
 pub mod pool_shapes;

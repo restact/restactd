@@ -26,15 +26,6 @@ pub struct Import {
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub struct Walk {
     pub imports: Vec<Import>,
-    /// The most memories (defined plus imported) any core module declares.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub most_memories_in_a_module: usize,
-}
-
-#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-enum Scope {
-    Module(usize),
-    Component,
 }
 
 /// Walk every section of `bytes`, nested ones included. Unparsable bytes are `invalid-component`.
@@ -42,8 +33,7 @@ enum Scope {
 pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
     let bad = |e: wasmparser::BinaryReaderError| err(INVALID_COMPONENT, format!("not a valid component: {e}"));
     let mut imports = Vec::new();
-    let mut most = 0usize;
-    let mut stack: Vec<Scope> = Vec::new();
+    let mut depth = 0usize;
     let mut first = true;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(bad)? {
@@ -53,20 +43,9 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
                 }
                 first = false;
             }
-            Payload::ModuleSection { .. } => stack.push(Scope::Module(0)),
-            Payload::ComponentSection { .. } => stack.push(Scope::Component),
-            Payload::End(_) => {
-                if let Some(Scope::Module(n)) = stack.pop() {
-                    most = most.max(n);
-                }
-            }
-            // Defined memories only, as the pool counts them; an imported one is not counted.
-            Payload::MemorySection(r) => {
-                if let Some(Scope::Module(n)) = stack.last_mut() {
-                    *n = n.saturating_add(r.count() as usize);
-                }
-            }
-            Payload::ComponentImportSection(r) if stack.is_empty() => {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) => depth = depth.saturating_sub(1),
+            Payload::ComponentImportSection(r) if depth == 0 => {
                 for imp in r {
                     let imp = imp.map_err(bad)?;
                     // Bare type imports (a world's `use`) are not interface imports; restactd's
@@ -81,7 +60,7 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
             _ => {}
         }
     }
-    Ok(Walk { imports, most_memories_in_a_module: most })
+    Ok(Walk { imports })
 }
 
 fn interface(name: &str) -> &str {
@@ -183,19 +162,5 @@ mod tests {
         for b in [&b""[..], b"not wasm", b"\0asm\x01\0\0\0", &[0u8; 64]] {
             assert_eq!(walk(b).err().map(|e| e.code), Some(INVALID_COMPONENT.to_string()), "{b:02x?}");
         }
-    }
-
-    #[test]
-    fn the_walk_counts_defined_memories_per_core_module_as_the_pool_does() {
-        let one = component(r#"(core module (memory 1))"#);
-        assert_eq!(walk(&one).unwrap().most_memories_in_a_module, 1);
-        let two = component(r#"(core module (memory 1) (memory 1))"#);
-        assert_eq!(walk(&two).unwrap().most_memories_in_a_module, 2);
-        let imported = component(r#"(core module (import "a" "m" (memory 1)) (memory 1))"#);
-        // The pool's limit counts defined memories only, so an imported one is not counted.
-        assert_eq!(walk(&imported).unwrap().most_memories_in_a_module, 1);
-        // Two modules with one memory each are fine: the pool's limit is per module.
-        let split = component(r#"(core module (memory 1)) (core module (memory 1))"#);
-        assert_eq!(walk(&split).unwrap().most_memories_in_a_module, 1);
     }
 }

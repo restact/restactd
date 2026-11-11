@@ -65,19 +65,21 @@ fn classify(limiter: &Limiter, e: &wasmtime::Error) -> Failure {
         Some(Trap::StackOverflow) => err(MEMORY_LIMIT, "memory limit exceeded"),
         // A trap is named as restactd names it, without the backtrace and the verb's function names.
         Some(trap) => err(TRAP, format!("{trap:?}")),
-        None => err(TRAP, codes::cut(format!("{e:#}"))),
+        None => err(TRAP, codes::cut(e.to_string())),
     }
 }
 
-/// `frame` is the whole outer frame, `input` the part already split off it, so the input is never copied.
-pub fn run(frame: Vec<u8>, input: Vec<u8>) -> Result<Vec<u8>, Failure> {
+/// `frame` is the whole outer frame and `input_at` where its input starts. The artifact is loaded from the
+/// script part, which is then drained away, so the input is held once and never copied.
+pub fn run(mut frame: Vec<u8>, input_at: usize) -> Result<Vec<u8>, Failure> {
     let internal = |e: wasmtime::Error| err(INTERNAL, codes::cut(format!("{e:#}")));
-    let header = frame::parse_run_header(&frame[frame::OUTER_PREFIX..])?;
+    let header = frame::parse_run_header(&frame[frame::OUTER_PREFIX..input_at])?;
     let engine = config::engine()?;
     let component = artifact::load_artifact(&engine, &header.expected_sha256, header.artifact)?;
     let (fuel, memory) = (header.fuel, header.memory);
-    // Wasmtime holds its own copy of the artifact now.
-    drop(frame);
+    // Wasmtime holds its own copy of the artifact now, so the script part can go.
+    frame.drain(..input_at);
+    let input = frame;
 
     let max_memory = usize::try_from(memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
     let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() } });
@@ -86,7 +88,7 @@ pub fn run(frame: Vec<u8>, input: Vec<u8>) -> Result<Vec<u8>, Failure> {
 
     let mut linker = Linker::<RunState>::new(&engine);
     PluginObjectComposeEventLlm::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, |s: &mut RunState| &mut s.host).map_err(internal)?;
-    // Inner WASI is not provided yet: its imports link as traps. `rest-act:` members are never stubbed.
+    // Inner WASI imports link as functions that trap. `rest-act:` members are never stubbed.
     stub_wasi(&mut linker, &engine, &component).map_err(internal)?;
 
     let verb = match PluginObjectComposeEventLlm::instantiate(&mut store, &component, &linker) {

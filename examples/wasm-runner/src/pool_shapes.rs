@@ -1,6 +1,5 @@
-// The component shapes `tests/pool-parity.json` names. The runner's unit tests include this file and
-// the harness mounts it, so both sides build identical bytes; the vector's sha256 pins them.
-// Only `//` comments: the file is `include!`d, where `//!` is not allowed.
+// The component shapes `tests/pool-parity.json` names. The runner's unit tests use this module and
+// the harness mounts it by path, so both sides build identical bytes; the vector's sha256 pins them.
 
 /// The world's `invoke` export, lifted from a trivial core module (the harness fixtures' text).
 pub const INVOKE: &str = r#"

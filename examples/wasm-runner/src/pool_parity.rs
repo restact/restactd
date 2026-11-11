@@ -82,8 +82,9 @@ pub fn check(bytes: &[u8]) -> Result<(), Failure> {
                     let size = sizes.get(index.as_u32() as usize).copied().unwrap_or(u64::MAX);
                     total = total.saturating_add(size);
                 }
-                // Unreachable after the import allowlist, and unsizable: fail closed.
-                InstantiateModule::Import(..) => return Err(refuse("the component instantiates an imported core module".into())),
+                // An imported core module cannot be sized; the linker refuses it as a missing import,
+                // as restactd does.
+                InstantiateModule::Import(..) => {}
             }
         }
     }
@@ -129,9 +130,7 @@ mod tests {
         let e = check(&component("(core module (table 1 funcref) (table 1 funcref))")).unwrap_err();
         assert!(e.message.contains("2 tables"), "{}", e.message);
     }
-    mod shapes {
-        include!("../tests/support/pool_shapes.rs");
-    }
+    use crate::pool_shapes as shapes;
 
     fn vector() -> serde_json::Value {
         serde_json::from_str(include_str!("../tests/pool-parity.json")).unwrap()
