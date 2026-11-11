@@ -21,45 +21,45 @@ use crate::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::{Attrs, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
-const FLOOR: &str = "$replay-floor";
+pub(crate) const FLOOR: &str = "$replay-floor";
 
-fn policy(read: &[&str], inherit: bool) -> String {
+pub(crate) fn policy(read: &[&str], inherit: bool) -> String {
     let r: Vec<String> = read.iter().map(|s| format!("\"{s}\"")).collect();
     let inh = if inherit { r#""inherit":true,"# } else { "" };
     format!(r#"{{"$policy":{{{inh}"read":[{}],"write":["owner"],"delete":["owner"]}}}}"#, r.join(","))
 }
 
-struct Resp {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Vec<u8>,
+pub(crate) struct Resp {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Resp {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).to_string()
     }
 }
 
 /// One SSE frame as it reached the wire.
 #[derive(Debug, Clone)]
-struct Frame {
-    id: Option<u64>,
-    event: String,
-    data: String,
+pub(crate) struct Frame {
+    pub(crate) id: Option<u64>,
+    pub(crate) event: String,
+    pub(crate) data: String,
 }
 
-struct Stream {
-    status: StatusCode,
-    text: String,
-    frames: Vec<Frame>,
+pub(crate) struct Stream {
+    pub(crate) status: StatusCode,
+    pub(crate) text: String,
+    pub(crate) frames: Vec<Frame>,
 }
 
 impl Stream {
-    fn has(&self, marker: &str) -> bool {
+    pub(crate) fn has(&self, marker: &str) -> bool {
         self.frames.iter().any(|f| f.data.contains(marker))
     }
-    fn gaps(&self) -> Vec<&Frame> {
+    pub(crate) fn gaps(&self) -> Vec<&Frame> {
         self.frames.iter().filter(|f| f.event == "gap").collect()
     }
     /// The smallest numeric id among the frames, `None` when no frame carries one.
@@ -88,31 +88,45 @@ fn parse_frames(text: &str) -> Vec<Frame> {
 
 /// How the subscriber names where it left off.
 #[derive(Clone, Copy)]
-enum Cur {
+pub(crate) enum Cur {
     Fresh,
     Header(u64),
     After(u64),
 }
 
-fn parse_mark(s: &str) -> (String, u64) {
+pub(crate) fn parse_mark(s: &str) -> (String, u64) {
     let (epoch, seq) = s.rsplit_once(':').unwrap_or_else(|| panic!("a mark is \"<epoch>:<seq>\", got {s:?}"));
     (epoch.to_string(), seq.parse().unwrap_or_else(|_| panic!("the mark's seq is a number, got {s:?}")))
 }
 
-struct Fx {
-    st: Arc<AppState>,
-    root: String,
-    alice: String,
-    bob: String,
-    op: String,
+pub(crate) struct Fx {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) root: String,
+    pub(crate) alice: String,
+    pub(crate) bob: String,
+    pub(crate) op: String,
 }
 
 impl Fx {
-    fn on(store: Arc<dyn Store>, inherit: bool) -> Fx {
+    pub(crate) fn on(store: Arc<dyn Store>, inherit: bool) -> Fx {
+        Fx::on_cfg(store, inherit, false, false)
+    }
+
+    /// `atomic`: the per-invocation commit consistency; `capture`: the executor runs as a process-isolation worker does.
+    pub(crate) fn on_cfg(store: Arc<dyn Store>, inherit: bool, atomic: bool, capture: bool) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(inherit);
+        exec.set_atomic_invocation(atomic);
         let bus = exec.event_bus();
-        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        if capture {
+            bus.start_capture();
+        }
+        Fx::over(store, Arc::new(exec), bus, inherit)
+    }
+
+    /// A fixture over an already-built executor (a `ProcessExecutor` for the isolation cells) and its parent bus.
+    pub(crate) fn over(store: Arc<dyn Store>, exec: Arc<dyn crate::executors::Executor>, bus: Arc<crate::events::EventBus>, inherit: bool) -> Fx {
+        let st = crate::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         st.policy_inheritance = inherit;
@@ -122,15 +136,15 @@ impl Fx {
         Fx { st: Arc::new(st), root: format!("rf{root}"), alice: token("alice"), bob: token("bob"), op: token("op") }
     }
 
-    fn carol(&self) -> String {
+    pub(crate) fn carol(&self) -> String {
         token("carol")
     }
 
-    fn p(&self, rest: &str) -> String {
+    pub(crate) fn p(&self, rest: &str) -> String {
         format!("{}/{rest}", self.root)
     }
 
-    async fn call(&self, method: &str, uri: &str, who: &str, ctype: Option<&str>, body: &[u8]) -> Resp {
+    pub(crate) async fn call(&self, method: &str, uri: &str, who: &str, ctype: Option<&str>, body: &[u8]) -> Resp {
         let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {who}"));
         if let Some(c) = ctype {
             b = b.header(header::CONTENT_TYPE, c);
@@ -144,15 +158,15 @@ impl Fx {
         Resp { status, headers, body }
     }
 
-    async fn get(&self, who: &str, uri: &str) -> Resp {
+    pub(crate) async fn get(&self, who: &str, uri: &str) -> Resp {
         self.call("GET", uri, who, None, b"").await
     }
 
-    async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
+    pub(crate) async fn put(&self, who: &str, path: &str, body: &str) -> Resp {
         self.call("PUT", &format!("/v1/{path}"), who, Some("application/json"), body.as_bytes()).await
     }
 
-    async fn must_put(&self, who: &str, path: &str, body: &str) {
+    pub(crate) async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
         assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.text());
     }
@@ -172,11 +186,11 @@ impl Fx {
     }
 
     /// Publish `{"m": marker}` on `topic` as a verb would; returns the event's seq.
-    fn publish(&self, topic: &str, marker: &str) -> u64 {
+    pub(crate) fn publish(&self, topic: &str, marker: &str) -> u64 {
         self.st.event_bus.publish(topic, "note", &format!(r#"{{"m":"{marker}"}}"#)).seq
     }
 
-    fn stored(&self, path: &str) -> Attrs {
+    pub(crate) fn stored(&self, path: &str) -> Attrs {
         self.st.store.get_attrs(path).expect("store read")
     }
 
@@ -195,13 +209,13 @@ impl Fx {
         self.call("DELETE", &format!("/v1/{path}"), who, None, b"").await
     }
 
-    fn mark(&self, path: &str) -> Option<(String, u64)> {
+    pub(crate) fn mark(&self, path: &str) -> Option<(String, u64)> {
         self.stored(path).get(FLOOR).map(|v| parse_mark(v.as_str().unwrap_or_else(|| panic!("{FLOOR} is a string, got {v}"))))
     }
 
     /// Subscribe to `topic` as `who` and read until a frame whose data holds `until` (empty: do not wait),
     /// then drain what is already queued. Non-200 answers return the status and body.
-    async fn sse(&self, who: &str, topic: &str, cur: Cur, until: &str) -> Stream {
+    pub(crate) async fn sse(&self, who: &str, topic: &str, cur: Cur, until: &str) -> Stream {
         use tokio_stream::StreamExt;
         let uri = match cur {
             Cur::After(n) => format!("/v1/{topic}?after={n}"),
@@ -239,7 +253,7 @@ impl Fx {
 
 /// Bob, who may read `topic` throughout, resumes after `cur` and must receive `sentinel` but none of
 /// `secrets`, and exactly one `gap` without `missed` ahead of everything else (a cursor resume that lost events).
-fn assert_resume_withholds(n: &str, s: &Stream, secrets: &[&str], sentinel: &str, floor_seq: u64) {
+pub(crate) fn assert_resume_withholds(n: &str, s: &Stream, secrets: &[&str], sentinel: &str, floor_seq: u64) {
     assert_eq!(s.status, StatusCode::OK, "[{n}] bob subscribes: {}", s.text);
     assert!(s.has(sentinel), "[{n}] the event after the change is delivered (the stream is live): {}", s.text);
     for m in secrets {

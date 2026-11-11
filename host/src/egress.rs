@@ -1393,7 +1393,7 @@ fn dispatch(
     };
     crate::telemetry::facade::record_egress_connector(&span, &prepared.connector);
     // D6: the caller's own egress quota, checked BEFORE the call and counting
-    // it (`+1` on `egress_calls`) — the `quota_storage_exceeded` precedent, so
+    // it (`+1` on `egress_calls`), so
     // an over-cap call is refused rather than performed and then billed.
     if let Some(hit) = state.exec.quota_egress_exceeded(principal.label()) {
         // The reserved `quota` code (429), not `unavailable`: a caller over its

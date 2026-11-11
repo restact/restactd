@@ -624,8 +624,15 @@ pub(crate) fn option_refusal(message: &str) -> CallToolResult {
 }
 
 /// The text for a host-call error. A deadline overrun names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`,
-/// the variable that sets the deadline; anything else is the error's own message.
+/// the variable that sets the deadline; an over-cap body is the neutral fixed-cap text (the
+/// inline data paths word it with `inline_err_text`); anything else is the error's own message.
 pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
+    if let Some(over) = err.downcast_ref::<restact::host::BodyTooLarge>() {
+        return format!(
+            "the host's response body is larger than {} bytes; it was not returned",
+            over.cap
+        );
+    }
     match err.downcast_ref::<restact::host::RequestTimedOut>() {
         Some(timeout) => format!(
             "the host request timed out after {}s (RESTACT_MCP_REQUEST_TIMEOUT_SECS); the \
@@ -648,6 +655,47 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     }
 }
 
+/// Why an inline data path refused an over-cap success body: it names the knob that sets the
+/// cap. `get_blob` is offered only for an object read, since it addresses data paths (not verb
+/// routes) and needs `RESTACT_MCP_FILE_ROOT`.
+fn body_too_large_text(cap: usize, object: bool) -> String {
+    let mut text = format!(
+        "the response body is larger than {cap} bytes, so it was not returned inline; raise \
+         RESTACT_MCP_MAX_BLOB_BYTES to read it"
+    );
+    if object {
+        text.push_str(
+            "; once it is raised, get_blob (needs RESTACT_MCP_FILE_ROOT) writes a large binary object \
+             to a file instead of returning it inline",
+        );
+    }
+    text
+}
+
+/// `host_err_text` for the inline data paths, where an over-cap body names its knob.
+pub(crate) fn inline_err_text(err: &anyhow::Error, object: bool) -> String {
+    match err.downcast_ref::<restact::host::BodyTooLarge>() {
+        Some(over) => body_too_large_text(over.cap, object),
+        None => host_err_text(err),
+    }
+}
+
+/// `host_failure` for the inline data paths: an over-cap body is a tool error naming the knob.
+pub(crate) fn inline_failure(err: anyhow::Error, object: bool) -> Result<CallToolResult, McpError> {
+    match err.downcast_ref::<restact::host::BodyTooLarge>() {
+        Some(over) => {
+            let detail = body_too_large_text(over.cap, object);
+            let mut result = CallToolResult::structured_error(json!({
+                "title": "body too large",
+                "detail": detail,
+            }));
+            result.content = vec![ContentBlock::text(detail)];
+            Ok(result)
+        }
+        None => host_failure(err),
+    }
+}
+
 /// The tool error for a deadline overrun (`err` is a `RequestTimedOut`).
 fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
     let detail = host_err_text(err);
@@ -662,7 +710,8 @@ fn timeout_tool_error(err: &anyhow::Error) -> CallToolResult {
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
-/// protocol-level `host call failed`.
+/// protocol-level `host call failed`. An over-cap body (`BodyTooLarge`) falls to that too,
+/// worded neutrally; the inline data paths use `inline_failure` instead.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
     if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
         return Ok(timeout_tool_error(&err));
@@ -1583,7 +1632,7 @@ pub async fn get_object_impl(
 ) -> Result<CallToolResult, McpError> {
     let invocation = match host.read_object(&args.path).await {
         Ok(invocation) => invocation,
-        Err(err) => return host_failure(err),
+        Err(err) => return inline_failure(err, true),
     };
     match invocation {
         Invocation::Ok { bytes, content_type, etag, .. } => {
@@ -4189,6 +4238,9 @@ mod tests {
             ("http://h", "/v1/a/b", Some("a/b")),
             ("http://h/api", "/api/v1/x", Some("x")),
             ("http://h/api", "/v1/x", None),
+            ("http://h/api/", "/api/v1/x", Some("x")),
+            ("http://h/api", "/api/operations/1", None),
+            ("http://h/api", "http://h/api/v1/x", Some("x")),
             ("http://h", "/v1/../admin", None),
             ("http://h", "/v1/reports:latest", None),
             ("http://h", "/v1/a%2Fb?x=1", None),

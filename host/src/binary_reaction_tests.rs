@@ -120,6 +120,22 @@ impl Fx {
         Fx::new_with(store, probe, runner, atomic, |_| {}).await
     }
 
+    /// [`Fx::new`] with alice replaced by an owner no other test shares, for tests that assert
+    /// the owner's tally on the durable PostgreSQL database. Returns the fixture and the subject.
+    async fn new_owned(store: Arc<dyn Store>, probe: &[u8], runner: &str) -> (Fx, String) {
+        let mut fx = Fx::new(store, probe, runner, false).await;
+        let who = format!("alice{}", fx.root);
+        fx.alice = token(&who);
+        (fx, who)
+    }
+
+    /// The stored length of a binary object, or `None` when it does not exist.
+    fn get_bytes_len(&self, path: &str) -> Option<usize> {
+        let attrs = self.st.store.get_attrs(path).expect("get_attrs");
+        if attrs.is_empty() { return None; }
+        attrs.get("$blob-size").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).map(|n| n as usize)
+    }
+
     /// [`Fx::new`] with a hook to configure the executor before it is shared.
     async fn new_with(store: Arc<dyn Store>, probe: &[u8], runner: &str, atomic: bool, cfg: impl FnOnce(&mut WasmtimeExecutor)) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
@@ -710,26 +726,50 @@ async fn br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth() {
     }
 }
 
-/// The storage quota is charged before the reaction runs, so a hook that writes bytes checks it
-/// against a tally that already holds the write that fired it.
+/// The bytes are held before the reaction runs, so a hook that writes bytes checks the cap
+/// against holdings that already include the write that fired it. Every run uses its own owner,
+/// because the PostgreSQL tally is durable and shared.
 #[tokio::test]
-async fn br15_the_storage_debit_precedes_the_reaction() {
+async fn br15_the_bytes_are_held_before_the_reaction() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
-    for b in backends() {
+    // Control: a cap of exactly 120 holds both writes (a double count of the PUT would not), so the
+    // hook's write is not refused for any other reason.
+    for b in crate::storage_quota_tests::backends(120) {
         let n = b.name;
-        let fx = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| e.set_storage_quota(Some(100))).await;
+        let (fx, who) = Fx::new_owned(b.store.clone(), &probe, &runner).await;
         let pattern = fx.probe_hook(&probe, "alice").await;
         let o = format!("{pattern}/q");
         let sixty = "z".repeat(60);
-        let body = format!(r#"{{"hook-ops":"setbytes text/plain {sixty}","$policy":{OPEN}}}"#);
+        let body = format!(r#"{{"hook-ops":"setbytesat {pattern}/q2 text/plain {sixty}","$policy":{OPEN}}}"#);
+        fx.must_put_json(&fx.alice, &o, &body).await;
+        let r = fx.put_bin(&fx.alice, &o, "image/png", &[7u8; 60]).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
+        let q2 = format!("{pattern}/q2");
+        assert_eq!(fx.get_bytes_len(&q2), Some(60), "[{n}] control: under a cap that fits both, the hook's write lands");
+        assert_eq!(b.store.owner_stored_bytes(&who).expect("held"), 120, "[{n}] control: both writes are held");
+    }
+    for b in crate::storage_quota_tests::backends(100) {
+        let n = b.name;
+        let (fx, who) = Fx::new_owned(b.store.clone(), &probe, &runner).await;
+        let pattern = fx.probe_hook(&probe, "alice").await;
+        let o = format!("{pattern}/q");
+        let sixty = "z".repeat(60);
+        // The hook writes a second object: a rewrite of its own would replace the held bytes, not add.
+        let body = format!(r#"{{"hook-ops":"setbytesat {pattern}/q2 text/plain {sixty}","$policy":{OPEN}}}"#);
         fx.must_put_json(&fx.alice, &o, &body).await;
         let m = fx.events(&o).len();
         let r = fx.put_bin(&fx.alice, &o, "image/png", &[7u8; 60]).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
         let names: Vec<String> = fx.events(&o).split_off(m).into_iter().map(|e| e.0).collect();
-        assert_eq!(names, ["onChange"], "[{n}] the hook's own 60 bytes do not fit beside the PUT's 60, so its write is refused");
-        assert!(fx.exec.quota_storage_exceeded("alice", 41).is_some(), "[{n}] the PUT's 60 bytes are on the tally");
-        assert!(fx.exec.quota_storage_exceeded("alice", 40).is_none(), "[{n}] and charged once, not twice");
+        assert_eq!(names, ["onChange"], "[{n}] the PUT publishes its event");
+        let q2 = format!("{pattern}/q2");
+        assert!(b.store.get_attrs(&q2).expect("get_attrs").is_empty(), "[{n}] the hook's 60 bytes do not fit beside the PUT's 60, so its write is refused");
+        assert_eq!(b.store.owner_stored_bytes(&who).expect("held"), 60, "[{n}] the PUT's 60 bytes are held, once");
+        // The hook's own operation, made directly as the owner, is refused for the storage quota, so
+        // that is why the hook's was; the detail tells the storage cap from the call and object caps.
+        let op = format!("setbytesat {q2} text/plain {sixty}");
+        let out = fx.run(&who, "run", &fx.p("direct"), &op);
+        assert!(out[0].starts_with("ERR:quota") && out[0].contains("storage quota"), "[{n}] the refusal is the storage quota: {out:?}");
     }
 }
 
@@ -738,13 +778,12 @@ async fn br15_the_storage_debit_precedes_the_reaction() {
 #[tokio::test]
 async fn br16_quota_and_governed_creation_refusals_fire_nothing() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
-    for b in backends() {
+    for b in crate::storage_quota_tests::backends(100) {
         let n = b.name;
-        let fx = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| {
-            e.set_storage_quota(Some(100));
-            e.set_governed_creation(true);
-        })
-        .await;
+        let mut fx = Fx::new_with(b.store.clone(), &probe, &runner, false, |e| e.set_governed_creation(true)).await;
+        // Its own owner: the PostgreSQL tally is durable and shared.
+        let who = format!("alice{}", fx.root);
+        fx.alice = token(&who);
         let o = fx.p("quota");
         fx.seed(&o, OPEN).await;
         let m = fx.mark(&o).await;
@@ -754,7 +793,7 @@ async fn br16_quota_and_governed_creation_refusals_fire_nothing() {
         let m = fx.mark(&o).await;
         let r = fx.put_bin(&fx.alice, &o, "image/png", &[1u8; 200]).await;
         assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] {}", r.body);
-        let out = fx.run("alice", "run", &o, "setbytesn image/png 200");
+        let out = fx.run(&who, "run", &o, "setbytesn image/png 200");
         assert!(out[0].starts_with("ERR:quota"), "[{n}] a verb's write is refused too: {out:?}");
         let d = fx.since(&o, &m).await;
         assert!(d.events.is_empty() && d.hooks() == (0, 0, 0), "[{n}] a quota refusal fires nothing: {:?}", d.names());

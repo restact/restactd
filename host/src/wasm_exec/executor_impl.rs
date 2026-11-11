@@ -56,6 +56,9 @@ impl Executor for WasmtimeExecutor {
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         WasmtimeExecutor::object_fire_created(self, object_path, principal)
     }
+    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
+        WasmtimeExecutor::object_publish_created(self, object_path, principal)
+    }
     fn object_discard_created(&self, object_path: &str) {
         WasmtimeExecutor::object_discard_created(self, object_path)
     }
@@ -349,9 +352,6 @@ impl Executor for WasmtimeExecutor {
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         WasmtimeExecutor::quota_debit(self, tenant, fuel)
-    }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        WasmtimeExecutor::quota_storage_exceeded(self, tenant, additional)
     }
     fn secret_mount_put(
         &self,

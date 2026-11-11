@@ -275,26 +275,25 @@ async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
     });
 }
 
-// 15 (empty snapshot)
-/// An `onDelete` whose pre-delete snapshot is empty cannot come from a committed delete; if it
-/// ever appears it is refused as `not-readable`, and the hook does not run.
+// 15 (empty read set)
+/// An `onDelete` whose carried read set admits nobody is refused as `not-readable`, and the hook does
+/// not run.
 #[tokio::test]
-async fn an_empty_pre_delete_snapshot_skips_the_hook() {
+async fn an_empty_pre_delete_read_set_skips_the_hook() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onDelete", gx.root());
         gx.hook(&route, "del").await;
         let obj = format!("{}/9", gx.root());
         let payload = json!({"event": "onDelete", "object": obj});
-        let empty = std::collections::BTreeMap::new();
-        // Control: a non-empty snapshot that admits bob (no `$policy`) fires.
-        let mut open = std::collections::BTreeMap::new();
-        open.insert("k".to_string(), serde_json::Value::from("v".to_string()));
+        let empty = crate::policy::PreDeleteRead::deny_all();
+        // Control: a set that admits everyone fires.
+        let open = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
         crate::wasm_exec::fire_hook(gx.exec.ctx(), &obj, "onDelete", payload.clone(), None, Some(&open));
-        assert!(gx.fired("del", &obj).await, "control: the hook fires for a readable snapshot: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        assert!(gx.fired("del", &obj).await, "control: the hook fires for a readable set: {}", gx.hits_of(&gx.bob, &gx.tag).await);
         let other = format!("{}/8", gx.root());
         let (layer, _g) = capture();
         crate::wasm_exec::fire_hook(gx.exec.ctx(), &other, "onDelete", json!({"object": other}), None, Some(&empty));
-        assert!(!gx.fired("del", &other).await, "an empty snapshot skips");
+        assert!(!gx.fired("del", &other).await, "an empty set skips");
         let lines = hook_lines(&layer);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].2.ends_with("cannot read the object, reason=not-readable"), "{lines:?}");
