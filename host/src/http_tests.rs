@@ -31560,34 +31560,53 @@ mod live_floor_tests {
         assert!(text.contains("event: onDelete"), "a subscriber that stayed connected gets the boundary: {text:?}");
     }
 
+    /// A host with no auth configured sharing one bus with its executor. Under auth the per-event read gate drops
+    /// an event of an object that is already gone, which is not what these streams test.
+    fn open_state_shared_bus() -> Arc<AppState> {
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+        let bus = exec.event_bus();
+        let mut st = mk_state(Arc::new(exec), None, Default::default());
+        Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
+        st
+    }
+
+    async fn open_sse_anon(state: &Arc<AppState>, topic: &str, subtree: bool) -> (StatusCode, axum::body::BodyDataStream) {
+        let uri = if subtree { format!("/v1/{topic}?scope=subtree") } else { format!("/v1/{topic}") };
+        let req = Request::builder().method("GET").uri(uri).header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        (resp.status(), resp.into_body().into_data_stream())
+    }
+
     /// A stream open across the delete keeps the pre-delete event its node had not yet drained, in seq order, then
     /// the onDelete (ADR-0156 D6); the streams opened after the delete drop such an event (tests above).
     #[tokio::test]
     async fn a_connected_exact_stream_keeps_a_buffered_pre_delete_event() {
-        let st = auth_state_shared_bus();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, "/v1/rooms/lf5", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
-        let (status, mut stream) = open_sse(&st, "rooms/lf5", &alice, false).await;
+        let st = open_state_shared_bus();
+        assert_eq!(put_raw(&st, "/v1/rooms/lf5", "application/json", br#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+        let (status, mut stream) = open_sse_anon(&st, "rooms/lf5", false).await;
         assert_eq!(status, StatusCode::OK);
         let _ = read_until(&mut stream, "event: onCreate").await;
         st.event_bus.publish("rooms/lf5", "last-note", "{\"m\":\"buffered\"}");
-        assert_eq!(delete_as(&st, "/v1/rooms/lf5", &alice).await, StatusCode::NO_CONTENT);
-        let text = read_until(&mut stream, "event: onDelete").await;
+        assert_eq!(delete(&st, "/v1/rooms/lf5").await, StatusCode::NO_CONTENT);
+        // Re-created, so the per-event read gate (which looks at the current object) admits the old event.
+        assert_eq!(put_raw(&st, "/v1/rooms/lf5", "application/json", br#"{"k":"again"}"#).await.0, StatusCode::CREATED);
+        let text = read_until(&mut stream, "id: 4").await;
         let (note, del) = (text.find("event: last-note"), text.find("event: onDelete"));
         assert!(note.is_some() && del.is_some() && note < del, "the buffered event arrives before the onDelete: {text:?}");
     }
 
     #[tokio::test]
     async fn a_connected_subtree_stream_keeps_a_buffered_pre_delete_event() {
-        let st = auth_state_shared_bus();
-        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-        assert_eq!(put_json_as(&st, "/v1/rsub2", &alice, br#"{"k":"anchor"}"#).await, StatusCode::CREATED);
-        assert_eq!(put_json_as(&st, "/v1/rsub2/c1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
-        let (status, mut stream) = open_sse(&st, "rsub2", &alice, true).await;
+        let st = open_state_shared_bus();
+        assert_eq!(put_raw(&st, "/v1/rsub2", "application/json", br#"{"k":"anchor"}"#).await.0, StatusCode::CREATED);
+        assert_eq!(put_raw(&st, "/v1/rsub2/c1", "application/json", br#"{"k":"v"}"#).await.0, StatusCode::CREATED);
+        let (status, mut stream) = open_sse_anon(&st, "rsub2", true).await;
         assert_eq!(status, StatusCode::OK);
         st.event_bus.publish("rsub2/c1", "last-note", "{\"m\":\"buffered\"}");
-        assert_eq!(delete_as(&st, "/v1/rsub2/c1", &alice).await, StatusCode::NO_CONTENT);
+        assert_eq!(delete(&st, "/v1/rsub2/c1").await, StatusCode::NO_CONTENT);
+        assert_eq!(put_raw(&st, "/v1/rsub2/c1", "application/json", br#"{"k":"again"}"#).await.0, StatusCode::CREATED);
         let text = read_until(&mut stream, "event: onDelete").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
         let (note, del) = (text.find("event: last-note"), text.find("event: onDelete"));
         assert!(note.is_some() && del.is_some() && note < del, "the buffered event arrives before the onDelete: {text:?}");
     }
