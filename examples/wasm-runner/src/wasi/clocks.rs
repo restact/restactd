@@ -23,7 +23,7 @@ impl monotonic_clock::Host for InertWasi {
         self.subscribe_duration(when.saturating_sub(now()?))
     }
     fn subscribe_duration(&mut self, ns: u64) -> wasmtime::Result<Resource<Pollable>> {
-        Ok(self.table.push(Pollable::Clock(outer::subscribe_duration(ns)?))?)
+        self.subscribe_clock(ns)
     }
 }
 

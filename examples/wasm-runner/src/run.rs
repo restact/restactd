@@ -59,8 +59,7 @@ pub fn run(mut frame: Vec<u8>, input_at: usize) -> Result<Vec<u8>, Failure> {
 
     let verb = match PluginObjectComposeEventLlm::instantiate(&mut store, &component, &linker) {
         Ok(v) => v,
-        Err(e) if store.data().limiter.denied() || e.downcast_ref::<Trap>().is_some() => return Err(classify(&store.data().limiter, &e)),
-        Err(e) => return Err(internal(e)),
+        Err(e) => return Err(classify(&store.data().limiter, &e)),
     };
     match verb.call_invoke(&mut store, &input) {
         Ok(Ok(bytes)) => Ok(bytes),

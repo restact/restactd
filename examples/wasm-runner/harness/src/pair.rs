@@ -12,7 +12,7 @@ use crate::frame::{self, Envelope, RunHeader};
 
 /// What the outer store may grow to. The runner declares its own linear-memory maximum; this only
 /// keeps a runaway runner from taking the test machine.
-const OUTER_MEMORY: usize = 1024 * 1024 * 1024;
+const OUTER_MEMORY: usize = 2112 * 1024 * 1024;
 
 pub struct Pair {
     engine: Engine,

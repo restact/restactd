@@ -1,6 +1,6 @@
 //! The runner's own imports of the host's clocks, randomness and polling. The runtime build forwards
 //! to them; the compiler build never runs inner code, so its stand-ins only keep the types shared.
-#[cfg(not(feature = "compiler"))]
+#[cfg(all(not(feature = "compiler"), not(test)))]
 mod real {
     // The runner's own imports at the version Rust's std already uses, so the component imports each
     // interface once.
@@ -54,8 +54,50 @@ mod real {
         Ok(poll::poll(ps))
     }
 }
-#[cfg(not(feature = "compiler"))]
+#[cfg(all(not(feature = "compiler"), not(test)))]
 pub use real::*;
+
+// The unit tests run natively, where the runner's imports do not exist: an outer host that answers
+// everything at once, so a test sees what the runner itself decides.
+#[cfg(all(not(feature = "compiler"), test))]
+mod fake {
+    pub struct Pollable;
+    pub fn mono_now() -> wasmtime::Result<u64> {
+        Ok(0)
+    }
+    pub fn wall_now() -> wasmtime::Result<(u64, u32)> {
+        Ok((0, 0))
+    }
+    pub fn subscribe_duration(_: u64) -> wasmtime::Result<Pollable> {
+        Ok(Pollable)
+    }
+    pub fn random_bytes(len: u64) -> wasmtime::Result<Vec<u8>> {
+        Ok(vec![0; len as usize])
+    }
+    pub fn random_u64() -> wasmtime::Result<u64> {
+        Ok(0)
+    }
+    pub fn insecure_bytes(len: u64) -> wasmtime::Result<Vec<u8>> {
+        Ok(vec![0; len as usize])
+    }
+    pub fn insecure_u64() -> wasmtime::Result<u64> {
+        Ok(0)
+    }
+    pub fn insecure_seed() -> wasmtime::Result<(u64, u64)> {
+        Ok((0, 0))
+    }
+    pub fn ready(_: &Pollable) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+    pub fn block(_: &Pollable) -> wasmtime::Result<()> {
+        Ok(())
+    }
+    pub fn poll(ps: &[&Pollable]) -> wasmtime::Result<Vec<u32>> {
+        Ok((0..u32::try_from(ps.len())?).collect())
+    }
+}
+#[cfg(all(not(feature = "compiler"), test))]
+pub use fake::*;
 
 #[cfg(feature = "compiler")]
 mod stand_in {

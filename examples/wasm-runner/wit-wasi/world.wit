@@ -15,6 +15,8 @@ world inner {
   import wasi:cli/terminal-stderr@0.2.12;
   import wasi:clocks/monotonic-clock@0.2.12;
   import wasi:clocks/wall-clock@0.2.12;
+  import wasi:filesystem/preopens@0.2.12;
+  import wasi:filesystem/types@0.2.12;
   import wasi:io/error@0.2.12;
   import wasi:io/poll@0.2.12;
   import wasi:io/streams@0.2.12;

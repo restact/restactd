@@ -25,11 +25,20 @@ pub const MAX_POLL_LIST: usize = 10_000;
 pub const MAX_STREAM_WRITE: usize = 64 * 1024;
 pub const MAX_BLOCKING_WRITE: usize = 4096;
 
-/// A pollable: always ready, or a wait in the host's own clock.
+/// A pollable, laid out as stock's: each is a child of the entry it waits on, so a stream cannot be
+/// dropped under its pollable, a clock subscription costs two table entries, and `poll` answers in
+/// parent order. `parent` is that entry's table index.
 pub enum Pollable {
-    Ready,
-    Clock(outer::Pollable),
+    /// A stream's: always ready.
+    Ready { parent: u32 },
+    /// A wait in the host's clock. A zero duration is not ready on its first look, as in stock, and is
+    /// ready ever after without asking the host.
+    Clock { parent: u32, wait: outer::Pollable, zero: bool, yielded: bool },
 }
+/// The hidden entry a clock subscription's pollable is the child of.
+pub struct Deadline;
+pub struct Descriptor;
+pub struct DirectoryEntryStream;
 pub struct InputStream;
 pub struct OutputStream;
 pub struct IoError;
@@ -42,6 +51,8 @@ pub(crate) mod bindings {
         imports: { default: trappable },
         with: {
             "wasi:io/poll.pollable": super::Pollable,
+            "wasi:filesystem/types.descriptor": super::Descriptor,
+            "wasi:filesystem/types.directory-entry-stream": super::DirectoryEntryStream,
             "wasi:io/streams.input-stream": super::InputStream,
             "wasi:io/streams.output-stream": super::OutputStream,
             "wasi:io/error.error": super::IoError,
@@ -65,6 +76,28 @@ impl InertWasi {
     }
 }
 
+impl InertWasi {
+    pub(crate) fn subscribe_stream<T: 'static>(&mut self, stream: &wasmtime::component::Resource<T>) -> wasmtime::Result<wasmtime::component::Resource<Pollable>> {
+        Ok(self.table.push_child(Pollable::Ready { parent: stream.rep() }, stream)?)
+    }
+
+    pub(crate) fn subscribe_clock(&mut self, ns: u64) -> wasmtime::Result<wasmtime::component::Resource<Pollable>> {
+        let wait = outer::subscribe_duration(ns)?;
+        let parent = self.table.push(Deadline)?;
+        let pollable = Pollable::Clock { parent: parent.rep(), wait, zero: ns == 0, yielded: false };
+        Ok(self.table.push_child(pollable, &parent)?)
+    }
+
+    /// One look at a pollable: whether it is ready now.
+    pub(crate) fn look(&mut self, r: &wasmtime::component::Resource<Pollable>) -> wasmtime::Result<bool> {
+        match self.table.get_mut(r)? {
+            Pollable::Ready { .. } => Ok(true),
+            Pollable::Clock { zero: true, yielded, .. } => Ok(std::mem::replace(yielded, true)),
+            Pollable::Clock { wait, .. } => outer::ready(wait),
+        }
+    }
+}
+
 pub(crate) fn refused<T>(what: impl std::fmt::Display) -> wasmtime::Result<T> {
     Err(wasmtime::Error::msg(what.to_string()))
 }
@@ -73,15 +106,12 @@ pub(crate) fn refused<T>(what: impl std::fmt::Display) -> wasmtime::Result<T> {
 /// their caps before their argument is lifted.
 pub fn add_to_linker<T: 'static>(linker: &mut Linker<T>, get: fn(&mut T) -> &mut InertWasi) -> wasmtime::Result<()> {
     bindings::Inner::add_to_linker::<T, HasSelf<InertWasi>>(linker, get)?;
-    io::shadow_list_calls(linker, get)?;
-    filesystem::add_to_linker(linker)
+    io::shadow_list_calls(linker, get)
 }
 
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
-
-    use super::filesystem::DESCRIPTOR_METHODS;
 
     /// The vendored WIT is `wasmtime-wasi 50.0.1`'s `src/p2/wit/deps`, byte for byte.
     const PINNED: &[(&str, &str, &str)] = &[
@@ -99,23 +129,5 @@ mod tests {
             let got: String = Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(&got, want, "wit-wasi/deps/{name}.wit differs from wasmtime-wasi 50.0.1");
         }
-    }
-
-    #[test]
-    fn the_filesystem_shim_names_every_function_of_the_vendored_interface() {
-        let wit = include_str!("../../wit-wasi/deps/filesystem.wit");
-        let (head, rest) = wit.split_once("resource descriptor {").expect("descriptor resource");
-        let (body, tail) = rest.split_once("resource directory-entry-stream {").expect("directory-entry-stream resource");
-        let funcs = |s: &str| -> Vec<String> {
-            s.lines().filter_map(|l| l.trim().split_once(": func(")).map(|(n, _)| n.trim().to_string()).collect()
-        };
-        let mut want: Vec<String> = funcs(body);
-        want.sort();
-        let mut have: Vec<String> = DESCRIPTOR_METHODS.iter().map(|s| (*s).to_string()).collect();
-        have.sort();
-        assert_eq!(have, want, "descriptor methods");
-        assert_eq!(funcs(tail.split("interface preopens").next().expect("types tail")), ["read-directory-entry", "filesystem-error-code"]);
-        assert_eq!(funcs(head), Vec::<String>::new());
-        assert_eq!(funcs(tail.split("interface preopens").nth(1).expect("preopens")), ["get-directories"]);
     }
 }
