@@ -676,14 +676,22 @@ mod key_cap {
     }
 
     async fn post(st: &Arc<AppState>, who: &str, key: &[u8]) -> (StatusCode, String) {
-        let req = Request::builder()
+        post_with(st, Some(who), key, &[]).await
+    }
+
+    /// `who: None` sends no credential (an anonymous caller under configured auth).
+    async fn post_with(st: &Arc<AppState>, who: Option<&str>, key: &[u8], extra: &[(&str, &str)]) -> (StatusCode, String) {
+        let mut b = Request::builder()
             .method("POST")
             .uri("/v1/idem:cap")
-            .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)))
-            .header("idempotency-key", header::HeaderValue::from_bytes(key).unwrap())
-            .body(Body::empty())
-            .unwrap();
-        let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
+            .header("idempotency-key", header::HeaderValue::from_bytes(key).unwrap());
+        if let Some(who) = who {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
+        }
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         (status, String::from_utf8_lossy(&bytes).to_string())
@@ -753,10 +761,46 @@ mod key_cap {
         assert!(matches!(st.shared.idem_claim(&ck("alice", &long)), IdemOutcome::Claimed), "the refused request left a claim behind");
         st.shared.idem_release(&ck("alice", &long));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
 
-        // Positive control: the 255-byte key does claim, run, and push the oldest entry out.
+    /// Control for the test above, on a fresh full table with no probe claims: a real claim evicts.
+    #[tokio::test]
+    async fn a_255_byte_key_on_a_full_table_does_evict_the_oldest_settled_result() {
+        let (st, runs) = counting_state();
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES {
+            let k = ck("bob", &format!("done-{i}"));
+            assert!(matches!(st.shared.idem_claim(&k), IdemOutcome::Claimed));
+            st.shared.idem_commit(&k, b"bob-result".to_vec());
+        }
         let (s, b) = post(&st, "alice", "k".repeat(LIMIT).as_bytes()).await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
-        assert!(matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Claimed), "control: a real claim on a full table evicts the oldest settled entry");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Claimed), "a real claim on a full table evicts the oldest settled entry");
+    }
+
+    #[tokio::test]
+    async fn an_over_long_key_is_refused_in_async_mode_and_starts_no_operation() {
+        let (st, runs) = counting_state();
+        let pref = [("prefer", "respond-async")];
+        let (s, b) = post_with(&st, Some("alice"), "k".repeat(LIMIT + 1).as_bytes(), &pref).await;
+        assert_refused(s, &b);
+        let (s, b) = call_get(&st, "alice", "/operations").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(!b.contains("callId"), "a refused async request created an operation: {b}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the action ran");
+        // Positive control: the 255-byte key with the same Prefer starts an operation.
+        let (s, b) = post_with(&st, Some("alice"), "k".repeat(LIMIT).as_bytes(), &pref).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_caller_under_auth_is_refused_for_an_over_long_key() {
+        let (st, runs) = counting_state();
+        let (s, b) = post_with(&st, None, "k".repeat(LIMIT + 1).as_bytes(), &[]).await;
+        assert_refused(s, &b);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        // Positive control: a 255-byte key from an anonymous caller is ignored and the action runs.
+        let (s, b) = post_with(&st, None, "k".repeat(LIMIT).as_bytes(), &[]).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
     }
 }

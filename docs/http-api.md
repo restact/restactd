@@ -800,12 +800,12 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 
 ### Idempotency
 
-For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes (counted as bytes, so a
-multibyte value counts by its encoded length); a longer one is `400` `invalid-input` naming the header, and
-nothing is claimed or run. A repeat by the same authenticated caller on
+For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes (a multibyte value counts by its
+encoded length); a longer one is `400` `invalid-input` naming the header, for every caller (an anonymous one
+included) and with `Prefer: respond-async` too, and nothing is claimed, started or run. A repeat by the same authenticated caller on
 the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
-runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
+runs normally. Anonymous callers share one identity, so their key (within the cap) is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`

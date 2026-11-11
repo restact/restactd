@@ -279,7 +279,7 @@ pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 
 /// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap. Measured on the raw
 /// header bytes (before any UTF-8/ASCII check) so no value escapes it; a non-ASCII key within the cap is
-/// still ignored as before.
+/// ignored.
 pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option<String>, Box<Response>> {
     let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
     if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
