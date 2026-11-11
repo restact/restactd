@@ -699,7 +699,7 @@ impl WasmtimeExecutor {
             invoker: Principal::anonymous(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
-            setter_refusal: None,
+            http: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,

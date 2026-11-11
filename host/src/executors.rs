@@ -179,6 +179,20 @@ pub(crate) trait Executor: Send + Sync {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError>;
 
+    /// [`Self::invoke`] for an HTTP request root (ADR-0161 D8): the entry is the root frame's
+    /// request and its cost account is the quota key. A verb that is not an HTTP verb answers
+    /// `200` and its bytes. Never a second path: each backend runs its `invoke` path.
+    // Consumer: the HTTP edge's verb dispatch (ADR-0161 D8).
+    #[allow(dead_code)]
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError>;
+
     /// Verb descriptors for the discovery document.
     fn descriptors(&self) -> Vec<VerbInfo>;
 

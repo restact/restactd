@@ -118,7 +118,7 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
                 "rest-act:plugin/object@0.1.0".to_string(),
             ],
             allowed_calls: Default::default(),
-            policy: Policy::default_for("alice"),
+            policy: Policy::owner_only("alice"),
             granted_compose: false,
             granted_data: true,
             granted_event: false,
@@ -197,8 +197,9 @@ fn a_plain_verb_answers_200_and_the_bytes_invoke_returns() {
 #[test]
 fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     use crate::process_exec::ProcessExecutor;
-    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let dir = tempfile::tempdir().expect("tempdir");
+    // The worker reads the same directory, so the parent's registry must persist to it.
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("store"));
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");

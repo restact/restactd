@@ -1344,7 +1344,35 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
-        let label = principal.label().to_string();
+        self.invoke_keyed(route, required, principal, input, principal.label())
+    }
+
+    // The entry's account keys the parent-side quota; the worker runs the same tree as `invoke`.
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        let account = entry.cost_account(principal.label()).to_string();
+        let body = self.invoke_keyed(route, required, principal, input, &account)?;
+        Ok(crate::http_verb::frame::HttpOutcome { status: 200, headers: Vec::new(), content_type: None, body })
+    }
+}
+
+impl ProcessExecutor {
+    /// `Executor::invoke` with the parent-side quota keyed on `account`.
+    fn invoke_keyed(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        account: &str,
+    ) -> Result<Vec<u8>, InvokeError> {
+        let label = account.to_string();
         // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
         // seam — under process isolation THIS impl IS that seam (the
         // wasmtime backend's own `invoke` never runs for a process-isolated

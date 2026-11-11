@@ -794,7 +794,7 @@ pub(crate) fn fire_hook(
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, resolved, None);
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
     // worker's response, and the parent debits it, so the charge is the same on both backends.
@@ -1064,9 +1064,10 @@ struct HostState {
     /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
-    /// The first refused `response` setter of this frame, kept so a verb that swallows the error
-    /// still ends in `500 invalid-verb-response` (ADR-0161 D6).
-    setter_refusal: Option<String>,
+    /// This frame's HTTP request and sticky first refusal (ADR-0161 D8, D9). The root frame carries
+    /// the `invoke_http` entry, every other frame the synthetic request of its kind; `None` only
+    /// on a frame built outside the invoke path, which sees its kind's method.
+    http: Option<crate::http_verb::frame::HttpFrame>,
 }
 
 /// Loaded object-data state for one component invocation (ADR-0023).
@@ -3642,7 +3643,7 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 /// kind's method, `header()` refuses every name, and a setter is refused for the rest of the frame.
 impl rest_act::plugin::request::Host for HostState {
     fn method(&mut self) -> String {
-        self.kind.method().to_string()
+        self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
     }
     fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
         // The name is the guest's, so the echo is bounded: the tree keeps each distinct detail.
@@ -3661,7 +3662,8 @@ impl rest_act::plugin::request::Host for HostState {
 impl HostState {
     fn refuse_setter(&mut self, call: &str) -> InvocationError {
         let detail = format!("{call} is available only to a verb deployed with http=true");
-        self.setter_refusal.get_or_insert_with(|| detail.clone());
+        let kind = self.kind;
+        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind, None)).refuse(&detail);
         ie("invalid-verb-response", detail)
     }
 }
@@ -4107,12 +4109,10 @@ fn instantiate_and_call(
     // deadline and may return before the next epoch check. A success past the limit is a timeout.
     // A guest error after a cut wait needs no conversion: it commits nothing anyway.
     let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
-    // A refused setter outlives the verb swallowing it; a trap or a limit still wins.
-    let r = match (r, store.data().setter_refusal.as_ref()) {
-        (Ok(_) | Err(InvokeError::Guest { .. }), Some(detail)) => {
-            Err(InvokeError::Refused { code: "invalid-verb-response".to_string(), detail: detail.clone() })
-        }
-        (r, _) => r,
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
+    let r = match store.data().http.as_ref() {
+        Some(h) => h.settle(r),
+        None => r,
     };
     (r, store)
 }
@@ -4421,7 +4421,7 @@ fn invoke_core(
     let (object_path, verb) = split_route(route);
     let resolved = resolve_route_def(&ctx.registry, object_path, verb)?;
     let result = invoke_core_resolved(
-        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved,
+        ctx, route, input, pool, llm_calls, tree_deadline, delegation_refusal, call_stack, principal, invoker, actor, caller, resolved, None,
     )
     .map_err(rewrite_not_deployed);
     // A composed child is judged at its own boundary, so its caller never reads a forged code.
@@ -4463,6 +4463,9 @@ fn invoke_core_resolved(
     // The concrete `route` is the call-stack identity, so two distinct target objects sharing one
     // `{id}` definition are not a cycle.
     resolved: (Arc<DeployedVerb>, String, String),
+    // The root's explicit HTTP entry (ADR-0161 D8): used only when the call stack is empty. A
+    // composed child and a lifecycle hook tree pass `None` and see the synthetic request.
+    entry: Option<&crate::http_verb::frame::HttpEntry>,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     let (object_path, _verb) = split_route(route);
     let (dv, def_path, route_pattern) = resolved;
@@ -4470,10 +4473,11 @@ fn invoke_core_resolved(
     // Representation-negotiation context (ADR-0053): only the ROOT frame (the
     // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
     // representation; a composed sub-verb gets `None`.
-    let request = if call_stack.lock_safe().is_empty() {
-        crate::request::current()
-    } else {
-        None
+    let is_root = call_stack.lock_safe().is_empty();
+    let request = if is_root { crate::request::current() } else { None };
+    let http_frame = match entry {
+        Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
+        _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
     };
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
@@ -4705,9 +4709,9 @@ fn invoke_core_resolved(
                 effective,
                 fan_out: 0,
                 data,
-                request,
+                request: request.clone(),
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
-                setter_refusal: None,
+                http: Some(http_frame),
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -4744,6 +4748,10 @@ fn invoke_core_resolved(
                     // A failed frame landed nothing, so there is nothing to read back.
                     let landed = if r.is_ok() { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
                     call_stack.end_frame(&d.blob_holds, &landed);
+                }
+                // The one channel the edge reads for a response content type (D8).
+                if let (Some(h), Some(req)) = (store.data().http.as_ref(), request.as_ref()) {
+                    h.finish_root(req);
                 }
                 (r, store)
             });
@@ -5065,7 +5073,7 @@ fn invoke_native(
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
-        setter_refusal: None,
+        http: None,
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
@@ -5398,7 +5406,39 @@ impl WasmtimeExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
-        let tenant = principal.label().to_string();
+        self.invoke_entered(route, required, principal, input, None)
+    }
+
+    /// `invoke` for an HTTP request root (ADR-0161 D8): the same path with the entry as the root
+    /// frame's request and its cost account as the quota key, then the outcome extracted.
+    #[allow(dead_code)] // consumed through the trait by the HTTP edge (ADR-0161 D8)
+    pub(crate) fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> std::result::Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        // The content-type channel is the request context; make one when the caller has none.
+        let (ctx, own) = match crate::request::current() {
+            Some(c) => (c, false),
+            None => (Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new())), true),
+        };
+        let run = || self.invoke_entered(route, required, principal, input, Some(&entry));
+        let body = if own { crate::request::with_request(ctx.clone(), run) } else { run() }?;
+        Ok(crate::http_verb::frame::HttpOutcome { status: 200, headers: Vec::new(), content_type: ctx.response_content_type(), body })
+    }
+
+    fn invoke_entered(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: Option<&crate::http_verb::frame::HttpEntry>,
+    ) -> std::result::Result<Vec<u8>, InvokeError> {
+        let tenant = entry.map_or(principal.label(), |e| e.cost_account(principal.label())).to_string();
         let (object_path, verb) = split_route(route);
         // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
         // `restact.invoke` span below records as `restact.verb.route`
@@ -5491,6 +5531,7 @@ impl WasmtimeExecutor {
             principal,
             crate::delegation::invoke_actor(),
             resolved,
+            entry,
         );
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit(&tenant, consumed);
@@ -5542,6 +5583,7 @@ impl WasmtimeExecutor {
             principal,
             crate::delegation::invoke_actor(),
             resolved,
+            None,
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
@@ -5554,6 +5596,7 @@ impl WasmtimeExecutor {
 /// Establish the shared compute budget (from the root verb's fuel limit) and an
 /// empty call stack, run the verb tree as a request root, and return the result
 /// plus the total fuel the whole tree consumed.
+#[allow(clippy::too_many_arguments)]
 fn run_tree(
     ctx: &ExecCtx,
     route: &str,
@@ -5564,6 +5607,7 @@ fn run_tree(
     actor: Option<String>,
     // The definition the caller resolved and checked (kind, fuel, authority): the run never re-resolves.
     resolved: (Arc<DeployedVerb>, String, String),
+    entry: Option<&crate::http_verb::frame::HttpEntry>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
@@ -5596,7 +5640,7 @@ fn run_tree(
         kind: None,
     };
     let result = invoke_core_resolved(
-        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved,
+        ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
     )
     .map_err(rewrite_not_deployed);
     let result = gate_guest_codes(result, &delegation_refusal);
@@ -6111,7 +6155,7 @@ mod llm_call_site_tests {
             data: None,
             request: None,
             script_heap: None,
-            setter_refusal: None,
+            http: None,
         }
     }
 
@@ -6318,7 +6362,7 @@ mod script_blob_read_tests {
             }),
             request: None,
             script_heap,
-            setter_refusal: None,
+            http: None,
         }
     }
 

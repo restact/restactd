@@ -14,6 +14,10 @@ pub(crate) mod response;
 #[cfg(test)]
 mod response_tests;
 
+// Consumers: the executors' `invoke_http` and the response setters (ADR-0161 D8).
+#[allow(dead_code)]
+pub(crate) mod frame;
+
 #[cfg(test)]
 pub(crate) mod frame_tests;
 

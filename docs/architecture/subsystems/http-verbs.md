@@ -4,6 +4,7 @@ name: 'HTTP-shaped verbs: configuration, deployment, responses and webhook verif
 sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
+  - path: host/src/http_verb/frame.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
   - path: host/src/management.rs
@@ -129,6 +130,18 @@ detail names the rule and the field, never the value the verb supplied.
 - **Assembled checks.** `check_response` runs every field rule and the cross-field ones: a `204`
   has no body, `Location` comes only with `201`, `302` or `303`, and a `302` or `303` needs both a
   `Location` and a grant.
+
+## The root frame
+
+`Executor::invoke_http` is `invoke` plus an explicit `HttpEntry` (the method, and a cost account that
+defaults to the caller's label) and an `HttpOutcome` (status, header fields, content type, body)
+extracted afterwards. It runs the same path on each backend, so the refusals, the quota check and the
+debit are the ones `invoke` makes; the account only changes the quota key. `frame.rs` holds the
+frame's state. The root frame's request is the entry, for every verb kind; every other frame, a
+lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
+thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
+or limit outcome wins over it. A root frame writes its content type through `RequestContext` when it
+returns, the one place the edge reads. A verb that is not an HTTP verb answers `200` and its bytes.
 
 ## Webhook schemes and the MAC
 
