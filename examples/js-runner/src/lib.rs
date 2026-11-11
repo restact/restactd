@@ -139,6 +139,11 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>),
     let mut after_trip: u32 = 0;
     rt.set_interrupt_handler(Some(Box::new(move || {
         ticks = ticks.saturating_add(1);
+        // Read the monotonic clock and discard it, so a host with no fuel or epochs can end a
+        // runaway script by trapping in its clock import at its deadline. On the costliest simple
+        // loop measured the handler runs about every 7.8M fuel (under a millisecond), and the read
+        // costs well under 1%.
+        core::hint::black_box(std::time::Instant::now());
         if ticks > max_ticks {
             flag.set(true);
         }
