@@ -37,10 +37,14 @@ t "false true false false" host/src/quota.rs
 t "false true false false" host/src/pg/x.rs
 t "false true false false" host/src/pg/migrations/0007_x.sql
 t "false true false false" host/src/store.rs
-t "false true false false" host/src/grants.rs host/src/grants_exchange_tests.rs
-t "false true false false" host/src/delegation.rs host/src/delegation_edge_tests.rs
-t "false true false false" host/src/delegation_provenance_tests.rs   # prov_ filter
-t "false true false false" host/src/delegation_actor_tests.rs        # idactor_ filter
+t "false true false false" host/src/grants.rs host/src/tests/grants_exchange_tests.rs
+t "false true false false" host/src/delegation.rs host/src/tests/delegation_edge_tests.rs
+t "false true false false" host/src/tests/delegation_provenance_tests.rs   # prov_ filter
+t "false true false false" host/src/tests/delegation_actor_tests.rs        # idactor_ filter
+# boot.rs, server/serve.rs and worker.rs carry `feature = "postgres"` text; the other host modules are on a path rule.
+for p in boot server/serve worker; do t "false true false false" "host/src/$p.rs"; done
+for p in custom_routes demo edge_auth sse server/dispatch server/middleware server/router server/access_log; do t "false true false false" "host/src/$p.rs"; done
+t "$F" host/src/server.rs                                              # mod declarations only
 t "false false true false" host/src/cli/token.rs                       # restactd token mint: plugins-e2e mints its tokens with it
 t "false true true true" host/src/provenance.rs                      # code under the prov_ tests; also read by the bridge/plugins (review I2)
 t "false true false false" scripts/postgres-test.sh

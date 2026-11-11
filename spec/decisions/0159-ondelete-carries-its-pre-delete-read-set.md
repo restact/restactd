@@ -252,7 +252,7 @@ modes.
   no 8-argument overload: nothing is deployed, so there is nothing to stay compatible with, and an
   older binary against a migrated database cannot publish.
 - **Code.** `policy.rs` (the type, admission, encoding), `wasm_exec/data.rs`, `wasm_exec.rs`,
-  `events.rs`, `registrations.rs`, `lib.rs`, `pg/events.rs`, `pg/mod.rs`, the executor trait and its
+  `events.rs`, `registrations.rs`, `sse.rs`, `pg/events.rs`, `pg/mod.rs`, the executor trait and its
   implementations, and their tests.
 - **Docs.** `docs/http-api.md` (the "on PostgreSQL every `onDelete` delivery is skipped" sentence),
   `docs/configuration.md` (`RESTACT_EVENT_RING_MAX_BYTES` no longer counts a snapshot;
@@ -305,5 +305,5 @@ Chris Byrd decided Q1-Q6 on 2026-11-10 (Q4 after the others).
   stackumi/restact#112.
 - `host/src/wasm_exec/data.rs` (`object_delete_locked`, `EffectivePolicy`), `host/src/policy.rs`
   (`read_atoms`, `matches_ctx`), `host/src/events.rs`, `host/src/registrations.rs`
-  (`event_read_gate`), `host/src/lib.rs` (`sse_subscribe`), `host/src/pg/events.rs`,
+  (`event_read_gate`), `host/src/sse.rs` (`sse_subscribe`), `host/src/pg/events.rs`,
   `host/src/pg/mod.rs` (`prune_tick`), `host/src/pg/migrations/0010_event_log_bounds.sql`.

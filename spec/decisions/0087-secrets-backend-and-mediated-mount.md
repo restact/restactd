@@ -369,7 +369,7 @@ a stated capability difference between backends (the one D2b exception).
   Objects draft §Object collection listing, Events draft §Publishing events; draft §Errors, §Conformance / §Discovery / §IANA;
   `spec/registries/feature-tokens.md`.
 - Shipped structure mirrored: `trait Store` (`host/src/store.rs`), `trait EventTransport`
-  (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/lib.rs`; ADR-0050), the
+  (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/boot.rs`; ADR-0050), the
   native-verb kind (ADR-0052), accessor dispatch (ADR-0031, ADR-0012).
 - Interacting decisions: ADR-0085 (governed-creation gate; D6), ADR-0062/ADR-0064
   (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051

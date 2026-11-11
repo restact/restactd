@@ -692,7 +692,7 @@ jobs:
       # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
       - name: DB-free unit tests that exist only under --features postgres
         run: 'cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
-      # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
+      # ADR-0109 U1: the grants tests (host/src/tests/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
       # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
       # Scoped to the grants tests on purpose: a database URL in the environment is inherited by

@@ -460,4 +460,4 @@ back to the simple profile.
 
 ## Tests
 
-Pinned by the born-private, `exec`, owner-replacement, `readers:`, validator, `If-Match`, create-only, `verb-reference-deployment` and partial-policy cases in `host/src/http_tests.rs`, the born-private and conditional cells in `conformance/` (gated on each token, run on both backends), and `scripts/spike-smoke.sh`.
+Pinned by the born-private, `exec`, owner-replacement, `readers:`, validator, `If-Match`, create-only, `verb-reference-deployment` and partial-policy cases in `host/src/tests/http_tests.rs`, the born-private and conditional cells in `conformance/` (gated on each token, run on both backends), and `scripts/spike-smoke.sh`.

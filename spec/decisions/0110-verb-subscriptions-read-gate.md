@@ -60,7 +60,7 @@ gate exists to prevent exactly this.
   principal would return `200` rather than `404`, meaning the object exists and its effective object
   read policy admits the principal. The effective policy is the object's own `$policy`, else the
   nearest marked anchor's, else the default. This function is already the per-delivery gate for
-  subtree SSE (`lib.rs` `sse_subscribe`) and the disclosure filter for `Restact-Read-Set`
+  subtree SSE (`sse.rs` `sse_subscribe`) and the disclosure filter for `Restact-Read-Set`
   (ADR-0083).
 - `Executor::object_readable_from_snapshot(path, attrs, principal)` makes the same decision against
   the pre-delete snapshot that `object_delete` threads onto the published `onDelete` event
@@ -188,7 +188,7 @@ If it refuses, the delivery is a skip (below), and the skip itself takes the per
 | any event below its topic's deletion floor (checked first) | never ([ADR-0156](0156-deletion-floor-beyond-replay.md) D7) | `pre-delete` |
 
 Keying the deletion rule on the event name with a required snapshot is deliberately the same rule the
-subtree SSE gate already applies (`lib.rs` `sse_subscribe`). It fails closed. Any event named
+subtree SSE gate already applies (`sse.rs` `sse_subscribe`). It fails closed. Any event named
 `onDelete` that arrives without the host's snapshot is skipped: one a guest published itself, or a
 host deletion that crossed the PostgreSQL transport. One helper (`event_read_gate`) serves both the subtree SSE branch and
 `deliver_event`, so the two read gates cannot drift apart. In its `onDelete` branch, a snapshot with **no attributes** counts as unreadable,
@@ -390,7 +390,7 @@ Each case needs alice and bob tokens and a JS source tier and skips cleanly with
   `INSERT` per node per event (D3), the same cost a delivery already pays, bounded by the matching
   subscriptions.
 - **No record-shape, store, WIT, or js-runner change.** The host changes are `registrations.rs`, a
-  shared read-gate helper used by `lib.rs`'s subtree branch, and `discovery.rs`, plus tests.
+  shared read-gate helper used by `sse.rs`'s subtree branch, and `discovery.rs`, plus tests.
 - **The deny clause (D2) is not testable on the reference host.** It never evaluates a `deny` and no feature
   token says a server accepts `deny` rules, so a conformance case would have nothing to gate on; a
   deny-capable implementation must test the clause itself.

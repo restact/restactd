@@ -99,7 +99,7 @@ that dies mid-write releases its locks before the write ends, as for ADR-0050's 
 
 ## Tests
 
-`host/src/verb_section_pg_tests.rs` (`pg_vcr_*`), `host/src/multi_node_mem_tests.rs`, and
+`host/src/tests/verb_section_pg_tests.rs` (`pg_vcr_*`), `host/src/tests/multi_node_mem_tests.rs`, and
 `scripts/postgres-test.sh` Phase D (create-only and policy races across two nodes) and Phase T (a stale
 node's write decided on the stored row).
 
