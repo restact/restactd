@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0137 — Verb input and output schemas (restactd#808)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's bridge tool result is always the envelope `{status, location?, body?}`, which is also the tool's `outputSchema`.
+
 **Status.** Accepted 2026-11-02 (the maintainer approved the design the same day). Implemented on restactd#808.
 
 **Origin.** Driven by restactd#808. The spec side is stackumi/restact#38. It closes the request-schema

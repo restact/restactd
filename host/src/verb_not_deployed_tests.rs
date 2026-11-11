@@ -195,6 +195,7 @@ async fn direct(w: &W) {
             &format!(":{vv}"),
             br#"function invoke(i){ return "root"; }"#,
             crate::wasm_exec::DeployOptions {
+                http: None,
                 kind: crate::wasm_exec::VerbKind::Action,
                 limits: crate::wasm_exec::Limits::default(),
                 allowed_calls: Default::default(),
@@ -406,7 +407,10 @@ async fn async_absent(w: &W) {
     w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#).await;
     let r = rq(w, "POST", &format!("/v1/{c}:nosuch"), Some(&bt), Some("text/plain"), &[("prefer", "respond-async")], "").await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "H11: 202 before resolution: {}", r.text);
-    let loc = r.json["statusUrl"].as_str().expect("statusUrl").to_string();
+    let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix");
+    assert_eq!(r.json, json!({"name": format!("operations/{id}"), "done": false}), "H11: the 202 body is the operation resource");
+    assert_eq!(r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()), Some(format!("/operations/{id}").as_str()), "H11: Location names the same id");
+    let loc = format!("/operations/{id}");
     let mut op = Value::Null;
     for _ in 0..200 {
         let p = get(w, Some(&bt), loc.trim_start_matches("/v1/")).await;
@@ -429,6 +433,12 @@ async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code() {
         let Some(w) = W::new(b.store.clone()) else { return };
         async_absent(&w).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation() {
+    let Some(w) = W::process_isolated() else { return };
+    async_absent(&w).await;
 }
 
 // ---- D4: no existence oracle ----------------------------------------------------------------------

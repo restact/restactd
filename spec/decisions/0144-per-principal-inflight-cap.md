@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0144 - Per-principal in-flight wasm cap (restactd#1026)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): a verified delivery takes its in-flight slot under the owner's webhook account.
+
 Accepted 2026-11-04 by Chris Byrd. Amends ADR-0123 (validation now takes a slot). No feature token.
 **No `wit/` change.**
 

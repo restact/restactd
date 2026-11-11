@@ -65,6 +65,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
+                    http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
                     install_layout = component "install_layout" "Install layout and script-runner lookup." "Rust module" "Component"
                     keyfile = component "keyfile" "A 32-byte secret in a file beside the data, created race-free and read back through strict checks" "Rust module" "Component"
                     llm = component "llm" "The dispatch for the llm typed connector." "Rust module" "Component"
@@ -238,6 +239,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_grants_store = restactd.host.grants -> restactd.host.store "uses"
         r_guest_log_sync = restactd.host.guest_log -> restactd.host.sync "uses" "" "Minor"
         r_http_util_wasm_exec = restactd.host.http_util -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_http_verb_http_util = restactd.host.http_verb -> restactd.host.http_util "uses" "" "Minor"
+        r_http_verb_management = restactd.host.http_verb -> restactd.host.management "uses" "" "Minor"
+        r_http_verb_wasm_exec = restactd.host.http_verb -> restactd.host.wasm_exec "uses"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
         r_invoke_shared_state = restactd.host.invoke -> restactd.host.shared_state "uses" "" "Minor"
@@ -467,6 +471,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.executors
             include restactd.host.grants
             include restactd.host.http_util
+            include restactd.host.http_verb
             include restactd.host.lib
             include restactd.host.llm
             include restactd.host.pg
@@ -542,6 +547,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.budget
             include restactd.host.egress
             include restactd.host.executors
+            include restactd.host.http_verb
             include restactd.host.lib
             include restactd.host.policy
             include restactd.host.process_exec
@@ -646,6 +652,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostSupport2" {
             include restactd.host.egress
             include restactd.host.guest_log
+            include restactd.host.http_verb
             include restactd.host.install_layout
             include restactd.host.keyfile
             include restactd.host.llm
@@ -656,13 +663,17 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.page_token
             include restactd.host.preconditions
             include restactd.host.provenance
-            include restactd.host.quota
+            include restactd.host.wasm_exec
+            exclude r_llm_wasm_exec
+            exclude r_mcp_facet_wasm_exec
+            exclude r_wasm_exec_page_token
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
+            include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
@@ -675,12 +686,15 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
+            exclude r_lib_quota
             exclude r_lib_shared_state
+            exclude r_pg_quota
             exclude r_pg_shared_state
             exclude r_pg_wasm_exec
             exclude r_reown_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
+            exclude r_wasm_exec_quota
             exclude r_wasm_exec_reown
             exclude r_wasm_exec_sync
             exclude r_wasm_exec_wasi_limits

@@ -18,6 +18,7 @@ use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 fn js_opts(grant_data: bool) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
         allowed_calls: HashSet::new(),

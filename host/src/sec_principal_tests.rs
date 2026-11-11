@@ -224,6 +224,7 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
                     route,
                     SRC_A.as_bytes(),
                     crate::wasm_exec::DeployOptions {
+                        http: None,
                         kind: crate::wasm_exec::VerbKind::Action,
                         limits: crate::wasm_exec::Limits::default(),
                         allowed_calls: Default::default(),

@@ -147,6 +147,7 @@ impl Fx {
             .replace(r#"(func (export "invoke") (param i32 i32) (result i32) i32.const 0)"#, &format!(r#"(func (export "invoke") (param i32 i32) (result i32) {body})"#));
         let bytes = wat::parse_str(format!("(component {wat})")).expect("fixture is valid WAT");
         let opts = DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: std::collections::HashSet::new(),

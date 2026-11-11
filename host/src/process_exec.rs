@@ -1023,6 +1023,9 @@ impl Executor for ProcessExecutor {
     fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
         self.inner.set_advertised_features(features)
     }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
+        self.inner.advertised_features()
+    }
     fn verb_paused(&self, route: &str) -> bool {
         self.inner.verb_paused(route)
     }
@@ -1593,6 +1596,7 @@ mod tests {
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -2429,6 +2433,7 @@ mod tests {
 
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
@@ -3289,6 +3294,7 @@ mod tests {
     /// grant off — none of the B1 scenarios need compose/data/event/llm.
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             // restact#342: not a timing test; the 2 s default budget 504s on a loaded runner.
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },

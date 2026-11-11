@@ -705,6 +705,7 @@ fn worker_reports_store_fault_as_503() {
     inproc.object_put("wf/doc", &alice, attrs(&[("title", "hello")]), None).expect("seed");
     let deploy = |exec: &dyn Executor, name: &str, src: &str| {
         let opts = DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
@@ -1047,6 +1048,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
             description: None,
             schemas: Default::default(),
             requires: Vec::new(),
+            http: None,
             runs_as_owner: false,
             invoker_grant: false,
             paused: false,

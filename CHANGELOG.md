@@ -31,6 +31,10 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - U+0000 is refused on every write, on every store (ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. All three stores refuse it the same way. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
 - An object's `ETag` covers its own stored `$owner` and `$policy` (ADR-0148, #252): a policy write, policy removal or owner reassignment now changes the tag, so `If-Match` detects it. The tag is opaque and keyed to the store and the object path, and a binary value's tag is no longer its content hash. Every object's tag changes once at upgrade, so a cached validator misses once and an earlier `If-Match` gets `412` once. `?meta=policy` has no `ETag`: read the object's tag first, then the policy, then `PUT` with `If-Match`.
 
+### Changed
+
+- Breaking: an asynchronous invocation's `202` body is the operation resource in its first state, `{"name":"operations/<id>","done":false}`, instead of an object with `callId` and `statusUrl`. Take the id from `name` or from the `Location` header, which is unchanged. The `asyncAccepted` schema in the x-restact extension changes to match, and `estimatedDurationSeconds` is gone from it.
+
 ### Fixed
 
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
