@@ -8,7 +8,7 @@
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
 # classify-event.sh prints all `true` for push / manual runs and all `false` for a draft PR; the
-# jobs (otel, postgres) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites job) test
+# jobs (otel, postgres, wasm-runner) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites job) test
 # `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
 # counts by path only.
 #
@@ -35,11 +35,11 @@
 #   mcp and plugins_e2e also: host/src/{openapi_doc,discovery,registrations,provenance}.rs (the
 #            discovery/OpenAPI/registration surface the bridge and plugin scripts read).
 #   mcp      cli/**, examples/js-runner/** (scripts/lib/** is already in the common set).
-#   wasm_runner  the wasm-runner job (the pair's tests): examples/wasm-runner/**, wit/**, host/Cargo.toml, Cargo.lock (the host's
-#            Wasmtime pin), rust-toolchain.toml, scripts/check-unsafe*, scripts/build-wasm-runner.sh, scripts/build-examples.sh,
-#            Makefile and .github/workflows/ci.yml; the host files the harness parses (host/src/wasm_exec/lifecycle.rs,
+#   wasm_runner  the wasm-runner job (the pair's tests): examples/wasm-runner/**, wit/**, rust-toolchain.toml,
+#            scripts/build-wasm-runner.sh, scripts/build-examples.sh, Makefile and .github/workflows/ci.yml; the host files the harness parses (host/src/wasm_exec/lifecycle.rs,
 #            host/src/wasi_limits.rs); and its three fixture verbs (examples/demo, word-count, netizen). Unlike the four
-#            above, the rest of the common set does not trigger it.
+#            above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
+#            lockstep in scripts/release/wasm-runner-test.sh (the `static` job's release-static) holds it.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
 # ~30 core host files use the facade, so that would trigger otel on nearly every host PR):
 #   - facade callers that only otel-only pins assert on (e.g. a metric label added in llm.rs);
@@ -57,9 +57,9 @@ while IFS= read -r p || [ -n "$p" ]; do
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
     .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*)
       core
-      case "$p" in Makefile|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|wit/*|.github/workflows/ci.yml) wasm=true ;; esac
+      case "$p" in Makefile|rust-toolchain.toml|wit/*|.github/workflows/ci.yml) wasm=true ;; esac
       continue ;;
-    examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|scripts/check-unsafe*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasi_limits.rs) wasm=true ;;
+    examples/wasm-runner/*|examples/demo/*|examples/word-count/*|examples/netizen/*|scripts/build-wasm-runner.sh|scripts/build-examples.sh|host/src/wasm_exec/lifecycle.rs|host/src/wasi_limits.rs) wasm=true ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
     host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;

@@ -263,6 +263,10 @@ OUTSIDE="$RUN/outside"; mkdir -p "$OUTSIDE"; echo keep > "$OUTSIDE/sentinel"
   : > examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
   : > examples/js-runner/target/wasm32-wasip2/release/deps/z.rlib
   : > examples/js-runner/target/CACHEDIR.TAG
+  # the wasm-runner harness's nested target roots (two and three levels down)
+  for n in examples/wasm-runner/harness examples/wasm-runner/harness/fixtures/probe; do
+    mkdir -p "$n/target/debug/.fingerprint/h" "$n/target/debug/deps"; : > "$n/target/debug/deps/h.rlib"; : > "$n/target/CACHEDIR.TAG"
+  done
   # sdk target root that is a symlink to somewhere else: must be removed, never followed
   ln -s "$OUTSIDE" sdk/rust/target
 )
@@ -275,7 +279,9 @@ for f in junk.txt ignored.txt .data node_modules default.profraw host/stray.cwas
 done
 for f in target target/debug/deps/libprobe.rlib target/debug/.fingerprint/probe-1/dep-bin-probe target/debug/incremental/probe-1/state \
          target/debug/build/b/out target/release/deps/y.rlib target/CACHEDIR.TAG target/.rustc_info.json target/check-unsafe-selftest/CACHEDIR.TAG \
-         examples/js-runner/target/wasm32-wasip2/release/deps/z.rlib examples/js-runner/target/CACHEDIR.TAG; do
+         examples/js-runner/target/wasm32-wasip2/release/deps/z.rlib examples/js-runner/target/CACHEDIR.TAG \
+         examples/wasm-runner/harness/target/debug/deps/h.rlib examples/wasm-runner/harness/target/CACHEDIR.TAG \
+         examples/wasm-runner/harness/fixtures/probe/target/debug/deps/h.rlib; do
   kept "$f" && ok "kept build state: $f" || bad "kept build state: $f"
 done
 for f in target/debug/restactd target/debug/restactd.d target/debug/.cargo-lock target/debug/libx.rlib target/release/restactd \

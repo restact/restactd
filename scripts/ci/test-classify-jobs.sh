@@ -20,7 +20,7 @@ check() {
 }
 t() { PATHS="${*:2}"; check "$@"; }
 F="false false false false"; T="true true true true"
-# wasm_runner is its own key (the gate for the wasm-runner test step): want true|false, then the paths.
+# wasm_runner is its own key (the gate for the wasm-runner job): want true|false, then the paths.
 tw() {
   local want="$1"; shift; PATHS="$*"
   local got
@@ -80,11 +80,11 @@ t "false true false false" host/src/shared_state.rs
 for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # wasm_runner: only its own paths, not the rest of the common set.
-for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit host/Cargo.toml Cargo.lock Makefile \
-         scripts/check-unsafe.sh scripts/build-wasm-runner.sh scripts/build-examples.sh rust-toolchain.toml \
+for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit Makefile \
+         scripts/build-wasm-runner.sh scripts/build-examples.sh rust-toolchain.toml \
          host/src/wasm_exec/lifecycle.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs \
          .github/workflows/ci.yml; do tw true "$p"; done
-for p in scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
+for p in host/Cargo.toml Cargo.lock scripts/check-unsafe.sh scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
 tw true            # empty stdin
 tw true ''         # a blank line
@@ -171,5 +171,5 @@ ev "$HF" pull_request "$base" "$docs" "" "$M"           # PR path unchanged (ref
 wev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^wasm_runner=//p')"
   if [ "$got" = "$want" ]; then echo "ok   event wasm_runner=$want <- $*"; else echo "FAIL event wasm_runner want '$want' got '$got' <- $*"; fail=1; fi; }
 wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_request "$base" "$docs"; wev false pull_request "$base" "$lock" true
-wev true pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
+wev false pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
 exit "$fail"
