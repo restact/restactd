@@ -54,15 +54,18 @@ all have to work against a server that has a prefix.
   The same rules apply to every other response whose body a client supplied, such as a verb's source or
   stored bytes served under their written media type. Without it a verb's output could run script with the
   authority of the application beside it. The draft's "Security Considerations" section has the rule.
+  For restactd that is `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy on every
+  verb output (`harden_verb_output_headers`), every stored blob and the verb-source response
+  (`GET :verb/code`), whatever the prefix.
 
 ## What restactd does
 
 The prefix is empty, so the host does not change and has no prefix option. The places a prefix option
 would touch are the references it writes and its route table:
 
-- `Location` on the accepted async invocation (`invoke.rs`), the management-write `Location` (`management.rs`) and the
-  registration `Location` (`registrations.rs`),
-  which write `/operations/{id}` and `/v1/...` from the root.
+- `Location` on the accepted async invocation (`invoke.rs`), the management-write `Location`
+  (`management.rs`) and the registration `Location` (`registrations.rs`), which write `/operations/{id}`
+  and `/v1/...` from the root.
 - The route table assembled in `build_router_with` and `build_router_rooted` (`lib.rs`), which mounts every
   fixed route at the root.
 - `service.openapi`, written as `/openapi.json` in `service_config_json` (`discovery.rs`) and again as
@@ -77,9 +80,6 @@ configuration. The draft forbids taking it from a request header unless a proxy 
 trust supplies that header, because a prefix a client can choose reaches other clients through every
 reference in a cached response.
 
-restactd already sends the Content-Security-Policy of D6 on every verb output (`harden_verb_output_headers`
-in `http_util.rs`) and on every stored blob, whatever the prefix, so D6 needs no host change.
-
 ## How the clients resolve
 
 - **Conformance runner.** `join_base` appends a path the runner writes to `RESTACT_BASE_URL` as text.
@@ -87,7 +87,7 @@ in `http_util.rs`) and on every stored blob, whatever the prefix, so D6 needs no
   and `location_id` takes an operation id from the last non-empty segment of a `Location`. A reference
   that resolves to another origin carries no `authorization` header.
 - **`restact` and the MCP bridge.** Both join as text; the bridge resolves `service.openapi` against
-  `<base>/.well-known/restact`. Checking the CLI's handling of `Location` and `statusUrl` and the bridge's
+  `<base>/.well-known/restact`. Checking the CLI's handling of `Location` and the operation resource and the bridge's
   own hint is separate work.
 - **Skills.** Each says the URL it is given is a base URL, appends paths to it as text, follows `Location`
   by resolving it against the request URL, and never tries the origin's root.
@@ -114,9 +114,9 @@ in `http_util.rs`) and on every stored blob, whatever the prefix, so D6 needs no
 ## Channel reach
 
 The data plane, discovery, async and the OpenAPI description are covered by D1 to D5. The `restact mcp`
-bridge already joins as text, and an MCP tool argument is an object path (D3). A reference inside a tool result is absolute or begins with
-`/` (D4), since the reader has no request URL to resolve it against. The skills and the
-client-facing docs describe the base URL.
+bridge already joins as text, and an MCP tool argument is an object path (D3). A reference inside a tool
+result is absolute or begins with `/` (D4), since the reader has no request URL to resolve it against. The
+skills and the client-facing docs describe the base URL.
 
 ## Residual risk
 
