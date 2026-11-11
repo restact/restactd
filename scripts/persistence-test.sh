@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone C — durable-store persistence test (ADR-0016).
 #
 # Verifies an uploaded verb and its content-addressed module survive a host
@@ -17,7 +18,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-persist.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-persist.log"
+run_dir_init persistence
+LOG="$RUN_DIR/host.log"
 PASS=0
 FAIL=0
 HOST=
@@ -25,7 +27,7 @@ HOST=
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {

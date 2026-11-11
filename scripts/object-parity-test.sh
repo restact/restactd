@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-data parity: a verb's `object` capability sees the same data and enforces the same
 # rules as the data plane and as its own commit. Starts its own host (HS256 auth) and asserts,
 # on the in-process backend and again under process isolation (the capability runs in the
@@ -31,7 +32,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; BLOB=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
+PASS=0; FAIL=0; HOST=; DATA=; BLOB=; run_dir_init object-parity; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 UIJSON=application/vnd.restact.ui%2Bjson
 
@@ -44,7 +45,7 @@ exact_body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
@@ -168,9 +169,9 @@ matrix() {
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 probe_build() {
   if guests_prebuilt; then require_guest "$PROBE" || exit 2; ok "obj-probe prebuilt"; return; fi
-  GUEST_BUILD_LOG="${TMPDIR:-/tmp}/restact-probe-build.log" build_guest component obj-probe \
+  GUEST_BUILD_LOG="$RUN_DIR/restact-probe-build.log" build_guest component obj-probe \
     && ok "obj-probe builds against the typed WIT" \
-    || bad "obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+    || bad "obj-probe does not build (see $RUN_DIR/restact-probe-build.log)"
 }
 
 # One JS verb drives every JS cell: input is {"op":..,"k":..,"v":..,"path":..,"exp":..}.

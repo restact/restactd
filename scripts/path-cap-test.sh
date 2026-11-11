@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # The object path cap: a path is at most 1024 bytes, the bound of an event topic.
 #
 # A longer path is 400 invalid-input whose detail names the cap, on the data plane (GET, PUT,
@@ -18,7 +19,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-path-cap.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init path-cap; LOG="$RUN_DIR/host.log"
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -47,7 +48,7 @@ path_of() {
 }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; rm -f "$EVF"; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -60,7 +61,7 @@ start_host() {
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
 }
 
-EVF="${TMPDIR:-/tmp}/restact-path-cap.events.$$"
+EVF="$RUN_DIR/restact-path-cap.events.$$"
 run_probe() { curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$2" "$B/v1/$1:wrun"; }
 
 matrix() {
