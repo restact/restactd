@@ -651,7 +651,7 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
         let route = format!("/v1/{}:run", f.path("o1"));
         let r = rq(&f.st, "POST", &route, Some(&f.alice), Some("text/plain"), &[("prefer", "respond-async")], "fail a\0b".as_bytes().to_vec()).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "[{n}] start: {}", r.text());
-        let id = r.json["callId"].as_str().expect("callId").to_string();
+        let id = r.json["name"].as_str().expect("name").trim_start_matches("operations/").to_string();
         let mut done = Value::Null;
         for _ in 0..200 {
             let p = rq(&f.st, "GET", &format!("/operations/{id}"), Some(&f.alice), None, &[], vec![]).await;

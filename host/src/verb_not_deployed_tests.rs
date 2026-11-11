@@ -406,7 +406,7 @@ async fn async_absent(w: &W) {
     w.must_deploy(&at, &format!("{c}:ping"), "kind=action&exec=public", r#"function invoke(i){ return "pong"; }"#).await;
     let r = rq(w, "POST", &format!("/v1/{c}:nosuch"), Some(&bt), Some("text/plain"), &[("prefer", "respond-async")], "").await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "H11: 202 before resolution: {}", r.text);
-    let loc = r.json["statusUrl"].as_str().expect("statusUrl").to_string();
+    let loc = format!("/{}", r.json["name"].as_str().expect("name"));
     let mut op = Value::Null;
     for _ in 0..200 {
         let p = get(w, Some(&bt), loc.trim_start_matches("/v1/")).await;

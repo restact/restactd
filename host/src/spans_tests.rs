@@ -489,7 +489,7 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     let v: serde_json::Value =
         serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
-    let id = v["callId"].as_str().expect("callId").to_string();
+    let id = v["name"].as_str().expect("name").trim_start_matches("operations/").to_string();
 
     // Capture only the poll — the setup above (deploy + the async kickoff
     // itself) is deliberately uncaptured noise, same rationale as the
@@ -565,7 +565,7 @@ async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     let v: serde_json::Value =
         serde_json::from_str(&b).unwrap_or_else(|e| panic!("bad 202 body {b:?}: {e}"));
-    let id = v["callId"].as_str().expect("callId").to_string();
+    let id = v["name"].as_str().expect("name").trim_start_matches("operations/").to_string();
 
     // Poll until the background continuation has actually run (bounded).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

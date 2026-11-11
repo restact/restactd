@@ -298,7 +298,7 @@ else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 
 # 4. Async op cross-node: start on A, poll on B (owner-scoped).
 acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/v1/counters/async:increment")
-opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)
+opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=$POLL_GOT
 pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"

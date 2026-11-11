@@ -486,8 +486,15 @@ check_body "anon key re-executes -> beta" "beta" -X POST -H 'Idempotency-Key: K1
 
 say "Asynchronous operations (F-4: Prefer: respond-async; AIP-151)"
 check_code "async invoke -> 202"     202    -X POST -H 'Prefer: respond-async' --data-binary 'echo x' "$B/v1/demo:run"
-LOC="$(curl -gs -o /dev/null -D - -X POST -H 'Prefer: respond-async' --data-binary 'echo polled' "$B/v1/demo:run" | tr -d '\r' | awk -F': ' 'tolower($1)=="location"{print $2}')"
+ASYNC_RESP="$(curl -gs -D - -X POST -H 'Prefer: respond-async' --data-binary 'echo polled' "$B/v1/demo:run" | tr -d '\r')"
+LOC="$(printf '%s\n' "$ASYNC_RESP" | awk -F': ' 'tolower($1)=="location"{print $2}')"
 [ -n "$LOC" ] && ok "202 carries Location: $LOC" || bad "no Location header"
+# The 202 body is the operation resource in its first state, never a callId/statusUrl pair.
+ASYNC_BODY="$(printf '%s\n' "$ASYNC_RESP" | awk 'f{print} /^$/{f=1}')"
+ASYNC_SHAPE="$(printf '%s' "$ASYNC_BODY" | python3 -c "import sys,json
+d=json.load(sys.stdin)
+print('ok' if d=={'name':'operations/'+sys.argv[1].rpartition('/')[2],'done':False} else 'bad:'+json.dumps(d))" "$LOC" 2>&1)"
+[ "$ASYNC_SHAPE" = ok ] && ok "202 body is the operation resource {name,done:false}" || bad "202 body shape: $ASYNC_SHAPE"
 done_body=""
 for _ in $(seq 1 50); do
   done_body="$(curl -gs "$B$LOC")"

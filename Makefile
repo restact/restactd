@@ -137,6 +137,7 @@ ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install -r scripts/ci/requirements.txt)
 	python3 openapi/scripts/validate.py
+	python3 openapi/scripts/test_async_accepted.py
 
 .PHONY: js-test
 js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; needs node)

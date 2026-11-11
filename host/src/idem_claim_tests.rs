@@ -619,7 +619,7 @@ async fn a_victims_settled_operation_still_polls_after_another_principal_floods_
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED, "respond-async start");
     let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-    let id = v["callId"].as_str().expect("callId").to_string();
+    let id = v["name"].as_str().expect("name").trim_start_matches("operations/").to_string();
 
     let deadline = Instant::now() + DEADLINE;
     loop {
