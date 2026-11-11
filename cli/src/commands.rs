@@ -723,6 +723,12 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 )));
             }
         }
+        if extra_headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(CliError::usage(format!(
+                "--header names {} twice; each field goes out once",
+                sanitize_line(name)
+            )));
+        }
         extra_headers.push((name.to_string(), value.to_string()));
     }
     let mut doc: Option<DiscoveryDoc> = None;

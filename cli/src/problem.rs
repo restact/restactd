@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 
 /// Truncate non-JSON error bodies before embedding them in a synthesized problem, so a
 /// misbehaving upstream returning megabytes of HTML doesn't get relayed whole to the
-/// caller. `pub(crate)` — `host::discover`'s own failure message
-/// reuses this exact limit for the same reason (a discovery fetch that fails with a
-/// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
+/// caller. `host::discover`'s failure message and the command line's own-verb error
+/// reuse this exact limit for the same reason (a failing fetch or a verb's error
+/// body shouldn't get embedded whole into an error either).
 pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone)]

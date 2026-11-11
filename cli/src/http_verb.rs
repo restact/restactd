@@ -32,7 +32,7 @@ pub fn is_verb_status(status: u16) -> bool {
 }
 
 /// Whether a `302` or `303` is the verb's own answer: a `302` from a function and a `303` from an
-/// action, and only when its `httpVerb` grants redirects (HTTP Verbs draft, Redirects).
+/// action, and only when its `httpVerb` grants redirects (HTTP Verbs draft, Status).
 pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
     let Some(h) = verb.http_verb.as_ref() else { return false };
     if h.redirects.as_deref().is_none_or(|r| r == "none") {
