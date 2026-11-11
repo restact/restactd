@@ -297,7 +297,8 @@ The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` 
 bump needs the tracker's `FROM` line moved to it first, then the sync).
 
 No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
-(`check-no-apt-test`), so a distro-mirror outage cannot fail a job.
+(`check-no-apt-test`). The Dockerfile builds still run `apt-get` inside `docker build`, so an image build can still
+depend on a Debian mirror.
 
 ## Conventions & constraints
 

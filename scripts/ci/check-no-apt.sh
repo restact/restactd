@@ -5,7 +5,7 @@
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 dirs=("$root/.github/workflows")
-[ -d "$dirs" ] || { echo "check-no-apt: $dirs does not exist; wrong root?" >&2; exit 2; }
+[ -d "$root/.github/workflows" ] || { echo "check-no-apt: $root/.github/workflows does not exist; wrong root?" >&2; exit 2; }
 [ -d "$root/.github/actions" ] && dirs+=("$root/.github/actions")
 pkg='(^|[^[:alnum:]_.-])(apt(-get)?[[:space:]]+([^|;&#]*[[:space:]])?(install|update|upgrade|dist-upgrade|full-upgrade|build-dep)|apk[[:space:]]+add)\b'
 pw='playwright[[:space:]]+([^|;&#]*[[:space:]])?install-deps|--with-deps|cache-apt-pkgs-action'
