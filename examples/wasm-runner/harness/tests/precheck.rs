@@ -84,6 +84,26 @@ fn a_component_without_the_verb_export_is_refused_invalid_component() {
     assert_eq!(refusal(&c).0, "invalid-component");
 }
 
+/// A component whose `invoke` is missing or of another type does not implement the verb world; the
+/// message says so, as restactd's own world check does.
+#[test]
+fn a_component_that_does_not_implement_the_verb_world_says_so() {
+    const LEAD: &str = "the component does not implement the verb world: ";
+    let missing = fixtures::wat(r#"(component (import "rest-act:plugin/host@0.1.0" (instance)))"#);
+    let wrong_type = fixtures::wat(
+        r#"(component
+  (core module $m (func (export "invoke") (result i32) i32.const 0))
+  (core instance $i (instantiate $m))
+  (type $f (func (result u32)))
+  (func (export "invoke") (type $f) (canon lift (core func $i "invoke"))))"#,
+    );
+    for (label, wasm) in [("no invoke", missing), ("invoke of the wrong type", wrong_type)] {
+        let (code, msg) = refusal(&wasm);
+        assert_eq!(code, "invalid-component", "{label}: {msg}");
+        assert!(msg.starts_with(LEAD), "{label}: {msg}");
+    }
+}
+
 /// The shared vector (`examples/wasm-runner/tests/import-policy.json`) is what keeps the runner's
 /// allowlist and restactd's together: every entry is a verdict the runner must give.
 #[test]

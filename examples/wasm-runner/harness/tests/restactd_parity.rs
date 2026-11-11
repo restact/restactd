@@ -4,6 +4,7 @@
 //! reaching the refusal fails here instead of passing on a runner that accepts everything.
 use wasm_runner_harness::direct::Direct;
 use wasm_runner_harness::fixtures::{self, core_verb, globals_component, INVOKE_FIELDS};
+use wasm_runner_harness::pool_shapes;
 use wasm_runner_harness::{Doubles, Pair};
 
 fn restactd(wasm: &[u8]) -> Option<(String, String)> {
@@ -171,4 +172,174 @@ fn many_active_data_segments_instantiated_often_are_refused_by_the_runner_only()
     let r = runner(&wasm).expect("the runner refuses a component whose instance state is over 1 MiB");
     assert_eq!(r.0, "invalid-component", "{}: {}", r.0, r.1);
     assert!(r.1.len() <= 1024);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    wasm_runner_harness::frame::sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verdict(refused: Option<(String, String)>) -> String {
+    refused.map_or_else(|| "ok".to_string(), |(code, _)| code)
+}
+
+/// Every entry of `tests/pool-parity.json` sits on one side of a limit of restactd's pool. The
+/// generators make the same bytes on every side (the sha256), restactd's engine answers the entry's
+/// restactd verdict, and the runner answers its own. A runner verdict that differs from restactd's
+/// carries a `known_gap`, and only the runner may be the stricter side.
+#[test]
+fn the_runner_gives_every_verdict_in_the_pool_parity_vector() {
+    let path = fixtures::repo_root().join("examples/wasm-runner/tests/pool-parity.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let doc: serde_json::Value = serde_json::from_str(&text).expect("the vector is JSON");
+    let entries = doc["entries"].as_array().expect("entries array");
+    assert!(entries.len() >= 20, "the vector is too thin to guard anything: {} entries", entries.len());
+    let mut wrong = Vec::new();
+    for e in entries {
+        let name = e["name"].as_str().expect("name");
+        let (want_restactd, want_runner) = (e["restactd"].as_str().expect("restactd verdict"), e["runner"].as_str().expect("runner verdict"));
+        let wasm = pool_shapes::build(e);
+        if hex(&wasm) != e["sha256"].as_str().expect("sha256") {
+            wrong.push(format!("{name}: the generated component is not the one the vector pins (sha256 {})", hex(&wasm)));
+            continue;
+        }
+        if want_restactd != want_runner {
+            let gap = e["known_gap"].as_str().unwrap_or_default();
+            if gap.is_empty() || (want_restactd != "invalid-component" && want_runner == "ok") {
+                wrong.push(format!("{name}: the verdicts differ without a known_gap, or with the runner the laxer side"));
+            }
+        }
+        let got = verdict(restactd(&wasm));
+        if got != want_restactd {
+            wrong.push(format!("{name}: the vector says restactd answers {want_restactd}, its engine answered {got}"));
+        }
+        let r = runner(&wasm);
+        let got = verdict(r.clone());
+        if got != want_runner {
+            wrong.push(format!("{name}: the vector says the runner answers {want_runner}, it answered {got}"));
+        }
+        if let Some((_, message)) = r {
+            if message.len() > 1024 || !(message.contains("at most") || message.contains("over")) {
+                wrong.push(format!("{name}: the refusal does not name a limit, or is over 1,024 bytes: {message}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the pool-parity vector does not hold:\n{}", wrong.join("\n"));
+}
+
+/// The header pins the numbers both sides hold; the shapes must have both a refusing and an
+/// accepting entry on the edges they name, or the vector no longer brackets a limit.
+#[test]
+fn the_pool_parity_vector_brackets_every_limit_it_names() {
+    let path = fixtures::repo_root().join("examples/wasm-runner/tests/pool-parity.json");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("vector")).expect("JSON");
+    let limits = &doc["limits"];
+    assert_eq!(limits["instance_state_bytes"], 128);
+    assert_eq!(limits["core_instance_bytes"], 1u64 << 20);
+    assert_eq!(limits["component_instance_bytes"], 1u64 << 20);
+    assert_eq!(limits["max_memories_per_module"], 1);
+    assert_eq!(limits["max_tables_per_module"], 1);
+    assert_eq!(limits["max_memory_bytes"], 512u64 * 1024 * 1024);
+    assert_eq!(limits["table_elements"], 100_000);
+    let entries = doc["entries"].as_array().expect("entries");
+    for shape in ["globals", "escaped_funcs", "nested", "data_segments", "tables", "memories"] {
+        // The data-segment shape brackets the runner's own edge: restactd accepts all of it.
+        let side = if shape == "data_segments" { "runner" } else { "restactd" };
+        let of = |v: &str| entries.iter().filter(|e| e["shape"] == shape && e[side] == v).count();
+        assert!(of("ok") > 0 && of("invalid-component") > 0, "{shape}: the vector needs an accepted and a refused entry");
+    }
+    let uninstantiated = entries.iter().filter(|e| e["shape"] == "globals" && e["k"] == 0 && e["restactd"] == "invalid-component").count();
+    assert!(uninstantiated > 0, "no refused entry for a module nothing instantiates");
+}
+
+/// A pool rule and an unknown member of an allowed host interface in one component: the pool rule
+/// answers first, on both sides, so the answer is `invalid-component` and not `disallowed-import`.
+#[test]
+fn a_pool_rule_outranks_an_unknown_host_member() {
+    let secret = r#"(import "rest-act:plugin/host@0.1.0" (instance (export "secret" (func))))"#;
+    let both = fixtures::wat(&format!("(component (core module $x (table 1 funcref) (table 1 funcref)) {secret} {INVOKE_FIELDS})"));
+    both_refuse("two tables and an unknown member", &both, "invalid-component");
+    // The member alone is a link failure, so the order case really orders two refusals.
+    both_refuse("the unknown member alone", &fixtures::verb_component(secret), "disallowed-import");
+}
+
+/// A core module imported under a host interface's name is refused by the link check, as restactd
+/// does, not by the pool check: the runner never sizes an imported instantiation.
+#[test]
+fn an_imported_core_module_named_like_a_host_interface_is_a_disallowed_import() {
+    let wasm = fixtures::wat(&format!(
+        r#"(component (import "rest-act:plugin/host@0.1.0" (core module $c)) (core instance (instantiate $c)) {INVOKE_FIELDS})"#
+    ));
+    both_refuse("imported core module", &wasm, "disallowed-import");
+}
+
+/// `wasi:` names are held to the same rules as the host's: a core-module import and a top-level
+/// function import under `wasi:` are not an instance the linker can satisfy.
+#[test]
+fn a_wasi_core_module_or_function_import_is_a_disallowed_import() {
+    let module = fixtures::wat(&format!(
+        r#"(component (import "wasi:cli/environment@0.2.6" (core module $c)) (core instance (instantiate $c)) {INVOKE_FIELDS})"#
+    ));
+    both_refuse("wasi core module import", &module, "disallowed-import");
+    let func = fixtures::verb_component(r#"(import "wasi:cli/exit@0.2.6" (func))"#);
+    both_refuse("wasi function import", &func, "disallowed-import");
+}
+
+/// The hand-written components' artifacts do not depend on any example build, so their hashes are
+/// pinned: the pool check reads a component and writes nothing, and a change to what VALIDATE emits
+/// for the same input is a deliberate one, re-blessed here.
+#[test]
+fn the_artifacts_of_two_fixed_components_are_unchanged() {
+    for (name, wasm, want) in [
+        ("trivial verb", fixtures::verb_component(""), "3c8f0f5460602f83bf2f9b224dc763b9f1afe3f6b0a860e777a196c00cd49520"),
+        ("oob component", fixtures::oob_component(), "ce71d51f5b7daab8051a0f946dbd1468e981b345a64f45731fbf5b9fdced5792"),
+    ] {
+        let env = Pair::get().validate(&wasm).unwrap_or_else(|e| panic!("{name}: {}: {}", e.code, e.message));
+        assert_eq!(hex(&env.sha256), want, "{name}: the artifact changed");
+    }
+}
+
+/// Wasmtime's text can quote an upload's own names, so the answer is cleaned as restactd's deploy
+/// cleans it: control and format characters (ANSI escapes, bidi overrides) never reach an operator's
+/// terminal, and the text is capped at 512 characters.
+fn dropped_by_restactd(c: char) -> bool {
+    // restactd's `is_format_char`, its extra formatting ranges, and its control rule.
+    c.is_control()
+        || matches!(c as u32,
+            0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+            | 0x200B..=0x200F | 0x202A..=0x202E | 0x2028 | 0x2029 | 0x2060..=0x206F | 0xFEFF
+            | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A | 0xE0000..=0xE007F)
+}
+
+// An export name that is not kebab-case: Wasmtime's validation error quotes it.
+fn named_instantiation_argument(name: &str) -> Vec<u8> {
+    let escaped: String = name.chars().map(|c| format!("\\u{{{:x}}}", c as u32)).collect();
+    fixtures::wat(&format!(
+        r#"(component (type $t (func)) (core module $c (func (export "f"))) (core instance $j (instantiate $c))
+           (func (export "{escaped}") (type $t) (canon lift (core func $j "f"))) {INVOKE_FIELDS})"#
+    ))
+}
+
+#[test]
+fn an_invalid_component_message_carries_no_control_or_format_character() {
+    let wasm = named_instantiation_argument("\u{1b}[31m\u{202e}EVIL");
+    let theirs = restactd(&wasm).expect("restactd refuses the invalid export name");
+    assert_eq!(theirs.0, "invalid-component");
+    assert!(theirs.1.chars().any(dropped_by_restactd), "the case must put a raw control or format character in Wasmtime's text: {:?}", theirs.1);
+    let (code, message) = runner(&wasm).expect("the runner refuses it too");
+    assert_eq!(code, "invalid-component");
+    assert!(message.contains("EVIL"), "the name's visible part survives: {message:?}");
+    let bad: Vec<char> = message.chars().filter(|c| dropped_by_restactd(*c)).collect();
+    assert!(bad.is_empty(), "the message carries {bad:?}: {message:?}");
+    assert!(!message.contains("  "), "runs of spaces collapse to one: {message:?}");
+}
+
+#[test]
+fn an_invalid_component_message_is_cut_at_512_characters() {
+    let wasm = named_instantiation_argument(&"é".repeat(2000));
+    let theirs = restactd(&wasm).expect("restactd refuses the invalid export name");
+    assert_eq!(theirs.0, "invalid-component");
+    let (code, message) = runner(&wasm).expect("the runner refuses it too");
+    assert_eq!(code, "invalid-component");
+    assert!(message.chars().count() <= 512, "{} characters", message.chars().count());
 }
