@@ -1196,6 +1196,33 @@ for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
 done
 
 # ============================================================================
+# Phase K2 (restact#1020, ADR-0156): the gap frame's `missed` count starts after the topic's last onDelete,
+# even once the log trimmed the onDelete row itself. Alice's events, her delete, then mallory's re-create and
+# more writes than the cap, so alice's events, the onDelete and mallory's first events are all trimmed.
+say "Phase K2: missed counts only the re-creator's trimmed events, not the earlier incarnation's (ADR-0156)"
+truncate_all
+start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
+KD="k2del$$/1"
+KJ() { curl -sf -m 10 -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/v1/$KD" -o /dev/null; }
+KJ "$ALICE" '{"a":"1"}'
+PF="${TMPDIR:-/tmp}/restact-pg-k2-sse.txt"
+sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/$KD" >/dev/null
+sse_k2 "$KD"
+AID=$(sed -n 's/^id: *//p' "$PF" | head -1)
+KJ "$ALICE" '{"a":"2"}'; KJ "$ALICE" '{"a":"3"}'
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$KD"); [ "$c" = 204 ] || bad "K2: alice's delete returned HTTP $c"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"m":"0"}' "$A/v1/$KD"); [ "$c" = 201 ] || bad "K2: mallory's re-create returned HTTP $c"
+for i in 1 2 3 4 5 6 7 8; do KJ "$MALLORY" "{\"m\":\"$i\"}"; done
+if [ -z "$AID" ]; then bad "K2: no event id captured for alice's first event (the intercept did not fire; stream: $(head -c 200 "$PF" | tr '\n' ' '))"; else
+  sse_k2 "$KD" "$AID"
+  g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
+  # 9 mallory events (onCreate + 8 onChange) against a cap of 6: exactly her first 3 were trimmed.
+  { [ "$g" = 1 ] && [ "$m" = 3 ]; } && ok "K2: alice's cursor resumed by mallory gets a gap counting only mallory's 3 trimmed events" \
+    || bad "K2: $g gap frame(s), missed='$m' (want 1, 3: alice's trimmed events must not count)"
+fi
+
+# ============================================================================
 say "Phase L: ordered/predicate/keyset query over PG (PgStore::query SQL override; ADR-0053)"
 # `GET /v1` only drives the prefix+path-ordered scan; the ordered-by-property, DESC,
 # equality-predicate, and keyset-cursor SQL is reached via the native `sys:query`
@@ -1900,6 +1927,30 @@ TB2=$(tetag "$B")
 [ -n "$TB2" ] && [ "$TB2" != "$TB" ] && ok "U: ADR-0148: B's tag changed after the \$policy write on A" || bad "U: ADR-0148: B's tag is unchanged by the \$policy write ($TB -> $TB2)"
 c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -H "If-Match: $TB" --data '{"a":"3"}' "$B/v1/etag/pg")
 [ "$c" = 412 ] && ok "U: ADR-0148: A's pre-policy tag is 412 on B ($c)" || bad "U: ADR-0148: pre-policy tag on B: HTTP $c (want 412)"
+stop_hosts
+
+# ============================================================================
+# Phase U: restact#1020 (ADR-0156 D3) -- a delete made by a node running with RESTACT_DISABLE_EVENTS still
+# records its boundary in the shared event_log, so a re-creator's replay (on a node with events on) holds
+# nothing of the earlier owner.
+say "Phase U: a delete on an events-disabled node still records its boundary (restact#1020)"
+truncate_all
+MALLORY=$(mint mallory)
+UPOL='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$UPOL}" "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: alice creates rooms1020/x with events on ($c)" || bad "U: create: HTTP $c (want 201)"
+start_one RESTACT_DISABLE_EVENTS=1 || exit 2
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: alice deletes on the events-disabled node ($c)" || bad "U: delete: HTTP $c (want 204)"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: mallory re-creates on the events-disabled node ($c)" || bad "U: re-create: HTTP $c (want 201)"
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine2"}' "$B/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: mallory updates on an events-enabled node ($c)" || bad "U: update: HTTP $c (want 204)"
+o1020=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)
+case "$o1020" in *"event: onChange"*) ok "U: control: mallory's replay shows her own onChange";; *) bad "U: control: no onChange on mallory's stream (got: $o1020)";; esac
+case "$o1020" in *alice*|*"event: onDelete"*) bad "U: alice's incarnation crossed a delete made under the kill switch (got: $o1020)";; *) ok "U: nothing of alice's incarnation in mallory's replay";; esac
 stop_hosts
 
 # ============================================================================
