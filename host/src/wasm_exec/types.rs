@@ -824,7 +824,7 @@ mod tests {
     fn disallowed_import_display_is_bounded_exactly() {
         let shown = DeployError::DisallowedImport("x".repeat(1000)).to_string();
         let lead = "disallowed import: ".chars().count();
-        assert_eq!(shown.chars().count(), INVALID_COMPONENT_DETAIL_CAP + "disallowed import: ".len() - lead);
+        assert_eq!(shown.chars().count(), INVALID_COMPONENT_DETAIL_CAP);
         assert!(shown.ends_with('\u{2026}'), "{shown:?}");
         let fits = DeployError::DisallowedImport("x".repeat(INVALID_COMPONENT_DETAIL_CAP - lead)).to_string();
         assert!(fits.ends_with('x') && !fits.contains('\u{2026}'), "{fits:?}");

@@ -349,12 +349,11 @@ check_body "gc-proposal rejection is invalid-component" "invalid-component" -X P
 # embedded base64 so the check needs no toolchain at run time.
 HOSTILE_WASM="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
 printf '%s' "AGFzbQ0AAQAHAwFCAAoYAQATdXJsPTwbWzMxbeKArkVWSUwKPgUA" | base64 -d > "$HOSTILE_WASM"
-{
-  HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/v1/modules?verb=evil:ansi&$WALL")"
-  HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
-  HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
-  if [ "$HOSTILE_CODE" = 403 ]; then ok "hostile import name -> 403"; else bad "hostile import name: wanted 403, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
-  printf '%s' "$HOSTILE_BODY" | python3 -c "
+HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/v1/modules?verb=evil:ansi&$WALL")"
+HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
+HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
+if [ "$HOSTILE_CODE" = 403 ]; then ok "hostile import name -> 403"; else bad "hostile import name: wanted 403, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
+printf '%s' "$HOSTILE_BODY" | python3 -c "
 import sys, json, unicodedata
 d = json.load(sys.stdin)
 detail = d.get('detail', '')
@@ -367,7 +366,6 @@ if 'EVIL' not in detail:
     sys.exit('detail lost the visible name: %r' % detail)
 " && ok "hostile import name: the 403 detail is clean text and still names it" \
   || bad "hostile import name: the 403 detail is not clean text ($HOSTILE_BODY)"
-}
 rm -f "$HOSTILE_WASM"
 
 say "Routing & method taxonomy (function=GET, action=POST)"
