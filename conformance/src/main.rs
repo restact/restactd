@@ -1094,6 +1094,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         dot_segments(c, normalized, &["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"])
     });
     r.run("CORE/ADDR-05", Must, |c| {
+        fixture("RESTACT_FIX_DEMO")?;
         let r = c.send("GET", "/v1/dotseg/..:noise", &[], None)?;
         vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET /v1/dotseg/..:noise: {e}"))
     });
@@ -3705,6 +3706,8 @@ fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), St
 
 /// Dot-segment targets: refused `400 invalid-input`, or with `normalized` served as the clean path is.
 fn dot_segments(c: &Client, normalized: bool, paths: &[&str]) -> Result<(), String> {
+    // A run without fixtures is a bare-probe run: a server with nothing deployed answers these paths 404, so SKIP.
+    fixture("RESTACT_FIX_DEMO")?;
     let clean = if normalized { Some(c.send("GET", "/v1/dotseg/ok:probe", &[], None)?.status) } else { None };
     for path in paths {
         let r = c.send("GET", path, &[], None)?;
