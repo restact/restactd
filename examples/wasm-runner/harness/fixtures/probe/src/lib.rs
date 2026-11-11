@@ -157,8 +157,15 @@ impl Guest for Probe {
             // Exactly n bytes from the WASI random interface in one call.
             "random" => hex(&wasip2::random::random::get_random_bytes(a.parse().unwrap_or(8))),
             "insecure-random" => hex(&wasip2::random::insecure::get_insecure_random_bytes(a.parse().unwrap_or(8))),
-            "random-u64" => wasip2::random::random::get_random_u64().to_string(),
-            "insecure-random-u64" => wasip2::random::insecure::get_insecure_random_u64().to_string(),
+            // `random-u64 [n]`: n draws, so a cached value shows.
+            "random-u64" => (0..a.parse().unwrap_or(1))
+                .map(|_| wasip2::random::random::get_random_u64().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            "insecure-random-u64" => (0..a.parse().unwrap_or(1))
+                .map(|_| wasip2::random::insecure::get_insecure_random_u64().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
             "insecure-seed" => {
                 let (a, b) = wasip2::random::insecure_seed::insecure_seed();
                 format!("{a}:{b}")

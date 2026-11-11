@@ -239,6 +239,7 @@ fn direct_runs_the_probes_wasi_commands() {
     assert_eq!(run("random 16").ok().len(), 32);
     assert_eq!(run("exit 3").err().code, "trap");
     assert!(!run("random-u64").ok().is_empty());
+    assert_eq!(run("insecure-random-u64 2").ok().iter().filter(|b| **b == b',').count(), 1);
     assert_eq!(run("insecure-seed").ok().iter().filter(|b| **b == b':').count(), 1);
     // The clock double's subscription is traced, so a wait that reaches it can be asserted.
     let r = run("poll 20");
@@ -282,9 +283,18 @@ fn a_wait_clamp_cuts_the_outer_subscription_and_the_trace_keeps_the_request() {
 #[test]
 fn direct_runs_an_instant_wait_through_one_traced_subscription() {
     let env = wasm_runner_harness::Env { wait_clamp_ns: Some(100_000_000), ..Default::default() };
+    let started = std::time::Instant::now();
     let r = Direct::get().run_in(&fixtures::probe(), b"poll-until 5000", FUEL, MEM, &env, Doubles::default());
     assert_eq!(r.ok(), b"ok");
     assert_eq!(r.trace.of("clock.subscribe-").len(), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    // The unclamped cell's shape, on a 10 s base: about the asked 300 ms, not the base.
+    let env = wasm_runner_harness::Env { mono_ns: 10_000_000_000, ..Default::default() };
+    let started = std::time::Instant::now();
+    let r = Direct::get().run_in(&fixtures::probe(), b"poll-until 300", FUEL, MEM, &env, Doubles::default());
+    let took = started.elapsed();
+    assert_eq!(r.ok(), b"ok");
+    assert!(took >= std::time::Duration::from_millis(250) && took < std::time::Duration::from_secs(3), "{took:?}");
     let r = Direct::get().run(&fixtures::probe(), b"llm-bare c hello", FUEL, MEM, Doubles::default());
     assert!(String::from_utf8_lossy(r.ok()).contains("hello"));
 }
