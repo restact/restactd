@@ -1380,14 +1380,6 @@ pub(crate) fn event_read_gate(
     ev: &crate::events::Event,
     principal: &crate::auth::Principal,
 ) -> Result<(), &'static str> {
-    // ADR-0158 D7: an event drained from the shared log may predate an authorization change this node has
-    // since seen; it is read against the topic's floor, which fails closed. An `onDelete` carries its own set.
-    if let Some(cell) = ev.late.as_ref().filter(|_| ev.name != "onDelete" && ev.seq > 0) {
-        let floor = *cell.get_or_init(|| exec.replay_floor(&ev.topic).ok());
-        if floor.is_none_or(|f| ev.seq <= f) {
-            return Err(LATE_BELOW_FLOOR);
-        }
-    }
     if ev.name == "onDelete" {
         return match ev.pre_delete_read.as_deref() {
             None => Err("no-pre-delete-snapshot"),
@@ -1395,11 +1387,19 @@ pub(crate) fn event_read_gate(
             Some(_) => Err("not-readable"),
         };
     }
-    if exec.object_directly_readable(&ev.topic, principal) {
-        Ok(())
-    } else {
-        Err("not-readable")
+    if !exec.object_directly_readable(&ev.topic, principal) {
+        return Err("not-readable");
     }
+    // ADR-0158 D7: an event drained from the shared log may predate an authorization change this node has
+    // since seen; it is read against the topic's floor, which fails closed. The floor is tested after the
+    // read gate, so only a reader is told of it. The floor read is shared by every local subscriber.
+    if let Some(cell) = ev.late.as_ref().filter(|_| ev.seq > 0) {
+        let floor = *cell.get_or_init(|| exec.replay_floor(&ev.topic).ok());
+        if crate::replay_floor::withheld_by_floor(floor.map(Some).ok_or(()), ev.seq) {
+            return Err(LATE_BELOW_FLOOR);
+        }
+    }
+    Ok(())
 }
 
 /// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table). The pre-delete check comes

@@ -45,7 +45,8 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
   `$policy`, a change to a property its own `$policy.read` names with `prop:`, a reown of it, any of these on
   an ancestor whose `$policy` governs it, or the deletion of such an ancestor are never
   replayed, even if you can read the
-  object now. A resume the edit cut starts with a `gap` that has no `missed`; refetch, then continue.
+  object now. A resume the edit cut starts with a `gap` that has no `missed`; refetch, then continue. A `gap`
+  without `missed` can also arrive mid-stream, when an event published before an edit reached the stream late.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
 - Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server

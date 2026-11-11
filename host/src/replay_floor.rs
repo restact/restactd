@@ -42,6 +42,25 @@ pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str, boot_seq: u64) -> u64 {
     if e == epoch { seq } else { boot_seq }
 }
 
+/// What a late delivery may do with a topic's events (ADR-0156 D8, ADR-0158 D7/D8).
+pub(crate) enum LateVerdict {
+    Deliver,
+    /// Deleted since the run began: dropped with no gap.
+    Deleted,
+    /// Held back by the authorization floor: dropped, and the topic's readers are told.
+    Withheld,
+}
+
+/// The authorization-floor term of a late delivery: whether a floor read for a topic withholds an event dated
+/// `dated`. An unreadable floor withholds; no governing mark never does.
+pub(crate) fn withheld_by_floor(floor: Result<Option<u64>, ()>, dated: u64) -> bool {
+    match floor {
+        Err(()) => true,
+        Ok(None) => false,
+        Ok(Some(f)) => f >= dated,
+    }
+}
+
 /// The stored value of every property the object's own `$policy.read` names with a `prop:` matcher, taken
 /// before a write. A matcher resolves against the object's own members only, so these values are all that
 /// can change who may read it through a property (ADR-0158 D11). A `write` or `delete` matcher decides who

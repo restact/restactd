@@ -5129,9 +5129,30 @@ impl WasmtimeExecutor {
         self.ctx.event_bus.clone()
     }
 
-    /// The topic's authorization floor, `None` when no mark governs it.
-    pub(crate) fn replay_floor_marked(&self, topic: &str) -> std::result::Result<Option<u64>, InvokeError> {
-        self.ctx.replay_floor_marked(topic)
+    /// Both late-delivery terms for topics whose events were produced no earlier than `dated` (a run's reserved
+    /// dispatch value): the deletion term against `deletion_mark` first, so a deleted topic gets no gap, then
+    /// the authorization floor (ADR-0158 D7).
+    pub(crate) fn late_verdicts(
+        &self,
+        topics: &[String],
+        deletion_mark: u64,
+        dated: u64,
+    ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
+        use crate::replay_floor::{withheld_by_floor, LateVerdict};
+        let deleted = self.ctx.event_bus.topics_deleted_since(topics, deletion_mark);
+        topics
+            .iter()
+            .map(|t| {
+                let v = if deleted.contains(t) {
+                    LateVerdict::Deleted
+                } else if withheld_by_floor(self.ctx.replay_floor_marked(t).map_err(drop), dated) {
+                    LateVerdict::Withheld
+                } else {
+                    LateVerdict::Deliver
+                };
+                (t.clone(), v)
+            })
+            .collect()
     }
 
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
