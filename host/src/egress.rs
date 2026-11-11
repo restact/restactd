@@ -1841,8 +1841,8 @@ pub(crate) fn resolve_secret_refs<'a>(
             ));
         }
     }
-    // D4.6: resolve every declared reference, or send nothing. The first and only
-    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    // D4.6: resolve every declared reference, or send nothing. One of the two callers of
+    // `SecretsBackend::resolve()` (the other is the deploy-time verify check, ADR-0161 D22).
     let backend = secrets_backend.ok_or_else(|| {
         EgressError::new(
             SECRET_UNRESOLVABLE,
@@ -1856,7 +1856,7 @@ pub(crate) fn resolve_secret_refs<'a>(
         // the same derivation `secret_mount_put` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
-                let value = SecretValue(bytes);
+                let value = SecretValue::new(bytes);
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
                 // would also redact ordinary text of the same length. Checked
@@ -5078,7 +5078,7 @@ mod tests {
     fn secret_carrying_types_never_print_material() {
         // D7's structural half: nothing that holds a resolved value can format
         // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
-        let v = SecretValue(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+        let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
         let printed = format!("{v:?}");
         assert!(!printed.contains(SENTINEL), "{printed}");
         assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");

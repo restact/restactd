@@ -95,7 +95,10 @@ const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
 pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
     let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
     let esc: String = name.chars().flat_map(char::escape_default).take(64).collect();
-    let needs = if HTTP_PARAMS.contains(&name) {
+    // An empty `known` is an upload that takes no parameters at all, so no switch is to blame.
+    let needs = if known.is_empty() {
+        None
+    } else if HTTP_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_HANDLERS)
     } else if WEBHOOK_PARAMS.contains(&name) {
         Some(crate::http_verb::TOKEN_WEBHOOK)
@@ -280,8 +283,15 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         produces: first("produces")?,
     };
     let decl = crate::http_verb::declaration(&p, cfg, verb).map_err(bad)?;
+    let once = |name: &str| -> Result<Option<String>, Box<Response>> {
+        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
+        if all.len() > 1 {
+            return Err(bad(format!("{name} is given more than once")));
+        }
+        Ok(all.into_iter().next())
+    };
     let verify = if cfg.webhooks.is_some() {
-        crate::http_verb::parse_verify(first("verify")?.as_deref(), first("verify_secret")?.as_deref()).map_err(bad)?
+        crate::http_verb::parse_verify(once("verify")?.as_deref(), once("verify_secret")?.as_deref()).map_err(bad)?
     } else {
         crate::http_verb::VerifyParam::Absent
     };
@@ -1100,7 +1110,7 @@ async fn upload_module_inner(
     // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
     // a later policy or code write keeps whatever was stored.
     if let Some(other) = p.llm.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("llm must be 'allow' or 'deny' (got '{other}')"), &p.verb);
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("llm must be 'allow' or 'deny' (got '{}')", other.chars().flat_map(char::escape_default).take(64).collect::<String>()), &p.verb);
     }
     let grant_llm = p.llm.as_deref() != Some("deny")
         && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
@@ -1647,7 +1657,7 @@ async fn upload_module_inner(
             let mut warnings = extras.warnings;
             // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
             let imports_object = imports.iter().any(|i| i.split('@').next() == Some("rest-act:plugin/object"));
-            if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && imports_object {
+            if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && grant_data && imports_object {
                 warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
             }
             let mut body = serde_json::json!({
@@ -1760,15 +1770,10 @@ fn resolve_verify(
             if prior_verify.is_some() && prior.is_some_and(|r| r.runs_as_owner) && !runs_as_stated {
                 return Err(invalid(crate::http_verb::CLEAR_OWNER_RUN_DETAIL.to_string()));
             }
-            if opts.runs_as_owner && anonymous_runs {
+            if prior_verify.is_some() && opts.runs_as_owner && anonymous_runs {
                 warnings.push("verify=none leaves no signature check on a verb that runs as its owner and admits anonymous callers: anyone can run it as the owner".to_string());
             }
-            opts.http = opts.http.take().or_else(|| {
-                prior_http.clone().map(|mut h| {
-                    h.verify = None;
-                    h
-                })
-            });
+            // The gate, its reference and the declaration end together; the deployment states `http` again or drops it.
         }
         VerifyParam::Set { scheme, secret } => {
             if let Some(d) = opts.http.as_mut() {
@@ -1797,7 +1802,7 @@ fn resolve_verify(
             &route,
             &opts.policy.owner,
             |r| exec.object_get(r, who),
-            |r| backend.and_then(|b| b.resolve(r).ok().flatten()),
+            |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
         )
         .map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?;
         warnings.extend(checked);

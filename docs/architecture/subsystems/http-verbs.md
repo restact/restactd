@@ -76,7 +76,7 @@ deployment states it again, so omitting the parameters declares none and draws a
 record by `management::resolve_verify`, inside the verb's critical section:
 
 - A verify-gated verb keeps its scheme, reference and whole `http` declaration when a profile
-  deployment omits `verify`; `verify=none` clears them. Only the owner sets, keeps or clears it
+  deployment omits `verify`; `verify=none` clears them, and that deployment declares `http` again or drops it with the warning. Only the owner sets, keeps or clears it
   (`403` otherwise, on a deployment, `PUT :code` and a rollback).
 - `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
 - `http_verb::check_record` holds the record's invariants and runs from the commit in

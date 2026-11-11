@@ -720,7 +720,7 @@ async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning()
         // The control: the same on a verb whose execute does not admit the anonymous principal.
         let r2 = route("f5o2");
         gated_ok(&st, "alice", &r2, "&runs_as=owner").await;
-        let quiet = deploy(&st, "alice", &format!("verb={r2}&kind=action&verify=none&runs_as=owner&exec=owner")).await;
+        let quiet = deploy(&st, "alice", &format!("verb={r2}&kind=action&verify=none&runs_as=owner&exec=owner&http=true")).await;
         assert_eq!(quiet.status, StatusCode::CREATED, "[{}] {}", be.name, quiet.text);
         assert!(quiet.warnings().is_empty(), "[{}] owner-only execute needs no warning: {}", be.name, quiet.text);
     }
@@ -896,5 +896,81 @@ async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_t
         assert!(resp.detail().contains("webhook-verification"), "[{}] names the token: {}", be.name, resp.text);
         assert!(!resp.detail().contains("verb-http-handler"), "[{}] the HTTP switch is on: {}", be.name, resp.text);
         assert!(verify_of(&off, &r).is_some(), "[{}] the record is not rewritten by being refused", be.name);
+    }
+}
+
+// ---- verify=none clears the http declaration with the gate (D22) ----------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_none_without_http_drops_the_declaration_and_warns() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("retire");
+        gated_ok(&st, "alice", &r, "").await;
+        let resp = deploy(&st, "alice", &clear_q(&r, "&runs_as=caller")).await;
+        assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
+        let rec = record_json(&st, &r).expect("record");
+        assert!(rec["http"].is_null(), "[{}] the declaration goes with the gate: {}", be.name, rec["http"]);
+        assert!(resp.json["http"].is_null(), "[{}] the response shows no http: {}", be.name, resp.text);
+        assert!(resp.warnings().iter().any(|w| w.contains("removes the http declaration")), "[{}] the drop warns: {}", be.name, resp.text);
+        let req = requires_of(&st, &r);
+        assert!(!req.iter().any(|t| t == "verb-http-handler" || t == "webhook-verification"), "[{}] stamps go too: {req:?}", be.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_none_with_http_true_declares_http_again_without_the_gate() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("redecl");
+        gated_ok(&st, "alice", &r, "").await;
+        let resp = deploy(&st, "alice", &clear_q(&r, "&runs_as=caller&http=true")).await;
+        assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
+        let rec = record_json(&st, &r).expect("record");
+        assert!(rec["http"].is_object(), "[{}] http is declared again: {rec}", be.name);
+        assert!(rec["http"]["verify"].is_null(), "[{}] without the gate", be.name);
+        assert!(!rec["http"].to_string().contains("x-github-event"), "[{}] the old headers do not carry over: {rec}", be.name);
+        assert!(!resp.warnings().iter().any(|w| w.contains("removes the http declaration")), "[{}] {}", be.name, resp.text);
+    }
+}
+
+// ---- parameter hygiene ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("putcode");
+        gated_ok(&st, "alice", &r, "").await;
+        let resp = send(&st, "PUT", &format!("/v1/{r}/code?verify=none"), Some(&token("alice")), "application/wasm", code_b()).await;
+        assert_invalid(&resp, &format!("[{}] PUT :code takes no parameters", be.name));
+        assert!(resp.detail().contains("takes no parameters"), "[{}] {}", be.name, resp.text);
+        assert!(!resp.detail().contains("does not advertise"), "[{}] the switch is on: {}", be.name, resp.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_verify_parameter_is_refused() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("twice");
+        let reference = bound_ref(&st, "alice", &r).await;
+        let q = gated_q(&r, &reference, "&verify=none");
+        let resp = deploy(&st, "alice", &q).await;
+        assert_invalid(&resp, &format!("[{}] verify twice", be.name));
+        assert!(verify_of(&st, &r).is_none(), "[{}] nothing deployed", be.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_canonical_secret_reference_is_refused() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("canon");
+        let reference = bound_ref(&st, "alice", &r).await;
+        let sloppy = reference.replacen("secrets/", "secrets//", 1);
+        let resp = deploy(&st, "alice", &gated_q(&r, &sloppy, "")).await;
+        assert!(resp.status.is_client_error(), "[{}] {}", be.name, resp.text);
+        assert!(verify_of(&st, &r).is_none(), "[{}] nothing stored: {}", be.name, resp.text);
     }
 }

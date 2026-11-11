@@ -422,7 +422,8 @@ grant can only withhold, never add) — `event` is the event-publish capability;
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
 that declares `llm` at all. A source-language verb is never refused at deploy time; its
 effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
-since it never has the grant `deny` would withhold.
+since it never has the grant `deny` would withhold. `llm` takes exactly `allow` or `deny`; any
+other value is `400 invalid-input`.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
@@ -448,7 +449,7 @@ since it never has the grant `deny` would withhold.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none).
 
 **`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
 
