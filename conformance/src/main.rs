@@ -1033,6 +1033,152 @@ fn main() {
     report_and_exit(&r.records);
 }
 
+/// The path prefix of the base URL, without surrounding slashes; empty for a root server.
+fn base_prefix(base: &str) -> String {
+    url::Url::parse(base).map(|u| u.path().trim_matches('/').to_string()).unwrap_or_default()
+}
+
+/// Every string leaf of a JSON value (a `$links` member may be a string or a list of them).
+fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| string_leaves(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| string_leaves(x, out)),
+        _ => {}
+    }
+}
+
+/// The checks a base URL with a path prefix turns on (core, Base URL). At the root they are not recorded.
+fn base_url_checks(r: &mut Runner, disc: &Resp) {
+    use Level::*;
+    let base = r.c.base().to_string();
+    let prefix = base_prefix(&base);
+    if prefix.is_empty() {
+        return;
+    }
+    let doc: serde_json::Value = serde_json::from_str(&disc.body).unwrap_or(serde_json::Value::Null);
+    let disc_url = client::join_base(&base, "/.well-known/restact");
+    let has_async = r.features.contains("async-operations");
+    let has_data = r.features.contains("data-plane");
+
+    r.run("CORE/BASE-01", Must, |_c| {
+        let svc = doc.get("service").filter(|s| s.is_object()).ok_or("the base's /.well-known/restact has no `service` object")?;
+        if svc.get("features").is_some_and(|f| f.is_array()) {
+            Ok(())
+        } else {
+            Err("the base's /.well-known/restact has no `service.features` list".into())
+        }
+    });
+
+    // Under the base means the base's origin and its path prefix: a reference to another host is not the server's.
+    let base_origin = url::Url::parse(&base).map(|u| u.origin());
+    let under = |resolved: &str| {
+        let Ok(u) = url::Url::parse(resolved) else { return false };
+        if Ok(u.origin()) != base_origin {
+            return false;
+        }
+        u.path().strip_prefix(&format!("/{prefix}")).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    r.run("CORE/BASE-02", Must, |c| {
+        // (what, URL of the request that returned it, the reference)
+        let mut refs: Vec<(&str, String, String)> = Vec::new();
+        if let Some(o) = doc.get("service").and_then(|s| s.get("openapi")).and_then(|o| o.as_str()) {
+            refs.push(("service.openapi", disc_url.clone(), o.to_string()));
+        }
+        if has_async {
+            let from = "/v1/conf:run";
+            let post = c.send("POST", from, &[("prefer", "respond-async")], Some(b"echo base"))?;
+            if let Some(loc) = post.location.clone() {
+                refs.push(("Location", client::join_base(&base, from), loc.clone()));
+                let _ = c.send_ref("DELETE", &loc, from, &[], None);
+            }
+        }
+        if has_data {
+            let path = "/v1/confbase/1";
+            let put = c.send("PUT", path, &[("content-type", "application/json")], Some(br#"{"n":1}"#))?;
+            if put.status < 300 {
+                let got = c.send("GET", path, &[], None)?;
+                let obj: serde_json::Value = serde_json::from_str(&got.body).unwrap_or(serde_json::Value::Null);
+                for key in ["$links", "$verbs"] {
+                    let mut vals = Vec::new();
+                    if let Some(v) = obj.get(key) {
+                        string_leaves(v, &mut vals);
+                    }
+                    for v in vals {
+                        refs.push((key, client::join_base(&base, path), v));
+                    }
+                }
+                let _ = c.send("DELETE", path, &[], None);
+            }
+        }
+        for (what, from, reference) in &refs {
+            let resolved = client::resolve_ref(from, reference);
+            if !under(&resolved) {
+                return Err(format!("{what} '{reference}' resolves to {resolved}, outside the base {base}"));
+            }
+        }
+        Ok(())
+    });
+
+    // Read after setup: on a fresh server the fixtures are the only routes there are to examine.
+    r.run_cond("CORE/BASE-03", |c| {
+        let fresh = c.send("GET", "/.well-known/restact", &[], None)?;
+        let fresh: serde_json::Value = serde_json::from_str(&fresh.body).unwrap_or(serde_json::Value::Null);
+        let routes = fresh.get("verbs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if routes.is_empty() {
+            return Ok(Some("discovery lists no verb route to examine".into()));
+        }
+        for v in &routes {
+            let route = v.get("route").and_then(|x| x.as_str()).unwrap_or_default();
+            if route.trim_start_matches('/').starts_with(&format!("{prefix}/")) {
+                return Err(format!("discovery route '{route}' carries the base prefix /{prefix}"));
+            }
+        }
+        Ok(None)
+    });
+
+    r.run("CORE/BASE-04", Must, |c| {
+        let got = c.send("GET", "/v1/conf:wc?input=a%20b", &[], None)?;
+        status(&got, 200)?;
+        let csp = got.csp.clone().unwrap_or_default();
+        match csp_weakness(&csp) {
+            None => Ok(()),
+            Some(why) => Err(format!("verb output Content-Security-Policy is not strict ({why}): '{csp}'")),
+        }
+    });
+}
+
+/// Why `csp` does not allow no script, load no frames and submit no forms (core draft, Security
+/// Considerations), or `None` when it is strict. `default-src` and `form-action` must each be
+/// exactly `'none'` (`form-action` does not fall back to `default-src`); a script, worker, object
+/// or frame directive that is present must be `'none'` too. A browser ignores `'none'` in a list
+/// that holds other sources, so the value is compared whole, not searched.
+fn csp_weakness(csp: &str) -> Option<String> {
+    let dirs: Vec<(String, Vec<&str>)> = csp
+        .split(';')
+        .filter_map(|d| {
+            let mut t = d.split_whitespace();
+            t.next().map(|name| (name.to_ascii_lowercase(), t.collect()))
+        })
+        .collect();
+    let get = |n: &str| dirs.iter().find(|(name, _)| name == n).map(|(_, v)| v);
+    let none = |v: &Vec<&str>| v.len() == 1 && v[0].eq_ignore_ascii_case("'none'");
+    for need in ["default-src", "form-action"] {
+        match get(need) {
+            Some(v) if none(v) => {}
+            Some(v) => return Some(format!("{need} is '{}', not 'none'", v.join(" "))),
+            None => return Some(format!("no {need}")),
+        }
+    }
+    for (name, v) in &dirs {
+        let gated = name.starts_with("script-src") || ["worker-src", "object-src", "frame-src", "child-src", "fenced-frame-src"].contains(&name.as_str());
+        if gated && !none(v) {
+            return Some(format!("{name} is '{}', not 'none'", v.join(" ")));
+        }
+    }
+    None
+}
+
 /// Extract the advertised optional-feature set from the discovery document.
 fn parse_features(body: &str) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -1073,6 +1219,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // checks below gate on this finer signal to skip cleanly on a JS-only host.
     let has_py = disc.body.contains("text/x-python");
 
+    base_url_checks(r, disc);
+
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
     // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).
     let has_data_plane = r.features.contains("data-plane");
@@ -1082,6 +1230,24 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/ADDR-02", Must, |c| {
         status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404)
+    });
+    // Dot segments in the request path. A server that sees the raw target refuses them with
+    // `400 invalid-input`; one whose platform normalizes first serves the normalized path
+    // (`RESTACT_CONFORMANCE_NORMALIZED_PATHS=1`), yet never serves a dot name that remains.
+    let normalized = std::env::var("RESTACT_CONFORMANCE_NORMALIZED_PATHS").is_ok_and(|v| v == "1" || v == "true");
+    r.run("CORE/ADDR-03", Must, move |c| {
+        dot_segments(c, normalized, &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"], &["/v1/x/../conf:wc", "/v1/./conf:wc"])
+    });
+    r.run("CORE/ADDR-04", Must, move |c| {
+        let raw = ["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"];
+        dot_segments(c, normalized, &raw, &["/v1/x/%2E%2E/conf:wc", "/v1/x/%2e%2E/conf:wc", "/v1/%2E/conf:wc"])
+    });
+    r.run("CORE/ADDR-05", Must, |c| {
+        for path in ["/v1/dotseg/..:noise", "/v1/dotseg/%2E%2E:noise", "/v1/dotseg/%2e:noise"] {
+            let r = c.send("GET", path, &[], None)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?;
+        }
+        Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
         let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
@@ -3687,6 +3853,32 @@ fn vnd_js_throw(code: &str, msg: &str) -> String {
 fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), String> {
     let h = [("content-type", lang)];
     status(&c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?, 201)
+}
+
+/// Dot-segment targets. By default each is refused `400 invalid-input`. With `normalized`, the `served`
+/// targets (over the deployed `conf:wc`) must answer what the clean path answers, or be refused the same way;
+/// a server with no deployed probe SKIPs, since 404 against 404 proves nothing.
+fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> Result<(), String> {
+    if !normalized {
+        for path in raw {
+            let r = c.send("GET", path, &[], None)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?;
+        }
+        return Ok(());
+    }
+    let body = Some(&b"alpha beta gamma"[..]);
+    let clean = c.send("GET", "/v1/conf:wc", &[], body)?;
+    if !(200..300).contains(&clean.status) {
+        return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
+    }
+    for path in served {
+        let r = c.send("GET", path, &[], body)?;
+        if r.status == clean.status && r.body == clean.body {
+            continue;
+        }
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: neither the clean path's answer nor a refusal: {e}"))?;
+    }
+    Ok(())
 }
 
 /// A problem body of `want` status with `restact_code` `code`.
