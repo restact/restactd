@@ -47,6 +47,8 @@ enum Fault {
     CspNoFormAction,
     /// `frame-src *` beside a `default-src 'none'`.
     CspFrameSrcOpen,
+    /// `fenced-frame-src https:` beside otherwise strict directives.
+    CspFencedFrameOpen,
     /// A strict policy that also spells out `script-src 'none'`.
     CspScriptNone,
     /// `operations/1`, resolved against `<base>/v1/conf:run`, is under the base: not a fault.
@@ -99,6 +101,7 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                     Fault::CspNoneWithSource => r.with_header("content-security-policy", "default-src 'none' *; form-action 'none'"),
                     Fault::CspNoFormAction => r.with_header("content-security-policy", "default-src 'none'"),
                     Fault::CspFrameSrcOpen => r.with_header("content-security-policy", "default-src 'none'; frame-src *; form-action 'none'"),
+                    Fault::CspFencedFrameOpen => r.with_header("content-security-policy", "default-src 'none'; form-action 'none'; fenced-frame-src https:"),
                     Fault::CspScriptNone => r.with_header("content-security-policy", "default-src 'none'; script-src 'none'; form-action 'none'; frame-ancestors 'self'"),
                     _ => r.with_header("content-security-policy", STRICT_CSP),
                 }
@@ -275,6 +278,12 @@ fn a_policy_that_loads_frames_fails_base_04() {
 }
 
 #[test]
+fn a_policy_that_loads_fenced_frames_fails_base_04() {
+    let (rep, seen) = run("/restact", Fault::CspFencedFrameOpen);
+    assert_only_fails(&rep, "CORE/BASE-04", &seen);
+}
+
+#[test]
 fn a_location_on_another_origin_fails_base_02_though_its_path_is_under_the_prefix() {
     let (rep, seen) = run("/restact", Fault::LocationOtherOrigin);
     assert_only_fails(&rep, "CORE/BASE-02", &seen);
@@ -310,4 +319,5 @@ fn base_03_reads_discovery_after_setup_so_a_fresh_server_is_examined() {
     let env: Vec<(&str, &str)> = fixtures.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let rep = run_conformance(&format!("{}/restact/", srv.base), &env);
     assert_eq!(rep.tag("CORE/BASE-03"), "FAIL", "{}", rep.dump());
+    assert!(rep.detail("CORE/BASE-03").contains("restact/conf:run"), "the failure names the route: {}", rep.dump());
 }

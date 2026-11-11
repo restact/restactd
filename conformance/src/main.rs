@@ -1171,7 +1171,7 @@ fn csp_weakness(csp: &str) -> Option<String> {
         }
     }
     for (name, v) in &dirs {
-        let gated = name.starts_with("script-src") || ["worker-src", "object-src", "frame-src", "child-src"].contains(&name.as_str());
+        let gated = name.starts_with("script-src") || ["worker-src", "object-src", "frame-src", "child-src", "fenced-frame-src"].contains(&name.as_str());
         if gated && !none(v) {
             return Some(format!("{name} is '{}', not 'none'", v.join(" ")));
         }

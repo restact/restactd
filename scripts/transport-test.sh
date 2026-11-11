@@ -115,7 +115,7 @@ matrix() {
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 [ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
-[ -f "$PY_RUNNER" ] || { echo "py runner not built (scripts/build-py-runner.sh)"; exit 2; }
+[ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 
 say "In-process backend"
