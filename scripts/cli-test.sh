@@ -2550,6 +2550,22 @@ cli call nosuch:thing --post --input a=1 --accept text/plain --header Accept=tex
 own_usage "the same refusal for an unlisted verb, in any letter case"
 unsent "none of the conflicting calls was sent" POST /v1/hooks:form "$n0"
 
+say "HTTP verbs: --header refuses the framing names and a repeated name"
+n0="$(rcount POST /v1/hooks:form)"; n1="$(rcount POST /v1/nosuch:thing)"
+for fh in content-length transfer-encoding host connection te upgrade expect trailer; do
+  cli call hooks:form --input a=1 --header "$fh=x"
+  own_usage "--header $fh is refused"
+  cli call nosuch:thing --post --input a=1 --header "$(printf '%s' "$fh" | tr a-z A-Z)=x"
+  own_usage "--header $(printf '%s' "$fh" | tr a-z A-Z) is refused for an unlisted verb, in any letter case"
+done
+cli call hooks:form --input a=1 --header content-type=a/b --header Content-Type=c/d
+own_usage "a repeated --header name is refused"
+case "$ERR" in *[Cc]ontent-[Tt]ype*) ok "...the refusal names the field" ;; *) bad "the refusal does not name the field: $ERR" ;; esac
+cli call nosuch:thing --post --input a=1 --header x-a=1 --header X-A=2
+own_usage "a repeated --header name is refused for an unlisted verb too"
+unsent "none of the framing or repeated-name calls was sent (hooks:form)" POST /v1/hooks:form "$n0"
+unsent "none of the framing or repeated-name calls was sent (nosuch:thing)" POST /v1/nosuch:thing "$n1"
+
 say "HTTP verbs: the verb's own error body is capped"
 big="$(head -c 5000 /dev/zero | tr '\0' a)"
 fresp 409 text/plain "" "$big"
