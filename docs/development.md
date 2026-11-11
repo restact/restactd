@@ -291,6 +291,15 @@ pin, tag and digest. A Dependabot image PR therefore goes red until you run `mak
 on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
 A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
 
+The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` line) and the
+`playwright` version in `docs-site/pnpm-lock.yaml` move together, in one PR: after `make sync-image-pins`,
+`check-playwright-image-test` stays red until the lockfile locks the same version (and an npm playwright
+bump needs the tracker's `FROM` line moved to it first, then the sync).
+
+No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
+(`check-no-apt-test`). The Dockerfile builds still run `apt-get` inside `docker build`, so an image build can still
+depend on a Debian mirror.
+
 ## Conventions & constraints
 
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
