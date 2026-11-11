@@ -324,7 +324,7 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   refused "[$p] with the counts file deleted, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-  printf '{"alice":0,"bob":0}' > "$OBJ_DATA/object-counts.json"
+  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/object-counts.json"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
   refused "[$p] with wrong counts on disk, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
 
@@ -354,6 +354,98 @@ objects_matrix "objects-inproc"
 say "Object-count cap: process isolation"
 objects_matrix "objects-iso" RESTACT_ISOLATION=process
 grep -q 'per-request worker process' "$LOG" || true
+
+# --- Per-owner storage residency cap (restact#183, ADR-0152) -------------------------------
+# RESTACT_QUOTA_STORAGE_BYTES=100 caps the blob bytes one OWNER holds now: an overwrite of a held
+# object fits, a second object past the cap is 429 quota (a detail naming storage, no Retry-After),
+# a delete frees the bytes, the holdings survive a restart (and a wrong counts file), 0 is a real
+# cap, `off` is unset, and a bad value stops the host. A verb's write runs in the worker under
+# process isolation: that leg proves the parent handed the worker the resolved cap (a worker with
+# no cap, or the wrong one, fails the cells), and the in-invocation refusal proves the per-tree ledger.
+OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
+SIXTY_FILE="$(mktemp "${TMPDIR:-/tmp}/restact-quota-60.XXXXXX")"
+head -c 60 /dev/zero | tr '\0' 'a' > "$SIXTY_FILE"
+sq_refused() { # sq_refused <desc> <curl-args...>: 429, code quota, storage in the detail, no Retry-After
+  local d="$1"; shift
+  local r; r="$(curl -gsi "$@" | tr -d '\r')"
+  case "$r" in HTTP/*" 429"*) ok "$d (HTTP 429)" ;; *) bad "$d - wanted 429, got: $(printf '%s' "$r" | head -1)"; return ;; esac
+  case "$r" in *'"restact_code":"quota"'*) ok "$d: code quota" ;; *) bad "$d: no quota code in: $(printf '%s' "$r" | tail -1)" ;; esac
+  case "$r" in *storage*) ok "$d: the detail names storage" ;; *) bad "$d: detail does not name storage" ;; esac
+  printf '%s' "$r" | grep -qi '^retry-after:' && bad "$d: must carry no Retry-After" || ok "$d: no Retry-After"
+}
+sq_junk() { # sq_junk <value>: the host refuses to start and names the variable
+  local val="$1"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_QUOTA_STORAGE_BYTES="$val" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local waited=0
+  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
+  if kill -0 "$HOST" 2>/dev/null; then bad "RESTACT_QUOTA_STORAGE_BYTES=$val must stop the host"; else ok "RESTACT_QUOTA_STORAGE_BYTES=$val stops the host"; fi
+  grep -q 'RESTACT_QUOTA_STORAGE_BYTES' "$LOG" && ok "... and names the variable" || bad "the refusal does not name RESTACT_QUOTA_STORAGE_BYTES"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+}
+
+storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
+  local Ca="Authorization: Bearer $(mint carol)" D="Authorization: Bearer $(mint dave)"
+  local J='Content-Type: application/json' O='Content-Type: application/octet-stream'
+  local sixty; sixty="$(cat "$SIXTY_FILE")"
+  OBJ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-storage.XXXXXX")"
+  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  if [ "${1:-}" = "RESTACT_ISOLATION=process" ]; then
+    grep -q 'per-request worker process' "$LOG" && ok "[$p] worker isolation enabled" || bad "[$p] isolation not enabled (see $LOG)"
+  fi
+
+  code "[$p] alice stores 60 bytes at st/a" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/a"
+  code "[$p] overwriting the object she holds fits" 204 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/a"
+  sq_refused "[$p] a second 60-byte object of alice's" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/b"
+  code "[$p] the refused object stored nothing" 404 -H "$A" "$B/v1/st/b"
+  code "[$p] bob is metered on his own holdings: 60 bytes -> 201" 201 -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/c"
+  code "[$p] alice deletes st/a" 204 -X DELETE -H "$A" "$B/v1/st/a"
+  code "[$p] the delete freed the bytes: st/b -> 201" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/b"
+
+  # Restart on the same data directory: the holdings are still counted, even over a wrong counts file.
+  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  sq_refused "[$p] after a restart alice still holds 60 bytes" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/object-counts.json"
+  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  sq_refused "[$p] with wrong counts on disk, still held" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+
+  # Verb tier. The write runs in the worker under isolation, which has only the cap the parent handed it:
+  # no cap would admit the second object, a wrong one would refuse the first.
+  code "[$p] carol creates st/v" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/v1/st/v"
+  code "[$p] carol creates st/w" 201 -X PUT -H "$Ca" -H "$J" -d '{"k":"v"}' "$B/v1/st/w"
+  code "[$p] carol deploys st/v:probe" 201 -X POST -H "$Ca" --data-binary @"$OP" "$B/v1/modules?verb=st/v:probe&kind=action&exec=public&$WALL"
+  body "[$p] a verb's 60 bytes under the cap are stored" 'ok' -X POST -H "$Ca" --data-binary "setbytes text/plain $sixty" "$B/v1/st/v:probe"
+  body "[$p] ... and read back" "text=$sixty" -X POST -H "$Ca" --data-binary 'bytestext' "$B/v1/st/v:probe"
+  sq_refused "[$p] a verb's second object past carol's cap" -X POST -H "$Ca" --data-binary "setbytesat st/w text/plain $sixty" "$B/v1/st/v:probe"
+  nbody "[$p] ... the refused verb write stored nothing" "$sixty" -H "$Ca" "$B/v1/st/w"
+  body "[$p] ... st/w still holds its JSON" '"k":"v"' -H "$Ca" "$B/v1/st/w"
+  # One invocation: bound setbytes 60 then 60 (the first is staged, so the second is refused at the call).
+  code "[$p] dave creates st/t" 201 -X PUT -H "$D" -H "$J" -d '{"k":"v"}' "$B/v1/st/t"
+  code "[$p] dave deploys st/t:probe" 201 -X POST -H "$D" --data-binary @"$OP" "$B/v1/modules?verb=st/t:probe&kind=action&exec=public&$WALL"
+  local mr; mr="$(curl -gs -X POST -H "$D" --data-binary $'multi\nsetbytes text/plain '"$sixty"$'\nsetbytes text/plain '"$sixty" "$B/v1/st/t:probe")"
+  case "$mr" in *ok*ERR:quota*) ok "[$p] one invocation: the first 60 passes, the second is refused quota";; *) bad "[$p] in-invocation refusal: got '${mr:0:200}'";; esac
+
+  # 0 is a real cap, `off` is unset, a bad value stops the host.
+  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=0 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  sq_refused "[$p] a cap of 0 refuses a 60-byte blob" -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
+  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=off "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  code "[$p] RESTACT_QUOTA_STORAGE_BYTES=off is unset: no cap" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
+  sq_junk 10GB
+  sq_junk -5
+  rm -rf "$OBJ_DATA"
+}
+
+say "Storage residency cap: in-process backend"
+storage_matrix "storage-inproc"
+say "Storage residency cap: process isolation"
+storage_matrix "storage-iso" RESTACT_ISOLATION=process
+rm -f "$SIXTY_FILE"
 
 # --- WASI host calls end at the verb's wall limit (restact#976) ---------------------------
 # A verb parked in a WASI import (sleep(Duration::MAX) = subscribe-duration + a blocking poll) is

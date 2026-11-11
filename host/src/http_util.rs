@@ -55,11 +55,12 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // all (lifetime caps, the storage dimension) — ADR-0057.
     let quota_retry = match &e {
         InvokeError::Quota(hit) => Some(hit.retry_after_secs),
-        // The object-count refusal as a verb frame carries it (a guest that let the call's
+        // The object-count or storage refusal as a verb frame carries it (a guest that let the call's
         // `quota` error through, or a worker's relayed answer): it keeps its meaning, so it
         // keeps the absence of a retry time too.
         InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
-            if code == "quota" && *text == crate::quota::QuotaHit::objects().detail() =>
+            if code == "quota"
+                && (*text == crate::quota::QuotaHit::objects().detail() || *text == crate::quota::QuotaHit::storage().detail()) =>
         {
             Some(None)
         }

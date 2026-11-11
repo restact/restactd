@@ -689,9 +689,9 @@ pub(crate) fn fire_hook(
     // hook still runs under its registrant's authority, never the writer's, but
     // its frame carries the actor (and so do hook-to-write-to-hook chains).
     actor: Option<String>,
-    // ADR-0120 D8: for `onDelete`, the object's attrs the instant before removal (the
-    // read gate cannot read an object that is already gone); `None` for the others.
-    pre_delete_attrs: Option<&crate::store::Attrs>,
+    // ADR-0120 D8, ADR-0159 D4: for `onDelete`, the read set captured under the delete lock (the
+    // object is gone and its anchors may have changed since); `None` for the others.
+    pre_delete_read: Option<&crate::policy::PreDeleteRead>,
 ) {
     if !ctx.hooks_enabled {
         return;
@@ -738,8 +738,8 @@ pub(crate) fn fire_hook(
     // principal is the registrant's subject-only principal, never the writer or `runs_as`.
     {
         let registrant = registrant_principal(&dv.policy.owner);
-        let readable = match pre_delete_attrs {
-            Some(attrs) => !attrs.is_empty() && ctx.effective_object_policy(object_path, attrs).allows_read(&registrant),
+        let readable = match pre_delete_read {
+            Some(set) => set.admits(&registrant),
             None => ctx.object_directly_readable(object_path, &registrant),
         };
         if !readable {
@@ -944,12 +944,12 @@ fn on_object_delete(
     ctx: &ExecCtx,
     object_path: &str,
     subject: Option<&str>,
-    pre_delete_attrs: std::sync::Arc<crate::store::Attrs>,
+    pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
 ) {
     let payload = with_actor(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
-    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
+    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_read));
 }
 
 /// ADR-0109 D9: add the optional `actor` member when the write is a delegated
@@ -1089,6 +1089,9 @@ struct ObjData {
     /// Names written this invocation (per scope), merged back on success.
     wrote_instance: HashSet<String>,
     wrote_shared: HashSet<String>,
+    /// Paths this frame staged a binary value at: (row owner, last staged length, its sha). Settles the
+    /// tree's in-flight ledger when the frame ends (ADR-0152 D3).
+    blob_holds: HashMap<String, (String, u64, String)>,
     /// FOREIGN-path write buffers (ADR-0046, atomic-invocation mode only): a
     /// `set-at` to a non-bound path lands here — snapshot loaded on first touch,
     /// overlaid with this invocation's writes (`get-at` reads through it) — and
@@ -1470,6 +1473,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if admitted.is_empty() {
                     return Ok(());
                 }
+                let read_props = crate::replay_floor::ReadProps::of(&fresh);
                 for (n, v) in admitted {
                     match v {
                         Some(v) => {
@@ -1487,6 +1491,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     fresh
                         .entry("$owner".to_string())
                         .or_insert_with(|| principal.label().to_string().into());
+                }
+                // ADR-0158 D11: a change to a property the object's own `prop:` read matcher names moves its
+                // replay floor, in this same write.
+                if read_props.changed_in(&fresh) {
+                    if let Err(e) = ctx.stamp_prop_replay_floor(&d.object_path, &mut fresh) {
+                        claim = Some(e);
+                        return Ok(());
+                    }
                 }
                 // M1c (restact#295): the per-object size caps, on the merged result
                 // (including the stamped `$owner`), checked before anything is
@@ -1527,16 +1539,16 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if let Err(e) = put_result {
                     // ADR-0100 D10: `d.object_path`.
                     let object_path_esc = crate::egress::escape_field(&d.object_path);
-                    if crate::store::object_quota_refusal(&e).is_some() {
-                        // The store's count check is the authoritative one: a creation that
-                        // landed since the call-time check discards the invocation, like an
-                        // ancestor-claim at commit.
+                    if let Some(r) = crate::store::object_quota_refusal(&e) {
+                        // The store's check is the authoritative one: a write that landed since the
+                        // call-time check discards the invocation, like an ancestor-claim at commit.
                         tracing::warn!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: dropped bound object.set create of '{}' (object count cap reached)",
-                            object_path_esc
+                            "warning: dropped bound object write of '{}' ({} quota reached)",
+                            object_path_esc,
+                            r.dimension
                         );
-                        claim = Some(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+                        claim = Some(InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r)));
                         return Ok(());
                     }
                     tracing::warn!(
@@ -1620,11 +1632,12 @@ fn commit_locked(ctx: &ExecCtx, keys: &[&str], body: &mut dyn FnMut() -> std::re
 }
 
 /// The operator log line of a commit the object-count cap discarded.
-fn log_object_cap_discard(what: &str) {
+fn log_object_cap_discard(what: &str, dimension: crate::store::QuotaDimension) {
     let what = crate::egress::escape_field(what);
+    let var = dimension.env_var();
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-        "warning: object count cap discarded the invocation's writes: {what} would carry an owner past RESTACT_QUOTA_OBJECTS"
+        "warning: {dimension} quota discarded the invocation's writes: {what} would carry an owner past {var}"
     );
 }
 
@@ -1733,6 +1746,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
             };
             let created = fresh.is_empty();
+            let read_props = crate::replay_floor::ReadProps::of(&fresh);
             let mut merged = fresh;
             let incoming: crate::store::Attrs = p
                 .written
@@ -1824,7 +1838,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         return Err(e);
                     }
                     if matches!(&e, InvokeError::Quota(_)) {
-                        log_object_cap_discard(&format!("creating {}", p.key));
+                        log_object_cap_discard(&format!("creating {}", p.key), crate::store::QuotaDimension::Objects);
                         return Err(e);
                     }
                     if matches!(&e, InvokeError::Unavailable(_)) {
@@ -1862,6 +1876,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
+                }
+                // ADR-0158 D11: a changed `prop:` read property moves the replay floor, in the same batch.
+                if read_props.changed_in(&merged) {
+                    ctx.stamp_prop_replay_floor(op, &mut merged)?;
                 }
                 // ADR-0109 D10: committed with the batch below, in the same map.
                 crate::provenance::stamp(
@@ -1923,9 +1941,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // lifecycle hooks below must NOT fire for a write that isn't there.
             // The store's count check is the authoritative one: a creation past the cap discards the
             // whole set, and the invocation answers as the ancestor-claim refusal does.
-            if crate::store::object_quota_refusal(&e).is_some() {
-                log_object_cap_discard("the invocation's creations");
-                return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+            if let Some(r) = crate::store::object_quota_refusal(&e) {
+                log_object_cap_discard("the invocation's writes", r.dimension);
+                return Err(InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r)));
             }
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
@@ -2642,23 +2660,6 @@ impl HostState {
         // The delegation paths are reserved on every server, as for `set-at`.
         data::write_stateless_refusal(&ctx.registry, &target, &self.principal, &crate::store::Attrs::new())
             .map_err(invoke_error_to_ie)?;
-        // The storage quota, before any store access and before the bytes are written (as the
-        // data plane checks it before its PUT), charged to the FRAME principal: the owner for a
-        // `runs-as=owner` verb. A worker under a cap cannot meter it yet (dispatch b of #227):
-        // fail closed, never write unmetered.
-        let tenant = self.principal.label().to_string();
-        if ctx.quotas.worker_storage_unmetered() {
-            return Err(ie(
-                "unavailable",
-                "binary writes are refused under process isolation while RESTACT_QUOTA_STORAGE_BYTES is set \
-                 (the storage quota is not yet metered in the worker)"
-                    .into(),
-            ));
-        }
-        if ctx.quotas.is_storage_exceeded(&tenant, data.len() as u64) {
-            return Err(invoke_error_to_ie(InvokeError::Quota(crate::quota::QuotaHit::storage())));
-        }
-        let len = data.len();
         let sha = crate::store::sha256_hex(&data);
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
@@ -2669,13 +2670,11 @@ impl HostState {
             // synchronously, exactly as the data plane's binary PUT by that caller does. The bound
             // object's buffered create is not in the owner's count yet; the count check adds it.
             let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
-            // Debited inside the call, before the reaction runs.
-            return ctx
-                .object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending, true)
-                .map(|_| ())
-                .map_err(object_write_error_to_ie);
+            let cs = &self.call_stack;
+            ctx.object_put_blob_pending(&target, &self.principal, &ct, data, None, crate::ancestry_guard::CreateOrigin::VerbFrame, pending, &|o| cs.inflight_of(o, &target))
+                .map_err(object_write_error_to_ie)?;
+            cs.superseded_by_conditional(&target);
         }
-        ctx.quotas.debit_storage(&tenant, len as u64);
         Ok(())
     }
 
@@ -2688,7 +2687,9 @@ impl HostState {
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
         let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
-        ctx.blob_write_gate(path, &self.principal, &d.stored_instance, None, true, staged)
+        let cs = &self.call_stack;
+        let inflight = |o: &str| cs.inflight_of(o, path);
+        ctx.blob_write_gate(path, &self.principal, &d.stored_instance, None, true, staged, data.len() as u64, &inflight)
             .map_err(object_write_error_to_ie)?;
         if d.pending_create {
             bound_creation_admission(&ctx, &self.principal, d, "verb set-bytes")?;
@@ -2700,7 +2701,12 @@ impl HostState {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        self.call_stack.put_data_blob(&ctx.store, &sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        // The advisory storage check at the call, after the size checks (the store's commit check is the
+        // authoritative one).
+        ctx.check_blob_storage(path, &self.principal, &d.stored_instance, data.len() as u64, &inflight)
+            .map_err(invoke_error_to_ie)?;
+        cs.put_data_blob(&ctx.store, &sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        cs.stage_blob(&mut d.blob_holds, &self.principal, path, &d.stored_instance, data.len() as u64, &sha);
         data::insert_blob_ref(&mut d.instance_attrs, &sha, &ct, data.len());
         d.wrote_instance.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         Ok(())
@@ -2751,8 +2757,10 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
+        let cs = &self.call_stack;
+        let inflight = |o: &str| cs.inflight_of(o, path);
         let checked = ctx
-            .blob_write_gate(path, &self.principal, &buf.stored, None, true, pending_creates)
+            .blob_write_gate(path, &self.principal, &buf.stored, None, true, pending_creates, data.len() as u64, &inflight)
             // The ancestor-creation guard, at the call, after the authorization gates; a create
             // the guard admitted once is not asked again for this buffer.
             .and_then(|()| {
@@ -2779,7 +2787,10 @@ impl HostState {
             candidate.insert("$owner".to_string(), self.principal.label().into());
         }
         data::check_object_size(&candidate).map_err(invoke_error_to_ie)?;
-        self.call_stack.put_data_blob(&ctx.store, &sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        ctx.check_blob_storage(path, &self.principal, &buf.stored, data.len() as u64, &inflight)
+            .map_err(invoke_error_to_ie)?;
+        cs.put_data_blob(&ctx.store, &sha, &data).map_err(|e| invoke_error_to_ie(data::store_fault(path, "write", &e)))?;
+        cs.stage_blob(&mut d.blob_holds, &self.principal, path, &buf.stored, data.len() as u64, &sha);
         data::insert_blob_ref(&mut buf.attrs, &sha, &ct, data.len());
         buf.wrote.extend(data::BLOB_REF_KEYS.iter().map(|k| (*k).to_string()));
         Ok(())
@@ -4677,6 +4688,11 @@ fn invoke_core_resolved(
                         }
                     }
                 }
+                if let Some(d) = store.data().data.as_ref() {
+                    // A failed frame landed nothing, so there is nothing to read back.
+                    let landed = if r.is_ok() { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
+                    call_stack.end_frame(&d.blob_holds, &landed);
+                }
                 (r, store)
             });
             // The script runners mint these themselves and refuse a script's forgery of them, so
@@ -4885,6 +4901,7 @@ fn try_load_object_snapshot(
         shared_attrs,
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
+        blob_holds: HashMap::new(),
         foreign: BTreeMap::new(),
         pending_create,
         ancestry_checked: None,
@@ -5059,6 +5076,11 @@ impl WasmtimeExecutor {
         self.ctx.event_bus.clone()
     }
 
+    /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
+    pub fn replace_pending_replay_floor(&self, object_path: &str) {
+        self.ctx.replace_pending_replay_floor(object_path);
+    }
+
     /// Test-only seam (mirrors `set_secrets_mount_pattern`/
     /// `set_egress_quota_caps` just below): the `ExecCtx` this executor holds,
     /// so `crate::llm`'s own tests can call `crate::llm::complete` against a
@@ -5196,23 +5218,6 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_quotas(&mut self, max_fuel: Option<u64>, max_calls: Option<u64>) {
         self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test(max_fuel, max_calls));
-    }
-
-    /// Test seam (#227): the per-tenant storage-bytes cap (`RESTACT_QUOTA_STORAGE_BYTES`), with a
-    /// fresh tally, without touching process-global env.
-    #[cfg(test)]
-    pub(crate) fn set_storage_quota(&mut self, max: Option<u64>) {
-        let mut q = crate::quota::Quotas::for_test(None, None);
-        q.set_storage_cap(max);
-        self.ctx.quotas = Arc::new(q);
-    }
-
-    /// Test seam (#227): the quotas of a process-isolation worker holding this storage cap.
-    #[cfg(test)]
-    pub(crate) fn set_worker_storage_quota(&mut self, max: Option<u64>) {
-        let mut q = crate::quota::Quotas::for_worker(None);
-        q.set_storage_cap(max);
-        self.ctx.quotas = Arc::new(q);
     }
 
     /// Test seam: ADR-0094 D6's three egress caps, without process-global env.
@@ -5530,11 +5535,125 @@ pub(crate) struct CallStack {
     /// Set before the tree's first pin is taken, so a tree that never wrote bytes skips the release
     /// (a store round trip on PostgreSQL).
     pinned: std::sync::atomic::AtomicBool,
+    /// The tree's in-flight binary bytes, for the advisory storage check (ADR-0152 D3).
+    inflight: Mutex<InflightBytes>,
+}
+
+/// Per tree, never touching the store. `through` is every byte the tree pinned that is not the committed
+/// blob of its path (staged, superseded or discarded: all stay pinned until the tree ends); `credit` is
+/// the pre-tree committed charge its live stagings replace; `paths` is the per-path hold (owner, that
+/// charge, frames staging it) so the charge is credited once however many frames compose over a path;
+/// `committed` is the blobs the tree itself landed, which `held` already counts.
+#[derive(Default)]
+struct InflightBytes {
+    through: HashMap<String, u64>,
+    credit: HashMap<String, u64>,
+    paths: HashMap<String, (String, u64, u32)>,
+    committed: HashMap<String, (String, u64)>,
+}
+
+/// The held paths whose write actually landed: the row read back after the commit names the frame's blob.
+/// Read back because a commit that drops its write silently (size caps, governed-tree admission, a
+/// secrets-mount create) still returns Ok.
+fn landed_blobs(ctx: &ExecCtx, holds: &HashMap<String, (String, u64, String)>) -> HashSet<String> {
+    if holds.is_empty() || ctx.store.storage_cap().is_none() {
+        return HashSet::new();
+    }
+    holds
+        .iter()
+        .filter(|(path, (_, _, sha))| ctx.store.get_attrs(path).is_ok_and(|a| a.str_of("$blob") == Some(sha.as_str())))
+        .map(|(path, _)| path.clone())
+        .collect()
 }
 
 impl CallStack {
     pub(crate) fn new() -> Self {
-        Self { frames: Mutex::new(Vec::new()), pin: crate::store::BlobPin::new_tree(), pinned: std::sync::atomic::AtomicBool::new(false) }
+        Self {
+            frames: Mutex::new(Vec::new()),
+            pin: crate::store::BlobPin::new_tree(),
+            pinned: std::sync::atomic::AtomicBool::new(false),
+            inflight: Mutex::new(InflightBytes::default()),
+        }
+    }
+
+    /// `through(o) - credit(o)`, and whether the tree already accounts `path`'s committed blob (staged
+    /// with its charge credited, or committed by the tree itself), so the check's base is 0.
+    fn inflight_of(&self, owner: &str, path: &str) -> data::Inflight {
+        let l = self.inflight.lock_safe();
+        let n = |m: &HashMap<String, u64>| i128::from(m.get(owner).copied().unwrap_or(0));
+        data::Inflight { net: n(&l.through) - n(&l.credit), staged: l.paths.contains_key(path) || l.committed.contains_key(path) }
+    }
+
+    /// Record a write-through of `len` bytes at `path` for the row's owner (none: a legacy ownerless row, uncounted).
+    fn stage_blob(&self, holds: &mut HashMap<String, (String, u64, String)>, principal: &Principal, path: &str, stored: &crate::store::Attrs, len: u64, sha: &str) {
+        let Some(owner) = data::blob_row_owner(stored, principal) else { return };
+        let new_to_frame = holds.insert(path.to_string(), (owner.clone(), len, sha.to_string())).is_none();
+        let mut l = self.inflight.lock_safe();
+        *l.through.entry(owner.clone()).or_insert(0) += len;
+        match l.paths.get_mut(path) {
+            Some(h) => h.2 += u32::from(new_to_frame),
+            None => {
+                // A blob this tree committed is in `held` and pinned: nothing of it is replaced.
+                let base = if l.committed.contains_key(path) { 0 } else { crate::store::row_charge(stored) };
+                *l.credit.entry(owner.clone()).or_insert(0) += base;
+                l.paths.insert(path.to_string(), (owner, base, 1));
+            }
+        }
+    }
+
+    /// A conditional `set-bytes-at` replaced `path`'s blob. If the tree had committed that blob it stays
+    /// pinned but is no longer the path's committed one, so it goes back into `through`; the write's own
+    /// blob is not recorded (it is freed when replaced). The commit also took the pre-tree blob out of
+    /// `held`, so a frame still staging the path loses its credit for it (released once: the frame's
+    /// later landing and release find a zero base).
+    fn superseded_by_conditional(&self, path: &str) {
+        let mut l = self.inflight.lock_safe();
+        if let Some((o, old)) = l.committed.remove(path) {
+            *l.through.entry(o).or_insert(0) += old;
+        }
+        if let Some(h) = l.paths.get_mut(path) {
+            let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
+            if let Some(c) = l.credit.get_mut(&booked) {
+                *c = c.saturating_sub(base);
+            }
+        }
+    }
+
+    /// A frame ends and releases its holds. A path whose write landed leaves `through` (it is now the
+    /// path's committed blob) and puts back the blob it replaced if the tree had committed it; a write
+    /// that did not land stays in `through`.
+    fn end_frame(&self, holds: &HashMap<String, (String, u64, String)>, landed: &HashSet<String>) {
+        if holds.is_empty() {
+            return;
+        }
+        let mut l = self.inflight.lock_safe();
+        for (path, (owner, len, _)) in holds {
+            if landed.contains(path) {
+                if let Some(t) = l.through.get_mut(owner) {
+                    *t = t.saturating_sub(*len);
+                }
+                if let Some((o, old)) = l.committed.insert(path.clone(), (owner.clone(), *len)) {
+                    *l.through.entry(o).or_insert(0) += old;
+                }
+                // The pre-tree blob the landing replaced is gone from `held`: its credit ends.
+                // The credit is released from the owner it was booked to (a reown can change the row's).
+                if let Some(h) = l.paths.get_mut(path) {
+                    let (booked, base) = (h.0.clone(), std::mem::take(&mut h.1));
+                    if let Some(c) = l.credit.get_mut(&booked) {
+                        *c = c.saturating_sub(base);
+                    }
+                }
+            }
+            let Some(h) = l.paths.get_mut(path) else { continue };
+            h.2 = h.2.saturating_sub(1);
+            if h.2 == 0 {
+                let (booked, base) = (h.0.clone(), h.1);
+                l.paths.remove(path);
+                if let Some(c) = l.credit.get_mut(&booked) {
+                    *c = c.saturating_sub(base);
+                }
+            }
+        }
     }
 
     /// The only way a tree takes a pin; marks the tree before the store call, since a failed call may
@@ -6109,6 +6228,7 @@ mod script_blob_read_tests {
                 shared_attrs: BTreeMap::new(),
                 wrote_instance: HashSet::new(),
                 wrote_shared: HashSet::new(),
+                blob_holds: HashMap::new(),
                 foreign: BTreeMap::new(),
                 pending_create: false,
                 ancestry_checked: None,

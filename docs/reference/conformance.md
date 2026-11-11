@@ -35,7 +35,7 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 
 | Variable | Purpose |
 |---|---|
-| `RESTACT_BASE_URL` | The server to test. Default `http://127.0.0.1:8080`. |
+| `RESTACT_BASE_URL` | The server to test; the base URL may carry a path prefix. Paths the runner writes are joined to the base as text; `Location` and `service.openapi` are resolved as RFC 3986 references against the request that returned them, so a server behind a prefix must write them with the prefix. Default `http://127.0.0.1:8080`. |
 | `RESTACT_CONFORMANCE_TOKEN` | A bearer token for the default client, which deploys the fixtures and drives most checks. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | Set to `1` to skip fixture deployment and use verbs already deployed. |
 | `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the layout of the release tarball); a variable that is set always wins. A check that needs one is skipped, with the reason, if the variable is unset (with no such directory) or the file is unreadable. |
