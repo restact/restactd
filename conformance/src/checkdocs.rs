@@ -201,6 +201,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CONS/ATOMIC-DISCARD" Core "Consistency";
     "CORE/ADDR-01" Core "Addressing";
     "CORE/ADDR-02" Core "Verb Resolution and Inheritance";
+    "CORE/BASE-01" Core "Base URL";
+    "CORE/BASE-02" Core "Base URL";
+    "CORE/BASE-03" Core "Base URL";
+    "CORE/BASE-04" Core "Security Considerations";
     "CORE/CONS-01" Core "Consistency";
     "CORE/DISC-01" Core "Discovery";
     "CORE/DISC-02" Core "Discovery";
@@ -246,10 +250,6 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/ACCESSOR-KIND" Objects "Active Properties (Accessor Verbs)";
     "OPT/ACCESSOR-LIST" Objects "Active Properties (Accessor Verbs)";
     "OPT/ACCESSOR-PATCH-FALLTHROUGH" Objects "Active Properties (Accessor Verbs)";
-    "CORE/BASE-01" Core "Base URL";
-    "CORE/BASE-02" Core "Base URL";
-    "CORE/BASE-03" Core "Base URL";
-    "CORE/BASE-04" Core "Security Considerations";
     "OPT/ADMIN-CKPT-01" Events "Publishing events";
     "OPT/ADMIN-REOWN-01" Delegation "Operator ownership recovery";
     "OPT/ADMIN-REOWN-02" Delegation "Operator ownership recovery";

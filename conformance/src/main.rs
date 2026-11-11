@@ -1070,9 +1070,14 @@ fn base_url_checks(r: &mut Runner, disc: &Resp) {
         }
     });
 
-    let under = |url: &str| {
-        let p = url::Url::parse(url).map(|u| u.path().to_string()).unwrap_or_default();
-        p.strip_prefix(&format!("/{prefix}")).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    // Under the base means the base's origin and its path prefix: a reference to another host is not the server's.
+    let base_origin = url::Url::parse(&base).map(|u| u.origin());
+    let under = |resolved: &str| {
+        let Ok(u) = url::Url::parse(resolved) else { return false };
+        if Ok(u.origin()) != base_origin {
+            return false;
+        }
+        u.path().strip_prefix(&format!("/{prefix}")).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
     r.run("CORE/BASE-02", Must, |c| {
         // (what, URL of the request that returned it, the reference)
@@ -1109,33 +1114,69 @@ fn base_url_checks(r: &mut Runner, disc: &Resp) {
         for (what, from, reference) in &refs {
             let resolved = client::resolve_ref(from, reference);
             if !under(&resolved) {
-                return Err(format!("{what} '{reference}' resolves to {resolved}, outside the base /{prefix}"));
+                return Err(format!("{what} '{reference}' resolves to {resolved}, outside the base {base}"));
             }
         }
         Ok(())
     });
 
-    r.run("CORE/BASE-03", Must, |_c| {
-        let routes = doc.get("verbs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    // Read after setup: on a fresh server the fixtures are the only routes there are to examine.
+    r.run_cond("CORE/BASE-03", |c| {
+        let fresh = c.send("GET", "/.well-known/restact", &[], None)?;
+        let fresh: serde_json::Value = serde_json::from_str(&fresh.body).unwrap_or(serde_json::Value::Null);
+        let routes = fresh.get("verbs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if routes.is_empty() {
+            return Ok(Some("discovery lists no verb route to examine".into()));
+        }
         for v in &routes {
             let route = v.get("route").and_then(|x| x.as_str()).unwrap_or_default();
             if route.trim_start_matches('/').starts_with(&format!("{prefix}/")) {
                 return Err(format!("discovery route '{route}' carries the base prefix /{prefix}"));
             }
         }
-        Ok(())
+        Ok(None)
     });
 
     r.run("CORE/BASE-04", Must, |c| {
         let got = c.send("GET", "/v1/conf:wc?input=a%20b", &[], None)?;
         status(&got, 200)?;
         let csp = got.csp.clone().unwrap_or_default();
-        if csp.contains("default-src 'none'") && !csp.contains("script-src") {
-            Ok(())
-        } else {
-            Err(format!("verb output Content-Security-Policy is not strict: '{csp}'"))
+        match csp_weakness(&csp) {
+            None => Ok(()),
+            Some(why) => Err(format!("verb output Content-Security-Policy is not strict ({why}): '{csp}'")),
         }
     });
+}
+
+/// Why `csp` does not allow no script, load no frames and submit no forms (core draft, Security
+/// Considerations), or `None` when it is strict. `default-src` and `form-action` must each be
+/// exactly `'none'` (`form-action` does not fall back to `default-src`); a script, worker, object
+/// or frame directive that is present must be `'none'` too. A browser ignores `'none'` in a list
+/// that holds other sources, so the value is compared whole, not searched.
+fn csp_weakness(csp: &str) -> Option<String> {
+    let dirs: Vec<(String, Vec<&str>)> = csp
+        .split(';')
+        .filter_map(|d| {
+            let mut t = d.split_whitespace();
+            t.next().map(|name| (name.to_ascii_lowercase(), t.collect()))
+        })
+        .collect();
+    let get = |n: &str| dirs.iter().find(|(name, _)| name == n).map(|(_, v)| v);
+    let none = |v: &Vec<&str>| v.len() == 1 && v[0].eq_ignore_ascii_case("'none'");
+    for need in ["default-src", "form-action"] {
+        match get(need) {
+            Some(v) if none(v) => {}
+            Some(v) => return Some(format!("{need} is '{}', not 'none'", v.join(" "))),
+            None => return Some(format!("no {need}")),
+        }
+    }
+    for (name, v) in &dirs {
+        let gated = name.starts_with("script-src") || ["worker-src", "object-src", "frame-src", "child-src"].contains(&name.as_str());
+        if gated && !none(v) {
+            return Some(format!("{name} is '{}', not 'none'", v.join(" ")));
+        }
+    }
+    None
 }
 
 /// Extract the advertised optional-feature set from the discovery document.

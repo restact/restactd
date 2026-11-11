@@ -2,8 +2,8 @@
 //! `restact-conformance` binary against a stub server mounted under `/restact`.
 //!
 //! * `CORE/BASE-01`: the discovery document answers at `<base>/.well-known/restact`.
-//! * `CORE/BASE-02`: every `Location`, `service.openapi`, `$links` and `$verbs` value the runner
-//!   sees resolves (RFC 3986, against the URL of the request that returned it) to a URL under the base.
+//! * `CORE/BASE-02`: the async `Location`, `service.openapi`, `$links` and `$verbs` value the runner
+//!   sees resolves (RFC 3986, against the URL of the request that returned it) to a URL with the base's origin and prefix.
 //! * `CORE/BASE-03`: no discovery `route` carries the prefix.
 //! * `CORE/BASE-04`: verb output carries a strict Content-Security-Policy (a MUST under a prefix).
 //!
@@ -39,6 +39,16 @@ enum Fault {
     NoCsp,
     /// A policy that allows script.
     WeakCsp,
+    /// A `Location` on another origin whose path is under the prefix.
+    LocationOtherOrigin,
+    /// `default-src 'none' *`: a browser ignores the `'none'`, so script loads from anywhere.
+    CspNoneWithSource,
+    /// `default-src 'none'` alone: `form-action` does not fall back to it.
+    CspNoFormAction,
+    /// `frame-src *` beside a `default-src 'none'`.
+    CspFrameSrcOpen,
+    /// A strict policy that also spells out `script-src 'none'`.
+    CspScriptNone,
     /// `operations/1`, resolved against `<base>/v1/conf:run`, is under the base: not a fault.
     RelativeLocation,
 }
@@ -74,6 +84,7 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                 let loc = match fault {
                     Fault::LocationOutsideBase => "/operations/1".to_string(),
                     Fault::LocationClimbsOut => "../../operations/1".to_string(),
+                    Fault::LocationOtherOrigin => "http://other.invalid:1/restact/operations/1".to_string(),
                     Fault::RelativeLocation => "operations/1".to_string(),
                     _ => at("/operations/1"),
                 };
@@ -85,6 +96,10 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                 match fault {
                     Fault::NoCsp => r,
                     Fault::WeakCsp => r.with_header("content-security-policy", "default-src *"),
+                    Fault::CspNoneWithSource => r.with_header("content-security-policy", "default-src 'none' *; form-action 'none'"),
+                    Fault::CspNoFormAction => r.with_header("content-security-policy", "default-src 'none'"),
+                    Fault::CspFrameSrcOpen => r.with_header("content-security-policy", "default-src 'none'; frame-src *; form-action 'none'"),
+                    Fault::CspScriptNone => r.with_header("content-security-policy", "default-src 'none'; script-src 'none'; form-action 'none'; frame-ancestors 'self'"),
                     _ => r.with_header("content-security-policy", STRICT_CSP),
                 }
             }
@@ -232,4 +247,67 @@ fn at_the_empty_prefix_none_of_the_four_checks_runs_and_the_rest_of_the_report_i
     };
     assert_eq!(strip(&root), strip(&prefixed), "the prefix changes only the four checks\nroot:\n{}\nprefixed:\n{}", root.dump(), prefixed.dump());
     assert_eq!(prefixed.verdicts.len(), root.verdicts.len() + 4, "root has {} verdicts", root.verdicts.len());
+}
+
+#[test]
+fn a_policy_that_adds_script_src_none_is_strict_and_passes_base_04() {
+    let (rep, seen) = run("/restact", Fault::CspScriptNone);
+    assert_reached(&rep, &seen);
+    assert_eq!(rep.tag("CORE/BASE-04"), "PASS", "{}", rep.dump());
+}
+
+#[test]
+fn a_none_beside_another_source_is_not_strict_and_fails_base_04() {
+    let (rep, seen) = run("/restact", Fault::CspNoneWithSource);
+    assert_only_fails(&rep, "CORE/BASE-04", &seen);
+}
+
+#[test]
+fn a_policy_without_form_action_fails_base_04() {
+    let (rep, seen) = run("/restact", Fault::CspNoFormAction);
+    assert_only_fails(&rep, "CORE/BASE-04", &seen);
+}
+
+#[test]
+fn a_policy_that_loads_frames_fails_base_04() {
+    let (rep, seen) = run("/restact", Fault::CspFrameSrcOpen);
+    assert_only_fails(&rep, "CORE/BASE-04", &seen);
+}
+
+#[test]
+fn a_location_on_another_origin_fails_base_02_though_its_path_is_under_the_prefix() {
+    let (rep, seen) = run("/restact", Fault::LocationOtherOrigin);
+    assert_only_fails(&rep, "CORE/BASE-02", &seen);
+    assert!(rep.detail("CORE/BASE-02").contains("other.invalid"), "{}", rep.dump());
+}
+
+/// A fresh server lists no route until the runner's setup deploys its fixtures; the route check
+/// must read discovery after that, or it examines nothing.
+#[test]
+fn base_03_reads_discovery_after_setup_so_a_fresh_server_is_examined() {
+    let deployed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = deployed.clone();
+    let srv = serve(move |req: &Req| {
+        let Some(path) = req.path().strip_prefix("/restact") else { return Reply::json(404, json!({})) };
+        match (req.method.as_str(), path) {
+            ("POST", "/v1/modules") => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Reply::empty(201)
+            }
+            ("GET", "/.well-known/restact") => {
+                let verbs = if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    json!([{"route": "restact/conf:run", "verb": {"name": "run", "kind": "action"}}])
+                } else {
+                    json!([])
+                };
+                Reply::json(200, json!({"service": {"version": "0.1", "consistency": "conditional", "defaultCapabilities": {}, "features": []}, "verbs": verbs}))
+            }
+            _ => Reply::json(404, json!({})),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = [("RESTACT_FIX_DEMO", dummy_fixture(dir.path(), "demo.wasm")), ("RESTACT_FIX_WC", dummy_fixture(dir.path(), "wc.wasm")), ("RESTACT_FIX_NET", dummy_fixture(dir.path(), "net.wasm"))];
+    let env: Vec<(&str, &str)> = fixtures.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let rep = run_conformance(&format!("{}/restact/", srv.base), &env);
+    assert_eq!(rep.tag("CORE/BASE-03"), "FAIL", "{}", rep.dump());
 }
