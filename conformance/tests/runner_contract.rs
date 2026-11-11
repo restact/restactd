@@ -40,6 +40,7 @@ fn bare_server(doc: Value) -> stub::Stub {
                 status: 404,
                 content_type: "application/problem+json",
                 body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
+                location: None,
             }
         } else {
             Reply::json(404, json!({"title": "not found"}))
@@ -347,6 +348,7 @@ fn schema_server(mode: SchemaMode) -> stub::Stub {
                         status: 400,
                         content_type: "application/problem+json",
                         body: json!({"title": "bad", "restact_code": "invalid-input"}).to_string(),
+                        location: None,
                     };
                 };
                 let cleared = i.is_none() && o.is_none() && verbs.iter().any(|(r, ..)| *r == route);
@@ -503,6 +505,7 @@ fn slow_addr_server() -> stub::Stub {
                 status: 404,
                 content_type: "application/problem+json",
                 body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
+                location: None,
             },
             _ => Reply::json(404, json!({"title": "not found"})),
         }
@@ -696,4 +699,54 @@ fn profile_core_fails_a_server_that_omits_a_core_token() {
         core.dump()
     );
     assert_eq!(core.code, Some(1), "{}", core.dump());
+}
+
+// ---- base URL with a path prefix --------------------------------------------------------------
+
+/// A server mounted under `/restact` that writes its references with the prefix. The runner must
+/// join the paths it writes to the base once, and follow `Location` and `service.openapi` as
+/// references, so no request leaves the prefix or doubles it.
+#[test]
+fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_checks() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let srv = serve(move |req: &Req| {
+        log.lock().unwrap().push(format!("{} {}", req.method, req.target));
+        match (req.method.as_str(), req.path()) {
+            ("GET", "/restact/.well-known/restact") => Reply::json(
+                200,
+                json!({
+                    "service": {
+                        "version": "0.1",
+                        "consistency": "conditional",
+                        "defaultCapabilities": {},
+                        "features": ["async-operations", "openapi-document"],
+                        "openapi": "/restact/openapi.json"
+                    },
+                    "verbs": []
+                }),
+            ),
+            ("POST", "/restact/v1/conf:run") => Reply::located(202, "/restact/operations/1", json!({"callId": "1", "statusUrl": "/restact/operations/1"})),
+            ("GET", "/restact/operations/1") => Reply::json(200, json!({"done": true, "output": "polled"})),
+            ("DELETE", "/restact/operations/1") => Reply::json(200, json!({})),
+            ("GET", "/restact/openapi.json") => Reply::json(200, json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {}})),
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = with_all_fixtures(dir.path());
+    let mut env = as_env(&fixtures);
+    env.push(("RESTACT_CONFORMANCE_ONLY", "OPT/ASYNC-02,OPT/ASYNC-03,OPT/OPENAPI-01"));
+    let rep = run_conformance(&format!("{}/restact/", srv.base), &env);
+    for id in ["OPT/ASYNC-02", "OPT/ASYNC-03", "OPT/OPENAPI-01"] {
+        assert_eq!(rep.tag(id), "PASS", "{id}: {}", rep.dump());
+    }
+    let seen = seen.lock().unwrap();
+    for want in ["GET /restact/operations/1", "DELETE /restact/operations/1", "GET /restact/openapi.json"] {
+        assert!(seen.iter().any(|t| t == want), "no request {want:?}: {seen:?}");
+    }
+    for t in seen.iter() {
+        let target = t.split_once(' ').unwrap().1;
+        assert!(target.starts_with("/restact/") && !target.starts_with("/restact/restact"), "request left or doubled the prefix: {t}");
+    }
 }

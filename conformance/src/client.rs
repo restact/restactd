@@ -35,25 +35,15 @@ pub fn join_base(base: &str, path: &str) -> String {
 /// request that returned it. An absolute-path reference replaces the whole path, so a server
 /// that already carries its prefix in the reference is not prefixed twice.
 pub fn resolve_ref(request_url: &str, reference: &str) -> String {
-    if let Some((scheme, _)) = reference.split_once("://") {
-        if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
-            return reference.to_string();
-        }
+    match url::Url::parse(request_url).and_then(|u| u.join(reference)) {
+        Ok(u) => u.to_string(),
+        Err(_) => reference.to_string(),
     }
-    let Some((scheme, rest)) = request_url.split_once("://") else { return reference.to_string() };
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    if let Some(r) = reference.strip_prefix("//") {
-        return format!("{scheme}://{r}");
-    }
-    if reference.starts_with('/') {
-        return format!("{scheme}://{authority}{reference}");
-    }
-    let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
-    format!("{scheme}://{authority}{dir}{reference}")
+}
+
+/// `scheme://host:port` of a URL, for the same-origin test before a token is attached.
+fn origin_of(u: &str) -> Option<String> {
+    url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization())
 }
 
 pub struct Client {
@@ -232,11 +222,16 @@ impl Client {
         body: Option<&[u8]>,
     ) -> Result<Resp, String> {
         let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
-        self.send(method, &resolve_ref(&from, reference), headers, body)
+        let target = resolve_ref(&from, reference);
+        // A reference to another origin never carries the bearer token.
+        if origin_of(&target) != origin_of(&from) {
+            return self.anonymous().send(method, &target, headers, body);
+        }
+        self.send(method, &target, headers, body)
     }
 
-    /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for
-    /// a `Location` header returned by the server).
+    /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL; follow a reference
+    /// the server returned with `send_ref`, not this.
     pub fn send(
         &self,
         method: &str,
@@ -481,5 +476,52 @@ mod tests {
             *seen.lock().expect("lock"),
             vec!["/restact/v1/a:act".to_string(), "/restact/operations/1".to_string()]
         );
+    }
+
+    #[test]
+    fn resolve_ref_follows_the_rfc_3986_examples() {
+        // RFC 3986 section 5.4, against both a root and a prefixed request URL.
+        let table: &[(&str, &str)] = &[
+            ("g:h", "g:h"), ("g", "/b/c/g"), ("./g", "/b/c/g"), ("g/", "/b/c/g/"), ("/g", "/g"),
+            ("//g", "//g"), ("?y", "/b/c/d;p?y"), ("g?y", "/b/c/g?y"), ("#s", "/b/c/d;p?q#s"),
+            ("g#s", "/b/c/g#s"), ("g?y#s", "/b/c/g?y#s"), (";x", "/b/c/;x"), ("g;x", "/b/c/g;x"),
+            ("g;x?y#s", "/b/c/g;x?y#s"), ("", "/b/c/d;p?q"), (".", "/b/c/"), ("./", "/b/c/"),
+            ("..", "/b/"), ("../", "/b/"), ("../g", "/b/g"), ("../..", "/"), ("../../", "/"),
+            ("../../g", "/g"), ("../../../g", "/g"), ("../../../../g", "/g"), ("/./g", "/g"),
+            ("/../g", "/g"), ("g.", "/b/c/g."), (".g", "/b/c/.g"), ("g..", "/b/c/g.."),
+            ("..g", "/b/c/..g"), ("./../g", "/b/g"), ("./g/.", "/b/c/g/"), ("g/./h", "/b/c/g/h"),
+            ("g/../h", "/b/c/h"), ("g;x=1/./y", "/b/c/g;x=1/y"), ("g;x=1/../y", "/b/c/y"),
+            ("g?y/./x", "/b/c/g?y/./x"), ("g?y/../x", "/b/c/g?y/../x"), ("g#s/./x", "/b/c/g#s/./x"),
+            ("g#s/../x", "/b/c/g#s/../x"),
+        ];
+        for prefix in ["", "/restact"] {
+            let req = format!("http://a{prefix}/b/c/d;p?q");
+            for (r, want) in table {
+                let got = resolve_ref(&req, r);
+                let want = if r.starts_with("g:") {
+                    (*want).to_string()
+                } else if want.starts_with("//") {
+                    format!("http:{want}/")
+                } else if r.starts_with('/') {
+                    format!("http://a{want}")
+                } else {
+                    // Three climbs leave the prefix; fewer stay under it.
+                    if r.matches("../").count() >= 3 { continue }
+                    format!("http://a{prefix}{want}")
+                };
+                assert_eq!(got, want, "{r:?} against {req}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_ref_keeps_the_prefix_for_dot_segments_and_query_only_references() {
+        let req = "http://h/restact/v1/a:act?x=1";
+        assert_eq!(resolve_ref(req, "../operations/1"), "http://h/restact/operations/1");
+        assert_eq!(resolve_ref(req, "./g"), "http://h/restact/v1/g");
+        assert_eq!(resolve_ref(req, "?y"), "http://h/restact/v1/a:act?y");
+        assert_eq!(resolve_ref(req, ""), "http://h/restact/v1/a:act?x=1");
+        assert_eq!(resolve_ref(req, "/restact/./g"), "http://h/restact/g");
+        assert_eq!(resolve_ref(req, "g/../h"), "http://h/restact/v1/h");
     }
 }

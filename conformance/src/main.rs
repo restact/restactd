@@ -993,6 +993,7 @@ fn main() {
         }
     };
     let base = std::env::var("RESTACT_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let base = base.trim_end_matches('/').to_string();
     let token = std::env::var("RESTACT_CONFORMANCE_TOKEN").ok().filter(|s| !s.is_empty());
     let have_token = token.is_some();
     let c = Client::new(base.clone(), token);
@@ -4857,7 +4858,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", ah.as_str())], None)?, 200)?;
         // The LISTING is owner-scoped the same way (ADR-0049): alice's op
         // appears in her /operations and never in bob's.
-        let id = loc.rsplit('/').next().unwrap_or(&loc);
+        let started: serde_json::Value = serde_json::from_str(&start.body).map_err(|e| format!("202 body JSON: {e}"))?;
+        let id = started["callId"].as_str().filter(|s| !s.is_empty()).ok_or("202 body has no callId")?;
         let mine = c.send("GET", "/operations", &[("authorization", ah.as_str())], None)?;
         if mine.status == 404 {
             return Ok(()); // pre-ADR-0049 host: no listing route, nothing to scope
