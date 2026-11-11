@@ -74,8 +74,8 @@ fn assert_refuses_boot(var: &str, value: &str) {
     std::thread::sleep(Duration::from_millis(100));
     let e = text(&err);
     let status = status.unwrap_or_else(|| panic!("{var}={value:?} must refuse boot, not serve; stderr:\n{e}"));
-    assert!(!status.success(), "{var}={value:?} must exit non-zero; stderr:\n{e}");
-    assert!(e.contains(var), "stderr must name {var}; stderr:\n{e}");
+    assert_eq!(status.code(), Some(1), "{var}={value:?} must exit 1; stderr:\n{e}");
+    assert!(e.contains(&format!("fatal: {var}")), "stderr must carry one `fatal: {var}` line; stderr:\n{e}");
 }
 
 #[test]

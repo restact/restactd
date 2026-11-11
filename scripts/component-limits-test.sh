@@ -6,8 +6,9 @@
 # and it refuses GC reference types (`externref`). Cranelift's compile memory grows with the function
 # count whatever each function's size, so a small upload of empty functions must be refused cheaply.
 #
-# The count is the defined functions of every core module in the component, each module once (an
-# instance of it does not count again), imports not counted. The observable for "before any compile"
+# The count is what compiling the component builds: the defined functions of every core module, every
+# function type in a core type section, and two functions per component canonical entry, over the whole
+# binary at every nesting level. A module instantiated twice counts once; imports are not counted. The observable for "before any compile"
 # is the compile cache: a compile leaves `<sha256>.cwasm` in the cache dir, a refusal must not.
 # Both backends.
 set -u
@@ -29,7 +30,9 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-component-limits-work.XXXXXX")"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$WORK"; }
+CL_DATA=
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }; [ -n "$CL_DATA" ] && { rm -rf "$CL_DATA"; CL_DATA=; }; return 0; }
+cleanup() { stop_host; rm -rf "$WORK"; }
 trap cleanup EXIT
 command -v python3 >/dev/null 2>&1 || { echo "this test needs python3 to build fixtures"; exit 2; }
 for f in "$DEMO" "$JS_RUNNER" "$PY_RUNNER"; do
@@ -38,10 +41,11 @@ done
 
 # Fixtures are built by hand (no toolchain): the demo verb with extra core modules appended. An
 # appended module is unused, so the result is still a deployable verb, and its defined functions are
-# exactly what the module adds. Specs: `fN` N empty functions; `fNe` the same, each named in an
+# exactly what the module adds. Specs: `fN` N empty functions (N+1 units, with the module's one function type); `fNe` the same, each named in an
 # element segment (an escaping function); `fNx2` the module instantiated twice; `iN` N imported
-# functions (not defined, so not counted) beside one defined function; `x` a module holding an
-# externref table.
+# functions (not defined, so not counted) beside one defined function; `tN` N distinct function
+# types and no functions; `lN` a nested component with N lowerings (2N units); `x` a module holding
+# an externref table; an `n` prefix wraps the rest in one more nested component (`nf50`, `nnf50`).
 cat > "$WORK/fx.py" <<'PY'
 import sys, re
 
@@ -79,14 +83,33 @@ def module(n, escaped=False, imports=0):
     m += section(10, leb(n) + b"\x02\x00\x0b" * n)
     return m
 
+def types_module(n):
+    ents = b""
+    for i in range(n):
+        bits = bin(i + 1)[3:]
+        ents += b"\x60" + leb(len(bits)) + b"".join(b"\x7f" if c == "0" else b"\x7e" for c in bits) + b"\x00"
+    return b"\0asm\x01\0\0\0" + section(1, leb(n) + ents)
+
+def lowering_component(n):
+    return (b"\0asm\x0d\0\x01\0" + section(7, b"\x01\x40\x00\x01\x00") + section(10, b"\x01\x00\x01f\x01\x00")
+            + section(8, leb(n) + b"\x01\x00\x00\x00" * n))
+
 def parse(spec):
+    # (section id, bytes, instantiate twice)
+    if spec.startswith("n"):
+        sid, body, twice = parse(spec[1:])
+        return 4, b"\0asm\x0d\0\x01\0" + section(sid, body), twice
     if spec == "x":
-        return b"\0asm\x01\0\0\0" + section(4, b"\x01\x6f\x00\x01"), False
+        return 1, b"\0asm\x01\0\0\0" + section(4, b"\x01\x6f\x00\x01"), False
+    mt = re.fullmatch(r"([tl])(\d+)", spec)
+    if mt:
+        n = int(mt.group(2))
+        return (1, types_module(n), False) if mt.group(1) == "t" else (4, lowering_component(n), False)
     mt = re.fullmatch(r"([fi])(\d+)(e?)(x2)?", spec)
     if not mt:
         sys.exit("bad spec " + spec)
     kind, n, esc, twice = mt.group(1), int(mt.group(2)), bool(mt.group(3)), bool(mt.group(4))
-    return (module(1, imports=n) if kind == "i" else module(n, escaped=esc)), twice
+    return 1, (module(1, imports=n) if kind == "i" else module(n, escaped=esc)), twice
 
 def build(demo, specs):
     out = open(demo, "rb").read()
@@ -96,8 +119,8 @@ def build(demo, specs):
         if sid == 1:
             mods += 1
     for sp in specs:
-        m, twice = parse(sp)
-        out += section(1, m)
+        sid, m, twice = parse(sp)
+        out += section(sid, m)
         if twice:
             out += section(2, b"\x02" + (b"\x00" + leb(mods) + b"\x00") * 2)
         mods += 1
@@ -112,9 +135,10 @@ def sections(b):
         i += ln
 
 def defined(mod):
+    # defined functions + function types (every entry of these fixtures' type sections is a function type)
     total = 0
     for sid, body in sections(mod[8:]):
-        if sid == 3:
+        if sid in (1, 3):
             total += rd(body, 0)[0]
     return total
 
@@ -125,6 +149,10 @@ def count(comp):
             total += defined(body)
         elif sid == 4:
             total += count(body)
+        elif sid == 3:
+            total += rd(body, 0)[0]
+        elif sid == 8:
+            total += 2 * rd(body, 0)[0]
     return total
 
 if sys.argv[1] == "count":
@@ -140,7 +168,7 @@ LIMIT=$((BASE + 50))
 
 start_host() { # start_host <limit|default> [KEY=VAL env...]
   local lim="$1"; shift
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  stop_host
   CL_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-component-limits.XXXXXX")"
   CACHE="$CL_DATA/cache"
   local l=(); [ "$lim" != default ] && l=(RESTACT_MAX_COMPONENT_FUNCTIONS="$lim")
@@ -190,10 +218,16 @@ refused() {
 matrix() { # matrix <label> [KEY=VAL env...]
   local p="$1"; shift
   start_host "$LIMIT" "$@" || return 1
-  
-  # Exactly at the limit: accepted. One over: refused. Same bytes otherwise.
-  fx build "$DEMO" "$WORK/at.wasm" f50;   accepted "[$p] POST at the limit ($LIMIT functions)" POST "modules?verb=cl:at&kind=action&$WALL" "$WORK/at.wasm" 201
-  fx build "$DEMO" "$WORK/over.wasm" f51; refused  "[$p] POST at the limit + 1" POST "modules?verb=cl:over&kind=action&$WALL" "$WORK/over.wasm" $((LIMIT + 1)) "$LIMIT"
+  # Both runners are over this host's limit: each is refused with the cap's detail and the tiers stay off.
+  if grep -Eq "could not register .*runtime from [^ ]*js_runner\.wasm: .*compiles [0-9]+ functions, types and trampolines; the limit is $LIMIT" "$LOG" \
+     && grep -Eq "could not register .*runtime from [^ ]*py_runner\.wasm: .*compiles [0-9]+ functions, types and trampolines; the limit is $LIMIT" "$LOG"; then
+    ok "[$p] a runner over the cap is refused at boot with the count and the limit"
+  else bad "[$p] the boot log does not name the cap for the refused runners (see $LOG)"; fi
+
+  # Exactly at the limit: accepted. One over: refused. Same bytes otherwise. A module also carries its
+  # one function type, so `fN` adds N+1 to the count.
+  fx build "$DEMO" "$WORK/at.wasm" f49;   accepted "[$p] POST at the limit ($LIMIT functions)" POST "modules?verb=cl:at&kind=action&$WALL" "$WORK/at.wasm" 201
+  fx build "$DEMO" "$WORK/over.wasm" f50; refused  "[$p] POST at the limit + 1" POST "modules?verb=cl:over&kind=action&$WALL" "$WORK/over.wasm" $((LIMIT + 1)) "$LIMIT"
   CODE="$(curl -gs -o "$RESP" -w '%{http_code}' -X POST --data-binary 'count a b c' "$B/v1/cl:over")"
   [ "$CODE" = 404 ] && ok "[$p] the refused upload deployed nothing" || bad "[$p] the refused verb is reachable ($CODE)"
 
@@ -203,12 +237,26 @@ matrix() { # matrix <label> [KEY=VAL env...]
 
   # One module instantiated twice counts once; two different modules sum; imports do not count; an
   # escaping function counts like any other.
-  fx build "$DEMO" "$WORK/twice.wasm" f50x2;   accepted "[$p] a module instantiated twice counts once" POST "modules?verb=cl:twice&kind=action&$WALL" "$WORK/twice.wasm" 201
-  fx build "$DEMO" "$WORK/sum.wasm" f30 f20;   accepted "[$p] two different modules sum, at the limit" POST "modules?verb=cl:sum&kind=action&$WALL" "$WORK/sum.wasm" 201
-  fx build "$DEMO" "$WORK/sum1.wasm" f30 f21;  refused  "[$p] two different modules sum, one over" POST "modules?verb=cl:sum1&kind=action&$WALL" "$WORK/sum1.wasm" $((LIMIT + 1)) "$LIMIT"
+  fx build "$DEMO" "$WORK/twice.wasm" f49x2;   accepted "[$p] a module instantiated twice counts once" POST "modules?verb=cl:twice&kind=action&$WALL" "$WORK/twice.wasm" 201
+  fx build "$DEMO" "$WORK/sum.wasm" f29 f19;   accepted "[$p] two different modules sum, at the limit" POST "modules?verb=cl:sum&kind=action&$WALL" "$WORK/sum.wasm" 201
+  fx build "$DEMO" "$WORK/sum1.wasm" f29 f20;  refused  "[$p] two different modules sum, one over" POST "modules?verb=cl:sum1&kind=action&$WALL" "$WORK/sum1.wasm" $((LIMIT + 1)) "$LIMIT"
   fx build "$DEMO" "$WORK/imp.wasm" i500;      accepted "[$p] imported functions are not counted (500 imports, 1 defined)" POST "modules?verb=cl:imp&kind=action&$WALL" "$WORK/imp.wasm" 201
-  fx build "$DEMO" "$WORK/esc.wasm" f51e;      refused  "[$p] escaping functions count too" POST "modules?verb=cl:esc&kind=action&$WALL" "$WORK/esc.wasm" $((LIMIT + 1)) "$LIMIT"
-  fx build "$DEMO" "$WORK/twice2.wasm" f51x2;  refused  "[$p] one module instantiated twice is still over the limit once" POST "modules?verb=cl:twice2&kind=action&$WALL" "$WORK/twice2.wasm" $((LIMIT + 1)) "$LIMIT"
+  fx build "$DEMO" "$WORK/esc.wasm" f50e;      refused  "[$p] escaping functions count too" POST "modules?verb=cl:esc&kind=action&$WALL" "$WORK/esc.wasm" $((LIMIT + 1)) "$LIMIT"
+  fx build "$DEMO" "$WORK/twice2.wasm" f50x2;  refused  "[$p] one module instantiated twice is still over the limit once" POST "modules?verb=cl:twice2&kind=action&$WALL" "$WORK/twice2.wasm" $((LIMIT + 1)) "$LIMIT"
+
+  # Function types cost a trampoline each whether or not anything is defined, and a canonical entry
+  # (a lowering) costs two functions; a nested component counts like the top level.
+  fx build "$DEMO" "$WORK/ty.wasm" t50;        accepted "[$p] types only, at the limit (50 function types, no functions)" POST "modules?verb=cl:ty&kind=action&$WALL" "$WORK/ty.wasm" 201
+  fx build "$DEMO" "$WORK/ty1.wasm" t51;       refused  "[$p] types only, one over" POST "modules?verb=cl:ty1&kind=action&$WALL" "$WORK/ty1.wasm" $((LIMIT + 1)) "$LIMIT"
+  fx build "$DEMO" "$WORK/lo.wasm" l25;        accepted "[$p] lowerings only, at the limit (25 canonical entries)" POST "modules?verb=cl:lo&kind=action&$WALL" "$WORK/lo.wasm" 201
+  fx build "$DEMO" "$WORK/lo1.wasm" l26;       refused  "[$p] lowerings only, one entry over" POST "modules?verb=cl:lo1&kind=action&$WALL" "$WORK/lo1.wasm" $((LIMIT + 2)) "$LIMIT"
+  fx build "$DEMO" "$WORK/mix.wasm" f19 t20 l5; accepted "[$p] functions, types and lowerings sum, at the limit" POST "modules?verb=cl:mix&kind=action&$WALL" "$WORK/mix.wasm" 201
+  fx build "$DEMO" "$WORK/nest.wasm" nf49;     accepted "[$p] a nested component counts, at the limit" POST "modules?verb=cl:nest&kind=action&$WALL" "$WORK/nest.wasm" 201
+  fx build "$DEMO" "$WORK/nest1.wasm" nf50;    refused  "[$p] a nested component, one over" POST "modules?verb=cl:nest1&kind=action&$WALL" "$WORK/nest1.wasm" $((LIMIT + 1)) "$LIMIT"
+  fx build "$DEMO" "$WORK/nest2.wasm" nnf50;   refused  "[$p] a component nested twice, one over" POST "modules?verb=cl:nest2&kind=action&$WALL" "$WORK/nest2.wasm" $((LIMIT + 1)) "$LIMIT"
+  fx build "$DEMO" "$WORK/nesty.wasm" nt51;    refused  "[$p] types in a nested component, one over" POST "modules?verb=cl:nesty&kind=action&$WALL" "$WORK/nesty.wasm" $((LIMIT + 1)) "$LIMIT"
+  # The refusal names the whole total, not the count where the limit was first passed.
+  fx build "$DEMO" "$WORK/tot.wasm" f60 f5 t5; refused  "[$p] the refusal names the whole total" POST "modules?verb=cl:tot&kind=action&$WALL" "$WORK/tot.wasm" $((LIMIT + 22)) "$LIMIT"
 
   # Negative: a refusal is free of side effects and does not poison the host; a verb that is
   # already deployed keeps answering after the refused replacement.
@@ -222,10 +270,10 @@ default_limit() { # a host with the setting unset applies the built-in default
   # Far above any sane default and under wasmparser's per-module 1,000,000.
   fx build "$DEMO" "$WORK/huge.wasm" f200000
   req POST "modules?verb=cl:huge&kind=action&$WALL" "$WORK/huge.wasm"
-  if [ "$CODE" = 400 ] && [ "$(rcode)" = invalid-component ] && printf '%s' "$BODY" | grep -q "$((BASE + 200000))" && ! cached "$WORK/huge.wasm"; then
-    ok "[$p] unset: $((BASE + 200000)) functions are refused by the default before any compile"
+  if [ "$CODE" = 400 ] && [ "$(rcode)" = invalid-component ] && printf '%s' "$BODY" | grep -q "$((BASE + 200001))" && ! cached "$WORK/huge.wasm"; then
+    ok "[$p] unset: $((BASE + 200001)) functions are refused by the default before any compile"
   else
-    bad "[$p] unset: the default must refuse $((BASE + 200000)) functions, naming the count, without compiling; got $CODE: $BODY"
+    bad "[$p] unset: the default must refuse $((BASE + 200001)) functions, naming the count, without compiling; got $CODE: $BODY"
   fi
   # Every shipped example verb stays well under the default.
   local ex n=0 nbad=0

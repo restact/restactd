@@ -34,7 +34,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 
 | Status | When | Typical `restact_code` |
 |---|---|---|
-| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export, or one that uses a refused WebAssembly feature), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `Idempotency-Key` header over 255 bytes, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
+| `400` | The request is malformed: an invalid component (not a component, or one without the `invoke` export, or one that uses a refused WebAssembly feature, or one that compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows), a body that is not a JSON object, a bad parameter, a `filter=` that is not `key=value`, a malformed `Host` header, an `Idempotency-Key` header over 255 bytes, an `If-Match` or `If-None-Match` on a request whose route cannot evaluate it (a write an accessor verb serves, a verb-route action, an event-stream subscribe) or a malformed one, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect`, `invalid-filter` |
 | `401` | The request needs authentication and has none, or the bearer token is invalid. Once any authentication is configured, an anonymous caller cannot deploy or write. | `unauthorized` |
 | `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted or that the host does not provide, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
 | `404` | No verb, object, property, operation or route matches. A route that resolves to no verb is `verb-not-deployed`. | `not-found`, `verb-not-deployed` |
@@ -60,7 +60,7 @@ An operation that ends in an error carries the same problem document in its `err
 
 ## An invalid component
 
-A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the engine's own explanation in `detail`, so you can see which feature was refused:
+A `400` `invalid-component` on a deploy (`POST /v1/modules` or `PUT /v1/<verb>/code`) carries the reason in `detail`: the engine's own explanation of a refused feature, or the host's own count when the component is over the size cap (below):
 
 ```json
 {"detail":"not a valid WebAssembly component: failed to parse WebAssembly module: exceptions proposal not enabled (at offset 0x1b)","restact_code":"invalid-component","restact_verb":":summarize","status":400,"title":"Bad Request","type":"about:blank"}
@@ -72,11 +72,18 @@ The host pins the WebAssembly features it accepts, and a newer proposal does not
 |---|---|
 | exception handling | C++ built with `-fwasm-exceptions`; Rust built with `-C panic=unwind` and `-C target-feature=+exception-handling` (needs a rebuilt standard library) |
 | garbage collection (GC) and typed function references | Kotlin/Wasm, Dart and other wasm-gc toolchains |
+| GC reference types (`externref`; the detail says `gc types are disallowed`) | a guest built with reference types that holds host references, such as `wasm-bindgen` output |
 | wide arithmetic | Rust built with `-C target-feature=+wide-arithmetic` |
 | threads (shared memory and atomics) | Rust built for `wasm32-wasip1-threads` or with `-C target-feature=+atomics`; C built with `-pthread` |
 | component-model async | a component that lifts or lowers with the `async` canonical option |
 | compact imports | a core module that groups imports under one module name |
 | newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
+
+A component is also refused when compiling it would build more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows. The count covers the defined functions of every core module, every function type, and two functions per canonical entry, nested components included, and is made before anything is compiled. The detail names the total and the limit:
+
+```json
+{"detail":"not a valid WebAssembly component: component compiles 61234 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)","restact_code":"invalid-component","status":400,"title":"Bad Request","type":"about:blank"}
+```
 
 The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters turned into spaces and invisible formatting characters removed. The whole `detail` is held to 512 characters, with a trailing `…` when it was cut. It never names a path on the host. The `disallowed-import` detail quotes the import name cleaned and capped the same way. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
 

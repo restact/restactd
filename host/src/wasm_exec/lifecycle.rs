@@ -957,24 +957,59 @@ pub(crate) fn parse_max_component_functions(v: Option<&std::ffi::OsStr>) -> std:
     }
 }
 
-/// Sum the functions defined (not imported) by every core module in `bytes`, nested components
-/// included; a module instantiated twice is one module section and counts once. Errs once the sum
-/// passes `limit`. Bytes that do not parse are left for the compile to refuse.
-fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
-    use wasmparser::{Parser, Payload};
+/// Count what compiling `bytes` makes Cranelift build, over the whole binary at every nesting level:
+/// each core module's defined functions, every function type in a core type section (one trampoline
+/// each, used or not; a rec group counts every member), and two functions per component canonical
+/// entry. Imports are not compiled, so they are not counted. A module instantiated twice is one
+/// module section and counts once. Bytes that do not parse stop the count and are left for the
+/// compile to refuse.
+fn count_compiled_units(bytes: &[u8]) -> usize {
+    use wasmparser::{CompositeInnerType, CoreType, ModuleTypeDeclaration, Parser, Payload, RecGroup};
+    let funcs = |g: &RecGroup| g.types().filter(|t| matches!(t.composite_type.inner, CompositeInnerType::Func(_))).count();
     let mut total = 0usize;
     // `parse_all` descends into nested modules and components itself.
     for payload in Parser::new(0).parse_all(bytes) {
-        let Ok(Payload::FunctionSection(r)) = payload else {
-            if payload.is_err() {
-                break;
+        let Ok(payload) = payload else { break };
+        let n = match payload {
+            Payload::FunctionSection(r) => r.count() as usize,
+            Payload::TypeSection(r) => {
+                let mut n = 0usize;
+                for g in r {
+                    let Ok(g) = g else { break };
+                    n = n.saturating_add(funcs(&g));
+                }
+                n
             }
-            continue;
+            Payload::CoreTypeSection(r) => {
+                let mut n = 0usize;
+                for t in r {
+                    match t {
+                        Ok(CoreType::Rec(g)) => n = n.saturating_add(funcs(&g)),
+                        Ok(CoreType::Module(decls)) => {
+                            for d in decls.iter() {
+                                if let ModuleTypeDeclaration::Type(g) = d {
+                                    n = n.saturating_add(funcs(g));
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                n
+            }
+            Payload::ComponentCanonicalSection(r) => (r.count() as usize).saturating_mul(2),
+            _ => continue,
         };
-        total = total.saturating_add(r.count() as usize);
-        if total > limit {
-            return Err(format!("component defines {total} functions, over the limit of {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)"));
-        }
+        total = total.saturating_add(n);
+    }
+    total
+}
+
+/// Refuse a component whose compiled-unit count passes `limit`, naming the whole total.
+fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
+    let total = count_compiled_units(bytes);
+    if total > limit {
+        return Err(format!("component compiles {total} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)"));
     }
     Ok(())
 }
@@ -982,6 +1017,41 @@ fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn units(wat_src: &str) -> usize {
+        count_compiled_units(&wat::parse_str(wat_src).expect("wat"))
+    }
+
+    /// The compiled-unit count (ADR-0082): defined functions, function types and canonical entries,
+    /// at every nesting level.
+    #[test]
+    fn counts_functions_types_and_canonical_entries() {
+        // Explicit types keep the implicit `(func)` type wat would add out of the sums.
+        let f = "(type $t (func))";
+        // 1 type + 2 defined functions
+        assert_eq!(units(&format!("(module {f} (func (type $t)) (func (type $t)))")), 3);
+        // a nested component's modules count too
+        assert_eq!(units(&format!("(component (component (core module {f} (func (type $t)) (func (type $t)))))")), 3);
+        // types only: every function type counts, a rec group member each, struct types do not
+        assert_eq!(units("(module (type (func)) (type (func (param i32))) (type (func (result i32))))"), 3);
+        assert_eq!(units("(module (rec (type (func)) (type (func (param i32))) (type (struct))))"), 2);
+        // imports are not compiled
+        assert_eq!(units("(module (type $t (func)) (import \"m\" \"f\" (func (type $t))))"), 1);
+        // a component's core type section, module-type declarations included
+        assert_eq!(units("(component (core type (func (param i32))) (core type (module (type (func)) (type (func (param i64))))))"), 3);
+        // two functions per canonical entry, nested components included
+        let lower = "(import \"f\" (func $f)) (core func (canon lower (func $f))) (core func (canon lower (func $f)))";
+        assert_eq!(units(&format!("(component {lower})")), 4);
+        assert_eq!(units(&format!("(component (component {lower}) (component {lower}))")), 8);
+    }
+
+    #[test]
+    fn the_refusal_names_the_whole_total() {
+        let wasm = wat::parse_str("(component (core module (type (func)) (type (func (param i32))) (type (func (param i64)))) (core module (type (func (result i32)))))").expect("wat");
+        assert!(count_functions_within(&wasm, 4).is_ok());
+        let e = count_functions_within(&wasm, 3).expect_err("over");
+        assert!(e.contains("compiles 4 ") && e.contains("limit is 3") && e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{e}");
+    }
 
     /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
     /// reservation (restact#828).

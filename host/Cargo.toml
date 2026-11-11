@@ -103,7 +103,7 @@ wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow",
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.1"
 # Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
-wasmparser = { version = "0.261", features = ["component-model"] }
+wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
 # Upload content addressing.

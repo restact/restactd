@@ -2,8 +2,10 @@
 status: accepted
 summary: >-
   The engine config pins six wasm proposals off (gc, function-references, exception-handling,
-  wide-arithmetic, component-model-async, threads); an upload using one is refused invalid-component (400).
-  New proposals enter by an ADR plus a config flip, never by a wasmtime dependency bump.
+  wide-arithmetic, component-model-async, threads) and GC support off; an upload using one is refused
+  invalid-component (400). An upload that would compile more than RESTACT_MAX_COMPONENT_FUNCTIONS units
+  (functions, function types, two per canonical entry) is refused before it is compiled. New proposals
+  enter by an ADR plus a config flip, never by a wasmtime dependency bump.
 ---
 # ADR-0082 — The accepted wasm proposal surface is pinned, not inherited
 
@@ -63,15 +65,18 @@ change this host's accepted surface.
 - SDK/verb authors who someday *want* a pinned-off feature (e.g. a Rust guest compiled with
   wasm-gc) will get the 400 up front; the unlock is a deliberate ADR, which is the point.
 - The pin lists proposals *newly enabled since the surface was last reviewed*; long-stable defaults
-  the deployed corpus relies on (reference types, bulk memory, SIMD, multi-value) stay at wasmtime's
-  defaults. If a later review wants a fully-enumerated allowlist instead, that is an extension of
+  the deployed corpus relies on (bulk memory, SIMD, multi-value, funcref reference types) stay at
+  wasmtime's defaults; GC reference types (`externref`) are off with GC support. If a later review wants a fully-enumerated allowlist instead, that is an extension of
   this decision, not a reversal.
 
 ## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off
 
 Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinned off. Components cannot spawn threads today, so it adds no capability, and a shared memory grows outside the per-store memory accounting. Re-enabling it needs an ADR that brings per-thread CPU and memory accounting.
 
-## Amendment (2026-11-11, Chris Byrd): GC support is off, and uploads are capped by function count
+## Amendment (2026-11-11, Chris Byrd): GC support is off, and uploads are capped by compiled units
 
-- **GC support is off.** `config.gc_support(false)` sits beside `wasm_gc(false)`. With only the proposal flag off the engine still accepted GC reference types such as an `externref` table; now validation refuses them as `invalid-component` (400), the message naming "gc types".
-- **A function-count cap, checked before compiling.** Compile memory grows with the number of functions a component defines (measured: about 6 KiB per empty function, about 12 KiB when each is also named in an element segment), and a small upload can define tens of thousands. `RESTACT_MAX_COMPONENT_FUNCTIONS` bounds the total of defined (not imported) functions over each core module in the upload, nested components included; the default is 50,000 and the accepted range is 1 to 1,000,000. At the default a hostile upload costs roughly 300 MiB to compile (about 600 MiB escaped); the largest real component, the Python runner, defines about 7,700. An upload over the cap is refused `400 invalid-component` naming the count and the limit before any compile, on every upload path (`POST /v1/modules`, `PUT :code`, runner registration at boot). Stored modules are not re-checked at boot.
+- **GC support is off.** `config.gc_support(false)` sits beside `wasm_gc(false)`. With only the proposal flag off the engine accepts GC reference types such as an `externref` table; with both off validation refuses them as `invalid-component` (400), the message naming "gc types".
+- **A compiled-unit cap, checked before compiling.** Compile memory grows with what Cranelift is asked to build, and a small upload can ask for a great deal of it. `RESTACT_MAX_COMPONENT_FUNCTIONS` bounds a count taken over the whole binary at every nesting level: the defined (not imported) functions of each core module, plus every function type in a core type section (each gets a wasm-to-array trampoline whether or not it is used; every rec group member counts), plus two functions per component canonical entry (the wasm and array ABI trampolines). A module instantiated twice counts once, as it compiles once. The whole binary is counted before any refusal, so the message names the total. The default is 50,000 and the accepted range is 1 to 1,000,000.
+- **What the default holds.** Measured on a debug build with the compile cache off, at about 49,000 units: empty functions cost about 310 MiB, function types about 380 MiB (signatures of up to 16 parameters), and canonical entries (24,500 distinct lowerings) about 345 MiB, so the counted work stays near 400 MiB at the default, 6 to 8 KiB per unit, and no category needed a weight. The largest real components count about 2,500 (the QuickJS runner) and 7,900 (the monty runner).
+- **Where it applies.** An upload over the cap is refused `400 invalid-component` before any compile, on every upload path (`POST /v1/modules`, `PUT :code`, runner registration at boot). Stored modules are not re-checked at boot.
+- **Not bounded by the count.** Compile work that multiplies with how often a component is instantiated is not in the count: a component that instantiates a nested component twice at each of several levels compiles per instantiation. A component of about 83 KB nested 13 levels deep, whose static count is under 100, peaked near 4.5 GiB, growing about fourfold per added level. A bound on instantiation fan-out is a separate decision.
