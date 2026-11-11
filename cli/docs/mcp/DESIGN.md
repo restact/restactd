@@ -124,8 +124,9 @@ decides by that type, never by message text. A failure with no HTTP answer (conn
 TLS) stays the protocol error "discovery failed: ...", as does a failed `tools/list`; so does a
 discovery document that is too large (`host::DiscoveryTooLarge`). The client core reads every
 non-success body to at most 64 KiB and a discovery document to at most 8 MiB, stopping at the cap
-without reading the rest of the stream; a verb call's or object read's 2xx answer is still read
-whole, while code and blob fetches stop at the caller's own limit. A request deadline overrun is a
+without reading the rest of the stream; a 2xx answer stops at the caller's cap: `RESTACT_MCP_MAX_BLOB_BYTES` on the inline
+paths (`get_object`, `resources/read`, `invoke_verb`, a discovered verb's tool), 25 MiB
+elsewhere, and code and blob fetches at their own limit. A request deadline overrun is a
 tool error on every tool (it names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`), since the host is slow
 rather than the bridge broken.
 
@@ -1701,10 +1702,12 @@ misleading 400). The refusal names `application/octet-stream` and `put_object`.
 **Bounds.** `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
 checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and
 what `get_blob` saves (a declared `Content-Length` over the cap is refused before the body is read,
-and the read is abandoned the moment it passes the cap; `cli/src/host.rs`'s `BlobTooLarge`). `inline: true`
-returns `base64` (standard alphabet, padded) and writes nothing, for at most 64 KiB; `file` stays
-required by the schema and is ignored. The host's own 413 on an upload is a tool error carrying
-the problem.
+and the read is abandoned the moment it passes the cap; `cli/src/host.rs`'s `BlobTooLarge`). The
+same cap bounds a 2xx body returned inline by `get_object`, `resources/read` and a verb's tool
+(`HostCall::with_max_body`, `BodyTooLarge`): the read stops at the cap and the refusal names the
+variable (and, for an object read, `get_blob`). `inline: true` returns `base64` (standard alphabet,
+padded) and writes nothing, for at most 64 KiB; `file` stays required by the schema and is ignored.
+The host's own 413 on an upload is a tool error carrying the problem.
 
 **Object path.** Every blob path goes through `route::check_blob_path`: all of `data_path`'s rules
 (facet characters, `%`, `\`, control characters, dot segments, edge whitespace) plus interior

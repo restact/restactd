@@ -12,6 +12,8 @@ Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDe
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
 
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's `missed` counts only events after the topic's last deletion.
+
 
 ## Context
 

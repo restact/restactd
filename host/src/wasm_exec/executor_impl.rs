@@ -56,6 +56,9 @@ impl Executor for WasmtimeExecutor {
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         WasmtimeExecutor::object_fire_created(self, object_path, principal)
     }
+    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
+        WasmtimeExecutor::object_publish_created(self, object_path, principal)
+    }
     fn object_discard_created(&self, object_path: &str) {
         WasmtimeExecutor::object_discard_created(self, object_path)
     }

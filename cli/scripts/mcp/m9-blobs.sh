@@ -160,6 +160,21 @@ run_cap_round() {
   else
     bad "an over-cap file must be refused naming the knob: $BODY"
   fi
+  call get_object '{"path":"art/ok"}'
+  if tool_ok && printf '%s' "$BODY" | jq -e '(.result.content // []) | length > 0' >/dev/null 2>&1; then
+    ok "get_object of a 500-byte object under RESTACT_MCP_MAX_BLOB_BYTES=1000 returns inline"
+  else
+    bad "an under-cap get_object must return inline: $BODY"
+  fi
+  head -c 1500 /dev/urandom >"$FILE_ROOT/mid.bin"
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/octet-stream' --data-binary @"$FILE_ROOT/mid.bin" "$BASE/v1/art/mid")" = "201" ] \
+    || bad "seeding art/mid (1500 bytes) failed"
+  call get_object '{"path":"art/mid"}'
+  if refused_call && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
+    ok "get_object of a 1500-byte object over RESTACT_MCP_MAX_BLOB_BYTES=1000 is refused, naming the knob"
+  else
+    bad "an over-cap get_object must be refused naming the knob: $BODY"
+  fi
   [ "$(status_of art/over)" = "404" ] && ok "the refused file never reached the host" || bad "art/over exists on the host"
   mcp_stop
 

@@ -50,14 +50,24 @@ BEGIN
         IF v_cut IS NOT NULL THEN
             WITH del AS (
                 DELETE FROM event_log WHERE seq > l.trimmed_to AND seq <= v_cut
-                RETURNING seq, topic_key, bytes
+                RETURNING seq, topic_key, bytes, name
             ), agg AS (
-                SELECT topic_key, max(seq) AS s, count(*) AS n FROM del GROUP BY topic_key
+                SELECT topic_key, max(seq) AS s, count(*) AS n,
+                       max(seq) FILTER (WHERE name = 'onDelete') AS d
+                FROM del GROUP BY topic_key
+            ), fold AS (
+                -- A batch holding a deletion restarts the topic's count after it (ADR-0156).
+                SELECT a.topic_key, a.s, COALESCE(a.d, 0) AS d,
+                       CASE WHEN a.d IS NULL THEN a.n ELSE count(x.seq) END AS n
+                FROM agg a LEFT JOIN del x ON x.topic_key = a.topic_key AND x.seq > a.d
+                GROUP BY a.topic_key, a.s, a.d, a.n
             ), ups AS (
-                INSERT INTO event_prune_marks AS m (topic_key, seq, n)
-                SELECT topic_key, s, n FROM agg
+                INSERT INTO event_prune_marks AS m (topic_key, seq, n, del_seq)
+                SELECT topic_key, s, n, d FROM fold
                 ON CONFLICT (topic_key) DO UPDATE
-                    SET seq = GREATEST(m.seq, EXCLUDED.seq), n = m.n + EXCLUDED.n
+                    SET seq = GREATEST(m.seq, EXCLUDED.seq),
+                        n = CASE WHEN EXCLUDED.del_seq > 0 THEN EXCLUDED.n ELSE m.n + EXCLUDED.n END,
+                        del_seq = GREATEST(m.del_seq, EXCLUDED.del_seq)
                 RETURNING (xmax = 0) AS inserted
             )
             SELECT (SELECT COALESCE(sum(bytes), 0) FROM del),
