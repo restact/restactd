@@ -88,6 +88,9 @@ fn poll_list(w: &mut InertWasi, list: &[Resource<Pollable>]) -> wasmtime::Result
             waits.push(wait);
         }
     }
+    // `j` indexes `waits` but is used on `groups`: every group left here is a clock, a stream being
+    // ready on the first pass and a zero on the second.
+    debug_assert_eq!(waits.len(), groups.len());
     let mut out = Vec::new();
     for j in outer::poll(&waits)? {
         out.extend_from_slice(groups.get(usize::try_from(j)?).ok_or_else(|| wasmtime::Error::msg("the host's poll named a pollable not in the list"))?);
@@ -227,6 +230,6 @@ mod tests {
         let ready = w.subscribe_stream(&stream).unwrap();
         let one = |r: &Resource<Pollable>| Resource::<Pollable>::new_borrow(r.rep());
         assert_eq!(poll_list(&mut w, &[one(&fresh), one(&ready)]).unwrap(), [1], "only the ready one answers");
-        assert_eq!(poll_list(&mut w, &[one(&fresh)]).unwrap(), [0], "a poll on the zero alone waits out its yield");
+        assert_eq!(poll_list(&mut w, &[one(&fresh)]).unwrap(), [0], "a zero that has yielded is ready on the next poll");
     }
 }

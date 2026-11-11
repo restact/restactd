@@ -181,3 +181,26 @@ fn growth_in_one_page_steps_is_served_as_far_as_restactd_serves_it() {
     assert_eq!(count(&restactd), 7_900, "restactd serves every step");
     assert_eq!(count(&runner), count(&restactd), "the runner stopped serving growth early");
 }
+
+// The runner grows memory by doubling and copying, so its peak depends on where the verb starts.
+// 255 and 127 pages are the starts whose last doubling peaks highest under the 512 MiB cap (about
+// 2024 MiB), so a declared maximum below that stops these two early.
+#[test]
+fn growth_from_255_and_127_pages_is_served_as_far_as_restactd_serves_it() {
+    for start in [255u32, 127] {
+        let attempts = 8_192 - start;
+        let wasm = fixtures::grow_in_steps_from(start, attempts);
+        let env = fixtures::compiled(&wasm);
+        let runner = Pair::get().run_envelope(&env, FUEL, MAX_INNER_MEMORY, b"", Doubles::default());
+        let restactd = Direct::get().run(&wasm, b"", FUEL, MAX_INNER_MEMORY, Doubles::default());
+        let count = |r: &Reply| u32::from_le_bytes(r.ok().try_into().expect("four bytes"));
+        assert_eq!(count(&restactd), attempts, "restactd serves every step from {start} pages");
+        assert_eq!(count(&runner), count(&restactd), "the runner stopped serving growth early from {start} pages");
+    }
+}
+
+#[test]
+fn subscribing_and_dropping_clock_pollables_never_fills_the_table() {
+    let (_, d) = same(&wf::clock_churn(6_000), "6000 subscribe-and-drop cycles with one live pollable");
+    assert!(d.starts_with("ok"), "restactd serves it: {d}");
+}

@@ -168,10 +168,15 @@ pub fn oob_component() -> Vec<u8> {
 
 /// A verb component around one core `invoke` body (a WAT func with two i32 params returning i32).
 pub fn core_verb(extra_fields: &str, body: &str) -> Vec<u8> {
+    core_verb_pages(1, extra_fields, body)
+}
+
+/// `core_verb` with a memory that starts at `pages`.
+pub fn core_verb_pages(pages: u32, extra_fields: &str, body: &str) -> Vec<u8> {
     wat(&format!(
         r#"(component
   (core module $m
-    (memory (export "memory") 1)
+    (memory (export "memory") {pages})
     (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
     {extra_fields}
     (func (export "invoke") (param $p i32) (param $len i32) (result i32) {body}))
@@ -266,7 +271,14 @@ pub fn long_named_trap(name_len: usize) -> Vec<u8> {
 /// Grows memory one page at a time, `attempts` times, and answers how many grows were served as
 /// four little-endian bytes.
 pub fn grow_in_steps(attempts: u32) -> Vec<u8> {
-    core_verb(
+    grow_in_steps_from(1, attempts)
+}
+
+/// `grow_in_steps` for a memory that starts at `pages`: the doubling capacities, and so the runner's
+/// peak, depend on where it starts.
+pub fn grow_in_steps_from(pages: u32, attempts: u32) -> Vec<u8> {
+    core_verb_pages(
+        pages,
         "",
         &format!(
             "(local $n i32) (local $i i32)

@@ -317,6 +317,25 @@ pub fn clock_pollables(n: u32) -> Vec<u8> {
     )
 }
 
+/// One live `subscribe-duration(0)` pollable, then `n` subscribe-and-drop cycles: a dropped clock
+/// pollable must free its hidden parent, or the table fills.
+pub fn clock_churn(n: u32) -> Vec<u8> {
+    component(
+        r#"(import "wasi:io/poll@0.2.0" (instance $poll (export "pollable" (type $p (sub resource)))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (export "subscribe-duration" (func (param "when" u64) (result (own $pe))))))"#,
+        r#"(core func $sub (canon lower (func $clk "subscribe-duration")))
+  (core func $drop (canon resource.drop $pollable))"#,
+        r#"(import "h" "sub" (func $sub (param i64) (result i32)))
+    (import "h" "drop" (func $drop (param i32)))"#,
+        &format!("i64.const 0 call $sub local.set $h (loop $l i64.const 0 call $sub call $drop local.get $n i32.const 1 i32.add local.tee $n i32.const {n} i32.lt_u br_if $l)"),
+        r#"(with "h" (instance (export "sub" (func $sub)) (export "drop" (func $drop))))"#,
+    )
+}
+
 /// The io and cli imports the stream fixtures share: both stream types with `subscribe`, `splice` and
 /// `blocking-splice`, `poll`, and the three standard handles.
 const STREAM_IMPORTS: &str = r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))

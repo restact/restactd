@@ -18,7 +18,7 @@ mkdir -p "$OUT"
 
 cargo build --locked --release --target wasm32-wasip2
 cp "$BUILT" "$OUT/wasm_compiler.wasm"
-# 2112 MiB: inner memory's doubling growth peaks under 4 x MAX_INNER_MEMORY, plus 64 MiB of the runner's own (ADR-0162 D3).
+# 2112 MiB: inner memory's doubling growth peaks under 4 x MAX_INNER_MEMORY, plus 64 MiB of the runner's own (ADR-0162 D12).
 cargo rustc --locked --release --target wasm32-wasip2 --no-default-features -- -C link-arg=--max-memory=2214592512
 cp "$BUILT" "$OUT/wasm_runner.wasm"
 
