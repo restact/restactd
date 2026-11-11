@@ -68,7 +68,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | Token | What it enables | When it is on | Guide |
 |---|---|---|---|
 | `object-policy` | An object carries a `$policy` record governing read, write and delete. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
-| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy to callers with write access to the object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy only to whoever may set it: the object's owner, or the governing anchor's owner under inheritance. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `property-inheritance` | A declared property can inherit its value from an ancestor path. | **default** | [Store and query object data](../guides/object-data.md) |
 | `prop-matchers` | Object `$policy` records and property ACLs accept `prop:<name>`, which admits the subject named by the object's own property. A verb policy refuses `prop:` with `400`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `readers-matchers` | Verb policies accept `readers:<path>`, which admits whoever can read that object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |

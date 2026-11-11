@@ -26,11 +26,13 @@ anything else races you to it.
 
 ## `$policy` and `$owner` (the only client-writable `$` fields)
 
+Only the owner sets `$policy` (the governing anchor's owner under inheritance); a caller who may read the object gets `403`, one who may not gets `404`.
+
 ```sh
 # widen writes to a group; note a dimension write REPLACES its list — keep owner:
 curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
-# read the effective policy back (gated on manage authority):
+# read the effective policy back (owner only):
 curl -gsS "$BASE/v1/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
 # who created / last wrote it (read-gated like a GET; needs `object-provenance`):
 curl -gsS "$BASE/v1/rooms/lobby?meta=provenance"    # {created,updated}:{subject,actor?,at}; never a grant id
@@ -59,7 +61,7 @@ who may not read an existing object is answered as if it were absent: `GET` and 
 `404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
 or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, else
 `404` with nothing written). A `PUT` to a path with nothing stored creates
-the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match: *` means "the object exists". A secrets-mount value has
+the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match` (a list or `*`) is always `412` for a caller who may write the object but not read it, since they hold no `ETag`. A secrets-mount value has
 no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` is `400`; on `DELETE`
 `If-None-Match: *` against an existing value is `412`).
 
