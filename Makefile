@@ -220,7 +220,14 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
-.PHONY: check-release-gate
+.PHONY: check-suite-run-dirs check-suite-run-dirs-selftest
+check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
+	./scripts/ci/check-suite-run-dirs.sh
+
+check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
+	./scripts/ci/test-suite-run-dirs.sh
+
+.PHONY: check-release-gate check-suite-run-dirs check-suite-run-dirs-selftest
 check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions, and wit/http.wit is not taggable while verb-http-handler is unfinished (self-test first)
 	./scripts/check-release-gate-selftest.sh
 	./scripts/check-release-gate.sh
