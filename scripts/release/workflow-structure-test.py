@@ -443,7 +443,7 @@ def check_release_docs(t, d):
     if 'preflight' not in needs:
         out.append(f'R50-DOCS-NEEDS docs: must need preflight, got {needs}')
     if j.get('runs-on') != 'ubuntu-latest':
-        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal ubuntu-latest (Docker, Playwright libraries and public registries), got {j.get("runs-on")!r}')
+        out.append(f'R50-DOCS-HOSTED docs: runs-on must be the literal ubuntu-latest (Docker, the Playwright image and public registries), got {j.get("runs-on")!r}')
     if norm(j.get('if', '')) != '!github.event.repository.private':
         out.append(f'R50-DOCS-IF docs: if must be exactly [!github.event.repository.private] like build-hosted, got [{norm(j.get("if", ""))}]')
     # The only cache-named input allowed is setup-node's `package-manager-cache: false`, and it is required
@@ -457,8 +457,10 @@ def check_release_docs(t, d):
     jt = yaml.safe_dump(j2)
     if re.search(r'(?i)\bcache\b', jt):
         out.append('R50-DOCS-NOCACHE docs: no cache of any kind (no cache: pnpm, no actions/cache, no cache-dependency-path)')
-    if 'install-deps chromium' not in '\n'.join(runs(j)):
-        out.append('R50-DOCS-SETUP docs: must run `pnpm exec playwright install-deps chromium` (root), as docs-site.yml does')
+    if not str((j.get('env') or {}).get('DOCS_SITE_IN_IMAGE', '')).strip():
+        out.append('R50-DOCS-SETUP docs: the job env must set DOCS_SITE_IN_IMAGE so the build runs in the pinned Playwright image, as docs-site.yml does')
+    if re.search(r'install-deps|apt(-get)?\s', '\n'.join(runs(j))):
+        out.append('R50-DOCS-SETUP docs: no step may fetch from the distro mirrors (apt, playwright install-deps)')
     if 'make docs-site-install' not in '\n'.join(runs(j)):
         out.append('R50-DOCS-SETUP docs: must run make docs-site-install')
     i_chk = _find(j, lambda x: re.search(r'make\s+docs-site-check\b', x.get('run', '')) is not None)
@@ -1120,6 +1122,7 @@ DOCS_MUTANTS = [
     ('docs without needs preflight', lambda d: d['jobs']['docs'].__setitem__('needs', []), 'R50-DOCS-NEEDS'),
     ('docs with cache: pnpm', _docs_cache, 'R50-DOCS-NOCACHE'),
     ('docs-tarball before the gate', _docs_tar_first, 'R50-DOCS-ORDER'),
+    ('docs without DOCS_SITE_IN_IMAGE', lambda d: d['jobs']['docs'].get('env', {}).pop('DOCS_SITE_IN_IMAGE', None), 'R50-DOCS-SETUP'),
     ('docs gate without DOCS_SITE', lambda d: _docs_env_del(d, 'DOCS_SITE'), 'R50-DOCS-ENV'),
     ('docs gate without DOCS_BASE', lambda d: _docs_env_del(d, 'DOCS_BASE'), 'R50-DOCS-ENV'),
     ('docs gate with the wrong base', lambda d: _docs_step(d, _is_docs_chk).setdefault('env', {}).__setitem__('DOCS_BASE', '/'), 'R50-DOCS-ENV'),

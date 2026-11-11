@@ -295,7 +295,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-playwright-image-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -309,7 +309,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-playwright-image-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -318,6 +318,9 @@ sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest D
 
 check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
+
+check-playwright-image-test: ## Self-test of the Playwright image guard, then the guard on this tree: PLAYWRIGHT_IMAGE carries the playwright version docs-site/pnpm-lock.yaml locks, by digest
+	bash scripts/ci/test-playwright-image.sh
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
@@ -661,12 +664,19 @@ help: ## Show this help
 # docs-site/scripts/sync-content.mjs; the C4 diagrams are generated from the source and the
 # module references gen-c4.mjs counts. None of these targets is part of `make ci`: they need Docker
 # and a Chromium for Playwright, which the CI image does not carry (.github/workflows/docs-site.yml
-# runs them).
+# runs them, with DOCS_SITE_IN_IMAGE=1).
 # Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
 STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+# The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
+# libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
+# version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image).
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+# Empty (the default): Chromium on the host, as `make docs-site-install` provisions it. Non-empty: the
+# Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE.
+DOCS_SITE_IN_IMAGE ?=
 C4_DIR := docs-site/build/c4
 # The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
 C4_DSL := docs/architecture/c4/workspace.dsl
@@ -683,8 +693,8 @@ export DOCS_SITE DOCS_BASE
 # is the prerequisite because --frozen-lockfile treats it as the contract.
 docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 	cd docs-site && pnpm install --frozen-lockfile
-	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip.
-	cd docs-site && pnpm exec playwright install chromium
+	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip. The image carries its own.
+	$(if $(strip $(DOCS_SITE_IN_IMAGE)),@:,cd docs-site && pnpm exec playwright install chromium)
 	touch docs-site/node_modules/.make-stamp
 
 .PHONY: docs-site-install
@@ -722,7 +732,8 @@ docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C
 
 .PHONY: docs-site
 docs-site: docs-site-sync ## Build the docs site into docs-site/dist, logging to docs-site/build.log
-	set -o pipefail; cd docs-site && pnpm run build 2>&1 | tee build.log
+	@# The image runs as the caller with the workspace at the same path, so the host's node_modules resolve unchanged.
+	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e ASTRO_TELEMETRY_DISABLED=1 -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) node_modules/.bin/astro build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
 
 .PHONY: docs-site-dev
 docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
