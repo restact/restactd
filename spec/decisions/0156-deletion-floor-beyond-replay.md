@@ -123,9 +123,10 @@ that was running when the boundary was recorded.
     head cannot: an out-of-order fan-out, and a subscription-loop backlog that spans a delete, a re-create
     and a new registration.
 
-  A subscriber that opened on the old object and stays connected still receives, in seq order, the
-  pre-delete events its node had not drained, then the onDelete. It subscribed to that incarnation, and
-  nothing reaches it from the next one before the boundary.
+  A stream that has not yet read its pre-delete events loses them once the delete reaches its node, and
+  receives the onDelete. The per-event read gate judges an event against the object now at the path, which
+  a reader may have re-created, so keeping those events would show a re-creator the earlier incarnation's
+  history. A stream that read them before the delete keeps what it read.
 
 - **D7 — A new subscription skip reason** (amends ADR-0110 D3). An event below its topic's deletion floor
   is a delivery skip with reason **`pre-delete`** (see below). The check runs in

@@ -55,7 +55,7 @@ before authentication. Handlers are split per concern over the shared `AppState`
   the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained event at or under its path is one it withholds, in the rings, the
   durable `@events/log` record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term. Live delivery asks one function,
   `EventBus::live_floor_refusal`, from the exact and subtree SSE streams and the subscription loop: it drops an event
-  below the topic's deletion floor unless the stream was connected across that delete (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already
+  below the topic's deletion floor (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already
   covered.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is

@@ -31560,55 +31560,83 @@ mod live_floor_tests {
         assert!(text.contains("event: onDelete"), "a subscriber that stayed connected gets the boundary: {text:?}");
     }
 
-    /// A host with no auth configured sharing one bus with its executor. Under auth the per-event read gate drops
-    /// an event of an object that is already gone, which is not what these streams test.
-    fn open_state_shared_bus() -> Arc<AppState> {
-        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
-        let bus = exec.event_bus();
-        let mut st = mk_state(Arc::new(exec), None, Default::default());
-        Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
-        st
-    }
-
-    async fn open_sse_anon(state: &Arc<AppState>, topic: &str, subtree: bool) -> (StatusCode, axum::body::BodyDataStream) {
-        let uri = if subtree { format!("/v1/{topic}?scope=subtree") } else { format!("/v1/{topic}") };
-        let req = Request::builder().method("GET").uri(uri).header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
-        let resp = router(state).oneshot(req).await.unwrap();
-        (resp.status(), resp.into_body().into_data_stream())
-    }
-
-    /// A stream open across the delete keeps the pre-delete event its node had not yet drained, in seq order, then
-    /// the onDelete (ADR-0156 D6); the streams opened after the delete drop such an event (tests above).
+    /// A stream that had not read its pre-delete events when the delete reached its node loses them and gets
+    /// the `onDelete` (ADR-0156 D6). The path stays deleted, so the read gate would drop them too; the floor
+    /// is what holds once a reader re-creates it (tests below).
     #[tokio::test]
-    async fn a_connected_exact_stream_keeps_a_buffered_pre_delete_event() {
-        let st = open_state_shared_bus();
-        assert_eq!(put_raw(&st, "/v1/rooms/lf5", "application/json", br#"{"k":"v"}"#).await.0, StatusCode::CREATED);
-        let (status, mut stream) = open_sse_anon(&st, "rooms/lf5", false).await;
+    async fn a_connected_exact_stream_gets_only_the_ondelete_of_a_deleted_object() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rooms/lf5", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rooms/lf5", &alice, false).await;
         assert_eq!(status, StatusCode::OK);
         let _ = read_until(&mut stream, "event: onCreate").await;
         st.event_bus.publish("rooms/lf5", "last-note", "{\"m\":\"buffered\"}");
-        assert_eq!(delete(&st, "/v1/rooms/lf5").await, StatusCode::NO_CONTENT);
-        // Re-created, so the per-event read gate (which looks at the current object) admits the old event.
-        assert_eq!(put_raw(&st, "/v1/rooms/lf5", "application/json", br#"{"k":"again"}"#).await.0, StatusCode::CREATED);
-        let text = read_until(&mut stream, "id: 4").await;
-        let (note, del) = (text.find("event: last-note"), text.find("event: onDelete"));
-        assert!(note.is_some() && del.is_some() && note < del, "the buffered event arrives before the onDelete: {text:?}");
+        assert_eq!(delete_as(&st, "/v1/rooms/lf5", &alice).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onDelete").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
     }
 
     #[tokio::test]
-    async fn a_connected_subtree_stream_keeps_a_buffered_pre_delete_event() {
-        let st = open_state_shared_bus();
-        assert_eq!(put_raw(&st, "/v1/rsub2", "application/json", br#"{"k":"anchor"}"#).await.0, StatusCode::CREATED);
-        assert_eq!(put_raw(&st, "/v1/rsub2/c1", "application/json", br#"{"k":"v"}"#).await.0, StatusCode::CREATED);
-        let (status, mut stream) = open_sse_anon(&st, "rsub2", true).await;
+    async fn a_connected_subtree_stream_gets_only_the_ondelete_of_a_deleted_child() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rsub2", &alice, br#"{"k":"anchor"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/rsub2/c1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rsub2", &alice, true).await;
         assert_eq!(status, StatusCode::OK);
         st.event_bus.publish("rsub2/c1", "last-note", "{\"m\":\"buffered\"}");
-        assert_eq!(delete(&st, "/v1/rsub2/c1").await, StatusCode::NO_CONTENT);
-        assert_eq!(put_raw(&st, "/v1/rsub2/c1", "application/json", br#"{"k":"again"}"#).await.0, StatusCode::CREATED);
+        assert_eq!(delete_as(&st, "/v1/rsub2/c1", &alice).await, StatusCode::NO_CONTENT);
         let text = read_until(&mut stream, "event: onDelete").await;
         let text = text + &sse_drain(&mut stream, 300).await;
-        let (note, del) = (text.find("event: last-note"), text.find("event: onDelete"));
-        assert!(note.is_some() && del.is_some() && note < del, "the buffered event arrives before the onDelete: {text:?}");
+        assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
+    }
+
+    /// A reader whose access ended, then who re-creates the path, gets nothing of the earlier incarnation, and
+    /// the new object's own later events still arrive.
+    #[tokio::test]
+    async fn a_revoked_reader_who_recreates_the_path_gets_nothing_of_the_earlier_incarnation() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let open = br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &alice, open).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rooms/c1a", &bob, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = read_until(&mut stream, "event: onCreate").await;
+        // Bob stops reading; alice revokes him, publishes, and deletes.
+        let closed = br#"{"k":"v2","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &alice, closed).await, StatusCode::NO_CONTENT);
+        st.event_bus.publish("rooms/c1a", "secret", "{\"m\":\"after-revoke\"}");
+        assert_eq!(delete_as(&st, "/v1/rooms/c1a", &alice).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &bob, br#"{"k":"bobs"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &bob, br#"{"k":"bobs2"}"#).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onChange").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(!text.contains("secret") && !text.contains("after-revoke"), "the earlier incarnation's event reached bob: {text:?}");
+        assert!(text.contains("event: onChange"), "control: an event of the new object reaches bob: {text:?}");
+    }
+
+    /// A subtree reader who re-creates a private child gets none of that child's earlier events.
+    #[tokio::test]
+    async fn a_subtree_reader_who_recreates_a_private_child_gets_none_of_its_earlier_events() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/ws9", &alice, br#"{"title":"root"}"#).await, StatusCode::CREATED);
+        let private = br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/ws9/priv", &alice, private).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "ws9", &bob, true).await;
+        assert_eq!(status, StatusCode::OK);
+        st.event_bus.publish("ws9/priv", "secret", "{\"m\":\"private-payload\"}");
+        assert_eq!(delete_as(&st, "/v1/ws9/priv", &alice).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(&st, "/v1/ws9/priv", &bob, br#"{"k":"bobs"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws9/priv", &bob, br#"{"k":"bobs2"}"#).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onChange").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(!text.contains("secret") && !text.contains("private-payload"), "the private child's earlier event reached bob: {text:?}");
+        assert!(text.contains("event: onChange"), "control: an event of the new child reaches bob: {text:?}");
     }
 
     const SUB_EVENT: &str = "onChange";

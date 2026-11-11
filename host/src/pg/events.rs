@@ -2400,6 +2400,46 @@ mod tests {
         assert!(!t.deleted_after(&topic, del), "the onDelete itself does not");
     }
 
+    /// ADR-0156 D7: rows trimmed from a topic that was never deleted leave a prune mark but no deletion, so the
+    /// claim's log check says not deleted.
+    /// Kills: a prune-mark clause on `seq` in `deleted_after` (a trimmed topic reads as deleted).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_deleted_after_does_not_count_a_trim_of_a_never_deleted_topic() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
+            let t = &pg.event_transport;
+            let topic = "pgda/trim";
+            let first = t.publish(topic, "note", "{}", None);
+            for _ in 0..8 {
+                t.publish(topic, "note", "{}", None);
+            }
+            let mut c = conn(&url).await;
+            assert!(!mark_seqs(&mut c).await.is_empty(), "setup: the trim left a prune mark");
+            assert!(!t.deleted_after(topic, first), "a trim is not a deletion");
+        })
+        .await;
+    }
+
+    /// ADR-0156 D6: once the delete reaches this node's bus, an earlier event of the topic is below the floor
+    /// whatever the stream, and the `onDelete` at it is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_the_floor_refuses_an_event_below_a_drained_delete() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let bus = EventBus::new();
+            bus.set_transport(pg.event_transport.clone());
+            let t = &pg.event_transport;
+            let topic = "pgfl/pin";
+            t.publish(topic, "note", "{}", None);
+            let (rows, _) = t.replay(topic, 0, 10, 1 << 20);
+            let note = rows.into_iter().next().expect("the note");
+            t.publish(topic, "onDelete", "{}", Some(&rset(vec![])));
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(bus.live_floor_refusal(&note, 0), Some("pre-delete"));
+        })
+        .await;
+    }
+
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
 
     fn rset(atoms: Vec<crate::policy::ReadAtom>) -> crate::policy::PreDeleteRead {

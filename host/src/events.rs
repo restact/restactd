@@ -656,8 +656,6 @@ pub struct LiveSubscription {
     pub rx: broadcast::Receiver<Event>,
     pub missed: u64,
     pub head: u64,
-    /// [`EventBus::deletion_mark`] when the stream opened: a deletion at or before it predates the stream.
-    pub opened_at: u64,
 }
 
 /// A captured publish: `(topic, name, data, by_verb)`.
@@ -1094,10 +1092,8 @@ impl EventBus {
 
     /// [`Self::subscribe_with_gap`] for a live stream, which also needs the snapshot head.
     pub fn subscribe_live(&self, topic: &str, after: u64) -> LiveSubscription {
-        // Read before the receiver exists: a delete that lands after it is one the stream is connected across.
-        let opened_at = self.deletion_mark();
         let (replay, rx, missed, head) = self.subscribe_snapshot(topic, after, true);
-        LiveSubscription { replay, rx, missed, head, opened_at }
+        LiveSubscription { replay, rx, missed, head }
     }
 
     fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool) -> (Vec<Event>, broadcast::Receiver<Event>, u64, u64) {
@@ -1124,12 +1120,11 @@ impl EventBus {
 
     /// The shared live-delivery floor (ADR-0156 D6): why `ev` must not reach a subscriber, or `None`. Every
     /// delivery path asks it, so a later floor lands in one place. `snapshot_head` is the newest seq the
-    /// subscriber's own replay already covered (`0` for none). `opened_at` is the bus mark when the subscriber
-    /// began (`u64::MAX` for one with no stream of its own): only a deletion at or before it is one the
-    /// subscriber opened after, so a stream connected across a delete still gets the events its node had not
-    /// yet drained, then the `onDelete`. A seq-0 event (the bus's own `gap`) is never refused. The floor is
-    /// exclusive: the `onDelete` at it is delivered.
-    pub fn live_floor_refusal(&self, ev: &Event, snapshot_head: u64, opened_at: u64) -> Option<&'static str> {
+    /// subscriber's own replay already covered (`0` for none). A stream still unread at a delete loses its
+    /// earlier events: the read gate judges them against the current object, which a re-creator may own. A
+    /// seq-0 event (the bus's own `gap`) is never refused. The floor is exclusive: the `onDelete` at it is
+    /// delivered.
+    pub fn live_floor_refusal(&self, ev: &Event, snapshot_head: u64) -> Option<&'static str> {
         if ev.seq == 0 {
             return None;
         }
@@ -1137,7 +1132,7 @@ impl EventBus {
             return Some("already-delivered");
         }
         let floor = self.deletion_floor(&ev.topic);
-        (ev.seq < floor && floor <= opened_at).then_some("pre-delete")
+        (ev.seq < floor).then_some("pre-delete")
     }
 
     /// The D7 variant of the floor for the subscription claim: whether the shared log holds an `onDelete` of
@@ -1146,12 +1141,11 @@ impl EventBus {
         self.transport.get().is_some_and(|t| t.deleted_after(topic, seq))
     }
 
-    /// The live receiver of a `?scope=subtree` stream, its snapshot head and its open mark. The head is read
-    /// before the receiver exists, so every row at or below it predates the stream.
-    pub fn subscribe_subtree_live(&self, topic: &str) -> (broadcast::Receiver<Event>, u64, u64) {
-        let opened_at = self.deletion_mark();
+    /// The live receiver of a `?scope=subtree` stream and its snapshot head. The head is read before the
+    /// receiver exists, so every row at or below it predates the stream.
+    pub fn subscribe_subtree_live(&self, topic: &str) -> (broadcast::Receiver<Event>, u64) {
         let head = self.transport.get().map_or(0, |t| t.head());
-        (self.subscribe_subtree(topic), head, opened_at)
+        (self.subscribe_subtree(topic), head)
     }
 
     /// The seq a worker's events are measured against: everything this node has seen so far.
@@ -2431,20 +2425,47 @@ mod tests {
             bus.publish(&format!("rv/other{i}"), "note", &"x".repeat(4 * 1024));
         }
         assert_eq!(bus.deletion_floor("rv/a"), 0, "setup: nothing deleted it");
-        assert!(bus.live_floor_refusal(&first, 0, u64::MAX).is_none());
-        assert!(!bus.deleted_after_in_log("rv/a", first.seq), "no transport, no log answer");
+        assert!(bus.live_floor_refusal(&first, 0).is_none());
+        struct T;
+        impl EventTransport for T {
+            fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                0
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
+                (Vec::new(), 0)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                None
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        bus.set_transport(std::sync::Arc::new(T));
+        assert!(!bus.deleted_after_in_log("rv/a", first.seq), "a log with no delete of the topic says not deleted");
     }
 
-    /// ADR-0156 D6: only a deletion at or before a subscriber's open mark refuses an earlier event.
+    /// The same floor on a durable (store-backed) bus.
     #[test]
-    fn the_floor_refuses_only_for_a_subscriber_opened_after_the_delete() {
+    fn a_durable_bus_refuses_an_event_below_the_floor_too() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store);
+        let before = bus.publish("fl/d", "note", "{}");
+        let del = bus.publish_delete("fl/d", "onDelete", "{}", read_set(vec![]));
+        assert_eq!(bus.live_floor_refusal(&before, 0), Some("pre-delete"));
+        assert!(bus.live_floor_refusal(&del, 0).is_none());
+    }
+
+    /// ADR-0156 D6: an event below the floor is refused whatever the stream's age; the `onDelete` at it is not.
+    #[test]
+    fn the_floor_refuses_an_event_below_it_and_delivers_the_ondelete() {
         let bus = EventBus::new();
         let before = bus.publish("fl/t", "note", "{}");
-        let opened_before = bus.deletion_mark();
         let del = bus.publish_delete("fl/t", "onDelete", "{}", read_set(vec![]));
-        let opened_after = bus.deletion_mark();
-        assert!(bus.live_floor_refusal(&before, 0, opened_before).is_none(), "connected across the delete: kept");
-        assert_eq!(bus.live_floor_refusal(&before, 0, opened_after), Some("pre-delete"));
-        assert!(bus.live_floor_refusal(&del, 0, opened_after).is_none(), "the onDelete at the floor is delivered");
+        assert_eq!(bus.live_floor_refusal(&before, 0), Some("pre-delete"));
+        assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
     }
 }

@@ -1396,7 +1396,7 @@ fn delivery_gate_refusal(
     rec: &RegistrationRecord,
     ev: &crate::events::Event,
 ) -> Option<&'static str> {
-    if let Some(reason) = state.event_bus.live_floor_refusal(ev, 0, u64::MAX) {
+    if let Some(reason) = state.event_bus.live_floor_refusal(ev, 0) {
         return Some(reason);
     }
     let registrant = registrant_principal(&rec.owner);
@@ -1433,7 +1433,7 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
     // not already decide.
     let log_pre_delete = ev.seq > 0
         && !matches.is_empty()
-        && state.event_bus.live_floor_refusal(ev, 0, u64::MAX).is_none()
+        && state.event_bus.live_floor_refusal(ev, 0).is_none()
         && state.event_bus.deleted_after_in_log(&ev.topic, ev.seq);
     // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
