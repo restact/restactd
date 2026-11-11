@@ -1129,11 +1129,11 @@ pub(crate) fn connector_prefix_from_env() -> Option<String> {
 /// boot-verified backend) — the SAME source discovery's `secrets-management`
 /// token reads, so the two halves of this interlock can't disagree.
 ///
-/// FATAL outcomes print one `error:` line to **stderr** and exit, matching the
+/// FATAL outcomes print one `error:` line to **stderr** and return a `BootError`, matching the
 /// `open_backends` / governed-creation / secrets-backend precedents. Called from
 /// `serve()` only — never on the `RESTACT_WORKER` re-exec path, which returns
 /// through `run_worker` before `serve` is ever reached.
-pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig>> {
+pub(crate) fn egress_from_env(mount_in_service: bool) -> Result<Option<Arc<EgressConfig>>, crate::BootError> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok();
     let prefix = std::env::var("RESTACT_EGRESS_CONNECTOR_PREFIX").ok();
     let ceilings = EgressCeilings {
@@ -1167,7 +1167,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
         Ok(b) => b,
         Err(e) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "error: {e}");
-            std::process::exit(1);
+            return Err(crate::BootError::refused(e));
         }
     };
     match decide_egress_boot(
@@ -1181,11 +1181,11 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             // D8: no token, no warning, no quota dimension, `mediated_call` →
             // `None`. A host with the mount in service and no allowlist boots
             // exactly as it did before this ADR.
-            None
+            Ok(None)
         }
         EgressBoot::Fatal(msg) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "{msg}");
-            std::process::exit(1);
+            Err(crate::BootError::refused(msg))
         }
         EgressBoot::On { config, warnings } => {
             for w in warnings {
@@ -1201,7 +1201,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
                     ""
                 }
             );
-            Some(config)
+            Ok(Some(config))
         }
     }
 }

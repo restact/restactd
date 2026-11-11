@@ -184,14 +184,13 @@ impl LockStripes {
     /// Stripes keyed by a random per-process seed (no data directory to persist one in).
     pub(crate) fn new() -> Self {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        // `new` is infallible (it has many callers), and a fixed fallback would reintroduce
-        // a predictable mapping, so a failing OS random source stops startup loudly.
+        // A fixed fallback would make the stripe mapping predictable, so a dead OS random source
+        // stops startup. A panic, not an exit: an embedder can catch it, and `new` has many callers.
         if getrandom::fill(&mut seed[..]).is_err() {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "fatal: the OS random source failed; cannot seed the lock stripes"
-            );
-            std::process::exit(1);
+            #[allow(clippy::panic)]
+            {
+                panic!("fatal: the OS random source failed; cannot seed the lock stripes");
+            }
         }
         Self::with_seed(&seed)
     }

@@ -45,7 +45,7 @@ fn build_worker_executor(
         env_wants_cross_process_locks(Some(dir.as_str())),
         true,
         store.clone(),
-    );
+    )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)

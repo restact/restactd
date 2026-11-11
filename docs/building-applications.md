@@ -46,7 +46,7 @@ anyhow = "1"
 use std::sync::Arc;
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let builder = HostBuilder::new()
         .register_native_verb(
             "feed:candidates",
@@ -56,7 +56,11 @@ fn main() -> anyhow::Result<()> {
                 Ok(b"[]".to_vec())
             }),
         );
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; mapping the error keeps the exit status and prints nothing more.
+        Err(e) => e.into(),
+    }
 }
 ```
 
@@ -67,7 +71,10 @@ parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoin
 `audit ancestry` and `token mint` subcommands run to completion without starting a server, and with
 no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
 `run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
-`anyhow::Result<()>`.
+`Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
+setting, an unusable store, an interlock) is logged once and comes back as the error, whose
+`exit_code()` is 1. Map it with `fn main() -> ExitCode`, as above. Returning the `Result` from `main`
+would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
 Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
@@ -330,7 +337,7 @@ profile renders) is untrusted, user-uploaded verbs that run as the user and comp
 primitives.
 
 ```rust
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let b = HostBuilder::new()
         // ── platform primitives (native, composable, run-as-caller) ──────────────
         // Candidate posts for a timeline: an indexed query over the people the caller
@@ -342,7 +349,10 @@ fn main() -> anyhow::Result<()> {
         .register_route("GET",  "/.well-known/webfinger", Arc::new(webfinger))
         .register_route("GET",  "/users/{id}",            Arc::new(actor_document)) // Accept-negotiated
         .register_route("POST", "/users/{id}/inbox",      Arc::new(inbox));         // verifies HTTP sigs
-    restactd::run(b)
+    match restactd::run(b) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => e.into(),
+    }
 }
 ```
 
