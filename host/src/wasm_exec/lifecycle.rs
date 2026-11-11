@@ -957,59 +957,183 @@ pub(crate) fn parse_max_component_functions(v: Option<&std::ffi::OsStr>) -> std:
     }
 }
 
-/// Count what compiling `bytes` makes Cranelift build, over the whole binary at every nesting level:
-/// each core module's defined functions, every function type in a core type section (one trampoline
-/// each, used or not; a rec group counts every member), and two functions per component canonical
-/// entry. Imports are not compiled, so they are not counted. A module instantiated twice is one
-/// module section and counts once. Bytes that do not parse stop the count and are left for the
-/// compile to refuse.
-fn count_compiled_units(bytes: &[u8]) -> usize {
-    use wasmparser::{CompositeInnerType, CoreType, ModuleTypeDeclaration, Parser, Payload, RecGroup};
-    let funcs = |g: &RecGroup| g.types().filter(|t| matches!(t.composite_type.inner, CompositeInnerType::Func(_))).count();
-    let mut total = 0usize;
+/// The most component instances one upload may flatten to, the root counting one. Wasmtime inlines the
+/// component graph, so nested instantiation multiplies compile work (roughly with the square of the
+/// instance count) in a way no per-definition count sees. Real components instantiate a handful of
+/// nested components once each (ADR-0082).
+pub(crate) const MAX_COMPONENT_INSTANCES: u64 = 2048;
+
+/// What an upload will cost to compile, as `count_compiled_units` measures it.
+#[derive(Debug, PartialEq, Eq)]
+struct CompileUnits {
+    /// Units against `RESTACT_MAX_COMPONENT_FUNCTIONS`.
+    units: u64,
+    /// Component instances after flattening, the root counting one.
+    instances: u64,
+}
+
+/// A component index-space entry: a definition's id, a component that cannot be compiled here (an
+/// import), or one reached through an instance export that cannot be resolved statically.
+#[derive(Clone, Copy)]
+enum CompSlot {
+    Def(usize),
+    Leaf,
+    Unknown,
+}
+
+/// One component being parsed: the units of its own canonical entries and the weighted cost of
+/// everything it instantiates, plus its component index space.
+struct CompFrame {
+    units: u64,
+    instances: u64,
+    comps: Vec<CompSlot>,
+}
+
+/// Count what compiling `bytes` makes Cranelift build. Core modules compile once however often they are
+/// instantiated, so each module's defined functions and function types (a trampoline each, used or not;
+/// a rec group counts every member) and each component's core types count once. Imports are not
+/// compiled, so they are not counted. Component-level work (two functions per canonical entry) counts
+/// once per flattened instantiation of the component holding it: a component's cost is its own entries
+/// plus the cost of each component it instantiates. A component that is never instantiated still counts
+/// once. An import, or an export of an instance, that is instantiated is costed as the dearest
+/// component seen so far. Bytes that do not parse stop the count and are left for the compile to refuse.
+fn count_compiled_units(bytes: &[u8]) -> CompileUnits {
+    use wasmparser::{
+        CompositeInnerType, ComponentAlias, ComponentExternalKind, ComponentInstance, ComponentOuterAliasKind,
+        ComponentTypeRef, CoreType, Encoding, ModuleTypeDeclaration, Parser, Payload, RecGroup,
+    };
+    let funcs = |g: &RecGroup| g.types().filter(|t| matches!(t.composite_type.inner, CompositeInnerType::Func(_))).count() as u64;
+    let mut fixed = 0u64;
+    // Per finished component definition: (units, instances, instantiated anywhere).
+    let mut defs: Vec<(u64, u64, bool)> = Vec::new();
+    let mut max_def = (0u64, 1u64);
+    // The open modules (`None`) and components (`Some`), innermost last.
+    let mut stack: Vec<Option<CompFrame>> = Vec::new();
+    let mut root = (0u64, 1u64);
     // `parse_all` descends into nested modules and components itself.
     for payload in Parser::new(0).parse_all(bytes) {
         let Ok(payload) = payload else { break };
-        let n = match payload {
-            Payload::FunctionSection(r) => r.count() as usize,
+        match payload {
+            Payload::Version { encoding, .. } => stack.push(match encoding {
+                Encoding::Component => Some(CompFrame { units: 0, instances: 1, comps: Vec::new() }),
+                Encoding::Module => None,
+            }),
+            Payload::End(_) => {
+                let Some(top) = stack.pop() else { break };
+                if let Some(f) = top {
+                    match stack.last_mut() {
+                        Some(Some(parent)) => {
+                            defs.push((f.units, f.instances, false));
+                            if f.units > max_def.0 { max_def.0 = f.units; }
+                            if f.instances > max_def.1 { max_def.1 = f.instances; }
+                            parent.comps.push(CompSlot::Def(defs.len() - 1));
+                        }
+                        _ => root = (f.units, f.instances),
+                    }
+                }
+            }
+            Payload::FunctionSection(r) => fixed = fixed.saturating_add(r.count() as u64),
             Payload::TypeSection(r) => {
-                let mut n = 0usize;
                 for g in r {
                     let Ok(g) = g else { break };
-                    n = n.saturating_add(funcs(&g));
+                    fixed = fixed.saturating_add(funcs(&g));
                 }
-                n
             }
             Payload::CoreTypeSection(r) => {
-                let mut n = 0usize;
                 for t in r {
                     match t {
-                        Ok(CoreType::Rec(g)) => n = n.saturating_add(funcs(&g)),
+                        Ok(CoreType::Rec(g)) => fixed = fixed.saturating_add(funcs(&g)),
                         Ok(CoreType::Module(decls)) => {
                             for d in decls.iter() {
                                 if let ModuleTypeDeclaration::Type(g) = d {
-                                    n = n.saturating_add(funcs(g));
+                                    fixed = fixed.saturating_add(funcs(g));
                                 }
                             }
                         }
                         Err(_) => break,
                     }
                 }
-                n
             }
-            Payload::ComponentCanonicalSection(r) => (r.count() as usize).saturating_mul(2),
-            _ => continue,
-        };
-        total = total.saturating_add(n);
+            Payload::ComponentCanonicalSection(r) => {
+                if let Some(Some(f)) = stack.last_mut() {
+                    f.units = f.units.saturating_add((r.count() as u64).saturating_mul(2));
+                }
+            }
+            Payload::ComponentImportSection(r) => {
+                if let Some(Some(f)) = stack.last_mut() {
+                    for i in r {
+                        let Ok(i) = i else { break };
+                        if matches!(i.ty, ComponentTypeRef::Component(_)) {
+                            f.comps.push(CompSlot::Leaf);
+                        }
+                    }
+                }
+            }
+            Payload::ComponentExportSection(r) => {
+                if let Some(Some(f)) = stack.last_mut() {
+                    for e in r {
+                        let Ok(e) = e else { break };
+                        if e.kind == ComponentExternalKind::Component {
+                            let slot = f.comps.get(e.index as usize).copied().unwrap_or(CompSlot::Unknown);
+                            f.comps.push(slot);
+                        }
+                    }
+                }
+            }
+            Payload::ComponentAliasSection(r) => {
+                for al in r {
+                    let Ok(al) = al else { break };
+                    let slot = match al {
+                        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Component, .. } => CompSlot::Unknown,
+                        ComponentAlias::Outer { kind: ComponentOuterAliasKind::Component, count, index } => {
+                            let depth = stack.len().checked_sub(1 + count as usize);
+                            depth
+                                .and_then(|d| stack.get(d))
+                                .and_then(|f| f.as_ref())
+                                .and_then(|f| f.comps.get(index as usize).copied())
+                                .unwrap_or(CompSlot::Unknown)
+                        }
+                        _ => continue,
+                    };
+                    if let Some(Some(f)) = stack.last_mut() {
+                        f.comps.push(slot);
+                    }
+                }
+            }
+            Payload::ComponentInstanceSection(r) => {
+                for i in r {
+                    let Ok(i) = i else { break };
+                    let ComponentInstance::Instantiate { component_index, .. } = i else { continue };
+                    let Some(Some(f)) = stack.last_mut() else { continue };
+                    let (u, n) = match f.comps.get(component_index as usize).copied().unwrap_or(CompSlot::Unknown) {
+                        CompSlot::Def(id) => {
+                            defs[id].2 = true;
+                            (defs[id].0, defs[id].1)
+                        }
+                        CompSlot::Leaf => (0, 1),
+                        CompSlot::Unknown => max_def,
+                    };
+                    f.units = f.units.saturating_add(u);
+                    f.instances = f.instances.saturating_add(n);
+                }
+            }
+            _ => {}
+        }
     }
-    total
+    // A definition nothing instantiates still counts once.
+    let orphans = defs.iter().filter(|d| !d.2).fold(0u64, |a, d| a.saturating_add(d.0));
+    CompileUnits { units: fixed.saturating_add(root.0).saturating_add(orphans), instances: root.1 }
 }
 
-/// Refuse a component whose compiled-unit count passes `limit`, naming the whole total.
+/// Refuse a component whose flattened instance count passes `MAX_COMPONENT_INSTANCES` or whose
+/// compiled-unit count passes `limit`, naming the whole total.
 fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
-    let total = count_compiled_units(bytes);
-    if total > limit {
-        return Err(format!("component compiles {total} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)"));
+    let c = count_compiled_units(bytes);
+    if c.instances > MAX_COMPONENT_INSTANCES {
+        return Err(format!("component instantiates {} nested component instances; the limit is {MAX_COMPONENT_INSTANCES}", c.instances));
+    }
+    if c.units > limit as u64 {
+        return Err(format!("component compiles {} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)", c.units));
     }
     Ok(())
 }
@@ -1019,7 +1143,7 @@ mod tests {
     use super::*;
 
     fn units(wat_src: &str) -> usize {
-        count_compiled_units(&wat::parse_str(wat_src).expect("wat"))
+        count_compiled_units(&wat::parse_str(wat_src).expect("wat")).units as usize
     }
 
     /// The compiled-unit count (ADR-0082): defined functions, function types and canonical entries,
@@ -1043,6 +1167,47 @@ mod tests {
         let lower = "(import \"f\" (func $f)) (core func (canon lower (func $f))) (core func (canon lower (func $f)))";
         assert_eq!(units(&format!("(component {lower})")), 4);
         assert_eq!(units(&format!("(component (component {lower}) (component {lower}))")), 8);
+    }
+
+    const LEAF: &str = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+
+    /// A chain `depth` levels deep whose every level instantiates the one below twice; the leaf has two
+    /// canonical entries (four units).
+    fn chain(depth: usize) -> String {
+        let mut w = format!("(component (component $m0 {LEAF})");
+        for k in 1..=depth {
+            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+        }
+        w + &format!(" (instance (instantiate $m{depth})))")
+    }
+
+    /// Component-level work counts once per flattened instantiation (ADR-0082).
+    #[test]
+    fn nested_instantiation_multiplies_component_units() {
+        // 8 leaves x 4 units; the root plus 2^(d+1)-1 instances below it
+        assert_eq!(count_compiled_units(&wat::parse_str(chain(3)).expect("wat")), CompileUnits { units: 32, instances: 16 });
+        assert_eq!(count_compiled_units(&wat::parse_str(chain(4)).expect("wat")), CompileUnits { units: 64, instances: 32 });
+        // a component reached through an outer alias is costed like any other
+        let aliased = format!("(component $root (component $l {LEAF}) (component $m (alias outer $root $l (component $lx)) (instance (instantiate $lx)) (instance (instantiate $lx))) (instance (instantiate $m)))");
+        assert_eq!(count_compiled_units(&wat::parse_str(aliased).expect("wat")), CompileUnits { units: 8, instances: 4 });
+        // an imported component cannot be inlined here: one leaf instance, no units
+        let imported = "(component (import \"c\" (component $c)) (instance (instantiate $c)))";
+        assert_eq!(count_compiled_units(&wat::parse_str(imported).expect("wat")), CompileUnits { units: 0, instances: 2 });
+        // a definition nothing instantiates still counts once
+        assert_eq!(count_compiled_units(&wat::parse_str(format!("(component (component {LEAF}))")).expect("wat")).units, 4);
+    }
+
+    #[test]
+    fn the_instance_cap_refuses_and_names_both_numbers() {
+        let at = wat::parse_str(chain(10)).expect("wat");
+        assert_eq!(count_compiled_units(&at).instances, MAX_COMPONENT_INSTANCES);
+        assert!(count_functions_within(&at, usize::MAX).is_ok());
+        let over = wat::parse_str(chain(11)).expect("wat");
+        let e = count_functions_within(&over, usize::MAX).expect_err("over");
+        assert!(e.contains("instantiates 4096 nested component instances") && e.contains(&format!("the limit is {MAX_COMPONENT_INSTANCES}")), "{e}");
+        // multiplicity pushes the units over a limit the raw definitions are far under
+        let e = count_functions_within(&wat::parse_str(chain(5)).expect("wat"), 100).expect_err("units");
+        assert!(e.contains("compiles 128 functions") && e.contains("limit is 100"), "{e}");
     }
 
     #[test]

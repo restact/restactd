@@ -44,7 +44,9 @@ done
 # exactly what the module adds. Specs: `fN` N empty functions (N+1 units, with the module's one function type); `fNe` the same, each named in an
 # element segment (an escaping function); `fNx2` the module instantiated twice; `iN` N imported
 # functions (not defined, so not counted) beside one defined function; `tN` N distinct function
-# types and no functions; `lN` a nested component with N lowerings (2N units); `x` a module holding
+# types and no functions; `lN` a nested component with N lowerings (2N units); `kD` a chain D levels
+# deep that instantiates the level below twice at each level, the root instantiating the top (2^D leaf
+# instances of a component with 2 canonical entries, so 4 * 2^D units); `x` a module holding
 # an externref table; an `n` prefix wraps the rest in one more nested component (`nf50`, `nnf50`).
 cat > "$WORK/fx.py" <<'PY'
 import sys, re
@@ -94,8 +96,19 @@ def lowering_component(n):
     return (b"\0asm\x0d\0\x01\0" + section(7, b"\x01\x40\x00\x01\x00") + section(10, b"\x01\x00\x01f\x01\x00")
             + section(8, leb(n) + b"\x01\x00\x00\x00" * n))
 
+def chain(depth):
+    # leaf: one resource type and two canonical entries; each level defines the one below and
+    # instantiates it twice
+    c = b"\0asm\x0d\0\x01\0" + section(7, b"\x01\x3f\x7f\x00") + section(8, b"\x02\x02\x00\x04\x00")
+    for _ in range(depth):
+        c = b"\0asm\x0d\0\x01\0" + section(4, c) + section(5, b"\x02" + b"\x00\x00\x00" * 2)
+    return c
+
 def parse(spec):
     # (section id, bytes, instantiate twice)
+    mk = re.fullmatch(r"k(\d+)", spec)
+    if mk:
+        return 4, chain(int(mk.group(1))), False
     if spec.startswith("n"):
         sid, body, twice = parse(spec[1:])
         return 4, b"\0asm\x0d\0\x01\0" + section(sid, body), twice
@@ -113,14 +126,20 @@ def parse(spec):
 
 def build(demo, specs):
     out = open(demo, "rb").read()
-    mods = 0
-    # the demo's own core modules come first; the instance section needs the absolute index
+    mods = comps = 0
+    # the demo's own core modules and components come first; instance sections need absolute indexes
     for sid, body in sections(out[8:]):
         if sid == 1:
             mods += 1
+        elif sid == 4:
+            comps += 1
     for sp in specs:
         sid, m, twice = parse(sp)
         out += section(sid, m)
+        if sid == 4:
+            if sp.startswith("k"):
+                out += section(5, b"\x01\x00" + leb(comps) + b"\x00")
+            comps += 1
         if twice:
             out += section(2, b"\x02" + (b"\x00" + leb(mods) + b"\x00") * 2)
         mods += 1
@@ -255,6 +274,10 @@ matrix() { # matrix <label> [KEY=VAL env...]
   fx build "$DEMO" "$WORK/nest1.wasm" nf50;    refused  "[$p] a nested component, one over" POST "modules?verb=cl:nest1&kind=action&$WALL" "$WORK/nest1.wasm" $((LIMIT + 1)) "$LIMIT"
   fx build "$DEMO" "$WORK/nest2.wasm" nnf50;   refused  "[$p] a component nested twice, one over" POST "modules?verb=cl:nest2&kind=action&$WALL" "$WORK/nest2.wasm" $((LIMIT + 1)) "$LIMIT"
   fx build "$DEMO" "$WORK/nesty.wasm" nt51;    refused  "[$p] types in a nested component, one over" POST "modules?verb=cl:nesty&kind=action&$WALL" "$WORK/nesty.wasm" $((LIMIT + 1)) "$LIMIT"
+  # Component-level work counts once per flattened instantiation: 8 instances of a 4-unit leaf is 32
+  # units, 16 is 64, though the leaf is defined once.
+  fx build "$DEMO" "$WORK/k3.wasm" k3;         accepted "[$p] a chain of 8 leaf instances, at the limit (32 units)" POST "modules?verb=cl:k3&kind=action&$WALL" "$WORK/k3.wasm" 201
+  fx build "$DEMO" "$WORK/k4.wasm" k4;         refused  "[$p] a chain of 16 leaf instances is over once weighted (64 units)" POST "modules?verb=cl:k4&kind=action&$WALL" "$WORK/k4.wasm" $((BASE + 64)) "$LIMIT"
   # The refusal names the whole total, not the count where the limit was first passed.
   fx build "$DEMO" "$WORK/tot.wasm" f60 f5 t5; refused  "[$p] the refusal names the whole total" POST "modules?verb=cl:tot&kind=action&$WALL" "$WORK/tot.wasm" $((LIMIT + 22)) "$LIMIT"
 
@@ -274,6 +297,19 @@ default_limit() { # a host with the setting unset applies the built-in default
     ok "[$p] unset: $((BASE + 200001)) functions are refused by the default before any compile"
   else
     bad "[$p] unset: the default must refuse $((BASE + 200001)) functions, naming the count, without compiling; got $CODE: $BODY"
+  fi
+  # Flattened component instances (every level counted, the root included) are capped at 2048 whatever
+  # the unit limit: a chain 10 levels deep is exactly 2048 (accepted), 11 levels is 4096, refused before
+  # any compile.
+  fx build "$DEMO" "$WORK/k10.wasm" k10
+  req POST "modules?verb=cl:k10&kind=action&$WALL" "$WORK/k10.wasm"
+  [ "$CODE" = 201 ] && ok "[$p] a chain at the instance cap (2048 flattened instances) deploys (HTTP 201)" || bad "[$p] a chain at the instance cap must deploy: $CODE: $(printf '%.300s' "$BODY")"
+  fx build "$DEMO" "$WORK/k11.wasm" k11
+  req POST "modules?verb=cl:k11&kind=action&$WALL" "$WORK/k11.wasm"
+  if [ "$CODE" = 400 ] && [ "$(rcode)" = invalid-component ] && printf '%s' "$BODY" | grep -q 'instantiates 4096 nested component instances; the limit is 2048' && ! cached "$WORK/k11.wasm"; then
+    ok "[$p] a chain one level over the cap is refused naming 4096 and 2048, nothing compiled"
+  else
+    bad "[$p] a chain one level over the cap must be refused naming 4096 and 2048, uncompiled; got $CODE: $BODY"
   fi
   # Every shipped example verb stays well under the default.
   local ex n=0 nbad=0

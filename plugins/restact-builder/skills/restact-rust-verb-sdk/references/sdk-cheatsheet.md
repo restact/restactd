@@ -122,8 +122,8 @@ A deploy refused `400 invalid-component` names the rejected wasm feature in `det
 `exceptions proposal not enabled`). The host refuses exception handling, GC (including `externref`
 tables), wide arithmetic, threads and component-model async; build without them (no
 `-C target-feature=+exception-handling`, `+wide-arithmetic` or `+atomics`). It also refuses a component
-that compiles more than `RESTACT_MAX_COMPONENT_FUNCTIONS` functions (default 50,000; the detail names
-the total and the limit).
+that compiles more than `RESTACT_MAX_COMPONENT_FUNCTIONS` functions (default 50,000) or flattens to more than
+2048 component instances; the detail names which limit fired and both numbers.
 
 ## Gotchas
 

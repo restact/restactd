@@ -79,7 +79,7 @@ The host pins the WebAssembly features it accepts, and a newer proposal does not
 | compact imports | a core module that groups imports under one module name |
 | newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
 
-A component is also refused when compiling it would build more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows. The count covers the defined functions of every core module, every function type, and two functions per canonical entry, nested components included, and is made before anything is compiled. The detail names the total and the limit:
+A component is also refused when compiling it would build more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows. The count covers the defined functions of every core module, every function type, and two functions per canonical entry, which counts once for each time the component holding it is instantiated, nested components included; a component whose instantiation graph flattens to more than 2048 instances is refused on that count instead. Both are made before anything is compiled, and the detail names which limit fired and both numbers (`component instantiates 4096 nested component instances; the limit is 2048` for the instance limit):
 
 ```json
 {"detail":"not a valid WebAssembly component: component compiles 61234 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)","restact_code":"invalid-component","status":400,"title":"Bad Request","type":"about:blank"}
