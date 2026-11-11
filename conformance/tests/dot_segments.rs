@@ -50,6 +50,7 @@ fn problem(status: u16, code: &str) -> Reply {
         content_type: "application/problem+json",
         body: json!({"title": code, "restact_code": code}).to_string(),
         location: None,
+        headers: Vec::new(),
     }
 }
 

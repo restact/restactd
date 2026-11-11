@@ -11,6 +11,8 @@
 #   (3) /mcp refuses a forged Host and a foreign Origin, and answers a plain initialize;
 #   (4) the #215(b) exploit: a cross-site unsafe request carrying the identity header a
 #       cookie-session proxy would forward is refused, same-origin passes.
+# Each backend also asserts a verb's stored source (GET :verb/code, JavaScript, Python and Wasm)
+# carries X-Content-Type-Options: nosniff and the strict Content-Security-Policy, as verb output does.
 # Then the boot cells (one backend): a non-loopback bind without RESTACT_ALLOWED_HOSTS is
 # fatal within 15 s and never listens, and so is one with the list but no authentication
 # (restactd#998); with the list and a JWT secret it boots, and with the list and
@@ -28,6 +30,8 @@ B=localhost:$PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-transport.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -44,7 +48,7 @@ start_host() {
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-transport.XXXXXX")"
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -67,6 +71,35 @@ csrf_matrix() {  # $1 label, $2... extra curl args (identity header etc.)
   code "[$p] the witness exists" 200 "$@" "$B/v1/witness/good"
 }
 
+# source_headers <desc> <url> [curl args]: the response is served, and carries nosniff and the strict
+# Content-Security-Policy. The 200 is asserted first so a renamed route cannot pass vacuously.
+source_headers() {
+  local d="$1" url="$2"; shift 2
+  local out st csp
+  out="$(curl -gs -o /dev/null -D - "$@" "$url" | tr -d '\r')"
+  st="$(printf '%s\n' "$out" | head -1 | awk '{print $2}')"
+  if [ "$st" = 200 ]; then ok "$d is served (HTTP 200)"; else bad "$d — wanted HTTP 200, got '$st'"; return; fi
+  if printf '%s\n' "$out" | grep -qi '^x-content-type-options: *nosniff *$'; then ok "$d carries X-Content-Type-Options: nosniff"; else bad "$d — no X-Content-Type-Options: nosniff"; fi
+  csp="$(printf '%s\n' "$out" | awk 'tolower(substr($0, 1, index($0, ":") - 1))=="content-security-policy"{sub(/^[^:]*: /, ""); print}')"
+  case "$csp" in
+    *"default-src 'none'"*"form-action 'none'"*"frame-ancestors 'self'"*) ok "$d carries the strict Content-Security-Policy" ;;
+    *) bad "$d — Content-Security-Policy is not the strict one: '$csp'" ;;
+  esac
+}
+
+# A verb's stored source is client-supplied content on the server's origin (JavaScript, Python and Wasm).
+source_matrix() {
+  local p="$1"
+  say "[$p] verb source (GET :verb/code) is hardened like verb output"
+  code "[$p] deploy src:js" 201 -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "x"; }' "$B/v1/modules?verb=src:js&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy src:py" 201 -X POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i): return "x"' "$B/v1/modules?verb=src:py&kind=function&lang=text/x-python&$WALL"
+  code "[$p] deploy src:wasm" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/modules?verb=src:wasm&kind=function&$WALL"
+  source_headers "[$p] JavaScript source" "$B/v1/src:js/code"
+  source_headers "[$p] JavaScript, executable form (Accept: application/wasm)" "$B/v1/src:js/code" -H 'Accept: application/wasm'
+  source_headers "[$p] Python source" "$B/v1/src:py/code"
+  source_headers "[$p] Wasm component" "$B/v1/src:wasm/code"
+}
+
 matrix() {
   local p="$1"
   say "[$p] Host guard"
@@ -76,11 +109,14 @@ matrix() {
   code "[$p] /healthz exempt for a forged Host" 200 -H 'Host: evil.example' "$B/healthz"
   code "[$p] Host 127.0.0.1:1 admitted" 200 -H 'Host: 127.0.0.1:1' "$B/v1"
   csrf_matrix "$p"
+  source_matrix "$p"
 }
 
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+[ -f "$JS_RUNNER" ] || { [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is unavailable ($JS_RUNNER)"; exit 2; }; echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+[ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
 
 say "In-process backend"
 start_host || exit 1
