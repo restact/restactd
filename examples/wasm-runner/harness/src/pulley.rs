@@ -23,6 +23,7 @@ pub fn config(v: Variant) -> Config {
     c.memory_guard_size(0);
     c.memory_reservation_for_growth(0);
     c.memory_init_cow(false);
+    c.generate_address_map(false);
     c.wasm_gc(false);
     c.wasm_function_references(false);
     c.wasm_exceptions(false);

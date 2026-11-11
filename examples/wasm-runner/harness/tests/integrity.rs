@@ -36,6 +36,9 @@ fn one_flipped_byte_with_the_original_hash_fails_the_integrity_check() {
     }
 }
 
+/// This proves the runner refuses Wasmtime's own artifacts that differ in a feature or a tunable,
+/// after the hash matches; it cannot show which difference Wasmtime named, because every refusal
+/// maps to the same fixed message.
 #[test]
 fn an_artifact_from_another_feature_set_or_tunable_is_incompatible_with_the_runner() {
     let env = probe();
@@ -83,6 +86,9 @@ fn no_reserved_byte_and_no_other_version_skips_or_changes_the_check() {
     }
 }
 
+/// The fuel direct mode needs for the trivial verb (measured in `harness_selftest`).
+const DIRECT_FUEL: u64 = 4;
+
 /// Smallest header fuel at which `f` succeeds, by bisection over `[1, 10_000_000]`.
 fn smallest_fuel(f: impl Fn(u64) -> bool) -> u64 {
     let (mut lo, mut hi) = (1u64, 10_000_000u64);
@@ -105,5 +111,8 @@ fn hashing_and_loading_a_large_artifact_is_not_charged_to_inner_fuel() {
     assert!(large.artifact.len() >= 4 * 1024 * 1024, "the large artifact is {} bytes", large.artifact.len());
     let ok = |e: &Envelope, fuel: u64| Pair::get().run_envelope(e, fuel, MEMORY, b"", Doubles::default()).result.is_ok();
     let f = smallest_fuel(|fuel| ok(&small, fuel));
+    // Direct mode, which has no hash or deserialize, needs 4 fuel for this verb; a fixed charge
+    // would show here even though it lands in both sizes.
+    assert_eq!(f, DIRECT_FUEL, "the pair needs {f} fuel for a verb that direct mode runs in {DIRECT_FUEL}");
     assert!(ok(&large, f), "the large artifact needs more than the small one's {f} fuel: the hash or the load is charged to inner fuel");
 }

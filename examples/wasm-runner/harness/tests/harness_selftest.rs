@@ -189,4 +189,5 @@ fn direct_mode_fuel_needed_for_the_trivial_verb_is_the_same_with_a_large_artifac
     let large = need(&fixtures::padded_by_data(4 * 1024 * 1024)).expect("large verb finishes");
     eprintln!("direct mode: smallest fuel small={small} large={large}");
     assert_eq!(small, large);
+    assert_eq!(small, 4, "tests/integrity.rs holds the pair to this number");
 }

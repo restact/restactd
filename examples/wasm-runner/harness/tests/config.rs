@@ -1,5 +1,6 @@
-//! `wasm-runner.json` records the engine settings both builds share, and its proposal flags are
-//! restactd's (ADR-0162 D4, ADR-0082). The runner's own constants are checked against it natively.
+//! `wasm-runner.json` is the contract for the runner's engine settings, limits and Cargo features.
+//! This file holds the JSON to plan 2.5 and to restactd's own `lifecycle.rs` pins; tying the runner's
+//! `Config` calls to the JSON is the runner crate's own job.
 use std::collections::BTreeMap;
 
 use wasm_runner_harness::fixtures::repo_root;
@@ -43,6 +44,8 @@ fn the_engine_object_holds_every_setting_the_plan_lists() {
     assert_eq!(e["memory_init_cow"], false);
     assert_eq!(e["parallel_compilation"], false);
     assert_eq!(e["debug_info"], false);
+    // Wasmtime's compatibility check ignores this setting, so no artifact test can notice it on.
+    assert_eq!(e["generate_address_map"], false);
 }
 
 #[test]
@@ -71,4 +74,51 @@ fn the_recorded_limits_equal_the_frames_constants() {
     assert_eq!(l["min_inner_memory"], frame::MIN_INNER_MEMORY);
     assert_eq!(l["max_component_bytes"], frame::MAX_COMPONENT_BYTES);
     assert_eq!(l["max_wasm_stack"], 1024 * 1024);
+}
+
+/// `pool.<name>(<n>);` in restactd's engine setup.
+fn restactd_pool(name: &str) -> u64 {
+    let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec/lifecycle.rs")).expect("lifecycle.rs");
+    let needle = format!("pool.{name}(");
+    let at = src.find(&needle).unwrap_or_else(|| panic!("lifecycle.rs no longer sets pool.{name}"));
+    let rest = &src[at + needle.len()..];
+    rest[..rest.find(')').expect("a closing paren")].trim().parse().unwrap_or_else(|_| panic!("pool.{name} is not a literal"))
+}
+
+#[test]
+fn the_store_limits_mirror_restactds() {
+    let j = json();
+    let s = &j["limits"]["store"];
+    // restactd's default for `wasi_limits.table_elements`.
+    assert_eq!(s["table_elements"], 100_000);
+    for (key, pool) in [
+        ("total_component_instances", "total_component_instances"),
+        ("total_core_instances", "total_core_instances"),
+        ("total_memories", "total_memories"),
+        ("total_tables", "total_tables"),
+    ] {
+        assert_eq!(s[key], restactd_pool(pool), "{key}");
+    }
+}
+
+#[test]
+fn the_cargo_features_are_the_plans_and_leave_parallel_compilation_out() {
+    let j = json();
+    let set = |v: &serde_json::Value| -> Vec<String> {
+        let mut out: Vec<String> = v.as_array().expect("a feature list").iter().map(|f| f.as_str().expect("a string").to_string()).collect();
+        out.sort();
+        out
+    };
+    let runner = set(&j["features"]["runner"]);
+    let compiler = set(&j["features"]["compiler"]);
+    let mut want_runner: Vec<String> =
+        ["runtime", "component-model", "pulley", "std", "custom-virtual-memory"].iter().map(|s| s.to_string()).collect();
+    want_runner.sort();
+    let mut want_compiler = want_runner.clone();
+    want_compiler.push("cranelift".into());
+    want_compiler.sort();
+    assert_eq!(runner, want_runner);
+    assert_eq!(compiler, want_compiler);
+    // That feature is what makes compilation parallel; the `parallel_compilation: false` entry rests on its absence.
+    assert!(!compiler.iter().chain(&runner).any(|f| f == "parallel-compilation"));
 }
