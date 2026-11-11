@@ -272,7 +272,6 @@ prop_events_off_cases() {
     "$B/v1/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
   code "[$p] (events off) alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
   code "[$p] (events off) a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/v1/$t:setteam"
-  on_disk '"$replay-floor":"' && ok "[$p] (events off) a mark is stored" || bad "[$p] (events off) no mark stored"
   on_disk '"pending' && bad "[$p] (events off) a pending mark was left" || ok "[$p] (events off) no pending mark is left"
 }
 

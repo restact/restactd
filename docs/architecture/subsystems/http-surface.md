@@ -50,7 +50,7 @@ before authentication. Handlers are split per concern over the shared `AppState`
   of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
   high-water)`, in the same write, as does a committed change to a property the object's own `$policy.read` names with
   `prop:` (`ReadProps` compares the values around the write). An isolation worker stores `pending:<parent epoch>` and
-  reports the paths; that mark is unparseable, so it reads as above every event, or as the boot's history when it is
+  reports the paths; `mark_seq` reads that mark as above every event, or as the boot's history when it is
   of another epoch. The parent swaps it for a real mark after the run, by compare-and-set under the object's lock; a
   subscribe replays only events after the cursor and after the highest floor on the object and the ancestors its
   governance walk reads (`Executor::replay_floor`, which shares `nearest_marked_anchor`'s walk and its fail-closed

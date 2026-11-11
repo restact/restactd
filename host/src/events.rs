@@ -728,7 +728,7 @@ impl EventBus {
     }
 
     /// The stored form of a worker's `pending` mark: qualified by the parent's epoch when it sent one, so a
-    /// mark no parent ever replaced is bounded to one boot.
+    /// mark no parent replaced is bounded to one boot on the default bus (ADR-0158 D11).
     pub fn pending_mark(&self) -> String {
         match &self.pending.lock_safe().epoch {
             Some(e) => format!("{}{e}", crate::replay_floor::PENDING_PREFIX),

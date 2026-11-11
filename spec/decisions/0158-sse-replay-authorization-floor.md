@@ -293,11 +293,11 @@ committed write that changes such a property is an authorization change under D1
 
 - **In-process:** the write records the mark in the same `put_attrs`, like a `$policy` write.
 - **Isolation:** a worker cannot read the parent's counter, so its commit stores `pending:<epoch>`, the
-  parent's epoch (sent with the request), and reports the paths it stamped in its response. A mark that does
-  not parse is above every event, as `pending` of the current epoch is; of another epoch it withholds the
-  boot's history (D2), so a crash costs one boot. After the run and its republished events, the parent
-  replaces exactly the reported paths by compare-and-set under the object's lock, so a newer real mark is
-  never overwritten, with events disabled too.
+  parent's epoch (sent with the request), and reports the paths it stamped. A mark that does not parse is
+  above every event, as `pending` of the current epoch is; of another epoch it withholds the boot's history
+  (D2). On the default bus a crash costs one boot; under a durable or PostgreSQL epoch a stale one holds until
+  the next real mark. After the run and its republished events, the parent replaces exactly the reported
+  paths by compare-and-set under the object's lock, never over a newer real mark, with events disabled too.
 
 ## Threat model
 

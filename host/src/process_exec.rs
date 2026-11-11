@@ -498,7 +498,7 @@ impl ProcessExecutor {
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
-            replay_epoch: self.inner.event_bus().replay_mark().map(|m| m.0),
+            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
