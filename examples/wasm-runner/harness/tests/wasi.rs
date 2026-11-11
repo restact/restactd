@@ -141,6 +141,39 @@ fn random_comes_from_the_outer_interface() {
 }
 
 #[test]
+fn random_u64_comes_from_the_outer_interface() {
+    // getrandom on wasip2 draws only from `get-random-u64`; the secure and insecure streams are
+    // seeded differently outside, so a swap or an inner generator shows.
+    for cmd in ["random-u64", "insecure-random-u64", "insecure-seed"] {
+        let (p, d) = (probe(cmd), probe_direct(cmd));
+        assert_eq!(p.result, d.result, "{cmd}");
+    }
+    assert_ne!(text(&probe("random-u64")), text(&probe("insecure-random-u64")));
+}
+
+#[test]
+fn an_instant_wait_goes_through_one_outer_subscription_and_waits() {
+    let started = Instant::now();
+    let r = probe("poll-until 300");
+    let took = started.elapsed();
+    assert_eq!(text(&r), "ok");
+    assert_eq!(r.trace.of("clock.subscribe-").len(), 1, "{:?}", r.trace);
+    assert!(took >= Duration::from_millis(250), "the wait did not wait: {took:?}");
+}
+
+#[test]
+fn an_instant_wait_ends_when_the_outer_wait_does() {
+    let env = Env { wait_clamp_ns: Some(100_000_000), ..Env::default() };
+    let e = fixtures::compiled(&fixtures::probe());
+    let h = RunHeader { expected_sha256: e.sha256, ..RunHeader::new(&e.artifact, FUEL, MEMORY) };
+    let started = Instant::now();
+    let r = Pair::get().run_in(&h, &e.artifact, b"poll-until 5000", &env, Doubles::default());
+    assert_eq!(text(&r), "ok");
+    assert_eq!(r.trace.of("clock.subscribe-").len(), 1, "{:?}", r.trace);
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_clock_wait_goes_through_the_outer_clock_and_actually_waits() {
     let started = Instant::now();
     let r = probe("poll 300");

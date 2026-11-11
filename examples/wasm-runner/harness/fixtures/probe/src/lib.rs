@@ -134,6 +134,18 @@ impl Guest for Probe {
                     r.usage.meter_tier
                 )
             }
+            // `llm-bare <connector> <prompt>`: every optional request field absent.
+            "llm-bare" => {
+                let req = llm::CompletionRequest {
+                    connector: a.into(),
+                    system: None,
+                    messages: vec![llm::Message { role: "user".into(), content: bc.clone() }],
+                    model: None,
+                    max_output_tokens: None,
+                    temperature: None,
+                };
+                llm::complete(&req)?.text
+            }
             // Inner WASI.
             "env" => format!("{}|{}", std::env::vars().count(), std::env::args().count()),
             "clock" => {
@@ -145,6 +157,19 @@ impl Guest for Probe {
             // Exactly n bytes from the WASI random interface in one call.
             "random" => hex(&wasip2::random::random::get_random_bytes(a.parse().unwrap_or(8))),
             "insecure-random" => hex(&wasip2::random::insecure::get_insecure_random_bytes(a.parse().unwrap_or(8))),
+            "random-u64" => wasip2::random::random::get_random_u64().to_string(),
+            "insecure-random-u64" => wasip2::random::insecure::get_insecure_random_u64().to_string(),
+            "insecure-seed" => {
+                let (a, b) = wasip2::random::insecure_seed::insecure_seed();
+                format!("{a}:{b}")
+            }
+            // Waits `<ms>` on an absolute instant (`subscribe-instant`) read off the monotonic clock.
+            "poll-until" => {
+                let ms: u64 = a.parse().unwrap_or(1);
+                let when = wasip2::clocks::monotonic_clock::now() + ms * 1_000_000;
+                wasip2::clocks::monotonic_clock::subscribe_instant(when).block();
+                "ok".into()
+            }
             "stdout" => {
                 use std::io::Write;
                 let n: usize = a.parse().unwrap_or(0);

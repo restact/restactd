@@ -59,6 +59,7 @@ fn event_publish() {
 fn llm_complete() {
     let r = same("llm conn-a summarise this", "llm.complete(", plain);
     assert!(String::from_utf8_lossy(r.ok()).contains("summarise this"));
+    same("llm-bare conn-c bare request", "llm.complete(", plain);
     same("llm conn-b ünï", "llm.complete(", || Doubles { usd_micros: None, ..plain() });
 }
 
