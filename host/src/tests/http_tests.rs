@@ -10040,10 +10040,16 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 15] = [
+    let probes: [(&str, &str); 16] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
+        ),
+        // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
+        // leaves on unless the pin turns them off, and it brings a GC heap into reach.
+        (
+            "gc-types-externref",
+            "(core module (table 1 externref))",
         ),
         (
             "function-references",
@@ -10213,9 +10219,10 @@ fn assert_no_host_paths(detail: &str, ctx: &str) {
 async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
     let st = fresh_state();
     // (probe, a substring wasmtime's validator chain carries for that proposal)
-    let probes: [(&str, &str, &str); 2] = [
+    let probes: [(&str, &str, &str); 3] = [
         ("exception-handling", "(core module (tag (param i32)))", "exception"),
         ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+        ("externref", "(core module (table 1 externref))", "gc types are disallowed"),
     ];
     let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::tests::link_at_deploy_tests::verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");

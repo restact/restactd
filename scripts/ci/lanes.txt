@@ -47,6 +47,7 @@ B|quota|./scripts/quota-test.sh
 B|isolation|./scripts/isolation-test.sh
 B|cas|./scripts/cas-test.sh
 B|quota-deploy|./scripts/quota-deploy-test.sh
+B|component-limits|./scripts/component-limits-test.sh
 B|auth|./scripts/auth-test.sh
 B|egress|./scripts/egress-test.sh
 B|oidc|./scripts/oidc-test.sh
