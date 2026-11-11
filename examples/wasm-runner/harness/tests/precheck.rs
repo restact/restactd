@@ -108,3 +108,23 @@ fn the_runner_gives_every_verdict_in_the_import_policy_vector() {
     }
     assert!(wrong.is_empty(), "the runner disagrees with the vector:\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn the_envelope_lists_the_components_top_level_imports_as_declared_in_order() {
+    let names = ["wasi:random/random@0.2.6", "rest-act:plugin/host@0.1.0", "wasi:cli/environment@0.2.3"];
+    let extra: String = names.iter().map(|n| format!(r#"(import "{n}" (instance))"#)).collect();
+    let env = Pair::get().validate(&fixtures::verb_component(&extra)).expect("the component is valid");
+    assert_eq!(env.imports, names);
+}
+
+#[test]
+fn the_envelope_lists_the_same_imports_direct_mode_reads_from_the_component() {
+    for (name, wasm) in [("demo", fixtures::demo()), ("word_count", fixtures::word_count())] {
+        let mut want = wasm_runner_harness::direct::Direct::get().imports(&wasm);
+        let mut got = Pair::get().validate(&wasm).expect("valid").imports;
+        assert!(!want.is_empty(), "{name} declares no imports; the test would prove nothing");
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{name}");
+    }
+}

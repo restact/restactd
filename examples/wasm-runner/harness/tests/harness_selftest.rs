@@ -154,3 +154,39 @@ fn direct_ranks_a_denied_growth_before_fuel_and_maps_stack_overflow_to_memory_li
     assert_eq!(d.run(&fixtures::grow_then_loop(), b"", 1_000_000, small, Doubles::default()).err().code, "memory-limit");
     assert_eq!(d.run(&fixtures::recurse(), b"", FUEL, MEM, Doubles::default()).err().code, "memory-limit");
 }
+
+#[test]
+fn direct_mode_gives_the_order_controls_their_answers() {
+    let d = Direct::get();
+    let small = wasm_runner_harness::frame::MIN_INNER_MEMORY;
+    assert_eq!(d.run(&fixtures::loop_only(), b"", 1_000_000, MEM, Doubles::default()).err().code, "cpu-budget");
+    assert_eq!(d.run(&fixtures::grow_then_loop(), b"", 1_000_000, 256 * 1024 * 1024, Doubles::default()).err().code, "cpu-budget");
+    assert_eq!(d.run(&fixtures::grow_then_return(), b"", 1_000_000, small, Doubles::default()).ok(), b"");
+}
+
+#[test]
+fn pulley_variants_compile_and_differ_from_the_baseline() {
+    use wasm_runner_harness::pulley::{artifact, Variant};
+    let demo = fixtures::demo();
+    let base = artifact(&demo, Variant::Baseline);
+    assert!(!base.is_empty());
+    for v in [Variant::Gc, Variant::GuardSize] {
+        assert!(artifact(&demo, v) != base, "{v:?} produced the baseline's bytes");
+    }
+}
+
+#[test]
+fn direct_mode_reports_the_probes_top_level_imports() {
+    let imports = Direct::get().imports(&fixtures::probe());
+    assert!(imports.iter().any(|n| n.starts_with("rest-act:plugin/host@")), "{imports:?}");
+}
+
+#[test]
+fn direct_mode_fuel_needed_for_the_trivial_verb_is_the_same_with_a_large_artifact() {
+    let d = Direct::get();
+    let need = |wasm: &[u8]| (1..2000u64).find(|f| d.run(wasm, b"", *f, MEM, Doubles::default()).result.is_ok());
+    let small = need(&fixtures::verb_component("")).expect("small verb finishes");
+    let large = need(&fixtures::padded_by_data(4 * 1024 * 1024)).expect("large verb finishes");
+    eprintln!("direct mode: smallest fuel small={small} large={large}");
+    assert_eq!(small, large);
+}

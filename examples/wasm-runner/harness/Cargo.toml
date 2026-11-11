@@ -10,8 +10,8 @@ description = "Native test harness for the wasm-runner component pair"
 # Native Wasmtime hosts the two runner components and a direct (restactd-shaped) engine, so the
 # same doubles and fixtures drive both sides of every parity test.
 [dependencies]
-# gc, gc-drc and threads only so restactd's engine config calls compile.
-wasmtime = { version = "=50.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads"] }
+# gc, gc-drc and threads only so restactd's engine config calls compile; pulley so tests can cross-compile artifacts.
+wasmtime = { version = "=50.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads", "pulley"] }
 wasmtime-wasi = "=50.0.1"
 sha2 = "0.10"
 wat = "1"

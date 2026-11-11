@@ -51,6 +51,12 @@ impl Direct {
         Ok(component)
     }
 
+    /// The component's top-level import names as declared, versions included.
+    pub fn imports(&self, wasm: &[u8]) -> Vec<String> {
+        let component = Component::new(&self.engine, wasm).expect("a component that compiles");
+        component.component_type().imports(&self.engine).map(|(n, _)| n.to_string()).collect()
+    }
+
     /// Run `wasm` under `fuel` and a `memory`-byte cap. A trap is classified as restactd does.
     pub fn run(&self, wasm: &[u8], input: &[u8], fuel: u64, memory: u64, doubles: Doubles) -> Reply {
         match self.precheck(wasm) {

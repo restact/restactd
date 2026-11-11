@@ -75,4 +75,10 @@ impl Pair {
         let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fuel, memory) };
         self.run(&header, &env.artifact, input, doubles)
     }
+
+    /// Send several RUN frames to ONE runner instance, in order. A host never does this (every RUN
+    /// gets a fresh instance); the harness does, to show the runner keeps no verdict between frames.
+    pub fn run_frames_on_one_instance(&self, frames: &[Vec<u8>]) -> Vec<Result<Vec<u8>, Inv>> {
+        engine::invoke_many(&self.engine, &self.runner, frames, Doubles::default(), OUTER_MEMORY)
+    }
 }

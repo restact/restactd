@@ -190,6 +190,28 @@ pub fn grow_then_loop() -> Vec<u8> {
     core_verb("", "(drop (memory.grow (i32.const 1024))) (loop $l (br $l)) i32.const 0")
 }
 
+/// Loops forever and never grows memory.
+pub fn loop_only() -> Vec<u8> {
+    core_verb("", "(loop $l (br $l)) i32.const 0")
+}
+
+/// Asks for 1024 more pages, ignores the answer and returns an empty `ok`.
+pub fn grow_then_return() -> Vec<u8> {
+    core_verb(
+        "",
+        "(drop (memory.grow (i32.const 1024)))
+         (i32.store8 (i32.const 512) (i32.const 0))
+         (i32.store (i32.const 516) (i32.const 640))
+         (i32.store (i32.const 520) (i32.const 0))
+         i32.const 512",
+    )
+}
+
+/// The trivial verb, with a passive data segment of `bytes` bytes so its artifact grows with it.
+pub fn padded_by_data(bytes: usize) -> Vec<u8> {
+    wat(&format!("(component (core module $pad (data \"{}\")) {INVOKE_FIELDS})", "a".repeat(bytes)))
+}
+
 /// Recurses without bound.
 pub fn recurse() -> Vec<u8> {
     core_verb(

@@ -5,6 +5,7 @@
 //! - [`doubles`]: deterministic stand-ins for the six host interfaces, with a call trace.
 //! - [`pair`]: the compiler and runtime builds, driven one frame at a time.
 //! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.
+//! - [`pulley`]: native pulley32 cross-compilation, for artifacts the runner did not make.
 //! - [`fixtures`]: the verbs and hand-written components the tests feed in.
 
 pub mod artifact;
@@ -15,6 +16,7 @@ pub mod engine;
 pub mod fixtures;
 pub mod frame;
 pub mod pair;
+pub mod pulley;
 
 pub use doubles::{Doubles, Trace};
 pub use engine::{Env, Inv, Reply};

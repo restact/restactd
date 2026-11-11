@@ -264,6 +264,48 @@ fn invoke_here(
     Reply { result, trace }
 }
 
+/// Instantiate once and call `invoke` with each input in turn on that one instance. Only a test of
+/// "the runner keeps no verdict between calls" wants this; a host gives every frame a fresh instance.
+pub fn invoke_many(
+    engine: &Engine,
+    component: &wasmtime::component::Component,
+    inputs: &[Vec<u8>],
+    doubles: Doubles,
+    memory: usize,
+) -> Vec<Result<Vec<u8>, Inv>> {
+    let (engine, component, inputs) = (engine.clone(), component.clone(), inputs.to_vec());
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let setup = |m: String| vec![Err(Inv { code: OUTER_SETUP.into(), message: m })];
+            let linker = match linker(&engine) {
+                Ok(l) => l,
+                Err(e) => return setup(format!("{e:#}")),
+            };
+            let mut store = Store::new(
+                &engine,
+                State { wasi: wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles, caps: Caps::new(memory) },
+            );
+            store.limiter(|s| &mut s.caps);
+            store.set_epoch_deadline(deadline_secs());
+            let inst = match linker.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmPre::new).and_then(|p| p.instantiate(&mut store)) {
+                Ok(i) => i,
+                Err(e) => return setup(format!("{e:#}")),
+            };
+            inputs
+                .iter()
+                .map(|i| match inst.call_invoke(&mut store, i) {
+                    Ok(Ok(b)) => Ok(b),
+                    Ok(Err(e)) => Err(Inv { code: e.code, message: e.message }),
+                    Err(e) => Err(Inv { code: OUTER_TRAP.into(), message: format!("{e:#}") }),
+                })
+                .collect()
+        })
+        .expect("spawn")
+        .join()
+        .expect("the call thread panicked")
+}
+
 fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
     if store.data().caps.denied {
         return Inv::new("memory-limit", "memory limit exceeded");

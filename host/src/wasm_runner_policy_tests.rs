@@ -184,7 +184,8 @@ fn the_vectors_refusal_text_is_the_one_every_management_site_sends() {
     assert!(sites >= 3, "found {sites} management.rs sites for '{template}', there were three");
 }
 
-/// A marked name is refused by restactd, and not by its allowlist.
+/// restactd's allowlist refuses a marked name too, so the marker never hides an accept; at deploy,
+/// compile refuses it first.
 #[test]
 fn marked_entries_are_refused_by_restactd_as_invalid_names() {
     let marked: Vec<_> = load().into_iter().filter(|e| e.restactd_invalid_component).collect();
