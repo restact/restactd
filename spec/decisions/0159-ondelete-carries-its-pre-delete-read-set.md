@@ -1,11 +1,11 @@
 ---
 status: accepted
-amends: [50, 83, 110]
+amends: [50, 83, 110, 120]
 summary: >-
   An onDelete carries the read policy that governed the object at deletion, resolved under the delete
   lock into principal-independent atoms, in place of its attributes. Mem and Fs keep it in memory only;
   PostgreSQL stores it in an event_log column cleared after RESTACT_PG_RETENTION_SECS. One store-free
-  check gates every onDelete event delivery. The hook gate is unchanged. No feature token.
+  check gates every onDelete event delivery. The hook gate uses it too. No feature token.
 ---
 # ADR-0159 — An `onDelete` carries its pre-delete read set on every transport (restactd#219)
 
@@ -14,9 +14,10 @@ Resolves ADR-0110 residual 1 and removes the exact-topic carve-out in its residu
 
 - ADR-0050: `event_log` gains a column and `restact_event_append` a parameter (migration 0016);
 - ADR-0083: what an `onDelete` carries for the subtree read gate, and the ring no longer keeps it;
-- ADR-0110: `onDelete` deliveries work on PostgreSQL, and alternative M's premise is restated (D6).
+- ADR-0110: `onDelete` deliveries work on PostgreSQL, and alternative M's premise is restated (D6);
+- ADR-0120: D8's `onDelete` hook gate admits the registrant against the carried set, not a live walk of the anchors after unlock (D4).
 
-ADR-0120 D8's hook gate keeps its rule and its mechanism; moving it to the carried set is open (D4, Q4).
+ADR-0120 D8's hook gate keeps its rule; its mechanism moves to the carried set (D4).
 
 It composes with ADR-0143 and with [ADR-0158](0158-sse-replay-authorization-floor.md) (D4 tombstones,
 D7 late deliveries), and leaves ADR-0156 (restactd#1020, in flight) untouched. **No feature token, and
@@ -123,11 +124,12 @@ one. The byte and row bounds delete rows sooner on a busy log.
   topic's own `onDelete` passes the same gate as any other delivery, on every store. A real `onDelete`
   always carries a set, so this changes nothing on Mem and Fs. On PostgreSQL it ends the delivery to a
   subscriber who lost read before the deletion.
-- **Hooks.** `fire_hook`'s `onDelete` registrant check keeps its current mechanism: the attributes
-  snapshot taken under the delete lock, resolved to a policy and walked against the live anchors after
-  unlock. ADR-0120 D8's rule, the pre-delete authorization of the registrant's subject-only principal,
-  is unchanged. `object_delete_locked` still returns the attributes. Moving the hook to the carried set
-  is Q4; its decision goes in a later amendment.
+- **Hooks.** `fire_hook`'s `onDelete` registrant check admits the registrant's subject-only principal
+  against the carried set, on the set captured under the delete lock. It reads no store and walks no
+  anchor after unlock, so an anchor rewritten between the unlock and the hook cannot flip the outcome
+  either way. ADR-0120 D8's rule, the pre-delete authorization of the registrant, is unchanged.
+  `object_delete_locked` returns that set, not the attributes. A set over the event cap withholds the
+  event (D1) but the hook still decides on the full set.
 - **`Executor::object_readable_from_snapshot` is removed** from the trait and its three
   implementations, since nothing calls it.
 
@@ -136,7 +138,7 @@ one. The byte and row bounds delete rows sooner on a busy log.
 | Subtree SSE | snapshot, live anchor walk | always suppressed | carried set |
 | Verb subscription | snapshot, live anchor walk | always skipped | carried set |
 | Exact-topic SSE, live | snapshot, live anchor walk | admitted ungated (carve-out) | carried set |
-| `onDelete` hook | snapshot, anchor walk after unlock | snapshot, anchor walk after unlock | unchanged (Q4) |
+| `onDelete` hook | snapshot, anchor walk after unlock | snapshot, anchor walk after unlock | carried set |
 
 ### D5. Composition with ADR-0143 and ADR-0158
 
@@ -256,7 +258,7 @@ modes.
   `docs/configuration.md` (`RESTACT_EVENT_RING_MAX_BYTES` no longer counts a snapshot;
   `RESTACT_PG_EVENT_LOG_MAX_BYTES` counts the set; `RESTACT_PG_RETENTION_SECS` and
   `RESTACT_PG_PRUNE_INTERVAL_SECS` describe the clear), the schedules-events plugin cheat-sheet,
-  and "Amended by" notes on ADR-0050, 0083 and 0110.
+  and "Amended by" notes on ADR-0050, 0083, 0110 and 0120.
 - **Conformance.** New checks for the topic's own and the subtree `onDelete` gates;
   `AUTHZ/SUBDELIVER-DELETE`'s comment about PostgreSQL goes.
 
@@ -282,14 +284,13 @@ bridge needs no edit.
 
 ## Questions
 
-Chris Byrd decided Q1-Q3, Q5 and Q6 on 2026-11-10; Q4 stays open.
+Chris Byrd decided Q1-Q6 on 2026-11-10 (Q4 after the others).
 
 - **Q1 (spec).** The Events draft says a topic's own `onDelete` on an exact-topic stream is decided on
   pre-delete authorization like every other `onDelete` delivery. Decided: stackumi/restact#112 carries it.
 - **Q2.** Hash the atoms (alternative 8)? Decided: no.
 - **Q3.** Over the cap, withhold (D1) rather than refuse the delete (alternative 12)? Decided: withhold.
-- **Q4.** Move the hook gate to the carried set (D4, ADR-0120 D8's mechanism)? Open: the hook keeps its
-  current mechanism; restactd#1291 tracks the decision, which goes in a later amendment to this ADR.
+- **Q4.** Move the hook gate to the carried set (D4, ADR-0120 D8's mechanism)? Decided: move it.
 - **Q5.** Reuse `RESTACT_PG_RETENTION_SECS` for the clear rather than add a variable or skip the clear?
   Decided: reuse.
 - **Q6.** Order against restactd#1278's late-delivery task and ADR-0156. Decided: land after #1278's
