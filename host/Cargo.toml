@@ -102,6 +102,8 @@ wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow",
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.1"
+# Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
+wasmparser = { version = "0.261", features = ["component-model"] }
 anyhow = "1"
 
 # Upload content addressing.

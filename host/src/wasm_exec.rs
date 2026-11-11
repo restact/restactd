@@ -62,6 +62,7 @@ mod executor_impl;
 mod lifecycle;
 pub(crate) use lifecycle::refresh_failure_detail;
 pub use lifecycle::StoreRole;
+pub(crate) use lifecycle::parse_max_component_functions;
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -199,6 +200,8 @@ pub(crate) struct ExecCtx {
     engine: Engine,
     /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
     wasi_limits: crate::wasi_limits::WasiLimits,
+    /// The most functions an uploaded component may define in total, checked before it is compiled.
+    max_component_functions: usize,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
@@ -5216,6 +5219,11 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
+    pub fn set_max_component_functions(&mut self, n: usize) {
+        self.ctx.max_component_functions = n;
     }
 
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.

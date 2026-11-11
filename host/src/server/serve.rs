@@ -91,6 +91,13 @@ pub(crate) async fn serve(
             std::process::exit(1);
         }
     };
+    let max_component_functions = match crate::wasm_exec::parse_max_component_functions(std::env::var_os("RESTACT_MAX_COMPONENT_FUNCTIONS").as_deref()) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // restact#1235: the WASI allocation caps and the table-element cap; a bad value refuses boot.
     let wasi_limits = match wasi_limits::WasiLimits::from_env() {
         Ok(l) => l,
@@ -285,6 +292,7 @@ pub(crate) async fn serve(
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
     wexec.sweep_compile_cache();
+    wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
     wexec.set_verb_cap(verb_cap);

@@ -1297,6 +1297,19 @@ async fn produces_bound_is_256_bytes() {
     assert_verb_not_deployed(&st, "bad:v").await;
 }
 
+#[test]
+fn parse_max_component_functions_default_and_refusals() {
+    use crate::wasm_exec::parse_max_component_functions as parse;
+    use std::ffi::OsStr;
+    assert_eq!(parse(None), Ok(50_000));
+    assert_eq!(parse(Some(OsStr::new("1"))), Ok(1));
+    assert_eq!(parse(Some(OsStr::new("1000000"))), Ok(1_000_000));
+    for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"] {
+        let e = parse(Some(OsStr::new(bad))).expect_err(bad);
+        assert!(e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{bad:?}: {e}");
+    }
+}
+
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
 #[test]
 fn parse_max_route_bytes_default_and_refusals() {

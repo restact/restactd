@@ -164,6 +164,8 @@ impl WasmtimeExecutor {
         // is not enough — function references are gc's prerequisite with their
         // own default, so both are pinned.
         config.wasm_gc(false);
+        // Without this the engine still accepts externref tables; off, validation names "gc types".
+        config.gc_support(false);
         config.wasm_function_references(false);
         config.wasm_exceptions(false);
         // Wasmtime 49 turned wide-arithmetic on by default; same rule.
@@ -246,6 +248,7 @@ impl WasmtimeExecutor {
         let ctx = ExecCtx {
             engine,
             wasi_limits,
+            max_component_functions: DEFAULT_MAX_COMPONENT_FUNCTIONS,
             compile_cache,
             page_token_key: Arc::new(page_token_key),
             linker,
@@ -860,6 +863,9 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
+        // Compile memory grows with function count, so refuse before compiling (ADR-0082).
+        count_functions_within(bytes, self.ctx.max_component_functions)
+            .map_err(|e| DeployError::invalid_component("", &e))?;
         let component = self
             .compile(bytes)
             .map_err(|e| DeployError::invalid_component("", &e))?;
@@ -932,6 +938,45 @@ impl BlobMemo {
         self.0.insert(sha.to_string(), fresh.clone());
         fresh
     }
+}
+
+/// Boot default for `RESTACT_MAX_COMPONENT_FUNCTIONS` (ADR-0082).
+pub(crate) const DEFAULT_MAX_COMPONENT_FUNCTIONS: usize = 50_000;
+const MAX_COMPONENT_FUNCTIONS_CEILING: usize = 1_000_000;
+
+/// Parse `RESTACT_MAX_COMPONENT_FUNCTIONS`: unset = 50000; else a plain decimal integer in 1..=1000000.
+pub(crate) fn parse_max_component_functions(v: Option<&std::ffi::OsStr>) -> std::result::Result<usize, String> {
+    let Some(v) = v else { return Ok(DEFAULT_MAX_COMPONENT_FUNCTIONS) };
+    let bad = |why: &str| {
+        format!("RESTACT_MAX_COMPONENT_FUNCTIONS{why}; set it to an integer from 1 to {MAX_COMPONENT_FUNCTIONS_CEILING}, or unset it for {DEFAULT_MAX_COMPONENT_FUNCTIONS}")
+    };
+    let s = v.to_str().ok_or_else(|| bad(" is not valid UTF-8"))?;
+    match s.parse::<usize>() {
+        Ok(n) if (1..=MAX_COMPONENT_FUNCTIONS_CEILING).contains(&n) && s.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+        _ => Err(bad(&format!("={s} is not an integer from 1 to {MAX_COMPONENT_FUNCTIONS_CEILING}"))),
+    }
+}
+
+/// Sum the functions defined (not imported) by every core module in `bytes`, nested components
+/// included; a module instantiated twice is one module section and counts once. Errs once the sum
+/// passes `limit`. Bytes that do not parse are left for the compile to refuse.
+fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
+    use wasmparser::{Parser, Payload};
+    let mut total = 0usize;
+    // `parse_all` descends into nested modules and components itself.
+    for payload in Parser::new(0).parse_all(bytes) {
+        let Ok(Payload::FunctionSection(r)) = payload else {
+            if payload.is_err() {
+                break;
+            }
+            continue;
+        };
+        total = total.saturating_add(r.count() as usize);
+        if total > limit {
+            return Err(format!("component defines {total} functions, over the limit of {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

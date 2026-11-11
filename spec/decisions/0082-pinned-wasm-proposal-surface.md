@@ -70,3 +70,8 @@ change this host's accepted surface.
 ## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off
 
 Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinned off. Components cannot spawn threads today, so it adds no capability, and a shared memory grows outside the per-store memory accounting. Re-enabling it needs an ADR that brings per-thread CPU and memory accounting.
+
+## Amendment (2026-11-11, Chris Byrd): GC support is off, and uploads are capped by function count
+
+- **GC support is off.** `config.gc_support(false)` sits beside `wasm_gc(false)`. With only the proposal flag off the engine still accepted GC reference types such as an `externref` table; now validation refuses them as `invalid-component` (400), the message naming "gc types".
+- **A function-count cap, checked before compiling.** Compile memory grows with the number of functions a component defines (measured: about 6 KiB per empty function, about 12 KiB when each is also named in an element segment), and a small upload can define tens of thousands. `RESTACT_MAX_COMPONENT_FUNCTIONS` bounds the total of defined (not imported) functions over each core module in the upload, nested components included; the default is 50,000 and the accepted range is 1 to 1,000,000. At the default a hostile upload costs roughly 300 MiB to compile (about 600 MiB escaped); the largest real component, the Python runner, defines about 7,700. An upload over the cap is refused `400 invalid-component` naming the count and the limit before any compile, on every upload path (`POST /v1/modules`, `PUT :code`, runner registration at boot). Stored modules are not re-checked at boot.
