@@ -427,3 +427,39 @@ fn the_text_for_an_invalid_import_name_is_restactds_cleaned() {
     assert_eq!(code, "invalid-component");
     assert_eq!(message, restactd_cleaned(&theirs.1));
 }
+
+/// Every character the cleaner removes, in a valid extern name that reaches the allowlist: the
+/// refusal quotes the name, and the runner's text holds none of them. restactd quotes these names
+/// as they are, so only the runner's text is asserted.
+#[test]
+fn no_character_the_cleaner_removes_survives_in_a_quoted_import_name() {
+    let set: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| dropped_by_restactd(*c)).collect();
+    assert!(set.len() > 200, "the set is too small to be the cleaner's: {}", set.len());
+    let mut wrong = Vec::new();
+    for c in set {
+        let wasm = fixtures::wat(&format!(r#"(component (import "url=<a\u{{{:x}}}b>" (instance)) {INVOKE_FIELDS})"#, c as u32));
+        match runner(&wasm) {
+            Some((code, message)) if code == "disallowed-import" => {
+                if message.chars().any(dropped_by_restactd) || !message.contains('a') || !message.contains('b') {
+                    wrong.push(format!("U+{:04X}: {message:?}", c as u32));
+                }
+            }
+            other => wrong.push(format!("U+{:04X}: answered {other:?}", c as u32)),
+        }
+    }
+    assert!(wrong.is_empty(), "{} code points:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A core module is not a component: restactd's compile says so in Wasmtime's words, and the runner
+/// answers the same text, cleaned.
+#[test]
+fn a_core_module_is_refused_with_restactds_text() {
+    for (label, wasm) in [("empty module", fixtures::wat("(module)")), ("module with a function", fixtures::wat("(module (func))"))] {
+        let theirs = restactd(&wasm).unwrap_or_else(|| panic!("{label}: restactd accepted it"));
+        assert_eq!(theirs.0, "invalid-component", "{label}");
+        assert!(theirs.1.contains("component parser"), "{label}: {}", theirs.1);
+        let (code, message) = runner(&wasm).unwrap_or_else(|| panic!("{label}: the runner accepted it"));
+        assert_eq!(code, "invalid-component", "{label}: {message}");
+        assert_eq!(message, restactd_cleaned(&theirs.1), "{label}");
+    }
+}
