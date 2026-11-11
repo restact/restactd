@@ -1,0 +1,51 @@
+---
+slug: wasm-runner
+name: 'wasm-runner: Pulley artifacts and the host contract'
+sources:
+  - path: examples/wasm-runner/src/lib.rs
+  - path: examples/wasm-runner/src/frame.rs
+  - path: examples/wasm-runner/src/compile.rs
+  - path: examples/wasm-runner/src/run.rs
+  - path: examples/wasm-runner/src/artifact.rs
+  - path: examples/wasm-runner/src/config.rs
+  - path: examples/wasm-runner/src/policy.rs
+  - path: examples/wasm-runner/src/limits.rs
+  - path: examples/wasm-runner/src/forward.rs
+  - path: examples/wasm-runner/src/codes.rs
+  - path: examples/wasm-runner/src/platform.rs
+  - path: examples/wasm-runner/wasm-runner.json
+  - path: spec/decisions/0162-wasm-runner-pulley-artifacts.md
+---
+
+# wasm-runner: Pulley artifacts and the host contract
+
+`examples/wasm-runner/` is one crate that builds two `wasm32-wasip2` components, outside the Cargo workspace with its own lock. They let a host that cannot run Wasmtime natively, such as one in a JavaScript runtime, run an uploaded Wasm verb as data. restactd does not load them; its own Wasm verbs run natively. The consumer-facing contract is [the reference page](../../reference/wasm-runner.md), and the decisions are in ADR-0162.
+
+## Two builds, one frame
+
+| Build | Features | Mode | Entry |
+|---|---|---|---|
+| compiler | `compiler` (default): Cranelift and Pulley | VALIDATE `0x02` | `compile::validate` |
+| runtime | none: runtime and Pulley | RUN `0x01` | `run::run` |
+
+`lib.rs` parses the ADR-0024 outer frame (`frame.rs`) and dispatches on the mode. Each build compiles only its own arm, so the compiler has no deserialize and no forwarding, and the runtime build has no Cranelift. The mode of the other build answers `internal`. The two builds target different worlds: the compiler the minimal `plugin` world, the runtime build `plugin-object-compose-event-llm`.
+
+## VALIDATE
+
+`compile.rs` runs the checks in a fixed order: size cap, a walk of the component's top-level sections, restactd's import allowlist (`policy.rs`) before any compile, the compile, the pool-limit parity check, a link against the runtime world's stub host, then serialize and hash. The envelope (version, sha256, import names, artifact) is built in `frame.rs`. The refusal codes and their wording follow restactd's, and a shared vector of import names keeps the runner and restactd's allowlist from drifting.
+
+## RUN
+
+`run.rs` parses the run header, loads the artifact through `artifact.rs`, applies the store limits from `limits.rs`, instantiates against the forwarding linker (`forward.rs` sends the six host interfaces to the runner's own imports) plus the inert WASI in `wasi/`, calls `invoke`, and classifies the outcome with `codes.rs`. Fuel exhaustion is `cpu-budget`, a refused growth `memory-limit`, any other trap `trap`. A verb that returns one of the runner's own codes without a forwarded import having handed it that pair gets `invalid-input`.
+
+## The unsafe boundary
+
+The crate denies `unsafe_code` and allows it in two places. `artifact.rs` holds the one `Component::deserialize`, which runs only after the sha256 of the runner's own copy of the artifact equals the header's expected hash. `platform.rs` holds the custom-platform C API that Wasmtime needs on `wasm32-wasip2`. The hash runs on every RUN, with no cache and no skip flag. `make check-unsafe` counts both allows and the deserialize call.
+
+## One engine config
+
+`config.rs` builds the engine for both builds: `pulley32`, fuel, no signal-based traps, no memory reservation or guard, no copy-on-write images, no parallel compilation. The custom platform's memory protection is a no-op, so this config is what keeps out-of-bounds accesses as traps. `wasm-runner.json` records the config, and unit tests fail when the code and the file disagree.
+
+## Where the host's responsibility starts
+
+The runner enforces fuel and the header's memory cap and mints four error codes. It does not preempt itself, cap an instance from outside, or choose grants. A host does those through the contract in the reference page: a fresh instance per call, a CPU deadline or a component size cap, the recorded artifact hash in the header, and grants taken from the VALIDATE import list.

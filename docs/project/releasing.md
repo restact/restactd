@@ -69,6 +69,10 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
 8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
 
+## The wasm-runner calibration
+
+The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run.
+
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 
 ## If `Cargo.lock` moved too far

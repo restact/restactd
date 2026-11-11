@@ -9,6 +9,10 @@ The trusted runner for compiled Wasm verbs (ADR-0162). One crate builds two comp
 
 Each build answers `internal` ("unsupported frame mode") to the other's mode.
 
+The files, the frame, the host contract and the memory figures are documented in
+[`docs/reference/wasm-runner.md`](../../docs/reference/wasm-runner.md), and the code's layout in
+[`docs/architecture/subsystems/wasm-runner.md`](../../docs/architecture/subsystems/wasm-runner.md).
+
 ## Build and test
 
 ```sh

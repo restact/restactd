@@ -324,4 +324,4 @@ Host-side and channel-neutral for restactd:
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)
 - Wasmtime 50.0.1 source: `Component::deserialize` and `Engine::load_code_bytes`
-- `docs/reference/wasm-runner.md`
+- [`docs/reference/wasm-runner.md`](../../docs/reference/wasm-runner.md)
