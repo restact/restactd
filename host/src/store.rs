@@ -781,10 +781,13 @@ pub struct QueryRow {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct QueryObject {
+    /// The object's full path.
     pub path: String,
+    /// The object's attributes already filtered to what the caller may read.
     pub readable: Attrs,
+    /// The raw `order_by` value for this row.
     pub order_value: String,
-    /// D4 type rank of `order_value` (see [`order_key`]).
+    /// D4 type rank of `order_value` (see `order_key`).
     pub order_rank: u8,
 }
 
@@ -799,7 +802,7 @@ pub struct Cursor {
     /// A string value verbatim; any other value its canonical JSON text (ADR-0136 D4).
     pub order_value: String,
     pub path: String,
-    /// D4 type rank of `order_value` (see [`order_key`]); `1` (string) unless built by the engine.
+    /// D4 type rank of `order_value` (see `order_key`); `1` (string) unless built by the engine.
     pub rank: u8,
 }
 
@@ -810,7 +813,7 @@ impl Cursor {
         Self { order_value: order_value.into(), path: path.into(), rank: 1 }
     }
 
-    /// A cursor whose order value has D4 type rank `rank` (see [`order_key`]).
+    /// A cursor whose order value has D4 type rank `rank` (see `order_key`).
     pub fn with_rank(order_value: impl Into<String>, path: impl Into<String>, rank: u8) -> Self {
         Self { order_value: order_value.into(), path: path.into(), rank }
     }

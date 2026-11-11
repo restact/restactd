@@ -25,7 +25,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
                     invoke = component "invoke" "Verb invocation, idempotency, and asynchronous operations." "Rust module" "Component"
-                    lib = component "lib" "REST:ACT reference host." "Rust module" "Component"
+                    lib = component "lib" "REST:ACT reference host, as a library." "Rust module" "Component"
                     management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" "Component"
                     object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
                     principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
@@ -381,6 +381,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses" "" "Minor"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
+        r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
@@ -546,6 +547,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_site_app_state
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
+            exclude r_wasm_exec_replay_floor
             autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {

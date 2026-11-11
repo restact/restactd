@@ -113,6 +113,12 @@ pub struct Event {
     /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
+    /// ADR-0158 D7: set on an event drained from the shared log rather than published on this node. Its
+    /// delivery gates hold it to the topic's authorization floor, computed once for all subscribers (`None`
+    /// inside the cell is a failed floor read, which refuses). An empty cell on a seq-0 `gap` instead marks
+    /// a floor gap, as distinct from a trim gap (`late` is `None`). Never serialized.
+    #[serde(skip, default)]
+    pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
 }
 
 struct Topic {
@@ -600,6 +606,12 @@ pub trait EventTransport: Send + Sync {
     /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
     /// the caller treats as a refusal.
     fn replay_mark(&self) -> Option<(String, u64)>;
+
+    /// Take the next sequence value without publishing an event under it (ADR-0158 D7): a mark read after
+    /// this call is at or above the value, one read before it is below. `None` when unsupported or failed.
+    fn reserve_seq(&self) -> Option<u64> {
+        None
+    }
     /// The epoch alone, for a caller that needs no high-water. A transport whose epoch is a constant answers
     /// without I/O; the default reads the mark.
     fn epoch(&self) -> Option<String> {
@@ -962,6 +974,7 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
+                late: None,
             }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -976,11 +989,12 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
+                late: None,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1098,6 +1112,21 @@ impl EventBus {
         let _ = self.tap.send(gap(""));
     }
 
+    /// Tell `topic`'s live exact subscribers that events on it were withheld because an authorization change
+    /// overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained, and never on a subtree
+    /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries an empty
+    /// `late` cell, which marks it as a floor gap so a stream sends it only to a reader of the topic.
+    pub fn signal_topic_gap(&self, topic: &str) {
+        let data = with_host_publisher(serde_json::json!({})).to_string();
+        let rings = self.topics.lock_safe();
+        if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
+            if tx.receiver_count() > 0 {
+                let late = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
+                let _ = tx.send(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, late, ..Default::default() });
+            }
+        }
+    }
+
     /// Subscribe to `topic`'s DESCENDANT events (ADR-0083 half 2, `?scope=subtree`):
     /// a live-only receiver fed by the ancestor-walk in [`Self::fan_out`] — no
     /// replay (subtree deliveries are never retained/replayed; see the ADR's
@@ -1193,6 +1222,22 @@ impl EventBus {
         self.seq.load(Ordering::SeqCst).max(self.head.load(Ordering::SeqCst))
     }
 
+    /// The seq a worker's run is dated against for the authorization floor (ADR-0158 D7), reserved so that no
+    /// event ever takes it: a floor at or above it was stamped after the dispatch, one below it before. A
+    /// failed reservation, and a capturing bus, date the run at 0, which every marked topic is at or above.
+    pub fn dispatch_mark(&self) -> u64 {
+        if self.is_capturing() {
+            return 0;
+        }
+        if let Some(t) = self.transport.get() {
+            return t.reserve_seq().unwrap_or_else(|| {
+                tracing::warn!("event sequence reservation failed; the run's events on marked topics are withheld");
+                0
+            });
+        }
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Raise the locally known head, so a node that starts on a long log does not read its history as new.
     #[cfg(feature = "postgres")]
     pub fn note_head(&self, seq: u64) {
@@ -1218,7 +1263,7 @@ impl EventBus {
             self.publish(topic, name, data);
             return true;
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 
@@ -2508,5 +2553,78 @@ mod tests {
         let del = bus.publish_delete("fl/t", "onDelete", "{}", read_set(vec![]));
         assert_eq!(bus.live_floor_refusal(&before, 0), Some("pre-delete"));
         assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
+    }
+
+    // ---- ADR-0158 D7/D10: a worker's dispatch value is reserved, so a hole in the sequence is harmless ----
+
+    /// Values spent by dispatches that published nothing leave holes between two events. A resume across them
+    /// replays the next event and counts nothing missed: a seq no event used is not one the ring lost.
+    /// Kills: a missed count measured as a distance over the sequence rather than as events lost.
+    #[test]
+    fn a_spent_dispatch_value_resumes_with_no_gap_in_process() {
+        let bus = EventBus::new();
+        let e1 = bus.publish("sp/t", "first", "{}").seq;
+        let (a, b) = (bus.dispatch_mark(), bus.dispatch_mark());
+        assert!(a > e1 && b > a, "setup: each dispatch spent a value of its own ({e1} < {a} < {b})");
+        let e2 = bus.publish("sp/t", "second", "{}").seq;
+        assert!(e2 > b, "setup: the next event is above the spent values, leaving a hole after the first ({e1}..{e2})");
+        let (replay, _rx, missed) = bus.subscribe_with_gap("sp/t", e1);
+        assert_eq!(replay.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["second"], "the resume replays the next event");
+        assert_eq!(missed, 0, "and counts nothing missed across the holes");
+    }
+
+    /// A transport that cannot reserve a value (a failed read of its sequence) dates the run at zero, which
+    /// withholds every marked topic: the dispatch never falls back to a counter that is not the cluster's.
+    /// Kills: a fallback to the node-local counter or to the transport's mark (a nonzero mark a later change
+    /// can sit below on another node).
+    #[test]
+    fn a_failed_reservation_dates_the_run_at_zero() {
+        struct T;
+        impl EventTransport for T {
+            fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                0
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
+                (Vec::new(), 0)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                Some(("const".to_string(), 9))
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        let bus = EventBus::new();
+        bus.publish("rz/t", "n", "{}");
+        assert!(bus.deletion_mark() > 0, "setup: the node-local counter has moved, so a fallback to it would not be zero");
+        bus.set_transport(std::sync::Arc::new(T));
+        assert_eq!(bus.dispatch_mark(), 0, "a transport that reserves nothing dates the run at zero");
+    }
+
+    /// A restart after dispatches spent values resumes the counter at the last persisted event, below a mark
+    /// stamped at the spent high-water. The mark still withholds the earlier event: the loss is of events that
+    /// follow the restart, never a leak of one that precedes it.
+    /// Kills: a resume that lands above or ignores a mark so that a pre-mark event replays.
+    #[test]
+    fn a_durable_restart_after_spent_values_never_replays_an_event_from_before_a_mark() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store.clone());
+        let e1 = bus.publish("dr/t", "first", "{}").seq;
+        for _ in 0..3 {
+            bus.dispatch_mark();
+        }
+        let mark = bus.replay_mark().expect("an in-process bus has a mark");
+        assert!(mark.1 > e1, "setup: the mark sits at the spent high-water, above the last event ({} <= {e1})", mark.1);
+        let mut attrs = Attrs::new();
+        crate::replay_floor::stamp(&mut attrs, &mark);
+        let next = EventBus::with_store(store);
+        let (epoch, boot) = next.floor_basis().expect("basis");
+        assert_eq!(epoch, mark.0, "setup: the durable bus resumed its epoch");
+        assert_eq!(next.replay_mark().expect("mark").1, e1, "the counter resumes at the last persisted event");
+        let floor = crate::replay_floor::mark_seq(&attrs, &epoch, boot);
+        assert!(floor >= e1, "the mark still withholds the event from before it ({floor} < {e1})");
     }
 }

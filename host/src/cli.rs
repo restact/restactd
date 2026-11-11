@@ -81,7 +81,7 @@ enum Cmd {
     /// Replace a stopped host's store with a snapshot
     ///
     /// The snapshot is verified before anything is replaced. The previous artifacts are moved to
-    /// pre-restore-<time> in the data directory, whose path is printed alone on stdout; restoring
+    /// pre-restore-TIME in the data directory, whose path is printed alone on stdout; restoring
     /// from that path undoes the restore. Exit 6 while a server or another command holds the
     /// directory.
     Restore {
@@ -180,7 +180,7 @@ enum TokenCmd {
         /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
         #[arg(long, value_name = "D", allow_hyphen_values = true)]
         ttl: Option<String>,
-        /// Print {"token": ..., "expiresAt": <unix seconds>} instead of the bare token
+        /// Print {"token": ..., "expiresAt": UNIX_SECONDS} instead of the bare token
         #[arg(long)]
         json: bool,
     },

@@ -26,11 +26,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// The authenticated caller. An anonymous principal has no subject.
 #[derive(Clone, Debug, Default)]
 pub struct Principal {
+    /// The authenticated subject, or `None` for an anonymous caller.
     pub subject: Option<String>,
-    // Populated from the token; consumed by the canonical subject matchers
-    // (scope:/role:/group:/claim:) used by verb policy (ADR-0007) and per-property
-    // ACLs (ADR-0020).
+    /// Scopes the credential carries, matched by `scope:` in verb policy (ADR-0007) and
+    /// per-property ACLs (ADR-0020).
     pub scopes: Vec<String>,
+    /// Roles the credential carries.
     pub roles: Vec<String>,
     /// Groups the caller belongs to (`groups` claim / trusted groups header), for
     /// the `group:<g>` matcher. A multi-valued claim, so it gets its own field
@@ -41,9 +42,8 @@ pub struct Principal {
     /// Present only for a path-scoped sub-token (ADR-0092 D1/D3). When present,
     /// this credential is CONFINED: authorization is additionally gated on the
     /// object path being within `prefix`, and only read is ever permitted (D4) —
-    /// enforced by [`crate::sub_tokens`], not by this module. `None` for every
-    /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer) —
-    /// purely additive, so every existing path is unaffected.
+    /// enforced by `crate::sub_tokens`, not by this module. `None` for every
+    /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer).
     pub sub_scope: Option<SubScope>,
 }
 
@@ -77,9 +77,11 @@ pub const SUBTOKEN_AUD: &str = "restact-subtoken";
 pub const DELEGATED_AUD: &str = "restact-delegated";
 
 impl Principal {
+    /// The unauthenticated caller: no subject, scopes, roles or groups.
     pub fn anonymous() -> Self {
         Self::default()
     }
+    /// True when the caller carries no subject.
     pub fn is_anonymous(&self) -> bool {
         self.subject.is_none()
     }
