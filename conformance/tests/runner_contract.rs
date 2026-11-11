@@ -41,6 +41,7 @@ fn bare_server(doc: Value) -> stub::Stub {
                 content_type: "application/problem+json",
                 body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
                 location: None,
+                headers: Vec::new(),
             }
         } else {
             Reply::json(404, json!({"title": "not found"}))
@@ -349,6 +350,7 @@ fn schema_server(mode: SchemaMode) -> stub::Stub {
                         content_type: "application/problem+json",
                         body: json!({"title": "bad", "restact_code": "invalid-input"}).to_string(),
                         location: None,
+                        headers: Vec::new(),
                     };
                 };
                 let cleared = i.is_none() && o.is_none() && verbs.iter().any(|(r, ..)| *r == route);
@@ -506,6 +508,7 @@ fn slow_addr_server() -> stub::Stub {
                 content_type: "application/problem+json",
                 body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
                 location: None,
+                headers: Vec::new(),
             },
             _ => Reply::json(404, json!({"title": "not found"})),
         }

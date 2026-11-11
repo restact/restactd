@@ -41,6 +41,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Protocol Overview",
         "Conformance and Feature Discovery",
         "Extension specifications",
+        "Base URL",
         "Addressing",
         "Grammar",
         "The three addressing forms",
@@ -603,6 +604,21 @@ fn sections_that_moved_follow_their_new_document() {
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (doc, section), "{id}");
+    }
+}
+
+/// The checks a base URL with a path prefix turns on are the core's, so `--profile core` runs them.
+#[test]
+fn the_base_url_checks_are_core_rows() {
+    for (id, section) in [
+        ("CORE/BASE-01", "Base URL"),
+        ("CORE/BASE-02", "Base URL"),
+        ("CORE/BASE-03", "Base URL"),
+        ("CORE/BASE-04", "Security Considerations"),
+    ] {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Core, section), "{id}");
+        assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 }
 
