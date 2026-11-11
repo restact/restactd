@@ -1396,8 +1396,8 @@ fn delivery_gate_refusal(
     rec: &RegistrationRecord,
     ev: &crate::events::Event,
 ) -> Option<&'static str> {
-    if state.event_bus.live_floor_refusal(ev, 0).is_some() {
-        return Some("pre-delete");
+    if let Some(reason) = state.event_bus.live_floor_refusal(ev, 0, u64::MAX) {
+        return Some(reason);
     }
     let registrant = registrant_principal(&rec.owner);
     if is_host_topic(&ev.topic) {
@@ -1428,12 +1428,13 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             .collect()
     };
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
-    // The shared log's answer on PostgreSQL, where this node's bus may not have seen a peer's delete yet: one
-    // read per event, only when a subscription matches and this node's own floor did not already decide.
+    // The shared log's answer, only with a transport (PostgreSQL), where this node's bus may not have seen a
+    // peer's delete yet: one read per event, only when a subscription matches and this node's own floor did
+    // not already decide.
     let log_pre_delete = ev.seq > 0
         && !matches.is_empty()
-        && state.event_bus.live_floor_refusal(ev, 0).is_none()
-        && state.event_bus.topics_deleted_since(std::slice::from_ref(&ev.topic), ev.seq).contains(&ev.topic);
+        && state.event_bus.live_floor_refusal(ev, 0, u64::MAX).is_none()
+        && state.event_bus.deleted_after_in_log(&ev.topic, ev.seq);
     // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
     // subscriptions on a topic delayed every tenant's deliveries on the node.

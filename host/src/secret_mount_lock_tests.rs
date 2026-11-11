@@ -297,6 +297,12 @@ fn a_mount_write_that_sets_the_policy_carries_the_replay_mark() {
 fn a_mount_creation_whose_mark_cannot_be_read_leaves_no_backend_value() {
     struct Broken;
     impl crate::events::EventTransport for Broken {
+        fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
+            false
+        }
         fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }

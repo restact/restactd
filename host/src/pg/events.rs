@@ -421,6 +421,28 @@ impl EventTransport for PgEventTransport {
         }
     }
 
+    fn deleted_after(&self, topic: &str, seq: u64) -> bool {
+        let pool = self.backend.pool();
+        let key = crate::events::topic_key(topic).to_vec();
+        let (t, seq) = (topic.to_string(), i64::try_from(seq).unwrap_or(i64::MAX));
+        let r: io::Result<bool> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
+                     OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
+            )
+            .bind(key)
+            .bind(t)
+            .bind(seq)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        r.unwrap_or_else(|e| {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
+            true
+        })
+    }
+
     fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
         let pool = self.backend.pool();
         let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
@@ -2359,6 +2381,23 @@ mod tests {
             assert_eq!(text.matches("event: onCreate").count(), creates_in_replay, "a row the replay already delivered arrived again live: {text:?}");
         })
         .await;
+    }
+
+    /// ADR-0156 D7: the claim's log check counts a later `onDelete` of the topic only: a topic with newer events
+    /// of other names, or another topic's delete, does not read as deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_deleted_after_counts_only_a_later_ondelete_of_the_topic() {
+        let Some(pg) = connect() else { return };
+        let t = &pg.event_transport;
+        let (topic, other) = (unique_topic("da"), unique_topic("da-other"));
+        let first = t.publish(&topic, "note", "{}", None);
+        let later = t.publish(&topic, "note", "{}", None);
+        assert!(!t.deleted_after(&topic, first), "a later event is not a deletion");
+        t.publish(&other, "onDelete", "{}", None);
+        assert!(!t.deleted_after(&topic, first), "another topic's delete does not count");
+        let del = t.publish(&topic, "onDelete", "{}", None);
+        assert!(t.deleted_after(&topic, later), "an onDelete above the seq counts");
+        assert!(!t.deleted_after(&topic, del), "the onDelete itself does not");
     }
 
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------

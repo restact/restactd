@@ -185,6 +185,7 @@ If it refuses, the delivery is a skip (below), and the skip itself takes the per
 | `name == "onDelete"` carrying `delete_pre_attrs` | `object_readable_from_snapshot(topic, snapshot, registrant)` | `not-readable` |
 | `name == "onDelete"` with **no** snapshot | never (fail closed) | `no-pre-delete-snapshot` |
 | any other event | `object_directly_readable(topic, registrant)` | `not-readable` |
+| any event below its topic's deletion floor (checked first) | never ([ADR-0156](0156-deletion-floor-beyond-replay.md) D7) | `pre-delete` |
 
 Keying the deletion rule on the event name with a required snapshot is deliberately the same rule the
 subtree SSE gate already applies (`lib.rs` `sse_subscribe`). It fails closed. Any event named

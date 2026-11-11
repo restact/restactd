@@ -26291,6 +26291,12 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
 async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
     struct Failing;
     impl crate::events::EventTransport for Failing {
+        fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
+            false
+        }
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
@@ -31552,6 +31558,38 @@ mod live_floor_tests {
         assert_eq!(delete_as(&st, "/v1/rooms/lf3", &alice).await, StatusCode::NO_CONTENT);
         let text = read_until(&mut stream, "event: onDelete").await;
         assert!(text.contains("event: onDelete"), "a subscriber that stayed connected gets the boundary: {text:?}");
+    }
+
+    /// A stream open across the delete keeps the pre-delete event its node had not yet drained, in seq order, then
+    /// the onDelete (ADR-0156 D6); the streams opened after the delete drop such an event (tests above).
+    #[tokio::test]
+    async fn a_connected_exact_stream_keeps_a_buffered_pre_delete_event() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rooms/lf5", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rooms/lf5", &alice, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = read_until(&mut stream, "event: onCreate").await;
+        st.event_bus.publish("rooms/lf5", "last-note", "{\"m\":\"buffered\"}");
+        assert_eq!(delete_as(&st, "/v1/rooms/lf5", &alice).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onDelete").await;
+        let (note, del) = (text.find("event: last-note"), text.find("event: onDelete"));
+        assert!(note.is_some() && del.is_some() && note < del, "the buffered event arrives before the onDelete: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connected_subtree_stream_keeps_a_buffered_pre_delete_event() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rsub2", &alice, br#"{"k":"anchor"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/rsub2/c1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rsub2", &alice, true).await;
+        assert_eq!(status, StatusCode::OK);
+        st.event_bus.publish("rsub2/c1", "last-note", "{\"m\":\"buffered\"}");
+        assert_eq!(delete_as(&st, "/v1/rsub2/c1", &alice).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onDelete").await;
+        let (note, del) = (text.find("event: last-note"), text.find("event: onDelete"));
+        assert!(note.is_some() && del.is_some() && note < del, "the buffered event arrives before the onDelete: {text:?}");
     }
 
     const SUB_EVENT: &str = "onChange";

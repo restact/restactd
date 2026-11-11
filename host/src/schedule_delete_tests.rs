@@ -905,6 +905,7 @@ fn logged_node(url: &str, runner: &str) -> (Arc<AppState>, crate::pg::PgBackends
 /// Kills: a claim that does not look at the log (B delivers the earlier incarnation's event); a claim that
 /// refuses everything on a topic with an onDelete (the control fires nothing).
 #[cfg(feature = "postgres")]
+// The guard is the shared side of `PG_SHARED`, which only keeps the database-resetting suites out; nothing here takes the write side.
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_that_missed_the_delete() {

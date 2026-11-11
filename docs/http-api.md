@@ -301,15 +301,16 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
-  last deleted, and neither does a live stream: an event published before the deletion that reaches the node
-  after the object was re-created is dropped (the deletion's own `onDelete` is still delivered to a subscriber
-  that stayed connected). On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
+  last deleted, and neither does a live stream opened after the deletion: an event published before it that
+  reaches the node once the object was re-created is dropped. A stream that was already connected across the
+  deletion still gets the events its node had not yet delivered, in order, then the deletion's `onDelete`.
+  On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
   whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
   `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
   the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a clean reset also gives a stale cursor a `gap`. A `gap` frame carries
+  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of

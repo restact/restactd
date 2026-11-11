@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0156 — The deletion floor beyond replay (restactd#1020)
 
-**Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) are pending, after #1286 (ADR-0158) and #1295 (ADR-0159). Until then, under `RESTACT_ISOLATION=process` a verb's onCreate/onChange is still republished by the parent after the worker returns, so D2's ordering holds there only once D8 lands.
+**Implementation.** D1 to D5 ship in the first PR for restactd#1020; D6 to D8 (live-delivery drops, the isolation republish check, the `pre-delete` skip reason) ship in the second.
 
 **Status.** Accepted 2026-11-09 by Nathan Byrd (proposed the same day), who approved the decisions and
 the trade-offs below, and the D7 skip-reason name `pre-delete`.
