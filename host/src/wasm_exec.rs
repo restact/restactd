@@ -6665,6 +6665,9 @@ mod set_at_if_non_reader_tests;
 mod http_world_tests;
 
 #[cfg(test)]
+mod invoke_http_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 

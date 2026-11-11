@@ -15,6 +15,9 @@ pub(crate) mod response;
 mod response_tests;
 
 #[cfg(test)]
+pub(crate) mod frame_tests;
+
+#[cfg(test)]
 mod release_gate_tests;
 
 // Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
