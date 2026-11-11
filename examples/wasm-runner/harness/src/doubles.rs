@@ -44,6 +44,8 @@ pub struct Doubles {
     pub query_objects: Vec<(String, Vec<(String, object::PropertyValue)>, object::PropertyValue)>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
+    /// When set, every call that can fail answers this error (after it is traced).
+    pub deny: Option<Failure>,
 }
 
 impl Default for Doubles {
@@ -70,6 +72,7 @@ impl Default for Doubles {
             ],
             completion_text: "double completion".into(),
             usd_micros: Some(7),
+            deny: None,
         }
     }
 }
@@ -79,6 +82,17 @@ impl Doubles {
     pub fn with_compose(mut self, f: impl FnMut(&str, &[u8]) -> Result<Vec<u8>, Failure> + Send + 'static) -> Self {
         self.compose = Box::new(f);
         self
+    }
+
+    /// Make every fallible call (`compose.invoke`, `event.publish`, the `object` writes,
+    /// `llm.complete`) answer `(code, message)`.
+    pub fn denying(mut self, code: &str, message: &str) -> Self {
+        self.deny = Some((code.into(), message.into()));
+        self
+    }
+
+    fn denied(&self) -> Result<(), types::InvocationError> {
+        self.deny.clone().map_or(Ok(()), |f| Err(err(f)))
     }
 
     fn note(&mut self, line: String) {
@@ -112,6 +126,7 @@ impl host::Host for Doubles {
 impl compose::Host for Doubles {
     fn invoke(&mut self, verb: String, input: Vec<u8>) -> Result<Vec<u8>, types::InvocationError> {
         self.note(format!("compose.invoke({verb:?}, {:?})", lossy(&input)));
+        self.denied()?;
         (self.compose)(&verb, &input).map_err(err)
     }
 }
@@ -119,6 +134,7 @@ impl compose::Host for Doubles {
 impl event::Host for Doubles {
     fn publish(&mut self, topic: String, name: String, data: String) -> Result<(), types::InvocationError> {
         self.note(format!("event.publish({topic:?}, {name:?}, {data:?})"));
+        self.denied()?;
         Ok(())
     }
 }
@@ -161,6 +177,7 @@ impl identity::Host for Doubles {
 impl llm::Host for Doubles {
     fn complete(&mut self, req: llm::CompletionRequest) -> Result<llm::Completion, types::InvocationError> {
         self.note(format!("llm.complete({req:?})"));
+        self.denied()?;
         Ok(llm::Completion {
             text: format!("{}:{}", self.completion_text, req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("+")),
             stop_reason: "end".into(),
@@ -187,6 +204,7 @@ impl object::Host for Doubles {
     }
     fn set(&mut self, name: String, value: object::PropertyValue) -> Result<(), types::InvocationError> {
         self.note(format!("object.set({name:?}, {})", pv_text(&value)));
+        self.denied()?;
         self.objects.insert(name, value);
         Ok(())
     }
@@ -196,6 +214,7 @@ impl object::Host for Doubles {
     }
     fn set_at(&mut self, path: String, name: String, value: object::PropertyValue) -> Result<(), types::InvocationError> {
         self.note(format!("object.set-at({path:?}, {name:?}, {})", pv_text(&value)));
+        self.denied()?;
         self.objects.insert(format!("{path}#{name}"), value);
         Ok(())
     }
@@ -211,6 +230,7 @@ impl object::Host for Doubles {
             pv_text(&value),
             expected.as_ref().map(pv_text)
         ));
+        self.denied()?;
         let key = format!("{path}#{name}");
         let cur = self.objects.get(&key).map(pv_text);
         if cur != expected.as_ref().map(pv_text) {
@@ -221,11 +241,13 @@ impl object::Host for Doubles {
     }
     fn remove(&mut self, name: String) -> Result<(), types::InvocationError> {
         self.note(format!("object.remove({name:?})"));
+        self.denied()?;
         self.objects.remove(&name);
         Ok(())
     }
     fn remove_at(&mut self, path: String, name: String) -> Result<(), types::InvocationError> {
         self.note(format!("object.remove-at({path:?}, {name:?})"));
+        self.denied()?;
         self.objects.remove(&format!("{path}#{name}"));
         Ok(())
     }
@@ -248,11 +270,13 @@ impl object::Host for Doubles {
     }
     fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> Result<(), types::InvocationError> {
         self.note(format!("object.set-bytes({content_type:?}, {data:?})"));
+        self.denied()?;
         self.blob = Some((content_type, data));
         Ok(())
     }
     fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> Result<(), types::InvocationError> {
         self.note(format!("object.set-bytes-at({path:?}, {content_type:?}, {data:?})"));
+        self.denied()?;
         self.blob = Some((content_type, data));
         Ok(())
     }

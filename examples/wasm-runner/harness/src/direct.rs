@@ -59,8 +59,13 @@ impl Direct {
 
     /// Run `wasm` under `fuel` and a `memory`-byte cap. A trap is classified as restactd does.
     pub fn run(&self, wasm: &[u8], input: &[u8], fuel: u64, memory: u64, doubles: Doubles) -> Reply {
+        self.run_in(wasm, input, fuel, memory, &Env::default(), doubles)
+    }
+
+    /// [`run`](Self::run) under the outer WASI `env`.
+    pub fn run_in(&self, wasm: &[u8], input: &[u8], fuel: u64, memory: u64, env: &Env, doubles: Doubles) -> Reply {
         match self.precheck(wasm) {
-            Ok(c) => engine::invoke(&self.engine, &c, input, &Env::default(), doubles, memory as usize, Some(fuel), true),
+            Ok(c) => engine::invoke(&self.engine, &c, input, env, doubles, memory as usize, Some(fuel), true),
             Err(e) => Reply { result: Err(e), trace: Default::default() },
         }
     }

@@ -90,16 +90,23 @@ pub struct Env {
     pub seed: u64,
     pub wall_ns: u64,
     pub mono_ns: u64,
+    /// How far each clock read advances the reading. 0 freezes the clocks.
+    pub tick_ns: u64,
+    /// What the outer monotonic clock reports as its resolution.
+    pub mono_resolution_ns: u64,
+    /// Cut every monotonic-clock subscription to this many ns, as restactd's linker cuts one to
+    /// the frame's wall deadline. The trace still records the duration the guest asked for.
+    pub wait_clamp_ns: Option<u64>,
 }
 
 impl Default for Env {
     fn default() -> Self {
-        Self { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000 }
+        Self { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000, tick_ns: 1_000_000, mono_resolution_ns: 1_000_000, wait_clamp_ns: None }
     }
 }
 
-struct FixedWall(u64, std::sync::atomic::AtomicU64);
-struct FixedMono(u64, std::sync::atomic::AtomicU64);
+struct FixedWall(u64, u64, std::sync::atomic::AtomicU64);
+struct FixedMono(u64, u64, u64, std::sync::atomic::AtomicU64);
 
 impl HostWallClock for FixedWall {
     fn resolution(&self) -> Duration {
@@ -107,25 +114,25 @@ impl HostWallClock for FixedWall {
     }
     fn now(&self) -> Duration {
         // One tick per read, so a guest that waits on the clock still makes progress.
-        let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Duration::from_nanos(self.0 + n * 1_000_000)
+        let n = self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Duration::from_nanos(self.0 + n * self.1)
     }
 }
 
 impl HostMonotonicClock for FixedMono {
     fn resolution(&self) -> u64 {
-        1_000_000
+        self.2
     }
     fn now(&self) -> u64 {
-        let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.0 + n * 1_000_000
+        let n = self.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0 + n * self.1
     }
 }
 
 pub fn wasi_ctx(env: &Env) -> WasiCtx {
     WasiCtxBuilder::new()
-        .wall_clock(FixedWall(env.wall_ns, Default::default()))
-        .monotonic_clock(FixedMono(env.mono_ns, Default::default()))
+        .wall_clock(FixedWall(env.wall_ns, env.tick_ns, Default::default()))
+        .monotonic_clock(FixedMono(env.mono_ns, env.tick_ns, env.mono_resolution_ns, Default::default()))
         .secure_random(StdRng::seed_from_u64(env.seed))
         .insecure_random(StdRng::seed_from_u64(env.seed ^ 0x9e37_79b9))
         .insecure_random_seed(u128::from(env.seed))
@@ -137,6 +144,7 @@ pub struct State {
     table: ResourceTable,
     pub doubles: Doubles,
     pub caps: Caps,
+    wait_clamp_ns: Option<u64>,
 }
 
 impl WasiView for State {
@@ -149,6 +157,7 @@ impl WasiView for State {
 pub fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     let mut l = Linker::<State>::new(engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut l)?;
+    trace_monotonic_subscribes(&mut l)?;
     plugin::host::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     plugin::compose::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     plugin::object::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
@@ -156,6 +165,41 @@ pub fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
     Ok(l)
+}
+
+/// Record each monotonic-clock subscription in the trace, then do what the stock interface does, so
+/// a test can see that a wait reached the outer clock. wasmtime-wasi links the interface once, at
+/// `@0.2.12`, and a guest's import of any other 0.2.y resolves to it.
+fn trace_monotonic_subscribes(l: &mut Linker<State>) -> wasmtime::Result<()> {
+    use wasmtime::component::Resource;
+    use wasmtime::StoreContextMut;
+    use wasmtime_wasi::clocks::WasiClocksView as _;
+    use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as _;
+    use wasmtime_wasi::p2::DynPollable;
+    l.allow_shadowing(true);
+    let mut inst = l.instance("wasi:clocks/monotonic-clock@0.2.12")?;
+    inst.func_wrap(
+        "subscribe-duration",
+        |mut c: StoreContextMut<'_, State>, (ns,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            st.doubles.trace.0.push(format!("clock.subscribe-duration({ns})"));
+            let ns = st.wait_clamp_ns.map_or(ns, |c| ns.min(c));
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    inst.func_wrap(
+        "subscribe-instant",
+        |mut c: StoreContextMut<'_, State>, (when,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+            let st = c.data_mut();
+            st.doubles.trace.0.push(format!("clock.subscribe-instant({when})"));
+            let now = st.clocks().now()?;
+            let ns = when.saturating_sub(now);
+            let ns = st.wait_clamp_ns.map_or(ns, |c| ns.min(c));
+            Ok((st.clocks().subscribe_duration(ns)?,))
+        },
+    )?;
+    l.allow_shadowing(false);
+    Ok(())
 }
 
 /// How a call ended, in the vocabulary the runner and restactd share.
@@ -240,7 +284,7 @@ fn invoke_here(
     };
     let mut store = Store::new(
         engine,
-        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory) },
+        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory), wait_clamp_ns: env.wait_clamp_ns },
     );
     store.limiter(|s| &mut s.caps);
     store.set_epoch_deadline(deadline_secs());
@@ -284,7 +328,7 @@ pub fn invoke_many(
             };
             let mut store = Store::new(
                 &engine,
-                State { wasi: wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles, caps: Caps::new(memory) },
+                State { wasi: wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles, caps: Caps::new(memory), wait_clamp_ns: None },
             );
             store.limiter(|s| &mut s.caps);
             store.set_epoch_deadline(deadline_secs());
