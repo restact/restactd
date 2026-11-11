@@ -5,6 +5,8 @@ sources:
   - path: host/src/executors.rs
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
+  - path: host/src/worker.rs
+  - path: host/src/boot.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -27,12 +29,14 @@ execution. Two implementations exist, and **every observable behavior must hold 
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
   The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
-  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
+  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
   stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
   until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere.
+  so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
+  it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
+  the log's answer), because the worker's events carry no seq and cannot be ordered against the delete (ADR-0156).
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
@@ -74,3 +78,10 @@ class, because a killed worker cannot report what it wrote.
 - **Mem:** a `blob_meta` map under its mutex.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+
+**Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
+beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
+file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
+Under process isolation the parent resolves the value once and passes it to every worker; a worker
+without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
+inside the worker, so the check at the call refuses with guest code `quota` before the commit.

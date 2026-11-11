@@ -30,11 +30,11 @@ Two conformant servers may therefore reasonably do opposite things on that conne
 author reading the text as written would reasonably build for "no cursor, no replay".
 
 The reference host replays **the whole retained ring**, deliberately: `last_event_id()`
-(`host/src/lib.rs`) reads the header or an `?after=` fallback and documents its own default as
+(`host/src/sse.rs`) reads the header or an `?after=` fallback and documents its own default as
 "0 (replay all retained) if absent or unparsable"; `EventBus::subscribe` (`host/src/events.rs`)
 selects `ring.iter().filter(|e| e.seq > after)`, so `after = 0` matches every retained event and
 flushes it ahead of the live tail. `sse_delivers_replay_and_honors_last_event_id`
-(`host/src/http_tests.rs`) asserts exactly that with **no header sent** — the behavior is pinned by
+(`host/src/tests/http_tests.rs`) asserts exactly that with **no header sent** — the behavior is pinned by
 test, not incidental.
 
 A client built from the draft alone therefore mistook replay-on-connect for a host defect, and the

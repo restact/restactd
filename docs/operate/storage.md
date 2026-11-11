@@ -103,7 +103,7 @@ With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behin
 
 Every node needs the same `RESTACT_OBJECT_BINDING`. The verb critical section, the held refresh and `reown`'s anchor lock assume it, and a mixed cluster takes different locks for one write. Every node must also register the same native verbs (this matters to embedders that add their own). `POST /admin/reset` is not atomic across nodes, and a management write on any node (the resetting one included) can land between its clear and its wipe: stop the other nodes, make sure no management write is in flight, reset on one, then restart ([details](../http-api.md#operator-clean-reset-post-adminreset)).
 
-Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel and call quotas are shared through the database. The storage quota (`RESTACT_QUOTA_STORAGE_BYTES`) and the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
+Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
 Behavior when the database misbehaves:
 
@@ -140,7 +140,7 @@ Details of process isolation:
 | Variable | Default | What it bounds |
 |---|---|---|
 | `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`. |
-| `RESTACT_QUOTA_STORAGE_BYTES` | unset | Total binary-value bytes per tenant. A `PUT` over the cap gets `429` before anything is written. |
+| `RESTACT_QUOTA_STORAGE_BYTES` | unset | Bytes of binary values one owner holds. A `PUT` that would leave the owner over the cap gets `429` with no `Retry-After`; overwrites, deletes and reclaims give bytes back and a write that does not raise the total is never refused. On PostgreSQL the tally is the cluster's, in the `bytes` column of `object_counts`; see [recounting the tally](#recount-the-owner-tally). |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |
 | `RESTACT_QUOTA_VERBS` | unset | Deployed verbs one owner holds (stored deployment records). A write that creates a record over the cap gets `429` with no `Retry-After`; replaces, rollbacks, policy and props writes on an existing record, and deletes are never refused. Boot deploys are never refused but count toward `anonymous`. The cap is soft: concurrent creates can overshoot it. |
@@ -151,6 +151,31 @@ Details of process isolation:
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
 
 A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
+
+### Recount the owner tally
+
+On PostgreSQL the per-owner object count and stored bytes live in `object_counts`. During a rolling
+upgrade an older node writes rows without moving the bytes, so the tally can drift, and nodes that
+old do not enforce the storage cap. Once every node is current, rebuild it from the rows (writers
+wait on the lock; run it in one transaction):
+
+```sql
+BEGIN;
+LOCK TABLE object_attrs IN ACCESS SHARE MODE;
+LOCK TABLE object_counts IN EXCLUSIVE MODE;
+DELETE FROM object_counts;
+INSERT INTO object_counts (owner, n, bytes)
+SELECT attrs->>'$owner', count(*),
+       COALESCE(sum(CASE WHEN jsonb_typeof(attrs->'$blob') = 'string'
+                          AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$'
+                         THEN (attrs->>'$blob-size')::bigint ELSE 0 END), 0)
+FROM object_attrs
+WHERE jsonb_typeof(attrs->'$owner') = 'string'
+GROUP BY 1;
+COMMIT;
+```
+
+A filesystem host rebuilds the tally at every start.
 
 ## Backup and restore
 

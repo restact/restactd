@@ -163,7 +163,7 @@ pub(crate) async fn invoke_op(
     })
     .await;
     #[cfg(test)]
-    crate::http_tests::after_run_seam(route);
+    crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
@@ -271,6 +271,26 @@ impl Drop for IdemClaim {
         // distinction lives inside the `SharedState` impl.
         self.state.shared.idem_release(&self.ck);
     }
+}
+
+/// Longest accepted Idempotency-Key value, in bytes: the key is stored and keyed per request, so an
+/// unbounded one would let a caller grow the claim table and its storage keys without limit.
+pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
+
+/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap. Measured on the raw
+/// header bytes (before any UTF-8/ASCII check) so no value escapes it; a non-ASCII key within the cap is
+/// ignored.
+pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option<String>, Box<Response>> {
+    let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
+    if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
+            route,
+        )));
+    }
+    Ok(v.to_str().ok().map(String::from))
 }
 
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
@@ -381,7 +401,7 @@ pub(crate) async fn invoke_action(
     })
     .await;
     #[cfg(test)]
-    crate::http_tests::after_run_seam(route);
+    crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
@@ -492,10 +512,7 @@ pub(crate) fn start_async(
     );
 
     let status_url = format!("/operations/{id}");
-    let mut resp = json_response(
-        StatusCode::ACCEPTED,
-        serde_json::json!({ "callId": id, "statusUrl": status_url }),
-    );
+    let mut resp = json_response(StatusCode::ACCEPTED, operation_json(&id, &OperationView::default()));
     if let Ok(v) = HeaderValue::from_str(&status_url) {
         resp.headers_mut().insert(LOCATION, v);
     }

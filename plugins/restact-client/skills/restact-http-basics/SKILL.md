@@ -20,8 +20,16 @@ description: Interact with any live REST:ACT (restact) server over HTTP. Use whe
 > `service.acceptedSourceLanguages`. Never assume the reference host — servers
 > legally implement a small core plus only the features they advertise.
 
+> **The URL you are given is a base URL.** It may carry a path, such as
+> `https://h.example/restact`. Append every path to it as text
+> (`<base>/v1/...`, `<base>/.well-known/restact`); never resolve a path as a
+> reference, which drops the prefix. Follow `Location`, `service.openapi` and
+> any other URI reference by resolving it against the URL of the request that
+> returned it. Never try the origin's root. Object paths and routes (a
+> discovery `route`, a `$name`, an event topic) carry no prefix.
+
 > **Then read the OpenAPI document, before any manual probing.**
-> `service.openapi` → `GET /openapi.json` (over MCP, exposed as a resource) —
+> `service.openapi` → `GET /openapi.json` (a reference, resolved as above; over MCP, exposed as a resource) —
 > read it right after discovery, before reaching for curl to guess at a
 > request/response shape. Use curl only for what neither document answers.
 
@@ -109,7 +117,7 @@ Non-negotiables:
 - Invocation **resolves up the path**: invoking `docs/42:ping` searches
   `docs/42`, then `docs`, then the root — first match runs, bound to `docs/42`.
 - A `202` response is an async operation: poll the `Location` header
-  (`/operations/{id}`) — `../restact-schedules-events/scripts/watch-operation.sh`
+  (a reference, resolved against the base URL) — `../restact-schedules-events/scripts/watch-operation.sh`
   does this.
 - Verb output `Content-Type` is whatever the verb declared as `produces`.
 

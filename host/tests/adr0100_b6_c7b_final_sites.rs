@@ -1158,7 +1158,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         fragment: "quota: fuel={} calls={} storage_bytes={} objects={} window={}",
         level: "info",
         target: "TARGET_BOOT",
-        args: r#"show(self.max_fuel), show(self.max_calls), show(self.max_storage), show(self.max_objects), self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs()))"#,
+        args: r#"show(self.max_fuel), show(self.max_calls), show(storage_cap), show(object_cap), self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs()))"#,
     },
     // -- policy.rs (1) -- `\`-continued today; flattened fragment, as above.
     site_pin::SitePin {

@@ -74,6 +74,9 @@ pub struct WireRequest {
     /// the worker use its own process scope.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blob_scope: String,
+    /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_epoch: Option<String>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -155,6 +158,10 @@ pub struct WireResponse {
     /// the worker's own host code for events a verb published, never read from the guest.
     #[serde(default)]
     pub events: Vec<(String, String, String, bool)>,
+    /// The objects the worker's commit stamped `pending` (ADR-0158 D11), at most `MAX_PENDING_MARKS`, for the
+    /// parent to replace by compare-and-set. Built by the worker's host code, never from the guest or events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_marks: Vec<String>,
     /// The worker's OWN `restact.invoke.outcome` classification of
     /// `code`/`detail` above — computed in-process, on the fully-typed
     /// `InvokeError`, via the SAME `facade::invoke_outcome` the parent uses,
@@ -370,7 +377,7 @@ impl ProcessExecutor {
         // parallel, so a test-spawned worker inherits no RESTACT_* or OpenTelemetry variable it is not
         // handed explicitly below.
         #[cfg(test)]
-        crate::test_support::scrub_inherited_env(&mut cmd);
+        crate::tests::test_support::scrub_inherited_env(&mut cmd);
         // The WASI and table caps are handed over resolved, like the object cap below.
         for (k, v) in self.inner.wasi_limits().as_env() {
             cmd.env(k, v);
@@ -390,7 +397,9 @@ impl ProcessExecutor {
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
             // The object cap (restact#391): the same explicit hand-over of the resolved value
             // (`off` or a number), because the worker's own environment is not read for it.
-            .env("RESTACT_QUOTA_OBJECTS", crate::quota::object_cap_as_env(self.inner.store().object_cap()))
+            .env("RESTACT_QUOTA_OBJECTS", crate::quota::cap_as_env(self.inner.store().object_cap()))
+            // The storage cap (ADR-0152 D6): handed over the same way; a worker without it refuses to start.
+            .env("RESTACT_QUOTA_STORAGE_BYTES", crate::quota::cap_as_env(self.inner.store().storage_cap()))
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -491,6 +500,7 @@ impl ProcessExecutor {
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
+            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -518,6 +528,9 @@ impl ProcessExecutor {
                 }
             }
         };
+        // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
+        // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
+        let spawn_mark = self.inner.event_bus().deletion_mark();
         let mut cmd = self.worker_command();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -732,7 +745,22 @@ impl ProcessExecutor {
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
+        // The batched check carries the PostgreSQL log's answer. Each publish below re-checks this node's own
+        // account under the rings' lock in-process; with a transport it is check-then-publish, so a delete
+        // (a peer's, or a same-node delete and re-create) landing in that window is restactd#1259's residual.
+        let overlapped = {
+            let mut topics: Vec<String> = resp.events.iter().map(|e| e.0.clone()).collect();
+            topics.sort();
+            topics.dedup();
+            bus.topics_deleted_since(&topics, spawn_mark)
+        };
+        let mut dropped_deleted = 0usize;
         for (topic, name, data, by_verb) in &resp.events {
+            // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
+            if overlapped.contains(topic) {
+                dropped_deleted += 1;
+                continue;
+            }
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
                 tracing::warn!(
@@ -761,7 +789,9 @@ impl ProcessExecutor {
                     );
                     continue;
                 }
-                bus.publish(topic, name, data);
+                if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+                    dropped_deleted += 1;
+                }
                 continue;
             }
             // A verb cannot publish the server's own names; the worker refuses them, the parent re-checks.
@@ -800,7 +830,21 @@ impl ProcessExecutor {
                 );
                 continue;
             }
-            bus.publish(topic, name, data);
+            if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+                dropped_deleted += 1;
+            }
+        }
+        if dropped_deleted > 0 {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: dropped {dropped_deleted} worker events on topics deleted while the worker ran"
+            );
+        }
+        // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
+        // it cannot read this bus's counter. Date exactly the objects it reports, after the run's events are
+        // republished, so the mark also covers what the run published before its commit.
+        for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
+            self.inner.replace_pending_replay_floor(path);
         }
         // The type the response is served with is the one the worker's RAN definition declares.
         if let Some(ctx) = crate::request::current() {
@@ -1273,10 +1317,6 @@ impl Executor for ProcessExecutor {
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         self.inner.quota_debit(tenant, fuel)
     }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        // Data plane (incl. blob PUT) runs in the parent — the parent owns the storage tally.
-        self.inner.quota_storage_exceeded(tenant, additional)
-    }
 
     // Execution is delegated to an isolated worker process.
     fn invoke(
@@ -1467,6 +1507,7 @@ mod tests {
             deadline_unix_ms: None,
             advertised_features: None,
             blob_scope: String::new(),
+            replay_epoch: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -1763,7 +1804,7 @@ mod tests {
     #[test]
     fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1813,7 +1854,7 @@ mod tests {
         // A filesystem attacker plants a valid-looking entry for the right component, sealed under
         // a key of their own. The worker (key from the parent) must not load it.
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1882,7 +1923,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -1930,7 +1971,7 @@ mod tests {
             assert!(pe.verb_history("nope:nope").is_none());
             assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None, None).is_none());
         } else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
         }
 
         // Data plane delegations.
@@ -2041,7 +2082,7 @@ mod tests {
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
         // restact#411: cargo test's per-package env would flip ring's fingerprint.
-        crate::require_artifact::scrub_nested_cargo_env(&mut cmd);
+        crate::tests::require_artifact::scrub_nested_cargo_env(&mut cmd);
         cmd.args(["build", "-p", "restactd", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
@@ -2117,12 +2158,12 @@ mod tests {
     #[test]
     fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
         let Some((pe, _dir)) = process_executor_with_host() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
             return;
         };
-        let mut o = crate::link_at_deploy_tests::opts(VerbKind::Action, false, false);
+        let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
         o.requires = vec!["event-subscriptions".to_string()];
-        pe.deploy("pe:req", &crate::link_at_deploy_tests::verb_component(""), o).expect("deploy");
+        pe.deploy("pe:req", &crate::tests::link_at_deploy_tests::verb_component(""), o).expect("deploy");
         let who = Principal { subject: Some("alice".to_string()), ..Default::default() };
 
         pe.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
@@ -2144,7 +2185,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2194,7 +2235,7 @@ mod tests {
     #[test]
     fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let Some(host) = host_binary() else {
@@ -2234,7 +2275,7 @@ mod tests {
     #[test]
     fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
@@ -2272,7 +2313,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2556,7 +2597,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2602,7 +2643,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2635,7 +2676,7 @@ mod tests {
             match std::fs::read(p) {
                 Ok(b) => b,
                 Err(_) => {
-                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
                     return;
                 }
             }
@@ -2704,7 +2745,7 @@ mod tests {
             match std::fs::read(p) {
                 Ok(b) => b,
                 Err(_) => {
-                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
                     return;
                 }
             }
@@ -3034,7 +3075,7 @@ mod tests {
     #[test]
     fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
         let Some(js_runner) = js_runner_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
@@ -3288,7 +3329,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3338,7 +3379,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3394,7 +3435,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3445,7 +3486,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3575,7 +3616,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -3638,7 +3679,7 @@ mod tests {
     fn the_parent_charges_a_nonempty_hook_usage_to_the_registrant_and_ignores_a_stranger() {
         use std::os::unix::fs::PermissionsExt;
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3710,7 +3751,7 @@ mod tests {
     #[test]
     fn a_real_worker_reports_the_produces_of_the_definition_it_ran() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3790,6 +3831,228 @@ mod tests {
         let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
         assert!(replay_names(&pe, &long).is_empty());
         assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
+    }
+
+    // ---- ADR-0156 D8: the republish drops topics deleted while the worker ran ----
+
+    /// A stub worker that prints a canned reply only after the test releases it, so the test can act on the
+    /// parent's bus while the "worker" is running. `started` appears once the worker is up.
+    #[cfg(unix)]
+    fn gated_stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = format!(
+            "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'",
+            started.display(),
+            go.display(),
+            body.display()
+        );
+        let (pe, dir) = stub_worker_sh(dir, &script);
+        (pe, dir, started, go)
+    }
+
+    #[cfg(unix)]
+    fn events_reply(events: serde_json::Value) -> String {
+        serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string()
+    }
+
+    #[cfg(unix)]
+    fn delete_on(bus: &crate::events::EventBus, topic: &str) {
+        let set = Arc::new(crate::policy::PreDeleteRead::from_atoms(vec![]));
+        bus.publish_delete(topic, "onDelete", "{}", set);
+    }
+
+    /// Runs one invocation of the stub on this thread (so a log capture installed by the test sees the
+    /// republish); a helper thread calls `during` once the worker is up, then releases it.
+    #[cfg(unix)]
+    fn invoke_with(
+        pe: &ProcessExecutor,
+        started: std::path::PathBuf,
+        go: std::path::PathBuf,
+        during: impl FnOnce(&crate::events::EventBus) + Send + 'static,
+    ) {
+        let bus = pe.inner.event_bus();
+        let helper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !started.exists() {
+                assert!(std::time::Instant::now() < deadline, "the stub worker never started (the intercept did not fire)");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            during(&bus);
+            std::fs::write(go, "").unwrap();
+        });
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        helper.join().expect("helper thread");
+    }
+
+    /// A topic deleted while the worker ran loses the worker's events on it, lifecycle and verb alike; a topic
+    /// that was not deleted keeps its events, and one warn line gives the count.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reply = events_reply(serde_json::json!([
+            ["wk/del", "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+            ["wk/del", "onChange", "{\"m\":\"EARLIER-INCARNATION\"}", false],
+            ["wk/keep", "note", "{}", true],
+            ["wk/keep", "onChange", "{}", false]
+        ]));
+        let (pe, _dir, started, go) = gated_stub_worker(&reply);
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/del"));
+        let del = replay_names(&pe, "wk/del");
+        assert_eq!(del, vec!["onDelete"], "control: the boundary is there, and nothing of the worker's survived it: {del:?}");
+        assert_eq!(replay_names(&pe, "wk/keep"), vec!["note", "onChange"], "control: the topic nobody deleted keeps both events");
+        let warned: Vec<String> = layer
+            .events()
+            .into_iter()
+            .filter(|e| e.level == "WARN")
+            .filter_map(|e| e.fields.get("message").cloned())
+            .filter(|m| m.contains('2') && m.to_ascii_lowercase().contains("delet"))
+            .collect();
+        assert_eq!(warned.len(), 1, "one warn line gives the number of events dropped (2) for the deleted topic: {warned:?}");
+        assert!(!warned[0].contains("EARLIER-INCARNATION"), "the line carries no event data: {warned:?}");
+    }
+
+    /// The mark is taken when the worker spawns: a topic deleted before then is an earlier incarnation the
+    /// worker already saw, so its events are kept. The same events on a topic deleted during the run are not.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned() {
+        let reply = events_reply(serde_json::json!([
+            ["wk/old", "note", "{}", true],
+            ["wk/mid", "note", "{}", true]
+        ]));
+        let (pe, _dir, started, go) = gated_stub_worker(&reply);
+        delete_on(&pe.inner.event_bus(), "wk/old");
+        invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/mid"));
+        assert_eq!(replay_names(&pe, "wk/old"), vec!["onDelete", "note"], "a delete before the spawn does not drop the worker's events");
+        assert_eq!(replay_names(&pe, "wk/mid"), vec!["onDelete"], "control: a delete during the run does");
+    }
+
+    /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the
+    /// republish asks the database: the worker's events on that topic are dropped, a topic nobody deleted keeps
+    /// its events.
+    /// Kills: a republish that trusts only the local bus (the peer's delete is invisible to it).
+    #[test]
+    #[cfg(all(unix, feature = "postgres"))]
+    fn pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::pg::test_support::scope_for(2, 0);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (del, keep) = (format!("wkpg{n}/del"), format!("wkpg{n}/keep"));
+        let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
+        let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
+        let dir = tempfile::tempdir().unwrap();
+        let reply = events_reply(serde_json::json!([
+            [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+            [del, "onChange", "{}", false],
+            [keep, "note", "{}", true]
+        ]));
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                started.display(),
+                go.display(),
+                body.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+        inner.event_bus().set_transport(pg.event_transport.clone());
+        let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_exe(script);
+
+        let peer_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let slot = peer_seq.clone();
+        let peer_del = del.clone();
+        invoke_with(&pe, started, go, move |_bus| {
+            let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
+            slot.store(crate::events::EventTransport::publish(&*peer.event_transport, &peer_del, "onDelete", "{}", Some(&set)), std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(peer_seq.load(std::sync::atomic::Ordering::SeqCst) > 0, "setup: the peer committed its delete during the run (the intercept fired)");
+        let del_names = replay_names(&pe, &del);
+        assert!(
+            del_names.iter().all(|n| n == "onDelete"),
+            "the worker's events on a topic a peer deleted during the run were republished: {del_names:?}"
+        );
+        assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
+    }
+
+    /// A delete a peer committed BEFORE the worker spawned is an earlier incarnation: the mark is the node's
+    /// head, so the database check does not count it and the worker's events are kept.
+    /// Kills: a mark that is 0 on a node whose listener has not drained (every old delete reads as new).
+    #[test]
+    #[cfg(all(unix, feature = "postgres"))]
+    fn pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::pg::test_support::scope_for(2, 0);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (del, keep) = (format!("wkpgb{n}/del"), format!("wkpgb{n}/keep"));
+        let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
+        let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
+        let dir = tempfile::tempdir().unwrap();
+        let reply = events_reply(serde_json::json!([
+            [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+            [del, "onChange", "{}", false],
+            [keep, "note", "{}", true]
+        ]));
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                started.display(),
+                go.display(),
+                body.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+        inner.event_bus().set_transport(pg.event_transport.clone());
+        let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_exe(script);
+
+        let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
+        let peer_seq = crate::events::EventTransport::publish(&*peer.event_transport, &del, "onDelete", "{}", Some(&set));
+        assert!(peer_seq > 0, "setup: the peer committed its delete before the spawn");
+        pe.inner.event_bus().note_head(crate::events::EventTransport::head(&*pg.event_transport));
+        invoke_with(&pe, started, go, |_bus| {});
+        let del_names = replay_names(&pe, &del);
+        assert!(del_names.iter().any(|n| n == "note"), "a delete before the spawn dropped the worker's events: {del_names:?}");
+        assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
     }
 
     /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
@@ -3994,6 +4257,7 @@ mod tests {
             detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
             consumed_fuel: u64::MAX,
             events: Vec::new(),
+            pending_marks: Vec::new(),
             outcome: None,
             hook_usage: Vec::new(),
             unlinkable: Vec::new(),

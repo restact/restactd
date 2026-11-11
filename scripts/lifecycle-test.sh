@@ -345,6 +345,53 @@ gap_floor_checks "gap-inproc"
 say "The gap frame's missed count excludes the earlier incarnation (process isolation)"
 gap_floor_checks "gap-iso" RESTACT_ISOLATION=process
 
+# republish_floor_checks <label> [extra env...]: a verb publishes on alice's object, then waits on a control object while
+# alice deletes the object and mallory re-creates it (restact#1020, ADR-0156 D8). Whichever executor ran the verb,
+# nothing the verb published may reach mallory, live or on replay. The verb reports it started and finished, so a verb
+# that never ran, or never saw the release, cannot pass; mallory's own later write proves her stream is live.
+republish_floor_checks() {
+  local p="$1" A M out live pid done_ started=; shift
+  A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  local src='function invoke(i){ publish("rooms1020/h","worker-note","{\"m\":\"ALICE-VERB-EVENT\"}"); obj.setAt("ctl1020/started","v","1"); var e=Date.now()+40000; while(obj.getAt("ctl1020/go","v")!=="1" && Date.now()<e){} return obj.getAt("ctl1020/go","v")==="1" ? "released" : "timeout"; }'
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit "$@" || return 1
+  code "[$p] alice creates rooms1020/h (owner-only)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/h"
+  code "[$p] alice creates the control objects" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/v1/ctl1020/started"
+  code "[$p] alice creates ctl1020/go" 201 -X PUT -H "$A" -H "$JA" -d '{"v":"0"}' "$B/v1/ctl1020/go"
+  code "[$p] alice deploys the waiting verb" 201 -X POST -H "$A" -H 'Content-Type: text/javascript' --data-binary "$src" \
+    "$B/v1/modules?verb=rooms1020/%7Bid%7D:hold&kind=action&lang=text/javascript&exec=public&object=allow&wall_ms=60000&fuel=100000000000"
+  done_="$(mktemp "${TMPDIR:-/tmp}/rf1020.XXXXXX")"; live="$(mktemp "${TMPDIR:-/tmp}/rf1020l.XXXXXX")"
+  curl -gs -m 55 -H "$A" -X POST -d x "$B/v1/rooms1020/h:hold" >"$done_" 2>/dev/null &
+  pid=$!
+  for _ in $(seq 1 200); do
+    started="$(curl -gs -H "$A" "$B/v1/ctl1020/started")"
+    case "$started" in *'"1"'*) break;; esac; sleep 0.1
+  done
+  case "$started" in *'"1"'*) ok "[$p] control: the verb is running (it published, then wrote ctl1020/started)";; *) bad "[$p] the verb never started (got: $started)";; esac
+  code "[$p] alice deletes rooms1020/h while the verb runs" 204 -X DELETE -H "$A" "$B/v1/rooms1020/h"
+  code "[$p] mallory re-creates rooms1020/h" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/v1/rooms1020/h"
+  curl -gsN -m 30 -H "$M" -H 'Accept: text/event-stream' "$B/v1/rooms1020/h" >"$live" 2>/dev/null &
+  local lpid=$!
+  sleep 1
+  code "[$p] alice releases the verb" 204 -X PUT -H "$A" -H "$JA" -d '{"v":"1"}' "$B/v1/ctl1020/go"
+  wait "$pid" 2>/dev/null
+  case "$(cat "$done_")" in *released*) ok "[$p] control: the verb saw the release and returned";; *) bad "[$p] the verb did not return released (got: $(cat "$done_"))";; esac
+  code "[$p] mallory writes her own object" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/h"
+  sleep 1; kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null
+  out="$(cat "$live")"
+  case "$out" in *"event: onChange"*) ok "[$p] control: mallory's live stream shows her own onChange";; *) bad "[$p] control: no onChange on mallory's live stream (got: $out)";; esac
+  case "$out" in *ALICE-VERB-EVENT*|*worker-note*) bad "[$p] the verb's pre-delete event reached mallory's live stream (got: $out)";; *) ok "[$p] nothing of the verb's reached mallory's live stream";; esac
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/h" 2>/dev/null || true)"
+  case "$out" in *"event: onChange"*) ok "[$p] control: mallory's replay shows her own onChange";; *) bad "[$p] control: no onChange in the replay (got: $out)";; esac
+  case "$out" in *ALICE-VERB-EVENT*|*worker-note*) bad "[$p] the verb's pre-delete event reached mallory's replay (got: $out)";; *) ok "[$p] nothing of the verb's in mallory's replay";; esac
+  rm -f "$done_" "$live"
+}
+
+say "A verb's event from before a delete never reaches the re-creator (in-process)"
+republish_floor_checks "repub-inproc"
+say "A verb's event from before a delete never reaches the re-creator (process isolation)"
+republish_floor_checks "repub-iso" RESTACT_ISOLATION=process
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

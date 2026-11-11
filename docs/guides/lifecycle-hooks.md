@@ -118,7 +118,7 @@ A hook runs the definition its authority was checked against. The host looks the
 
 ## Objects the hook's owner cannot read
 
-A hook fires only if its owner could read the object it fired for. If the object's `$policy` leaves the owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`.
+A hook fires only if its owner could read the object it fired for. If the object's `$policy` leaves the owner out, the hook is skipped: it does not run, no ancestor's hook runs in its place, and nothing is charged to the owner's quota. The check uses the owner's own identity, not the writer's, and not any role, group or scope the owner's token happens to carry. For `onDelete` it uses the object's policy as it stood just before the delete. The server logs one line naming the hook's route, not the object, with `reason=not-readable`. A subscription skips an event published before its topic's last deletion with `reason=pre-delete`, whatever the owner can read.
 
 ## Failure behaviour
 

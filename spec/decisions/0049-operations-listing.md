@@ -7,9 +7,9 @@ summary: >-
 
 ## Context
 
-Async invocations (`Prefer: respond-async`, AIP-151) return a `statusUrl` of the form
+Async invocations (`Prefer: respond-async`, AIP-151) return a `Location` of the form
 `/operations/{id}` — an item route the host has emitted since the feature shipped — but there was
-no collection route beside it. A caller that lost a `statusUrl` (a refreshed browser tab, an agent
+no collection route beside it. A caller that lost the `Location` (a refreshed browser tab, an agent
 that restarted) had no way to rediscover its in-flight work; the id's deliberate unguessability
 (M3) makes "just reconstruct it" impossible by design. A task-manager client needs exactly this
 (LambdaMOO's `queued_tasks()`/`kill_task()`): schedules and subscriptions are already listable

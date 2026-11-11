@@ -26,6 +26,11 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 > `event-subscriptions`. Also read `service.objectBinding` and
 > `service.accessorDispatch` — they change what CRUD does (below).
 
+> **The URL you are given is a base URL** and may carry a path. Append paths to
+> it as text, follow `Location` and other URI references by resolving them
+> against the request URL, and never try the origin's root
+> (`restact-http-basics` has the rule).
+
 > **Then read the OpenAPI document, before probing an object by hand.**
 > `service.openapi` → `GET /openapi.json` (over MCP, a resource). Discovery
 > never describes object *properties* — but when the operator supplies a base
