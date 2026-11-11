@@ -1994,6 +1994,8 @@ fn property_op_locked(
                 }
             }
             let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            // Stored source is caller-supplied bytes served from the host origin: same hardening as verb output.
+            crate::http_util::harden_verb_output_headers(resp.headers_mut(), &ctype);
             // MIN-10: when the code is INHERITED (resolved from an ancestor, not
             // defined on this exact route), identify the defining object with
             // `Content-Location` (draft §verb-properties: GET of an inherited

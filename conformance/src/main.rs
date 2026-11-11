@@ -1033,6 +1033,111 @@ fn main() {
     report_and_exit(&r.records);
 }
 
+/// The path prefix of the base URL, without surrounding slashes; empty for a root server.
+fn base_prefix(base: &str) -> String {
+    url::Url::parse(base).map(|u| u.path().trim_matches('/').to_string()).unwrap_or_default()
+}
+
+/// Every string leaf of a JSON value (a `$links` member may be a string or a list of them).
+fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| string_leaves(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| string_leaves(x, out)),
+        _ => {}
+    }
+}
+
+/// The checks a base URL with a path prefix turns on (core, Base URL). At the root they are not recorded.
+fn base_url_checks(r: &mut Runner, disc: &Resp) {
+    use Level::*;
+    let base = r.c.base().to_string();
+    let prefix = base_prefix(&base);
+    if prefix.is_empty() {
+        return;
+    }
+    let doc: serde_json::Value = serde_json::from_str(&disc.body).unwrap_or(serde_json::Value::Null);
+    let disc_url = client::join_base(&base, "/.well-known/restact");
+    let has_async = r.features.contains("async-operations");
+    let has_data = r.features.contains("data-plane");
+
+    r.run("CORE/BASE-01", Must, |_c| {
+        let svc = doc.get("service").filter(|s| s.is_object()).ok_or("the base's /.well-known/restact has no `service` object")?;
+        if svc.get("features").is_some_and(|f| f.is_array()) {
+            Ok(())
+        } else {
+            Err("the base's /.well-known/restact has no `service.features` list".into())
+        }
+    });
+
+    let under = |url: &str| {
+        let p = url::Url::parse(url).map(|u| u.path().to_string()).unwrap_or_default();
+        p.strip_prefix(&format!("/{prefix}")).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    r.run("CORE/BASE-02", Must, |c| {
+        // (what, URL of the request that returned it, the reference)
+        let mut refs: Vec<(&str, String, String)> = Vec::new();
+        if let Some(o) = doc.get("service").and_then(|s| s.get("openapi")).and_then(|o| o.as_str()) {
+            refs.push(("service.openapi", disc_url.clone(), o.to_string()));
+        }
+        if has_async {
+            let from = "/v1/conf:run";
+            let post = c.send("POST", from, &[("prefer", "respond-async")], Some(b"echo base"))?;
+            if let Some(loc) = post.location.clone() {
+                refs.push(("Location", client::join_base(&base, from), loc.clone()));
+                let _ = c.send_ref("DELETE", &loc, from, &[], None);
+            }
+        }
+        if has_data {
+            let path = "/v1/confbase/1";
+            let put = c.send("PUT", path, &[("content-type", "application/json")], Some(br#"{"n":1}"#))?;
+            if put.status < 300 {
+                let got = c.send("GET", path, &[], None)?;
+                let obj: serde_json::Value = serde_json::from_str(&got.body).unwrap_or(serde_json::Value::Null);
+                for key in ["$links", "$verbs"] {
+                    let mut vals = Vec::new();
+                    if let Some(v) = obj.get(key) {
+                        string_leaves(v, &mut vals);
+                    }
+                    for v in vals {
+                        refs.push((key, client::join_base(&base, path), v));
+                    }
+                }
+                let _ = c.send("DELETE", path, &[], None);
+            }
+        }
+        for (what, from, reference) in &refs {
+            let resolved = client::resolve_ref(from, reference);
+            if !under(&resolved) {
+                return Err(format!("{what} '{reference}' resolves to {resolved}, outside the base /{prefix}"));
+            }
+        }
+        Ok(())
+    });
+
+    r.run("CORE/BASE-03", Must, |_c| {
+        let routes = doc.get("verbs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for v in &routes {
+            let route = v.get("route").and_then(|x| x.as_str()).unwrap_or_default();
+            if route.trim_start_matches('/').starts_with(&format!("{prefix}/")) {
+                return Err(format!("discovery route '{route}' carries the base prefix /{prefix}"));
+            }
+        }
+        Ok(())
+    });
+
+    r.run("CORE/BASE-04", Must, |c| {
+        let got = c.send("GET", "/v1/conf:wc?input=a%20b", &[], None)?;
+        status(&got, 200)?;
+        let csp = got.csp.clone().unwrap_or_default();
+        if csp.contains("default-src 'none'") && !csp.contains("script-src") {
+            Ok(())
+        } else {
+            Err(format!("verb output Content-Security-Policy is not strict: '{csp}'"))
+        }
+    });
+}
+
 /// Extract the advertised optional-feature set from the discovery document.
 fn parse_features(body: &str) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -1072,6 +1177,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // is advertised when EITHER scripting runtime is registered, so the Python
     // checks below gate on this finer signal to skip cleanly on a JS-only host.
     let has_py = disc.body.contains("text/x-python");
+
+    base_url_checks(r, disc);
 
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
     // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).
