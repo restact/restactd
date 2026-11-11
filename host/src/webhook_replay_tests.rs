@@ -612,14 +612,16 @@ fn fs_the_log_is_compacted_when_it_doubles() {
     assert!(live < 100 * one, "200 expired records were compacted away, the file holds {live} bytes (one record is {one})");
 }
 
-/// The guard file travels with a snapshot, before `state/`.
+/// The guard file travels with a snapshot, after `state/` (a delivery's effect is never in a snapshot
+/// that lacks its identity) and before `blobs/`.
 #[test]
-fn fs_the_checkpoint_plan_lists_the_log_before_state() {
+fn fs_the_checkpoint_plan_lists_the_log_after_state() {
     let root = std::path::Path::new("/store");
     let plan = crate::store::checkpoint_plan(root);
     let at = |n: &str| plan.iter().position(|p| p == &root.join(n));
     let log = at(LOG).unwrap_or_else(|| panic!("{LOG} is in the plan: {plan:?}"));
-    assert!(log < at("state").unwrap(), "the log is copied with the index files, before state/");
+    assert!(at("state").unwrap() < log, "the log is copied after state/, so no effect is in a snapshot without its identity");
+    assert!(log < at("blobs").unwrap(), "and before blobs/");
     assert!(crate::store::STORE_ARTIFACTS.contains(&LOG));
 }
 
@@ -681,4 +683,24 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
     drop(state);
     let g = open_fs(&root, &rig.clock, cfg(100, None));
     assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "the recovered log holds the identity accepted during the fault");
+}
+
+/// An identity accepted while `state/` is being copied is in the snapshot's log, because the log is
+/// copied after it: a delivery whose effect `state/` holds is never missing its identity.
+#[test]
+fn fs_a_live_checkpoint_copies_the_log_after_state() {
+    let rig = FsRig::new();
+    let root = rig.fresh_root();
+    drop(crate::store::FsStore::open(&root).unwrap());
+    let g = open_fs(&root, &rig.clock, cfg(100, None));
+    let t = token_of(g.webhook_claim(&id(1), &owner(0), Retention::Until(T0 + 600)), "claim");
+    let snap = rig.fresh_root().join("snap");
+    crate::store::copy_store_root_with(&root, &snap, |p| {
+        if p.ends_with("state") {
+            assert!(g.webhook_accept(&id(1), &t), "the delivery commits while the snapshot is being taken");
+        }
+    })
+    .unwrap();
+    let bytes = std::fs::read(snap.join(LOG)).expect("the snapshot has the log");
+    assert!(contains(&bytes, &id(1)), "the identity accepted after state/ was copied is in the snapshot's log");
 }

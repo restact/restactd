@@ -607,11 +607,13 @@ pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     )
     .await;
     // The replay guard ages out on its own `retain_until` against the database's now(), so the leader's
-    // cutoff, a different quantity, never decides it.
+    // cutoff, a different quantity, never decides it. A pending row goes only once its lease has lapsed too:
+    // it is kept until its outcome, as on Mem and Fs.
     prune(
         conn,
         "DELETE FROM webhook_replay WHERE id = ANY(ARRAY(\
          SELECT id FROM webhook_replay WHERE retain_until < extract(epoch FROM now())::bigint \
+         AND (state = 'accepted' OR COALESCE(lapse_at < now(), true)) \
          AND $1::bigint IS NOT NULL LIMIT $2 FOR UPDATE SKIP LOCKED))",
         cutoff,
     )

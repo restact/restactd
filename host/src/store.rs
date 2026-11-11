@@ -4550,12 +4550,14 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
 /// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+/// manifest or object naming a blob it lacks. The webhook replay log follows `state/`: a delivery that
+/// commits during the copy may then be missing from the snapshot, but its identity is never absent while
+/// its effect is present, so a restore cannot replay it. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()
-        .filter(|n| !is_dir_artifact(n))
-        .chain(["state", "blobs"].iter())
+        .filter(|n| !is_dir_artifact(n) && **n != WEBHOOK_REPLAY_LOG)
+        .chain(["state", WEBHOOK_REPLAY_LOG, "blobs"].iter())
         .map(|n| root.join(n))
         .collect()
 }
@@ -4685,7 +4687,7 @@ pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
 }
 
 /// [`copy_store_root`] calling `after` with each artifact path once it is copied.
-fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
+pub(crate) fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
     let existed = dest.exists();
     let r = copy_plan(&checkpoint_plan(src_root), dest, after);
     if r.is_err() && !existed {

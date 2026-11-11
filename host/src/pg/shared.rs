@@ -101,9 +101,9 @@ impl PgSharedState {
         let pool = self.backend.pool();
         let n: i64 = self.backend.block(async move {
             let q = match owner {
-                None => sqlx::query_scalar("SELECT count(*) FROM webhook_replay WHERE retain_until >= extract(epoch FROM now())::bigint"),
+                None => sqlx::query_scalar("SELECT count(*) FROM webhook_replay WHERE (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)"),
                 Some(o) => sqlx::query_scalar(
-                    "SELECT count(*) FROM webhook_replay WHERE owner = $1 AND retain_until >= extract(epoch FROM now())::bigint",
+                    "SELECT count(*) FROM webhook_replay WHERE owner = $1 AND (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)",
                 )
                 .bind(o.to_vec()),
             };
@@ -165,14 +165,14 @@ const CLAIM_SQL: &str = "\
         FROM t WHERE NOT $7 \
         ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, holder = EXCLUDED.holder, state = 'pending', \
             retain_until = EXCLUDED.retain_until, claimed_at = EXCLUDED.claimed_at, lapse_at = EXCLUDED.lapse_at \
-        WHERE webhook_replay.retain_until < (SELECT secs FROM t) \
+        WHERE (webhook_replay.state = 'accepted' AND webhook_replay.retain_until < (SELECT secs FROM t)) \
            OR (webhook_replay.state = 'pending' AND COALESCE(webhook_replay.lapse_at < now(), false)) \
         RETURNING 1 \
     ) \
     SELECT EXISTS (SELECT 1 FROM ins), \
            (SELECT w.state FROM webhook_replay w WHERE w.id = $1 \
-             AND w.retain_until >= (SELECT secs FROM t) \
-             AND NOT (w.state = 'pending' AND COALESCE(w.lapse_at < now(), false)))";
+             AND ((w.state = 'accepted' AND w.retain_until >= (SELECT secs FROM t)) \
+               OR (w.state = 'pending' AND NOT COALESCE(w.lapse_at < now(), false))))";
 
 /// What a claim found: it won, an identity is live in this state, or nothing is there to claim.
 enum ClaimRow {
@@ -618,7 +618,7 @@ impl SharedState for PgSharedState {
             }
             // The claim was lost; answer as a claim would now.
             let state: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM webhook_replay WHERE id = $1 AND retain_until >= extract(epoch FROM now())::bigint",
+                "SELECT state FROM webhook_replay WHERE id = $1 AND (state = 'pending' OR retain_until >= extract(epoch FROM now())::bigint)",
             )
             .bind(&id_b)
             .fetch_optional(&pool)
