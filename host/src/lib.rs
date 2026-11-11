@@ -5176,10 +5176,13 @@ async fn handle_v1_inner(
                                     .await
                             }
                             VerbKind::Action => {
-                                let idem = headers
-                                    .get("idempotency-key")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(String::from);
+                                let idem = match invoke::idempotency_key(&headers, &route) {
+                                    Ok(k) => k,
+                                    Err(resp) => {
+                                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                        return *resp;
+                                    }
+                                };
                                 invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
@@ -5444,6 +5447,14 @@ async fn handle_v1_inner(
                 {
                     return precondition_refused(&format!("/v1/{route}"), &route);
                 }
+                // The cap is a validity check on the header, so it holds in async mode too.
+                let idem = match invoke::idempotency_key(&headers, &route) {
+                    Ok(k) => k,
+                    Err(resp) => {
+                        log_invocation_access("POST", &route, principal.label(), resp.status());
+                        return *resp;
+                    }
+                };
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")
@@ -5466,11 +5477,6 @@ async fn handle_v1_inner(
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
-                // F-3: Idempotency-Key replays a prior successful result.
-                let idem = headers
-                    .get("idempotency-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
                 let who = principal.label().to_string();
                 let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("POST", &route, &who, resp.status());
