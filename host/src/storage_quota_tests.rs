@@ -8,10 +8,6 @@
 //! Every test loops Mem, Fs and (under `--features postgres` with `RESTACT_DATABASE_URL`)
 //! PostgreSQL stores, each opened with `with_caps(None, Some(cap))`. PostgreSQL shares one database
 //! across tests, so every principal and path carries a unique tag.
-//!
-//! Expected state before the host wiring: the store already refuses and tallies, but the host maps
-//! the typed `storage` refusal to nothing it knows (not `429 quota`) and checks nothing early, so
-//! every refusal cell fails on the status; H2 and the non-refusing halves "already hold - pin it".
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;

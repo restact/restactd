@@ -198,8 +198,8 @@ per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a s
 the request's own caller, not to the `&Principal` the call runs as. The quotas follow the
 `&Principal` the call runs as, under the data plane's rules and with no exemption for a route acting
 for the host. `invoke` and a JSON `object_put` count against its `RESTACT_QUOTA_CALLS`, and a JSON
-put is refused once the principal is over its fuel cap. `object_put_blob` is also held
-against its `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To charge the request's caller, pass
+put is refused once the principal is over its fuel cap. `object_put_blob`'s stored bytes are
+held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To charge the request's caller, pass
 `rc.caller()`, the principal the host verified. A write that fires a lifecycle hook charges the
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a

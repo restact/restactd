@@ -520,8 +520,7 @@ async fn sb1_exactly_the_cap_is_stored() {
 }
 
 /// The residency storage quota (ADR-0152, the store's cap) refuses before the write (`quota`, no
-/// put_blob). Was: the in-memory write meter. Now the cap is the store's, so the same refusal
-/// holds, and the bytes a refused write would have added are never charged.
+/// put_blob), and the bytes a refused write would have added are never charged.
 #[tokio::test]
 async fn sb1_the_storage_quota_refuses_before_put_blob() {
     let Some(wasm) = have_probe() else { return };
@@ -1122,8 +1121,7 @@ async fn sb5_the_read_gate_applies_to_the_read_back() {
 
 /// Residency (ADR-0152): the bytes a verb stores are charged to the row's `$owner`, never to the
 /// caller as such. A verb run by bob on alice's object charges alice; a `runs_as=owner` verb
-/// creating a new object charges the verb owner (alice) and not its caller (bob). Was: the write
-/// meter's debit of the frame principal.
+/// creating a new object charges the verb owner (alice) and not its caller (bob).
 #[tokio::test]
 async fn sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_create_charges_the_verb_owner() {
     let Some(wasm) = have_probe() else { return };

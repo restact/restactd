@@ -148,7 +148,7 @@ impl WasmtimeExecutor {
     /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`]. `pre` is the
     /// data-plane `If-Match` / `If-None-Match` pair, evaluated against the blob's
     /// ETag under the object's write lock after the write authorization gate. Test-only: it
-    /// does not charge the storage quota; production writes go through `object_put_blob_origin`.
+    /// passes the default creation origin; production writes go through `object_put_blob_origin`.
     #[cfg(test)]
     pub fn object_put_blob(
         &self,
@@ -162,8 +162,8 @@ impl WasmtimeExecutor {
     }
 
     /// `object_put_blob` with the request's creation-exemption status. The entry for the data
-    /// plane and `RouteExecutor`: the stored bytes are charged to the writer's storage quota before
-    /// the reaction runs.
+    /// plane and `RouteExecutor`: the store charges the stored bytes to the row's `$owner` before
+    /// the reaction runs (ADR-0152).
     pub fn object_put_blob_origin(
         &self,
         path: &str,

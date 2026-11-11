@@ -46,14 +46,9 @@ pub(crate) fn if_match_satisfied(
     }
 }
 
-/// The pre-write call-quota check for a blob write, shared by the data plane and the embedder's
-/// `RouteExecutor`. The stored-bytes cap is the store's, judged under the object lock (ADR-0152).
-pub(crate) fn blob_put_quota_hit(
-    exec: &dyn crate::executors::Executor,
-    tenant: &str,
-    bytes: u64,
-) -> Option<crate::quota::QuotaHit> {
-    let _ = bytes;
+/// The pre-write call-quota check for the embedder's `RouteExecutor` blob write. The stored-bytes
+/// cap is the store's, judged under the object lock (ADR-0152).
+pub(crate) fn blob_put_quota_hit(exec: &dyn crate::executors::Executor, tenant: &str) -> Option<crate::quota::QuotaHit> {
     exec.quota_exceeded(tenant)
 }
 
@@ -297,7 +292,7 @@ pub(crate) fn data_plane_op(
                 if let Some(hit) = state.exec.quota_exceeded(tenant) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
-                // `object_put_blob_origin` debits the stored bytes itself, before the lifecycle reaction.
+                // The store charges the stored bytes to the row's owner under the object lock (ADR-0152).
                 let ct = content_type.clone().unwrap_or_default();
                 return match state.exec.object_put_blob_origin(
                     object_path,

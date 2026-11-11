@@ -757,8 +757,9 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read). The in-flight slot is billed to the request's caller; the quotas
-/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// for a public read). The in-flight slot is billed to the request's caller; the call and
+/// fuel quotas are billed to the `&Principal` a method is given; stored blob bytes are charged by
+/// the store to the row's `$owner` (ADR-0152). To charge
 /// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
@@ -870,8 +871,9 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
-    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
-    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
+    /// `principal` pays one call; the stored bytes are charged to the row's `$owner` against
+    /// `RESTACT_QUOTA_STORAGE_BYTES` (ADR-0152), as a data-plane blob `PUT` does. An over-cap write
+    /// is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -884,10 +886,10 @@ impl RouteExecutor {
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
         let _admitted = self.admit()?;
-        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
-        // charged to the passed principal; a request origin carries no creation exemption.
+        // The same call pre-check as the data plane's blob PUT, billed to the passed principal; the
+        // store charges the bytes to the row's owner. A request origin carries no creation exemption.
         let tenant = principal.label();
-        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant) {
             return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
         }
         let created = self

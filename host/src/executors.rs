@@ -416,9 +416,9 @@ pub(crate) trait Executor: Send + Sync {
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
     /// the object's current tag (ADR-0148, as `GET` serves) under the
     /// write lock after the write authorization gate. `origin` is the request's
-    /// creation-exemption status. Every implementation charges the stored bytes to
-    /// `principal`'s storage quota before the lifecycle reaction; the caller makes the
-    /// pre-check and the call debit (the data plane and `RouteExecutor` both do).
+    /// creation-exemption status. The store charges the stored bytes to the row's `$owner`
+    /// under the object lock, before the lifecycle reaction (ADR-0152); the caller makes
+    /// only the call-quota pre-check (the data plane and `RouteExecutor` both do).
     fn object_put_blob_origin(
         &self,
         object_path: &str,
