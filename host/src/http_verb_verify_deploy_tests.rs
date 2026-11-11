@@ -711,7 +711,7 @@ async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning()
         let st = host(be.store.clone(), true);
         let r = route("f5o");
         gated_ok(&st, "alice", &r, "&runs_as=owner").await;
-        let resp = deploy(&st, "alice", &clear_q(&r, "&runs_as=owner")).await;
+        let resp = deploy(&st, "alice", &clear_q(&r, "&runs_as=owner&http=true")).await;
         assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
         assert!(verify_of(&st, &r).is_none(), "[{}]", be.name);
         assert_eq!(record_json(&st, &r).expect("record")["runs_as_owner"], true, "[{}]", be.name);
@@ -958,6 +958,7 @@ async fn a_repeated_verify_parameter_is_refused() {
         let q = gated_q(&r, &reference, "&verify=none");
         let resp = deploy(&st, "alice", &q).await;
         assert_invalid(&resp, &format!("[{}] verify twice", be.name));
+        assert!(resp.detail().contains("given more than once"), "[{}] {}", be.name, resp.text);
         assert!(verify_of(&st, &r).is_none(), "[{}] nothing deployed", be.name);
     }
 }
@@ -970,7 +971,69 @@ async fn a_non_canonical_secret_reference_is_refused() {
         let reference = bound_ref(&st, "alice", &r).await;
         let sloppy = reference.replacen("secrets/", "secrets//", 1);
         let resp = deploy(&st, "alice", &gated_q(&r, &sloppy, "")).await;
-        assert!(resp.status.is_client_error(), "[{}] {}", be.name, resp.text);
+        assert_secret_refusal(&resp, "secret-not-mount", &format!("[{}] a path with an empty segment", be.name));
         assert!(verify_of(&st, &r).is_none(), "[{}] nothing stored: {}", be.name, resp.text);
+    }
+}
+
+// ---- warnings and details that name the right cause -------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("b64");
+        let reference = put_ref(&st, Some("alice"), "this is !! not base64 ??", Some(&format!("[{}]", entry(&r, "alice")))).await;
+        let q = format!("verb={r}&kind=action&exec=public&http=true&verify=standard-webhooks&verify_secret={reference}");
+        let resp = deploy(&st, "alice", &q).await;
+        assert_secret_refusal(&resp, "secret-too-short", &format!("[{}] not base64", be.name));
+        assert!(resp.detail().contains("not valid base64"), "[{}] names the real cause: {}", be.name, resp.text);
+        assert!(!resp.detail().contains(TOO_SHORT), "[{}] not the length remedy: {}", be.name, resp.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("nogate");
+        let first = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=public&http=true&runs_as=owner")).await;
+        assert_eq!(first.status, StatusCode::CREATED, "[{}] {}", be.name, first.text);
+        let resp = deploy(&st, "alice", &clear_q(&r, "&runs_as=owner&http=true")).await;
+        assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
+        assert!(!resp.warnings().iter().any(|w| w.contains("anyone")), "[{}] there was no gate to clear: {}", be.name, resp.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_anonymous_storage_warning_needs_the_object_grant() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        let r = route("objdeny");
+        let reference = bound_ref(&st, "alice", &r).await;
+        let resp = deploy_code(&st, "alice", &gated_q(&r, &reference, "&object=deny"), importing("rest-act:plugin/object@0.1.0")).await;
+        assert_eq!(resp.status, StatusCode::CREATED, "[{}] {}", be.name, resp.text);
+        assert!(!resp.warnings().iter().any(|w| w == ANON_STORAGE), "[{}] no storage is granted: {}", be.name, resp.text);
+    }
+}
+
+// ---- the grant parameters are strict ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
+    let st = host(Arc::new(crate::store::MemStore::new()), true);
+    for (param, bad) in [("object", "Deny"), ("compose", "false"), ("event", "1"), ("llm", "no")] {
+        let r = route("strict");
+        let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&{param}={bad}")).await;
+        assert_invalid(&resp, &format!("{param}={bad}"));
+        assert!(resp.detail().contains(param), "names the parameter: {}", resp.text);
+        assert!(record_json(&st, &r).is_none(), "{param}={bad} deployed nothing");
+    }
+    for param in ["object", "compose", "event", "llm"] {
+        for ok in ["allow", "deny"] {
+            let r = route("strictok");
+            let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&{param}={ok}")).await;
+            assert_eq!(resp.status, StatusCode::CREATED, "{param}={ok}: {}", resp.text);
+        }
     }
 }

@@ -1103,15 +1103,19 @@ async fn upload_module_inner(
     if let Some(s) = &exec_override {
         policy.execute = vec![s.clone()];
     }
+    // Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to withhold.
+    for (name, value) in [("compose", &p.compose), ("object", &p.object), ("event", &p.event), ("llm", &p.llm)] {
+        if let Some(other) = value.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
+            let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} must be 'allow' or 'deny' (got '{shown}')"), &p.verb);
+        }
+    }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
     // A script verb is granted `llm` only on a host that offers `llm-connector` (the script
     // analogue of the wasm upload gate); the check lives here, where the grant is declared, so
     // a later policy or code write keeps whatever was stored.
-    if let Some(other) = p.llm.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("llm must be 'allow' or 'deny' (got '{}')", other.chars().flat_map(char::escape_default).take(64).collect::<String>()), &p.verb);
-    }
     let grant_llm = p.llm.as_deref() != Some("deny")
         && (p.lang.as_deref().unwrap_or("application/wasm") == "application/wasm"
             || crate::egress::llm_connector_available(state.egress.as_ref()));
