@@ -1,7 +1,7 @@
 //! The optional remote MCP facet (ADR-0093, feature token `mcp-facet`).
 //!
 //! An env-gated (`RESTACT_MCP=1`, off by default) MCP server mounted at `/mcp` on
-//! the host's OWN axum router (`build_router`/`mount`, called from `lib.rs`) —
+//! the host's OWN axum router (`build_router`/`mount`, called from `server/router.rs`) —
 //! no second port, no second process, no separate credential. Implementation
 //! vehicle: `rmcp` 3.1.x's `StreamableHttpService`, a `tower::Service` nested
 //! directly into the router (D1).
@@ -778,7 +778,7 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use crate::http_tests::{fresh_state, mk_state, with_mcp_enabled};
+    use crate::tests::http_tests::{fresh_state, mk_state, with_mcp_enabled};
     use crate::policy::Policy;
     use crate::store::MemStore;
     use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
@@ -1059,7 +1059,7 @@ mod tests {
             deployed_by: None,
             stamp: Default::default(),
         };
-        exec.deploy("mcp:roll", &crate::link_at_deploy_tests::verb_component(""), opts)
+        exec.deploy("mcp:roll", &crate::tests::link_at_deploy_tests::verb_component(""), opts)
             .expect("deploy mcp:roll with a description");
         let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
 
@@ -1085,7 +1085,7 @@ mod tests {
             .method("POST")
             .uri("/v1/modules?verb=mcp:schemas&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
-            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();
         let (s, b) = send(&state, req).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -2010,7 +2010,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_admits_listed_host_and_listed_origin() {
-        use crate::http_tests::{with_allowed_hosts, with_cors_origins};
+        use crate::tests::http_tests::{with_allowed_hosts, with_cors_origins};
         // rmcp would refuse in plain text if its list were not mirrored from the allowlist.
         let state = with_allowed_hosts(with_mcp_enabled(fresh_state()), &["mcp.example.com"]);
         let (s, _, b) = mcp_raw(&state, "POST", Some("mcp.example.com:443"), &[]).await;

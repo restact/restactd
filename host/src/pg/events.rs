@@ -2001,10 +2001,10 @@ mod tests {
     /// An AppState whose registration registry is `store` (a node of the cluster), holding `rec`.
     fn node_state(store: Arc<dyn crate::store::Store>, rec: &crate::store::RegistrationRecord) -> Arc<crate::app_state::AppState> {
         let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
-        let st = crate::http_tests::mk_state(exec, None, Default::default());
+        let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
         let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
         regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
-        crate::http_tests::with_regs(st, regs)
+        crate::tests::http_tests::with_regs(st, regs)
     }
 
     async fn outcome_row(c: &mut sqlx::PgConnection, id: &str) -> (Option<String>, Option<String>, i64, i64) {
@@ -2325,7 +2325,7 @@ mod tests {
             let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
             let bus = exec.event_bus();
             bus.set_transport(pg.event_transport.clone());
-            let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let t = &pg.event_transport;
             let topic = "pgfl/x";

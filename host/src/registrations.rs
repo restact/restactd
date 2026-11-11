@@ -1653,7 +1653,7 @@ mod strict_tests;
 #[cfg(test)]
 mod r3_i1_tests {
     use super::*;
-    use crate::http_tests::{mk_state, with_regs};
+    use crate::tests::http_tests::{mk_state, with_regs};
     use crate::wasm_exec::WasmtimeExecutor;
     use std::fs;
 
@@ -1665,7 +1665,7 @@ mod r3_i1_tests {
     /// DELETE arm through `management::store_error_problem`, the same
     /// generic-body-plus-server-log treatment M-1 gave the deploy paths.
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> crate::wasm_exec::DeployOptions {

@@ -414,7 +414,7 @@ fn every_test_opened_postgres_pool_goes_through_the_shared_builder() {
 #[test]
 fn the_connect_scan_covers_the_known_test_regions() {
     let srcs = load_sources();
-    for rel in ["host/src/typed_values_tests.rs", "host/src/object_count_tests.rs", "host/src/pg/store.rs"] {
+    for rel in ["host/src/tests/typed_values_tests.rs", "host/src/tests/object_count_tests.rs", "host/src/pg/store.rs"] {
         let s = srcs.iter().find(|s| s.rel == rel).unwrap_or_else(|| panic!("{rel} not scanned"));
         assert!(!s.test_ranges.is_empty(), "{rel}: no test region detected");
     }

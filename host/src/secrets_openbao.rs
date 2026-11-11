@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn map_ureq_err_transport_arm_never_leaks_userinfo_query_or_fragment() {
         // Held (bound, never listening) through the dial: the port refuses and no other test gets it.
-        let reserved = crate::test_support::ClosedPort::bind();
+        let reserved = crate::tests::test_support::ClosedPort::bind();
         let closed = reserved.port();
         let base_url = format!("http://u:SENTINELPW@127.0.0.1:{closed}");
         let dial_url = format!("{base_url}/secret?tok=SENTINELQ#SENTINELF");
@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn the_test_agent_ignores_proxy_environment_variables() {
         let base = start_mock_server();
-        let _env = crate::test_support::ProxyEnv::route_all_to("http://127.0.0.1:1");
+        let _env = crate::tests::test_support::ProxyEnv::route_all_to("http://127.0.0.1:1");
         let agent = test_agent();
         let resp = agent
             .get(&format!("{base}/v1/auth/token/lookup-self"))

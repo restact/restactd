@@ -219,6 +219,11 @@ impl Client {
         req
     }
 
+    /// The base URL this client was built with, without a trailing slash.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// The id of the resource a `Location` names, resolved against the request made to `from_path`.
     pub fn location_id(&self, location: &str, from_path: &str) -> Option<String> {
         location_id(&join_base(&self.base, from_path), location)

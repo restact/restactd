@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 #[test]
 fn serve_checks_registered_routes_before_taking_them() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
-    let text = std::fs::read_to_string(&path).expect("read src/lib.rs");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/server/serve.rs");
+    let text = std::fs::read_to_string(&path).expect("read src/server/serve.rs");
     let serve = text.find("async fn serve(").expect("serve() exists");
     let body = &text[serve..];
     let check = body.find("builder.check_routes()").expect("serve() must call builder.check_routes()");

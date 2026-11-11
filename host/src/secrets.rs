@@ -399,7 +399,7 @@ fn env_opt(key: &str) -> Option<String> {
 /// fail/pass matrix is unit-testable in-process — a fatal boot check can't
 /// otherwise be exercised without spawning a subprocess, which this repo's
 /// existing boot interlocks (`open_backends`'s bad `RESTACT_DATABASE_URL`, the
-/// governed-creation gate in `lib.rs::serve`) also leave to the embedding
+/// governed-creation gate in `server/serve.rs::serve`) also leave to the embedding
 /// consumer's own smoke suite rather than a host unit test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Selection {
@@ -450,7 +450,7 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
 /// [`crate::telemetry::facade::TARGET_SECRETS`] `error` event (which reaches
 /// stderr, conditional on `RESTACT_LOG` — ADR-0100 B.6 cluster 7a; this may run
 /// before the parent/worker split in a future tranche threads it through
-/// `ExecCtx`, but today it is called from `serve()` only — see `lib.rs`) and
+/// `ExecCtx`, but today it is called from `serve()` only — see `server/serve.rs`) and
 /// exits the process, matching the `open_backends` / governed-creation
 /// precedents' posture.
 pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>> {
@@ -514,7 +514,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 /// `Selection::OpenBao(url)`. Split out from `open_secrets_backend_from_env`'s
 /// match arm so the `#[cfg(feature = "openbao")]` / `#[cfg(not(...))]` split is
 /// contained to one small function — the `open_backends` `postgres`-feature
-/// precedent in `lib.rs`.
+/// precedent in `boot.rs`.
 ///
 /// Reads `RESTACT_SECRETS_TOKEN_FILE` here (not in `decide`, which stays pure and
 /// env-var-free beyond its explicit parameters) — an unset, unreadable, or
@@ -868,7 +868,7 @@ pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str)
     // record plus a caller-authored second `secrets-audit` line, and a `%20`
     // lets a naive reader see a forged field ahead of the real one.
     // `crate::egress::escape_field` is the SAME treatment `access_log` already
-    // applies to its own caller-influenced `subject` (`lib.rs:2517-2528`).
+    // applies to its own caller-influenced `subject` (`server/access_log.rs`).
     let object_path = crate::egress::escape_field(object_path);
     let principal = crate::egress::escape_field(principal);
     tracing::info!(

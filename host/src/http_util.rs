@@ -428,7 +428,7 @@ pub(crate) fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
-/// The strict Content-Security-Policy on every served verb output and stored blob: no script,
+/// The strict Content-Security-Policy on every served verb output, stored blob and stored verb source: no script,
 /// no plugins, no frames loaded, no form submission, inline style and remote images only.
 /// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
 /// the host's own origin may frame the response (the built-in site's docs page frames
@@ -456,7 +456,7 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
     ) || base.ends_with("+xml")
 }
 
-/// The one place a verb output's response headers are hardened, given its FINAL Content-Type:
+/// The one place a verb output's (and a stored verb source's) response headers are hardened, given its FINAL Content-Type:
 /// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
 /// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
 /// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
@@ -535,6 +535,18 @@ mod tests {
             ("http_util.rs", include_str!("http_util.rs")),
             ("wasm_exec.rs", include_str!("wasm_exec.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("boot.rs", include_str!("boot.rs")),
+            ("custom_routes.rs", include_str!("custom_routes.rs")),
+            ("demo.rs", include_str!("demo.rs")),
+            ("edge_auth.rs", include_str!("edge_auth.rs")),
+            ("sse.rs", include_str!("sse.rs")),
+            ("worker.rs", include_str!("worker.rs")),
+            ("server.rs", include_str!("server.rs")),
+            ("server/access_log.rs", include_str!("server/access_log.rs")),
+            ("server/dispatch.rs", include_str!("server/dispatch.rs")),
+            ("server/middleware.rs", include_str!("server/middleware.rs")),
+            ("server/router.rs", include_str!("server/router.rs")),
+            ("server/serve.rs", include_str!("server/serve.rs")),
             ("invoke.rs", include_str!("invoke.rs")),
             ("management.rs", include_str!("management.rs")),
             ("data_plane.rs", include_str!("data_plane.rs")),

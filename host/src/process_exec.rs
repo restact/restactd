@@ -377,7 +377,7 @@ impl ProcessExecutor {
         // parallel, so a test-spawned worker inherits no RESTACT_* or OpenTelemetry variable it is not
         // handed explicitly below.
         #[cfg(test)]
-        crate::test_support::scrub_inherited_env(&mut cmd);
+        crate::tests::test_support::scrub_inherited_env(&mut cmd);
         // The WASI and table caps are handed over resolved, like the object cap below.
         for (k, v) in self.inner.wasi_limits().as_env() {
             cmd.env(k, v);
@@ -1804,7 +1804,7 @@ mod tests {
     #[test]
     fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1854,7 +1854,7 @@ mod tests {
         // A filesystem attacker plants a valid-looking entry for the right component, sealed under
         // a key of their own. The worker (key from the parent) must not load it.
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1923,7 +1923,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -1971,7 +1971,7 @@ mod tests {
             assert!(pe.verb_history("nope:nope").is_none());
             assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None, None).is_none());
         } else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
         }
 
         // Data plane delegations.
@@ -2082,7 +2082,7 @@ mod tests {
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
         // restact#411: cargo test's per-package env would flip ring's fingerprint.
-        crate::require_artifact::scrub_nested_cargo_env(&mut cmd);
+        crate::tests::require_artifact::scrub_nested_cargo_env(&mut cmd);
         cmd.args(["build", "-p", "restactd", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
@@ -2158,12 +2158,12 @@ mod tests {
     #[test]
     fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
         let Some((pe, _dir)) = process_executor_with_host() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "restactd binary");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
             return;
         };
-        let mut o = crate::link_at_deploy_tests::opts(VerbKind::Action, false, false);
+        let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
         o.requires = vec!["event-subscriptions".to_string()];
-        pe.deploy("pe:req", &crate::link_at_deploy_tests::verb_component(""), o).expect("deploy");
+        pe.deploy("pe:req", &crate::tests::link_at_deploy_tests::verb_component(""), o).expect("deploy");
         let who = Principal { subject: Some("alice".to_string()), ..Default::default() };
 
         pe.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
@@ -2185,7 +2185,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2235,7 +2235,7 @@ mod tests {
     #[test]
     fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let Some(host) = host_binary() else {
@@ -2275,7 +2275,7 @@ mod tests {
     #[test]
     fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
@@ -2313,7 +2313,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2597,7 +2597,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2643,7 +2643,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -2676,7 +2676,7 @@ mod tests {
             match std::fs::read(p) {
                 Ok(b) => b,
                 Err(_) => {
-                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
                     return;
                 }
             }
@@ -2745,7 +2745,7 @@ mod tests {
             match std::fs::read(p) {
                 Ok(b) => b,
                 Err(_) => {
-                    crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
                     return;
                 }
             }
@@ -3075,7 +3075,7 @@ mod tests {
     #[test]
     fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
         let Some(js_runner) = js_runner_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
@@ -3329,7 +3329,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3379,7 +3379,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3435,7 +3435,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3486,7 +3486,7 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3616,7 +3616,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -3679,7 +3679,7 @@ mod tests {
     fn the_parent_charges_a_nonempty_hook_usage_to_the_registrant_and_ignores_a_stranger() {
         use std::os::unix::fs::PermissionsExt;
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3751,7 +3751,7 @@ mod tests {
     #[test]
     fn a_real_worker_reports_the_produces_of_the_definition_it_ran() {
         let Some(demo) = demo_bytes() else {
-            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3950,7 +3950,7 @@ mod tests {
             eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
             return;
         };
-        let _shared = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
         let _scope = crate::pg::test_support::scope_for(2, 0);
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let (del, keep) = (format!("wkpg{n}/del"), format!("wkpg{n}/keep"));
@@ -4013,7 +4013,7 @@ mod tests {
             eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
             return;
         };
-        let _shared = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
         let _scope = crate::pg::test_support::scope_for(2, 0);
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let (del, keep) = (format!("wkpgb{n}/del"), format!("wkpgb{n}/keep"));
