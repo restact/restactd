@@ -2222,6 +2222,91 @@ mod tests {
         .await;
     }
 
+    // ---- ADR-0156 D6: live delivery stops at the snapshot head and the deletion floor ----------------------
+
+    /// One request to the in-process router; the body, for a non-stream answer.
+    async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, body: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt as _;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        crate::grants::test_router(st).oneshot(req).await.unwrap().status()
+    }
+
+    /// A node's catch-up drain handing a stream rows the stream's own replay already cut or delivered: the
+    /// earlier incarnation's event, then its onDelete, then the re-created object's own onCreate again. Only
+    /// events published after the stream opened reach it. The drain runs the listener's `deliver_since`
+    /// by hand, so no reconnect race decides what the node had already drained.
+    /// Kills: no live filter (the earlier incarnation's event, the boundary and the duplicate arrive).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_catch_up_drain_does_not_hand_a_live_stream_events_from_before_the_delete() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            bus.set_transport(pg.event_transport.clone());
+            let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            let t = &pg.event_transport;
+            let topic = "pgfl/x";
+            assert_eq!(http(&st, "PUT", "/v1/pgfl/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            let earlier = t.publish(topic, "note", "{\"m\":\"EARLIER-INCARNATION\"}", None);
+            assert!(earlier > 0, "setup: the earlier incarnation's event is in the log");
+            assert_eq!(http(&st, "DELETE", "/v1/pgfl/x", "").await, axum::http::StatusCode::NO_CONTENT);
+            assert_eq!(http(&st, "PUT", "/v1/pgfl/x", r#"{"k":"again"}"#).await, axum::http::StatusCode::CREATED);
+
+            let resp = crate::grants::test_router(&st)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/pgfl/x")
+                        .header(axum::http::header::ACCEPT, "text/event-stream")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            // The replay carries the re-created object's onCreate, so the stream is open and past its replay.
+            while !text.contains("event: onCreate") {
+                match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: onCreate"), "setup: the replay holds the new incarnation's onCreate: {text:?}");
+            assert!(!text.contains("EARLIER-INCARNATION"), "setup: the replay already cut the earlier incarnation: {text:?}");
+            let creates_in_replay = text.matches("event: onCreate").count();
+
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let fresh = t.publish(topic, "mine-note", "{\"m\":\"own\"}", None);
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, fresh as i64, "setup: the drain reached the newest row");
+            while !text.contains("mine-note") {
+                match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: mine-note"), "control: an event published after the stream opened arrives: {text:?}");
+            while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+                text.push_str(&String::from_utf8_lossy(&c));
+            }
+            assert!(!text.contains("EARLIER-INCARNATION"), "the drain handed the stream an event from before the delete: {text:?}");
+            assert!(!text.contains("event: onDelete"), "the drain handed the stream the earlier incarnation's onDelete: {text:?}");
+            assert_eq!(text.matches("event: onCreate").count(), creates_in_replay, "a row the replay already delivered arrived again live: {text:?}");
+        })
+        .await;
+    }
+
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
 
     fn rset(atoms: Vec<crate::policy::ReadAtom>) -> crate::policy::PreDeleteRead {
