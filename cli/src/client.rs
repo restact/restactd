@@ -1,7 +1,7 @@
 //! The CLI's HTTP layer: one client that never follows a redirect, caps every body while it is
 //! being read, and maps every failure to a [`CliError`] with the documented exit code.
 //!
-//! This is separate from `restact::host::HostClient`, which reads whole bodies and follows
+//! This is separate from `restact::host::HostClient`, which reads bodies to a per-call cap and follows
 //! redirects only on a discovery request that carries no bearer. Redirects stay off here so a
 //! bearer can never reach a second origin (cli.md 3.3).
 

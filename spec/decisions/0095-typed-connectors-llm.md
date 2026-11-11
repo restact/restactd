@@ -90,6 +90,11 @@ enum description for `outbound` still reads "allow-listed outbound HTTP only"; a
 "mediated, typed, allow-listed outbound through connector objects only" (the value's name stays, per
 the registry's permanence rule) is part of the pending schema change.
 
+**Amendment (Chris, 2026-11-10): D1 is the chosen shape.** Typed interfaces per kind of outside thing,
+`webhook.post` first, are the way a verb reaches an outside service. The general `outbound` interface
+that the open ADR-0104 proposal describes is not the chosen shape. The rule that verbs have no raw HTTP
+holds at release; the `webhook` interface is implemented after the release, behind its own feature token.
+
 ### D2 — The connector record, extended
 
 [ADR-0094] D1's members (`destination`, `secretRefs`, `pathPrefixes`, `limits`; the reference host
