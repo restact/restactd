@@ -1076,7 +1076,7 @@ mod tests {
     /// `component_importing` helper uses at the HTTP layer, exercised here
     /// directly against the executor.
     fn component_importing(interface: &str) -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
+        crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
     }
 
     /// A minimal, valid `EgressConfig` (ADR-0095 D8's own condition for
@@ -1311,7 +1311,7 @@ mod tests {
         let mut o = opts(VerbKind::Action, false);
         o.description = Some("Counts the words.".to_string());
         node_a
-            .deploy("persist:desc", &crate::link_at_deploy_tests::verb_component(""), o)
+            .deploy("persist:desc", &crate::tests::link_at_deploy_tests::verb_component(""), o)
             .expect("deploy with description");
         drop(node_a);
 
@@ -1483,7 +1483,7 @@ mod tests {
         // SAME bytes through `deploy`) never trips the D8 gate instead.
         exec.set_egress_config(configured_egress());
         let llm_wasm = component_importing("rest-act:plugin/llm@0.1.0");
-        let plain = crate::link_at_deploy_tests::verb_component("");
+        let plain = crate::tests::link_at_deploy_tests::verb_component("");
         let sha_llm = exec
             .deploy("rb:probe", &llm_wasm, opts(VerbKind::Action, true))
             .map(|i| i.sha256)

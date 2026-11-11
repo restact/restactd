@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::*;
 use crate::shared_state::SharedState;
 use crate::webhook_replay::{Retention, WebhookClaim};
-use crate::webhook_replay_tests::{cfg, id, open_fs, owner, ManualClock, LOG, T0};
+use crate::tests::webhook_replay_tests::{cfg, id, open_fs, owner, ManualClock, LOG, T0};
 
 const RET: Retention = Retention::Until(T0 + 600);
 

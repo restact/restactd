@@ -1,0 +1,235 @@
+//! The host's unit-test modules. Declared here so the crate root holds production code only.
+
+#[cfg(test)]
+pub(crate) mod principal_inflight_http_tests;
+#[cfg(test)]
+pub(crate) mod idem_claim_tests;
+#[cfg(test)]
+pub(crate) mod install_layout_tests;
+/// restact#976: WASI sleeps and polls end at the verb's wall limit.
+#[cfg(test)]
+pub(crate) mod wasi_wall_tests;
+/// restact#244: one wall-clock deadline per composition tree.
+#[cfg(test)]
+pub(crate) mod tree_deadline_tests;
+/// restact#1217: a hook fired by a write inside a tree is capped by that tree's deadline.
+#[cfg(test)]
+pub(crate) mod tree_deadline_hook_tests;
+#[cfg(test)]
+pub(crate) mod wasi_alloc_tests;
+#[cfg(test)]
+pub(crate) mod wasi_limits_tests;
+#[cfg(test)]
+pub(crate) mod page_token_tests;
+/// restact#815 (ADR-0136 D8 step 1): typed property values in the host.
+#[cfg(test)]
+pub(crate) mod typed_values_tests;
+#[cfg(test)]
+pub(crate) mod store_checkpoint_tests;
+#[cfg(test)]
+pub(crate) mod store_probe_tests;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) mod webhook_replay_tests;
+
+#[cfg(test)]
+pub(crate) mod require_artifact;
+#[cfg(test)]
+pub(crate) mod bootstrap_allowlist_tests;
+#[cfg(test)]
+pub(crate) mod grants_tests;
+#[cfg(test)]
+pub(crate) mod schedule_delete_tests;
+#[cfg(test)]
+pub(crate) mod grants_exchange_tests;
+/// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
+#[cfg(test)]
+pub(crate) mod paused_hook_tests;
+/// restact#307 (ADR-0120 D8): the hook read-gate tests.
+#[cfg(test)]
+pub(crate) mod hook_read_gate_tests;
+/// restact#984: a hook runs the definition its authority was resolved from.
+#[cfg(test)]
+pub(crate) mod hook_definition_tests;
+/// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
+#[cfg(test)]
+pub(crate) mod publish_integrity_tests;
+#[cfg(test)]
+pub(crate) mod admin_reown_tests;
+#[cfg(test)]
+pub(crate) mod reown_tests;
+#[cfg(test)]
+pub(crate) mod replay_floor_tests;
+#[cfg(test)]
+pub(crate) mod replay_floor_prop_tests;
+#[cfg(test)]
+pub(crate) mod replay_floor_bus_tests;
+#[cfg(test)]
+pub(crate) mod multi_node_mem_tests;
+#[cfg(test)]
+pub(crate) mod anchored_definitions_tests;
+#[cfg(test)]
+pub(crate) mod same_level_precedence_tests;
+#[cfg(test)]
+pub(crate) mod delegation_edge_tests;
+#[cfg(test)]
+pub(crate) mod delegation_stamp_tests;
+#[cfg(test)]
+pub(crate) mod delegation_advert_tests;
+#[cfg(test)]
+pub(crate) mod delegation_client_subject_tests;
+#[cfg(test)]
+pub(crate) mod fault_store_tests;
+/// Host faults answer `internal` / `unavailable`.
+#[cfg(test)]
+pub(crate) mod fault_codes_tests;
+/// Request content over a size cap answers `payload-too-large`.
+#[cfg(test)]
+pub(crate) mod payload_too_large_tests;
+/// The egress and llm refusals carry registered codes.
+#[cfg(test)]
+pub(crate) mod egress_codes_tests;
+// restact#612: a write dropped entirely at commit leaves no trace.
+#[cfg(test)]
+pub(crate) mod dropped_write_tests;
+#[cfg(test)]
+pub(crate) mod http_tests;
+// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+#[cfg(test)]
+pub(crate) mod put_null_tests;
+// ADR-0148: the object ETag covers $owner and $policy (restactd#252).
+#[cfg(test)]
+pub(crate) mod etag_policy_tests;
+// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+#[cfg(test)]
+pub(crate) mod object_remove_tests;
+// `@`-prefixed property names are reserved everywhere, as `$` names are.
+#[cfg(test)]
+pub(crate) mod reserved_at_tests;
+#[cfg(test)]
+pub(crate) mod transport_guard_tests;
+#[cfg(test)]
+pub(crate) mod origin_guard_tests;
+#[cfg(test)]
+pub(crate) mod ownership_tests;
+// restact#622: a JSON request body with a repeated member name is refused 400.
+#[cfg(test)]
+pub(crate) mod ijson_tests;
+#[cfg(test)]
+pub(crate) mod ancestry_guard_tests;
+#[cfg(test)]
+pub(crate) mod secret_slot_path_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+#[cfg(test)]
+pub(crate) mod put_create_tests;
+#[cfg(test)]
+pub(crate) mod cron_tests;
+#[cfg(test)]
+pub(crate) mod dot_segment_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+pub(crate) mod path_cap_tests;
+/// restactd#863: U+0000 is refused on every write surface, on every store.
+#[cfg(test)]
+pub(crate) mod nul_refusal_tests;
+/// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
+#[cfg(test)]
+pub(crate) mod nul_937_tests;
+/// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
+/// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
+#[cfg(test)]
+pub(crate) mod verb_not_deployed_host_tests;
+/// restact#391: the per-owner object-count cap, end to end over the host's write sites.
+#[cfg(test)]
+pub(crate) mod object_count_tests;
+/// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
+#[cfg(test)]
+pub(crate) mod storage_quota_tests;
+/// restactd#722: reclaiming data blobs that no object references any more (store level).
+#[cfg(test)]
+pub(crate) mod blob_gc_tests;
+/// restactd#988: the per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`), over every creation entry.
+#[cfg(test)]
+pub(crate) mod verb_quota_tests;
+#[cfg(test)]
+pub(crate) mod source_validate_budget_tests;
+#[cfg(test)]
+pub(crate) mod sec_principal_tests;
+#[cfg(test)]
+pub(crate) mod reserved_external_subject_tests;
+// restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
+#[cfg(test)]
+pub(crate) mod custom_route_credential_tests;
+// #1092: the split core's host rules (Read-Set gating, delegated aud refusal, on[A-Z] hook
+// names, `?input=`). Written FIRST (TDD).
+#[cfg(test)]
+pub(crate) mod core_rules_1092_tests;
+// #1153: an unrecognised deploy parameter is refused 400 invalid-input.
+#[cfg(test)]
+pub(crate) mod strict_deploy_params_1153_tests;
+
+// The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
+#[cfg(test)]
+pub(crate) mod http_verb_deploy_tests;
+
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+pub(crate) mod http_verb_off_switch_tests;
+
+// #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
+#[cfg(test)]
+pub(crate) mod requires_features_1159_tests;
+#[cfg(test)]
+pub(crate) mod requires_invoke_paths_tests;
+// ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
+// `compile_cache` and the `restact-cwasm` crate exist.
+#[cfg(test)]
+pub(crate) mod compile_cache_tests;
+// The secrets-mount DELETE is one critical section (restact#584).
+#[cfg(test)]
+pub(crate) mod secret_mount_lock_tests;
+/// restact#571: the index load reads each distinct blob at most once.
+#[cfg(test)]
+pub(crate) mod blob_read_tests;
+/// restact#227: uploaded verbs write binary object values (`set-bytes` / `set-bytes-at`).
+#[cfg(test)]
+pub(crate) mod blob_write_tests;
+/// restactd#1099 (ADR-0157): binary writes publish lifecycle events and fire hooks.
+#[cfg(test)]
+pub(crate) mod binary_reaction_tests;
+#[cfg(test)]
+pub(crate) mod link_at_deploy_tests;
+/// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
+#[cfg(test)]
+pub(crate) mod verb_section_pg_tests;
+#[cfg(test)]
+pub(crate) mod wasm_threads_tests;
+/// restact#986: the memory cap bounds the invocation's total, not each memory.
+#[cfg(test)]
+pub(crate) mod invocation_memory_tests;
+/// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
+#[cfg(test)]
+pub(crate) mod stack_overflow_tests;
+/// A damaged object index under process isolation: the worker still opens.
+#[cfg(test)]
+pub(crate) mod worker_damaged_index_tests;
+/// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
+#[cfg(test)]
+pub(crate) mod verb_unlinkable_tests;
+
+/// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
+/// A SIBLING of `http_tests`, not
+/// a submodule of it, so it reuses that module's `pub(crate)` state builders
+/// (`fresh_state`, `mk_state`, `with_egress`, `with_secrets`,
+/// `fresh_state_egress_configured`) the same way `mcp_facet`'s own tests do
+/// — see `http_tests.rs`'s doc comments on those functions. `allow(dead_code)`
+/// at the module boundary (not inside the pinned file itself, which this
+/// task's brief holds unedited): `get_as` is request-plumbing this RED-pinned
+/// harness ships ahead of every test that will need a bearer-authenticated
+/// GET, not dead scaffolding to trim.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod spans_tests;

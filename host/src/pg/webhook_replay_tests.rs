@@ -9,7 +9,7 @@ use super::{test_support, PgBackend};
 use crate::pg::shared::PgSharedState;
 use crate::shared_state::SharedState;
 use crate::webhook_replay::*;
-use crate::webhook_replay_tests::{audit_lines, cfg, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
+use crate::tests::webhook_replay_tests::{audit_lines, cfg, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
 
 fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
