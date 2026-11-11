@@ -1217,7 +1217,7 @@ start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
 KD="k2del$$/1"
 KJ() { curl -sf -m 10 -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/v1/$KD" -o /dev/null; }
 KJ "$ALICE" '{"a":"1"}'
-PF="${TMPDIR:-/tmp}/restact-pg-k2-sse.txt"
+PF="$RUN_DIR/restact-pg-k2-sse.txt"
 sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/$KD" >/dev/null
 sse_k2 "$KD"
@@ -1399,7 +1399,7 @@ else
   truncate_all
   start_two || exit 2
   CAP=6291456
-  ncap="${TMPDIR:-/tmp}/restact-pg-cap.$$"; nover="${TMPDIR:-/tmp}/restact-pg-over.$$"
+  ncap="$RUN_DIR/restact-pg-cap.$$"; nover="$RUN_DIR/restact-pg-over.$$"
   head -c "$CAP" /dev/zero | LC_ALL=C tr '\0' '\253' > "$ncap"
   head -c $((CAP + 1)) /dev/zero | LC_ALL=C tr '\0' '\253' > "$nover"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
@@ -1832,9 +1832,9 @@ fi
 say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
 truncate_all
 start_two || exit 2
-printf 'PGBLOBDATA999' > "${TMPDIR:-/tmp}/restact-pg-999.$$"
-p999_sha=$(sha256sum "${TMPDIR:-/tmp}/restact-pg-999.$$" | cut -d' ' -f1)
-c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"${TMPDIR:-/tmp}/restact-pg-999.$$" "$A/v1/media/p999")
+printf 'PGBLOBDATA999' > "$RUN_DIR/restact-pg-999.$$"
+p999_sha=$(sha256sum "$RUN_DIR/restact-pg-999.$$" | cut -d' ' -f1)
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$RUN_DIR/restact-pg-999.$$" "$A/v1/media/p999")
 [ "$c" = 201 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 201)"
 c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
 [ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
@@ -1862,7 +1862,7 @@ case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not de
 p999_read "deleted row (dangling ref)" 500
 c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
 [ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
-rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
+rm -f "$RUN_DIR/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================
@@ -2091,7 +2091,7 @@ if [ -n "$TOP" ]; then
   [ "$r" = $'ok\nok' ] && ok "V7: the isolated invocation succeeds" || bad "V7: answered '$r'"
   t_blob "V7: the worker's superseded write is reclaimed" absent "$(t_sha "$one")"
   t_blob "V7: the committed write is present" present "$(t_sha "$two")"
-  spin="t7-spin-$VTAG"; ssha=$(t_sha "$spin"); seen="${TMPDIR:-/tmp}/restact-pg-t7.seen.$$"; rm -f "$seen"
+  spin="t7-spin-$VTAG"; ssha=$(t_sha "$spin"); seen="$RUN_DIR/restact-pg-t7.seen.$$"; rm -f "$seen"
   ( for _ in $(seq 1 600); do [ "$(t_count "$ssha")" = 1 ] && { : > "$seen"; break; }; sleep 0.05; done ) &
   tw=$!
   c=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary "setbytes-spin text/plain $spin" "$A/v1/gct/t7s:probe")

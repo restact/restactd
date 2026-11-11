@@ -506,6 +506,13 @@ The item numbers are cited by code and tests; they are stable labels.
    reown or the new owner's re-registration closes these windows.
 10. **Ownerless objects.** A bearer with `sub=anonymous` acts as the owner of every ownerless object, because D1 gates ownerless objects as if `anonymous` owned them (restact#276). `secret_mount_put` still claims a legacy ownerless slot, contrary to D1's rule that no write records an owner on an existing ownerless object (restact#275). Bootstrap re-deploys demo routes as anonymous-owned, so a reown of one reverts on restart (restact#286).
 
+## Amendment (2026-11-11)
+
+A `$policy` write on an existing object is owner-only: no `write` grant admits a non-owner, so the
+sentence above that a named caller is admitted when the object's `write` policy admits them no
+longer holds for `$policy`. An ownerless object is owned by `anonymous`, so no authenticated caller
+sets it. A refusal is `403` to a caller who may read the object and `404` to one who may not.
+
 ## References
 
 - [restact#254](https://github.com/stackumi/restactd/issues/254).

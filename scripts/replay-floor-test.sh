@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Event replay stops at an authorization change (ADR-0158, restactd#1278).
 #
 # A reader who is revoked and re-granted must not replay what was published while they were out, and
@@ -53,9 +54,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-# One directory per run: concurrent suites on one machine must not share log or scratch files.
-RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-replay-floor.XXXXXX") || exit 2
-PASS=0; FAIL=0; HOST=; DATA=; LOG="$RUN_DIR/host.log"
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init replay-floor; LOG="$RUN_DIR/host.log"
 PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 SECRET="replay-floor-test-secret-$$-padding-to-32-bytes"
@@ -68,7 +68,6 @@ nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g"
 has()  { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2* in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; esac; }
 lacks(){ case "$3" in *"$2"*) bad "$1 - '$2' must not appear in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; *) ok "$1";; esac; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
@@ -105,9 +104,10 @@ pg_fresh_db() {
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   {
-  stop_host; test_host_kill_port
+  local rc=$?; stop_host; test_host_kill_port
   [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
-  if [ "$FAIL" -gt 0 ]; then echo "logs kept in $RUN_DIR"; else rm -rf "$RUN_DIR"; fi
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  run_dir_finish "$rc"
 }
 trap cleanup EXIT
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Atomic conditional writes + verb-tier compare-and-swap (ADR-0061).
 #
 # The data plane already computed object ETags and honored `If-Match`, but the
@@ -40,7 +41,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-cas.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init cas; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -50,7 +51,7 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -82,7 +83,7 @@ POL_CONC='function invoke(i){ for(var k=0;k<50;k++){ var prev=obj.getAt("pol/con
 # echo the resulting HTTP status codes, space-separated.
 concurrent_posts() {
   local route="$1" n="$2" tag="$3" i pids="" pid out
-  out="${TMPDIR:-/tmp}/cas-conc.$$"
+  out="$RUN_DIR/cas-conc.$$"
   rm -f "$out".*
   for i in $(seq 1 "$n"); do
     curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
@@ -139,7 +140,7 @@ matrix() {
   code "[$p] seed race/1" 201 -X PUT -H 'Content-Type: application/json' --data '{"v":"0"}' "$B/v1/race/1"
   local ret; ret="$(etag_of race/1)"
   local c1 c2 f1 f2
-  f1="${TMPDIR:-/tmp}/cas-race1.$$"; f2="${TMPDIR:-/tmp}/cas-race2.$$"
+  f1="$RUN_DIR/cas-race1.$$"; f2="$RUN_DIR/cas-race2.$$"
   curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $ret" --data '{"v":"A"}' "$B/v1/race/1" >"$f1" &
   local pid1=$!
   curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $ret" --data '{"v":"B"}' "$B/v1/race/1" >"$f2" &
@@ -235,7 +236,7 @@ matrix() {
   # not provide". `object-cas` is the verb-tier form of the same guarantee, so two
   # concurrent `setAtIf` writers of ONE property must resolve to one winner.
   local s1 s2 sp1 sp2 sc1 sc2 spair
-  s1="${TMPDIR:-/tmp}/cas-sw1.$$"; s2="${TMPDIR:-/tmp}/cas-sw2.$$"
+  s1="$RUN_DIR/cas-sw1.$$"; s2="$RUN_DIR/cas-sw2.$$"
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
   wait "$sp1"; wait "$sp2"

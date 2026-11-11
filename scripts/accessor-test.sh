@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object policy + property inheritance + accessor-verb dispatch (ADR-0031).
 #
 # Starts its own host over a durable store and asserts, on BOTH executor backends
@@ -26,7 +27,7 @@ WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-accessor.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init accessor; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -44,7 +45,7 @@ has_prop()   { local d="$1" w="$2"; shift 2; local g l; g="$(curl -gs "$@")"; ca
 lacks_prop() { local d="$1" w="$2"; shift 2; local g l; g="$(curl -gs "$@")"; case "$g" in *"props=["*) ;; *) bad "$d — no shape in '$g'"; return;; esac; l="$(prop_list "$g")"; case ",$l," in *",$w,"*) bad "$d — '$w' unexpectedly in props [$l]";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh durable data dir per start.
@@ -91,7 +92,8 @@ suite() {
   code "[$m] unknown ?meta facet -> 400"         400 -X GET "$B/v1/pol/1?meta=bogus"
   code "[$m] ?meta=policy on missing obj -> 404" 404 -X GET "$B/v1/pol/absent?meta=policy"
   code "[$m] lock write=nobody -> 204"           204 -X PUT -H "$JA" -d '{"$policy":{"write":["sub:nobody"]}}' "$B/v1/pol/1"
-  code "[$m] non-manager policy read -> 404"     404 -X GET "$B/v1/pol/1?meta=policy"
+  # The owner holds manage whatever its write list says (restact draft: `$policy` is the owner's alone).
+  code "[$m] owner outside its own write list still reads the policy" 200 -X GET "$B/v1/pol/1?meta=policy"
   body "[$m] but public read of body still works" '"a"' -X GET "$B/v1/pol/1"
 
   say "[$m] Raw \$policy read (?meta=policy&raw=1, ADR-0034)"
@@ -354,11 +356,104 @@ suite_inherit_auth() {
   body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/9:probe"
 }
 
+# suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
+# `$policy` set: the anchor's owner reads a child's policy, with or without a `$policy` of the
+# child's own, and the child's owner (bob, who created it) never does.
+suite_manage_inherit() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
+  local OPENP='{"read":["public"],"write":["public"],"delete":["owner"]}'
+  say "[$m] the policy read-back follows the set under an anchor"
+  code  "[$m] alice creates the anchor mi"                     201 "${A[@]}" -X PUT -H "$JA" -d "{\"\$policy\":{\"inherit\":true,\"read\":[\"public\"],\"write\":[\"public\"],\"delete\":[\"owner\"]}}" "$B/v1/mi"
+  code  "[$m] bob creates mi/c"                               201 "${BOB[@]}" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/mi/c"
+  code  "[$m] the anchor's owner reads the inherited policy"   200 "${A[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] the child's owner does not"                      404 "${BOB[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] alice sets the child's own policy"               204 "${A[@]}" -X PUT -H "$JA" -d "{\"\$policy\":$OPENP}" "$B/v1/mi/c"
+  code  "[$m] the anchor's owner reads it (effective)"         200 "${A[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] the anchor's owner reads it (raw)"               200 "${A[@]}" "$B/v1/mi/c?meta=policy&raw=1"
+  code  "[$m] the child's owner does not (effective)"          404 "${BOB[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] the child's owner does not (raw)"                404 "${BOB[@]}" "$B/v1/mi/c?meta=policy&raw=1"
+}
+
+# suite_manage <label>: `$policy` is the object's owner's alone (the `manage` action) and a
+# writer who may not read gets no entity tag. alice owns, bob may write and not read (a drop
+# box), carol may read and not write. Every negative cell has a control on the same path.
+etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
+no_etag() { local d="$1"; shift; local t; t="$(curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p')"; [ -z "$t" ] && ok "$d" || bad "$d — an ETag was sent: $t"; }
+suite_manage() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)") CAROL=(-H "Authorization: Bearer $(mint carol)")
+  local DROP='{"read":["owner"],"write":["public"],"delete":["public"]}'
+  local OPENP='{"read":["public"],"write":["public"],"delete":["owner"]}'
+  local GRAB='{"read":["public"],"write":["public"],"delete":["public"]}'
+
+  say "[$m] \$policy is the owner's alone (manage)"
+  code  "[$m] alice creates the drop box mg/1"               201 "${A[@]}" -X PUT -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$DROP}" "$B/v1/mg/1"
+  code  "[$m] control: bob cannot read it"                    404 "${BOB[@]}" "$B/v1/mg/1"
+  code  "[$m] control: bob's ordinary write is admitted"       204 "${BOB[@]}" -X PUT -H "$JA" -d '{"k":"bob"}' "$B/v1/mg/1"
+  code  "[$m] bob's \$policy write on the drop box is 404"     404 "${BOB[@]}" -X PUT -H "$JA" -d "{\"\$policy\":$GRAB}" "$B/v1/mg/1"
+  code  "[$m] bob's mixed write is 404 too"                   404 "${BOB[@]}" -X PUT -H "$JA" -d "{\"k\":\"x\",\"\$policy\":$GRAB}" "$B/v1/mg/1"
+  code  "[$m] bob's \$policy null is 404"                     404 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/mg/1"
+  code  "[$m] bob still cannot read it"                       404 "${BOB[@]}" "$B/v1/mg/1"
+  body  "[$m] and the refused mixed write stored nothing"     '"k":"bob"' "${A[@]}" "$B/v1/mg/1"
+  code  "[$m] control: the owner's policy write lands"         204 "${A[@]}" -X PUT -H "$JA" -d "{\"\$policy\":$DROP}" "$B/v1/mg/1"
+
+  code  "[$m] alice creates the readable mg/2"                201 "${A[@]}" -X PUT -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$OPENP}" "$B/v1/mg/2"
+  code  "[$m] control: bob reads it"                          200 "${BOB[@]}" "$B/v1/mg/2"
+  code  "[$m] bob's \$policy write on a readable object is 403" 403 "${BOB[@]}" -X PUT -H "$JA" -d "{\"\$policy\":$GRAB}" "$B/v1/mg/2"
+  code  "[$m] bob's mixed write is 403 too"                   403 "${BOB[@]}" -X PUT -H "$JA" -d "{\"k\":\"x\",\"\$policy\":$GRAB}" "$B/v1/mg/2"
+  body  "[$m] nothing of it was stored"                       '"k":"v"' "${A[@]}" "$B/v1/mg/2"
+  code  "[$m] control: bob's ordinary write is admitted"       204 "${BOB[@]}" -X PUT -H "$JA" -d '{"k":"bob"}' "$B/v1/mg/2"
+
+  say "[$m] ?meta=policy answers the owner and no one else"
+  for o in mg/1 mg/2; do
+    code "[$m] control: the owner reads $o policy"            200 "${A[@]}" "$B/v1/$o?meta=policy"
+    code "[$m] control: the owner reads $o raw policy"        200 "${A[@]}" "$B/v1/$o?meta=policy&raw=1"
+    code "[$m] bob (writer) reading $o policy is 404"         404 "${BOB[@]}" "$B/v1/$o?meta=policy"
+    code "[$m] bob (writer) reading $o raw policy is 404"     404 "${BOB[@]}" "$B/v1/$o?meta=policy&raw=1"
+    code "[$m] carol reading $o policy is 404"                404 "${CAROL[@]}" "$B/v1/$o?meta=policy"
+  done
+
+  say "[$m] the owner needs no write grant for \$policy, other members still do"
+  code  "[$m] alice creates mg/3 (write: bob only)"           201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["sub:bob"],"delete":["owner"]}}' "$B/v1/mg/3"
+  code  "[$m] the owner's \$policy-only write lands"           204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":{"read":["public"],"write":["sub:bob"],"delete":["sub:bob"]}}' "$B/v1/mg/3"
+  code  "[$m] a member beside it needs write: 403"             403 "${A[@]}" -X PUT -H "$JA" -d "{\"k\":\"alice\",\"\$policy\":$OPENP}" "$B/v1/mg/3"
+  body  "[$m] and neither was stored"                         '"k":"v"' "${A[@]}" "$B/v1/mg/3"
+  code  "[$m] control: bob's write grant covers the member"    204 "${BOB[@]}" -X PUT -H "$JA" -d '{"k":"bob"}' "$B/v1/mg/3"
+
+  say "[$m] a writer who may not read gets no ETag and no tag comparison"
+  local T; T="$(etag_of "${A[@]}" "$B/v1/mg/1")"
+  [ -n "$T" ] && ok "[$m] control: the owner is sent the tag" || bad "[$m] control: the owner got no tag"
+  [ -n "$(etag_of "${CAROL[@]}" "$B/v1/mg/2")" ] && ok "[$m] control: a reader is sent the tag" || bad "[$m] control: a reader got no tag"
+  no_etag "[$m] bob's GET carries no ETag"                    "${BOB[@]}" "$B/v1/mg/1"
+  no_etag "[$m] bob's PUT answer carries no ETag"             "${BOB[@]}" -X PUT -H "$JA" -d '{"k":"b1"}' "$B/v1/mg/1"
+  code  "[$m] bob If-Match the real tag is 412"               412 "${BOB[@]}" -X PUT -H "$JA" -H "If-Match: $T" -d '{"k":"guess"}' "$B/v1/mg/1"
+  code  "[$m] bob If-Match a wrong tag is 412"                412 "${BOB[@]}" -X PUT -H "$JA" -H 'If-Match: "nope"' -d '{"k":"guess"}' "$B/v1/mg/1"
+  code  "[$m] bob If-Match * is 412"                          412 "${BOB[@]}" -X PUT -H "$JA" -H 'If-Match: *' -d '{"k":"guess"}' "$B/v1/mg/1"
+  code  "[$m] bob If-None-Match the real tag proceeds"        204 "${BOB[@]}" -X PUT -H "$JA" -H "If-None-Match: $T" -d '{"k":"b2"}' "$B/v1/mg/1"
+  code  "[$m] bob If-None-Match * on an existing object is 412" 412 "${BOB[@]}" -X PUT -H "$JA" -H 'If-None-Match: *' -d '{"k":"b3"}' "$B/v1/mg/1"
+  body  "[$m] none of the refused writes landed"               '"k":"b2"' "${A[@]}" "$B/v1/mg/1"
+  T="$(etag_of "${A[@]}" "$B/v1/mg/1")"
+  code  "[$m] control: the owner's real tag matches"          204 "${A[@]}" -X PUT -H "$JA" -H "If-Match: $T" -d '{"k":"a1"}' "$B/v1/mg/1"
+  code  "[$m] control: the owner's * matches"                 204 "${A[@]}" -X PUT -H "$JA" -H 'If-Match: *' -d '{"k":"a2"}' "$B/v1/mg/1"
+  T="$(etag_of "${CAROL[@]}" "$B/v1/mg/2")"
+  code  "[$m] control: a reader-writer's real tag matches"    204 "${BOB[@]}" -X PUT -H "$JA" -H "If-Match: $T" -d '{"k":"b4"}' "$B/v1/mg/2"
+  T="$(etag_of "${A[@]}" "$B/v1/mg/1")"
+  code  "[$m] bob DELETE If-Match the real tag is 412"        412 "${BOB[@]}" -X DELETE -H "If-Match: $T" "$B/v1/mg/1"
+  code  "[$m] bob DELETE If-Match * is 412"                   412 "${BOB[@]}" -X DELETE -H 'If-Match: *' "$B/v1/mg/1"
+  code  "[$m] the object is still there"                      200 "${A[@]}" "$B/v1/mg/1"
+  code  "[$m] bob DELETE If-None-Match the real tag proceeds" 204 "${BOB[@]}" -X DELETE -H "If-None-Match: $T" "$B/v1/mg/1"
+}
+
 if command -v openssl >/dev/null 2>&1; then
   say "Inherited values gated at the holder, in-process (HS256)"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_manage "in-process+manage"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_manage_inherit "in-process+manage-inherit"
   say "Inherited values gated at the holder, process isolation (HS256)"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_manage "process+manage"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process && suite_manage_inherit "process+manage-inherit"
 else
   echo "skip: inherit-gate legs need openssl to mint JWTs"
 fi

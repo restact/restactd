@@ -307,6 +307,8 @@ jobs:
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
+      - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
+        run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
       - name: the release gate holds (no release profile sets debug-assertions; WIT is not taggable while unfinished)
         run: make check-release-gate
       - name: image scripts contract static check

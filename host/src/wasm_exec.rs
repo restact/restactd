@@ -6659,6 +6659,9 @@ mod script_blob_read_tests {
 pub(crate) mod store_read_fault_tests;
 
 #[cfg(test)]
+mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
 mod http_world_tests;
 
 #[cfg(test)]

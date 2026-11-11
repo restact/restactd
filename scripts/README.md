@@ -22,6 +22,10 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);
   `egress-test.sh` (OS-chosen),
   `checkpoint-test.sh` (8085), `reset-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9*`/`m10` suites keep their dedicated ports.
+- Per-run files (host log, capture files, the origin stub) live in one private directory from
+  [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap
+  calls `run_dir_finish "$rc"` after the host stops. It is removed on success and kept, with its path printed,
+  on failure, an interrupt or a timeout. `make check-suite-run-dirs` rejects a fixed `/tmp` path.
 - `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`.
 - `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.
 

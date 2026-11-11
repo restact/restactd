@@ -38,6 +38,9 @@ make tests pass.
   `RESTACT_TEST_PORT` (default 8080; on pathfinder the k3d load balancer owns `:8080`, so run with
   9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
   helper's port-scoped `test_host_kill_port`.
+  Keep every per-run file (host log, captures) in `$RUN_DIR` from `scripts/lib/run-dir.sh`
+  (`run_dir_init <suite>`, then `run_dir_finish "$rc"` in the EXIT cleanup), never a fixed `/tmp` path;
+  `make check-suite-run-dirs` enforces it.
 - **Never implement production code**, even trivially. If making a test pass requires a one-line
   production change, note it in your report for the implementer instead — this is the structural
   TDD boundary the orchestrator relies on.
