@@ -42,6 +42,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init replay-floor; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 SECRET="replay-floor-test-secret-$$-padding-to-32-bytes"
@@ -54,7 +55,6 @@ nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g"
 has()  { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2* in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; esac; }
 lacks(){ case "$3" in *"$2"*) bad "$1 - '$2' must not appear in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; *) ok "$1";; esac; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)

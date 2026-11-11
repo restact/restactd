@@ -11,8 +11,9 @@ if [ $# -gt 0 ]; then files=("$@"); else
 fi
 [ ${#files[@]} -gt 0 ] || { echo "check-suite-run-dirs: no files to scan" >&2; exit 2; }
 # Skipped: comment lines, and the template argument of a mktemp call (the allowed way to make a directory); a fixed path
-# elsewhere on the same line is still flagged. Flagged: a literal /tmp path, ${TMPDIR:-/tmp}/..., ${TMPDIR}/... or $TMPDIR/...
-out="$(perl -ne 'next if /^\s*#/; (my $l = $_) =~ s/(?<![\w-])mktemp\b(?:\s+-\S+)*\s+(?:"[^"]*"|\x27[^\x27]*\x27|\S+)//g; print "$ARGV:$.: $_" if $l =~ m#(?:\$\{TMPDIR(?::-/tmp)?\}|\$TMPDIR|(?<![\w.\$}/-])/tmp)/#; close ARGV if eof' "${files[@]}")" || exit 2
+# elsewhere on the same line is still flagged. Flagged after that: any TMPDIR reference (a temp root held in a variable
+# or a default form) and any /tmp that no word character follows, so a literal path, a bare "/tmp" or BASE=/tmp.
+out="$(perl -ne 'next if /^\s*#/; (my $l = $_) =~ s/(?<![\w-])mktemp\b(?:\s+-\S+)*\s+(?:"[^"]*"|\x27[^\x27]*\x27|\S+)//g; print "$ARGV:$.: $_" if $l =~ m#\bTMPDIR\b|(?<![\w.\$}~-])/tmp(?![\w.-])#; close ARGV if eof' "${files[@]}")" || exit 2
 if [ -n "$out" ]; then
   printf '%s\n' "$out"
   echo "check-suite-run-dirs: fixed temp path; keep per-run files in one run directory from mktemp -d \"\${TMPDIR:-/tmp}/<suite>.XXXXXX\"" >&2

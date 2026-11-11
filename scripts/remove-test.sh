@@ -29,6 +29,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy (restact#342)
 JA='Content-Type: application/json'
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init remove; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
@@ -42,7 +43,6 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 same() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)

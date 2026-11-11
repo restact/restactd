@@ -76,6 +76,10 @@ MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 run_dir_init egress
+HOST_PID=""
+stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }
+cleanup() { local rc=$?; stop_host; kill "${ORIGIN_PID:-}" 2>/dev/null; wait "${ORIGIN_PID:-}" 2>/dev/null; run_dir_finish "$rc"; }
+trap cleanup EXIT
 
 # ---- the loopback origin stub ----------------------------------------------
 ORIGIN_LOG="$RUN_DIR/origin.log"; ORIGIN_PORT=""
@@ -160,9 +164,6 @@ start_host() { # $1 = extra env assignments (as a string), $2 = isolation
   done
   return 1
 }
-stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }
-cleanup() { local rc=$?; stop_host; kill "$ORIGIN_PID" 2>/dev/null; run_dir_finish "$rc"; }
-trap cleanup EXIT
 
 EGRESS_ENV="RESTACT_EGRESS_ALLOW=localhost:$ORIGIN_PORT RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors"
 

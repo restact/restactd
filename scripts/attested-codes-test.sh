@@ -17,6 +17,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init attested; LOG="$RUN_DIR/host.log"
 HDR="$RUN_DIR/restact-attested.$$.hdr"
 PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
@@ -29,7 +30,6 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
@@ -38,7 +38,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; rm -f "$HDR"; run_dir_finish "$rc"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() { # [KEY=VAL...]

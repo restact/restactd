@@ -31,7 +31,7 @@ PASS=0; FAIL=0; HOST=
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -404,7 +404,7 @@ PYR=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 DISC_DATA=
 DISC_BASE="$RUN_DIR/auth-base.json"
 disc_data_rm() { [ -n "$DISC_DATA" ] && rm -rf "$DISC_DATA"; DISC_DATA=; }
-disc_cleanup() { disc_data_rm; rm -f "$DISC_BASE"; }
+disc_cleanup() { disc_data_rm; }
 trap 'cleanup; disc_cleanup' EXIT
 
 # The operator base documents alice's private verb and a route nothing ever deploys, with the same

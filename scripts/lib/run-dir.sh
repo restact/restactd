@@ -5,13 +5,15 @@
 #   run_dir_init <suite>    create RUN_DIR (mktemp -d, mode 700); exit 2 if that fails
 #   run_dir_finish <status> remove RUN_DIR on 0; on failure keep it and print its path to stderr
 #
-# No trap here: suites already install an EXIT trap that stops their host by port, and a second trap would
-# replace or reorder it. Call run_dir_finish "$rc" (rc captured as $? first) from that cleanup, after the host stops.
+# No EXIT trap here: suites already install one that stops their host by port, and a second would replace or
+# reorder it. Call run_dir_finish "$rc" (rc captured as $? first) from that cleanup, after the host stops.
 
 run_dir_init() {
   RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-$1.XXXXXX") || { echo "run_dir_init: mktemp -d failed" >&2; exit 2; }
   chmod 700 "$RUN_DIR" || { echo "run_dir_init: chmod failed on $RUN_DIR" >&2; exit 2; }
-  export RUN_DIR
+  # After a signal, bash runs the EXIT trap with $? still set to the last command's status (usually 0), so the
+  # suite's cleanup would delete the evidence of an interrupted or timed-out run; exiting makes $? the real status.
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 }
 
 run_dir_finish() {
