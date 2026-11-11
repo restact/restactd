@@ -3,48 +3,12 @@
 use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 
-use crate::codes::{err, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
+use crate::codes::{err, invalid_with, is_unclean, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
 use crate::config;
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 use crate::policy;
 use crate::pool_parity;
 use crate::stub_host;
-
-/// restactd's `is_format_char`: invisible characters that can spoof or hide text.
-fn is_format_char(c: char) -> bool {
-    matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
-        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
-        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-}
-
-/// The detail restactd's management lead and `context` leave room for (its `invalid_component`).
-const DETAIL_CAP: usize = 512;
-const LEAD_CHARS: usize = "not a valid WebAssembly component: ".len();
-
-/// `invalid-component` with Wasmtime's text cleaned as restactd cleans it: format characters
-/// dropped, control and line separators as one space, runs of spaces collapsed, cut at 512
-/// characters with an ellipsis.
-fn invalid_with(context: &str, e: impl std::fmt::Display) -> Failure {
-    let mut text = String::new();
-    for c in format!("{e:#}").chars() {
-        if is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
-            continue;
-        }
-        let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
-        if c == ' ' && text.ends_with(' ') {
-            continue;
-        }
-        text.push(c);
-    }
-    let budget = DETAIL_CAP.saturating_sub(LEAD_CHARS + context.chars().count());
-    if text.chars().count() > budget {
-        text = text.chars().take(budget.saturating_sub(1)).collect();
-        text.push('\u{2026}');
-    }
-    err(INVALID_COMPONENT, format!("{context}{text}"))
-}
 
 fn invalid(e: impl std::fmt::Display) -> Failure {
     invalid_with("", e)
@@ -67,6 +31,13 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
         return Err(err(INVALID_COMPONENT, format!("component is {} bytes; limit is {MAX_COMPONENT_BYTES}", bytes.len())));
     }
     let walk = policy::walk(bytes)?;
+    // restactd validates extern names (by compiling) before its allowlist quotes one. A name with a
+    // control or format character is never a valid extern name, so it is refused here and never
+    // quoted; the allowlist keeps its own verdict for every other name.
+    let unclean = |s: &str| s.chars().any(is_unclean);
+    if walk.imports.iter().any(|i| unclean(&i.name) || i.implements.as_deref().is_some_and(unclean)) {
+        policy::validate_names(bytes)?;
+    }
     // The allowlist runs on the names as declared, before Cranelift sees a function body.
     policy::check_imports(&walk.imports)?;
 

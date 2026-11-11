@@ -4,7 +4,7 @@
 //! holds this copy and restactd's to the same verdicts.
 use wasmparser::{Encoding, Parser, Payload};
 
-use crate::codes::{err, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
+use crate::codes::{err, invalid_with, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
 
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
     &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
@@ -13,7 +13,7 @@ pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "ev
 
 /// restactd's refusal text for a disallowed import.
 fn forbidden(name: &str) -> Failure {
-    err(DISALLOWED_IMPORT, format!("module imports forbidden interface '{name}'"))
+    err(DISALLOWED_IMPORT, invalid_with("", format!("module imports forbidden interface '{name}'")).message)
 }
 
 /// One top-level import: the name as declared, and the interface it implements when it declares one.
@@ -31,7 +31,7 @@ pub struct Walk {
 /// Walk every section of `bytes`, nested ones included. Unparsable bytes are `invalid-component`.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
-    let bad = |e: wasmparser::BinaryReaderError| err(INVALID_COMPONENT, format!("not a valid component: {e}"));
+    let bad = |e: wasmparser::BinaryReaderError| invalid_with("not a valid component: ", e);
     let mut imports = Vec::new();
     let mut depth = 0usize;
     let mut first = true;
@@ -61,6 +61,18 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
         }
     }
     Ok(Walk { imports })
+}
+
+/// restactd compiles, and so validates extern names, before its allowlist quotes one. Function
+/// bodies are never handed to the validator, so no Cranelift or body validation runs here.
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+pub fn validate_names(bytes: &[u8]) -> Result<(), Failure> {
+    let bad = |e: wasmparser::BinaryReaderError| invalid_with("not a valid component: ", e);
+    let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all());
+    for payload in Parser::new(0).parse_all(bytes) {
+        validator.payload(&payload.map_err(bad)?).map_err(bad)?;
+    }
+    Ok(())
 }
 
 fn interface(name: &str) -> &str {

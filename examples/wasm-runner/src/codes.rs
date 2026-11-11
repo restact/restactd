@@ -25,6 +25,49 @@ pub const INVALID_INPUT: &str = "invalid-input";
 pub const INVALID_COMPONENT: &str = "invalid-component";
 pub const DISALLOWED_IMPORT: &str = "disallowed-import";
 
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+/// restactd's `is_format_char`: invisible characters that can spoof or hide text.
+fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// A character `invalid_with` would drop or replace.
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+pub fn is_unclean(c: char) -> bool {
+    is_format_char(c) || c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// The detail restactd's management lead and `context` leave room for (its `invalid_component`).
+const DETAIL_CAP: usize = 512;
+const LEAD_CHARS: usize = "not a valid WebAssembly component: ".len();
+
+/// `invalid-component` with Wasmtime's text cleaned as restactd cleans it: format characters
+/// dropped, control and line separators as one space, runs of spaces collapsed, cut at 512
+/// characters with an ellipsis.
+pub fn invalid_with(context: &str, e: impl std::fmt::Display) -> Failure {
+    let mut text = String::new();
+    for c in format!("{e:#}").chars() {
+        if is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
+            continue;
+        }
+        let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
+        if c == ' ' && text.ends_with(' ') {
+            continue;
+        }
+        text.push(c);
+    }
+    let budget = DETAIL_CAP.saturating_sub(LEAD_CHARS + context.chars().count());
+    if text.chars().count() > budget {
+        text = text.chars().take(budget.saturating_sub(1)).collect();
+        text.push('\u{2026}');
+    }
+    err(INVALID_COMPONENT, format!("{context}{text}"))
+}
+
 /// Wasmtime's text, cut so one hostile component cannot return a megabyte of error.
 pub fn cut(mut s: String) -> String {
     const MAX_MESSAGE: usize = 1024;
