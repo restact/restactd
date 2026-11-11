@@ -324,7 +324,8 @@ case "$ar1" in HTTP/*" 202"*) ok "keyed async POST on A -> 202" ;; *) bad "keyed
 case "$ar2" in HTTP/*" 202"*) ok "keyed async repeat on B -> 202" ;; *) bad "keyed async repeat on B: $(printf '%s' "$ar2" | head -1)" ;; esac
 { [ -n "$al1" ] && [ "$al1" = "$al2" ]; } && ok "the repeat on B names A's operation ($al1)" || bad "async replay across nodes: A=$al1 B=$al2"
 [ "$(printf '%s' "$ar1" | tail -1)" = "$(printf '%s' "$ar2" | tail -1)" ] && ok "the replayed 202 body equals the original" || bad "async replay body differs"
-sleep 1
+# Wait for the operation to settle (then any second run would have landed) before reading the counter.
+poll_eq 1 sh -c "curl -s -m 10 -H 'Authorization: Bearer $ALICE' '$B$al1' | grep -cE '\"done\": ?true'" && ok "the keyed async operation settled" || bad "the keyed async operation never settled"
 c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/aidem")
 printf '%s' "$c" | grep -q '"1"' && ok "the async side effect ran once across the repeat (count=$c)" || bad "async keyed repeat ran the verb again: count=$c (want 1)"
 # A non-ASCII key is refused on either node before the shared claim table is touched.

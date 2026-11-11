@@ -648,6 +648,8 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
     awk -v t="${t#* }" 'BEGIN{exit !(t<1.0)}' && ok "[$p] the non-ASCII request did not run the verb" || bad "[$p] the non-ASCII request took ${t#* }s, so the verb ran"
     code "[$p] a repeat of the non-ASCII key is 400 again (no claim left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:10' "$B/v1/ik:sleep"
   done
+  code "[$p] a repeated Idempotency-Key field -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: dup-1' -H 'Idempotency-Key: dup-2' --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a repeated Idempotency-Key field with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: dup-1' -H 'Idempotency-Key: dup-1' --data-binary 'sleep:10' "$B/v1/ik:sleep"
   code "[$p] a non-ASCII key with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $knu" --data-binary 'sleep:10' "$B/v1/ik:sleep"
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
@@ -672,11 +674,13 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   [ -n "$l3" ] && [ "$l3" != "$l1" ] && ok "[$p] the same key on another route is another operation" || bad "[$p] another route: Location '$l3' (first '$l1')"
   l4="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $Bk" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
   [ -n "$l4" ] && [ "$l4" != "$l1" ] && ok "[$p] the same key for another caller is another operation" || bad "[$p] another caller: Location '$l4' (first '$l1')"
+  settled=
   for i in $(seq 1 50); do
     g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B$l1")"
-    case "$g2" in *'"done": true'*|*'"done":true'*) break ;; esac
+    case "$g2" in *'"done": true'*|*'"done":true'*) settled=1; break ;; esac
     sleep 0.1
   done
+  [ -n "$settled" ] && ok "[$p] the first operation settled" || bad "[$p] the first operation never settled: '$g2'"
   r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep" | tr -d '\r')"
   case "$r2" in HTTP/*" 202"*) ok "[$p] a repeat after the operation settled -> 202" ;; *) bad "[$p] settled repeat: '$(printf '%s' "$r2" | head -1)'" ;; esac
   [ "$(printf '%s' "$r2" | sed -n 's/^[Ll]ocation: *//p')" = "$l1" ] && ok "[$p] the settled repeat still names the original operation" || bad "[$p] settled repeat Location differs from '$l1'"

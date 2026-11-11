@@ -730,6 +730,17 @@ mod key_cap {
     }
 
     #[tokio::test]
+    async fn a_repeated_key_field_is_refused_and_the_verb_does_not_run() {
+        let (st, runs) = counting_state();
+        let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-2")]).await;
+        assert_refused(s, &b);
+        let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-1"), ("prefer", "respond-async")]).await;
+        assert_refused(s, &b);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(matches!(st.shared.idem_claim(&ck("alice", "k-1")), IdemOutcome::Claimed), "a refused request left a claim");
+    }
+
+    #[tokio::test]
     async fn the_cap_counts_bytes_not_characters() {
         let (st, runs) = counting_state();
         // 128 two-byte characters is 128 chars but 256 bytes.
@@ -737,6 +748,7 @@ mod key_cap {
         assert_eq!(over.len(), LIMIT + 1);
         let (s, b) = post(&st, "alice", over.as_bytes()).await;
         assert_refused(s, &b);
+        assert!(b.contains("longer than 255 bytes"), "the length rule, not the character rule, must refuse it: {b}");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         // Positive control: an ASCII key of exactly 255 bytes is within the limit (a multibyte key is
         // refused for its characters, not its length).
@@ -989,8 +1001,43 @@ mod async_key {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
-    /// A sync run's stored result is not an async replay: the 202 path must not answer a key that only
-    /// the synchronous path claimed with the sync body.
+    /// The key's scope is (caller, route, key) whatever the mode: a key settled by a synchronous call
+    /// replays its result to a `respond-async` request, and a key settled by an async start replays
+    /// the 202 to a synchronous one.
+    #[tokio::test]
+    async fn a_key_is_shared_by_both_modes() {
+        let (st, runs) = counting_state();
+        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("sh-1"), "").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
+        let (s, _, b) = post_async(&st, "alice", "idem:a", Some("sh-1")).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "an async request must replay the sync result");
+        let (s, l, b1) = post_async(&st, "alice", "idem:b", Some("sh-2")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b1}");
+        let (s, b2) = call_as(&st, "alice", "POST", "/v1/idem:b", Some("sh-2"), "").await;
+        assert_eq!((s, b2.as_str()), (StatusCode::ACCEPTED, b1.as_str()), "a sync request must replay the 202");
+        settled(&st, "alice", l.as_deref().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A keyed async start refused for capacity frees its claim: the retry with the same key is
+    /// admitted rather than answered 409 behind a claim nothing will ever settle.
+    #[tokio::test]
+    async fn a_keyed_async_start_refused_for_capacity_frees_its_claim() {
+        let (st, runs) = counting_state();
+        let mut ids = Vec::new();
+        while let crate::shared_state::OpCreate::Created(id) = st.shared.op_create("alice") {
+            ids.push(id);
+        }
+        let (s, _, b) = post_async(&st, "alice", "idem:a", Some("cap-1")).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+        st.shared.op_settle(&ids[0], Ok(Vec::new()));
+        let (s, l, b) = post_async(&st, "alice", "idem:a", Some("cap-1")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "the refused start left its key claimed: {b}");
+        settled(&st, "alice", l.as_deref().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A sync run's stored result is not an async replay: the async decoder leaves a sync record alone.
     #[tokio::test]
     async fn a_key_settled_by_a_synchronous_call_still_replays_synchronously() {
         let (st, runs) = counting_state();

@@ -277,36 +277,33 @@ impl Drop for IdemClaim {
 /// unbounded one would let a caller grow the claim table and its storage keys without limit.
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 
-/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap or is not an
-/// sf-string (RFC 8941: printable ASCII only), so no key is silently dropped and the action run
-/// unprotected. Measured on the raw header bytes, before any UTF-8 check.
+/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap, is not printable
+/// ASCII, or is repeated, so no key is silently dropped and the action run unprotected. Measured on
+/// the raw header bytes, before any UTF-8 check.
 pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option<String>, Box<Response>> {
-    let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
+    let refuse = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, route));
+    let mut fields = headers.get_all("idempotency-key").iter();
+    let Some(v) = fields.next() else { return Ok(None) };
+    // Several field lines combine into a list, which is not one key; reading only the first would
+    // drop the rest unseen.
+    if fields.next().is_some() {
+        return Err(refuse("the Idempotency-Key header must appear once".to_string()));
+    }
     if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
-        return Err(Box::new(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
-            route,
-        )));
+        return Err(refuse(format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes")));
     }
+    let not_printable = || refuse("the Idempotency-Key header must be printable ASCII".to_string());
     if !v.as_bytes().iter().all(|b| (0x20..=0x7e).contains(b)) {
-        return Err(Box::new(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            "the Idempotency-Key header must be printable ASCII (an RFC 8941 sf-string)".to_string(),
-            route,
-        )));
+        return Err(not_printable());
     }
-    Ok(v.to_str().ok().map(String::from))
+    v.to_str().map(|k| Some(k.to_string())).map_err(|_| not_printable())
 }
 
-/// Claim (principal, route, key) for single-flight (M4): `Ok` is the held claim, `Err` the response
-/// for a replayed result, an in-flight repeat or a full claim table. The cache entry is scoped to
-/// the route so a key reused against another verb re-executes (SEC-M1). The claim is atomic inside
-/// the `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so
-/// two concurrent requests with one key cannot both execute the side effect. The claim lives in the
-/// run's blocking closure, so it outlives a dropped request for as long as the verb runs.
+/// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
+/// replayed result, an in-flight repeat or a full claim table. The entry is scoped to the route so a
+/// key reused against another verb re-executes (ADR-0022). The claim is atomic inside the
+/// `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two
+/// concurrent requests with one key cannot both execute the side effect.
 fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str) -> Result<IdemClaim, Box<Response>> {
     let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
     match state.shared.idem_claim(&ck) {
@@ -378,6 +375,8 @@ pub(crate) async fn invoke_action(
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
         return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor).await;
     };
+    // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
+    // verb runs.
     let mut claim = match idem_gate(state, route, &principal, &key) {
         Ok(c) => c,
         Err(resp) => return *resp,
@@ -534,12 +533,15 @@ pub(crate) fn start_async(
     );
 
     let status_url = format!("/operations/{id}");
-    let mut resp = json_response(StatusCode::ACCEPTED, operation_json(&id, &OperationView::default()));
+    // One serialization feeds the response and the stored record, so a replay is identical.
+    let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
+    let mut resp = Response::new(Body::from(body.clone()));
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(v) = HeaderValue::from_str(&status_url) {
         resp.headers_mut().insert(LOCATION, v);
     }
     if let Some(mut c) = claim.take() {
-        let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
         c.state.shared.idem_commit(&c.ck, encode_async_replay(&status_url, &body));
         c.disarm();
     }
