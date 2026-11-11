@@ -317,7 +317,7 @@ pub(crate) fn sse_subscribe(
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
-    let crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head } = state.event_bus.subscribe_live(topic, after);
+    let crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head, pre_head } = state.event_bus.subscribe_live(topic, after);
     // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
     // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
     // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
@@ -386,7 +386,7 @@ pub(crate) fn sse_subscribe(
     let mut in_late_gap = false;
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
-            if live_bus.live_floor_refusal(&ev, snapshot_head).is_some() {
+            if live_bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, snapshot_head, pre_head)).is_some() {
                 return None;
             }
             past_head |= ev.seq > snapshot_head;

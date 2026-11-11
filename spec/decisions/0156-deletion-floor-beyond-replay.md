@@ -123,6 +123,10 @@ that was running when the boundary was recorded.
     head cannot: an out-of-order fan-out, and a subscription-loop backlog that spans a delete, a re-create
     and a new registration.
 
+  A topic's last `onDelete` is never part of a replay (the replay starts after it), so the live path delivers
+  one that committed after the stream's receiver existed even when the replay's snapshot head, read later,
+  covers its seq.
+
   A stream that has not yet read its pre-delete events loses them once the delete reaches its node, and
   receives the onDelete if it was open and authorized to read the object when the delete committed. The per-event read gate judges an event against the object now at the path, which
   a reader may have re-created, so keeping those events would show a re-creator the earlier incarnation's
@@ -138,7 +142,9 @@ that was running when the boundary was recorded.
   D4) it is never recorded on the registration, since `lastOutcome: skipped` would tell the registrant
   that the earlier incarnation published something. On PostgreSQL the claim also consults the log: a pair
   whose event's topic has a committed onDelete with a higher seq is decided without delivery, so no node
-  delivers it even when its local bus has not yet seen the deletion.
+  delivers it even when its local bus has not yet seen the deletion. The log is read after the claim has
+  locked the subscription's cursor rows and before it advances them, so a delete committed while the claim
+  waited is seen; the refused pair still advances the cursor.
 
   *The name.* `pre-delete` (approved with the ADR) reuses the vocabulary of `no-pre-delete-snapshot` and reads plainly in the
   log line. ADR-0146's codes (`quota`, `delegation-bound`, `application-error`, `internal`) do not apply
@@ -156,7 +162,10 @@ that was running when the boundary was recorded.
   mark)`, one batched query per invocation that captured events): a committed onDelete after the mark, a
   prune mark after it, or `marks_floor` past it (everything, fail closed). The drop is conservative: an
   event the worker published after the mid-run delete is dropped too, including its own onCreate when it
-  re-created the path. Hooks the worker fired are unaffected; they ran inside the worker.
+  re-created the path. Hooks the worker fired are unaffected; they ran inside the worker. On PostgreSQL
+  the append itself is the deciding check: one transaction takes the event log's ledger lock, repeats the
+  `deleted_since` read against committed state and only then appends, so a delete that commits in the window
+  after the batched query cannot land an earlier incarnation's event behind its boundary.
 
 - **D9 — No standard change.** The Events draft says a `gap` "MAY carry a `missed` member giving the number
   of events the subscriber did not receive"; excluding events the subscriber was never to receive stays
@@ -245,10 +254,7 @@ then `make plugins-sync` and the lock re-blessed. **Subscriptions** (the verb ch
 2. PostgreSQL bus-signalled gaps (node catch-up) carry a bus-wide distance and can reach a stream that
    opened after the node fell behind. This predates ADR-0143.
 3. A failed PostgreSQL replay read leaves the stream with only the local floor and a count-less `gap`.
-4. D8's database check and the republish's append are separate statements: a delete **and** a re-create
-   that both commit in the milliseconds between them escape the check. Closing it needs an `event_append`
-   parameter that refuses when the topic has a newer onDelete than the mark (restactd#1259).
-5. Delivery-time read gates evaluate the current object, so a reader revoked and then re-granted can still
+4. Delivery-time read gates evaluate the current object, so a reader revoked and then re-granted can still
    see the earlier incarnation (stackumi/restact#78).
 
 ## Testing

@@ -1548,7 +1548,7 @@ fn claim_and_submit(
     // nothing (no phantom min-gap memory on a node that did not fire) and drops its
     // reservation.
     let ids: Vec<&str> = pending.iter().map(|(r, _)| r.id.as_str()).collect();
-    let won = state.coordinator.claim_subscription_fires(&ids, ev.seq);
+    let won = state.coordinator.claim_subscription_fires_on(&ids, ev.seq, &ev.topic);
     let mut fired = 0;
     for ((rec, decision), won) in pending.into_iter().zip(won) {
         if !won {

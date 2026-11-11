@@ -594,6 +594,14 @@ pub trait EventTransport: Send + Sync {
     fn head(&self) -> u64 {
         0
     }
+    /// [`Self::publish`] unless `topic` was deleted after `mark`, with the check and the append under one lock so
+    /// a delete cannot commit between them. `None` when dropped; `Some(0)` when the append failed.
+    fn publish_unless_deleted_since(&self, topic: &str, name: &str, data: &str, mark: u64) -> Option<u64> {
+        match self.deleted_since(&[topic.to_string()], mark) {
+            Some(found) if found.is_empty() => Some(self.publish(topic, name, data, None)),
+            _ => None,
+        }
+    }
     /// Which of `topics` had an `onDelete` committed with a seq above `mark`, or may have lost history past it
     /// (a prune mark above it, or the marks floor above it, which answers every topic). `None` when the log
     /// cannot be read, which callers treat as deleted.
@@ -657,12 +665,25 @@ pub struct EventBus {
 }
 
 /// What [`EventBus::subscribe_live`] hands a stream: the replay, the live receiver, the evicted count, and the
-/// newest seq the replay's snapshot already covered (`0` in-process).
+/// newest seq the replay's snapshot already covered (`0` in-process), and the newest committed seq from before
+/// the receiver existed (`0` in-process).
 pub struct LiveSubscription {
     pub replay: Vec<Event>,
     pub rx: broadcast::Receiver<Event>,
     pub missed: u64,
     pub head: u64,
+    pub pre_head: u64,
+}
+
+/// The head a live event is measured against. A replay never carries a topic's last `onDelete` (it sits at
+/// the deletion floor it starts after), so one that committed after the receiver existed is the stream's to
+/// deliver even when the replay snapshot, taken later, already covers its seq (ADR-0156 D6).
+pub fn live_head_for(ev: &Event, snapshot_head: u64, pre_head: u64) -> u64 {
+    if ev.name == "onDelete" {
+        pre_head.min(snapshot_head)
+    } else {
+        snapshot_head
+    }
 }
 
 /// The most objects one worker run reports as stamped `pending`; a run past it leaves the rest for the
@@ -1138,7 +1159,7 @@ impl EventBus {
     #[cfg(test)]
     pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>) {
         // Unfloored: tests use this to inspect the whole ring, including what precedes a deletion.
-        let (replay, rx, _missed, _head) = self.subscribe_snapshot(topic, after, false);
+        let (replay, rx, _missed, _head, _pre) = self.subscribe_snapshot(topic, after, false);
         (replay, rx)
     }
 
@@ -1153,14 +1174,16 @@ impl EventBus {
 
     /// [`Self::subscribe_with_gap`] for a live stream, which also needs the snapshot head.
     pub fn subscribe_live(&self, topic: &str, after: u64) -> LiveSubscription {
-        let (replay, rx, missed, head) = self.subscribe_snapshot(topic, after, true);
-        LiveSubscription { replay, rx, missed, head }
+        let (replay, rx, missed, head, pre_head) = self.subscribe_snapshot(topic, after, true);
+        LiveSubscription { replay, rx, missed, head, pre_head }
     }
 
-    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool) -> (Vec<Event>, broadcast::Receiver<Event>, u64, u64) {
+    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool) -> (Vec<Event>, broadcast::Receiver<Event>, u64, u64, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
         let chan_cap = self.chan_cap;
+        // Read before the receiver exists, so a row above it can reach the receiver.
+        let pre_head = self.transport.get().map_or(0, |t| t.head());
         // The deletion floor is read under this same lock, so a delete cannot land between the snapshot and
         // the receiver and leave the replay filtered to nothing without a gap (ADR-0156). The `onDelete`
         // itself stays (seq == floor) so a caller still sees the boundary.
@@ -1173,9 +1196,9 @@ impl EventBus {
             Some(t) => {
                 let (mut replay, missed, head) = t.replay_head(topic, after, self.ring_cap, self.ring_max_bytes);
                 replay.retain(|e| e.seq >= floor);
-                (replay, rx, missed, head)
+                (replay, rx, missed, head, pre_head)
             }
-            None => (ring_replay, rx, ring_missed, 0),
+            None => (ring_replay, rx, ring_missed, 0, 0),
         }
     }
 
@@ -1240,15 +1263,20 @@ impl EventBus {
 
     /// Republish one event a worker captured, unless its topic was deleted after `mark` (ADR-0156 D8). In-process
     /// the check and the seq allocation share the rings' lock, so a delete cannot land between them. With a
-    /// transport the check is this node's account only, and a delete and re-create that both commit between
-    /// the caller's database check and the append escape it (restactd#1259). `false` when the event was dropped.
+    /// transport the check here is this node's account only; the transport decides again under its append lock.
+    /// `false` when the event was dropped.
     pub fn publish_unless_deleted_since(&self, topic: &str, name: &str, data: &str, mark: u64) -> bool {
         if self.transport.get().is_some() || self.is_capturing() {
             if self.deleted_since(topic, mark) {
                 return false;
             }
-            self.publish(topic, name, data);
-            return true;
+            return match self.transport.get() {
+                Some(t) => t.publish_unless_deleted_since(topic, name, data, mark).is_some(),
+                None => {
+                    self.publish(topic, name, data);
+                    true
+                }
+            };
         }
         let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0

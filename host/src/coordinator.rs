@@ -146,6 +146,14 @@ pub trait Coordinator: Send + Sync {
         sub_ids.iter().map(|id| self.claim_subscription_fire(id, ev_seq)).collect()
     }
 
+    /// [`Self::claim_subscription_fires`] for an event on `topic`, which also decides under the claim's own row
+    /// lock whether the topic was deleted after `ev_seq`: a subscription so refused still advances its cursor,
+    /// so no node delivers the pair later, but is not reported as won. Only PostgreSQL has a delete a peer can
+    /// commit during the claim; the default has none.
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, _topic: &str) -> Vec<bool> {
+        self.claim_subscription_fires(sub_ids, ev_seq)
+    }
+
     /// Signal peer nodes that the deployment record for `route` changed (a runtime
     /// deploy / remove / policy / property edit), so each peer reloads that route's
     /// in-memory registry entry from the shared store (ADR-0050 cross-node control
@@ -608,6 +616,10 @@ impl Coordinator for FileLockCoordinator {
 
     fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
         self.inner.claim_subscription_fires(sub_ids, ev_seq)
+    }
+
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, topic: &str) -> Vec<bool> {
+        self.inner.claim_subscription_fires_on(sub_ids, ev_seq, topic)
     }
 
     fn notify_registry_change(&self, route: &str) {

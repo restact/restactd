@@ -426,20 +426,8 @@ impl EventTransport for PgEventTransport {
 
     fn deleted_after(&self, topic: &str, seq: u64) -> bool {
         let pool = self.backend.pool();
-        let key = crate::events::topic_key(topic).to_vec();
-        let (t, seq) = (topic.to_string(), i64::try_from(seq).unwrap_or(i64::MAX));
-        let r: io::Result<bool> = self.backend.block(async move {
-            sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
-                     OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
-            )
-            .bind(key)
-            .bind(t)
-            .bind(seq)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)
-        });
+        let (t, seq) = (topic.to_string(), seq);
+        let r: io::Result<bool> = self.backend.block(async move { deleted_after_on(&pool, &t, seq).await });
         r.unwrap_or_else(|e| {
             tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
             true
@@ -448,28 +436,52 @@ impl EventTransport for PgEventTransport {
 
     fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
         let pool = self.backend.pool();
-        let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
-        let names = topics.to_vec();
-        let mark = i64::try_from(mark).unwrap_or(i64::MAX);
-        let r: io::Result<(i64, Vec<String>)> = self.backend.block(async move {
-            sqlx::query_as(
-                "SELECT COALESCE((SELECT marks_floor FROM event_log_ledger LIMIT 1), 0), \
-                        ARRAY(SELECT t.topic FROM unnest($1::bytea[], $2::text[]) AS t(k, topic) \
-                              WHERE EXISTS (SELECT 1 FROM event_log WHERE topic_key = t.k AND topic = t.topic AND name = 'onDelete' AND seq > $3) \
-                                 OR EXISTS (SELECT 1 FROM event_prune_marks m WHERE m.topic_key = t.k AND (m.seq > $3 OR m.del_seq > $3)))",
-            )
-            .bind(keys)
-            .bind(names)
-            .bind(mark)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)
-        });
+        let (names, m) = (topics.to_vec(), mark);
+        let r: io::Result<Vec<String>> = self.backend.block(async move { deleted_since_on(&pool, &names, m).await });
         match r {
-            Ok((floor, found)) => Some(if floor > mark { topics.to_vec() } else { found }),
+            Ok(found) => Some(found),
             Err(e) => {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
                 None
+            }
+        }
+    }
+
+    fn publish_unless_deleted_since(&self, topic: &str, name: &str, data: &str, mark: u64) -> Option<u64> {
+        let pool = self.backend.pool();
+        let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
+        let now = crate::store::now_unix() as i64;
+        let charge = crate::events::event_charge(topic, name, data) as i64;
+        let key = crate::events::topic_key(topic).to_vec();
+        let (max_bytes, max_rows) = (self.bounds.max_bytes as i64, self.bounds.max_rows as i64);
+        let r: io::Result<Option<u64>> = self.backend.block(async move {
+            // Every append holds the ledger row lock, so taking it first means no delete can commit between the
+            // check and the append: the check reads committed state and the append lands behind it.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.map_err(to_io)?;
+            if !deleted_since_on(&mut *tx, std::slice::from_ref(&t), mark).await?.is_empty() {
+                return Ok(None);
+            }
+            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8, NULL)")
+                .bind(&t)
+                .bind(&n)
+                .bind(&d)
+                .bind(now)
+                .bind(charge)
+                .bind(&key[..])
+                .bind(max_bytes)
+                .bind(max_rows)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(Some(seq as u64))
+        });
+        match r {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event publish failed: {e}");
+                Some(0)
             }
         }
     }
@@ -543,6 +555,42 @@ impl EventTransport for PgEventTransport {
             (Vec::new(), if after > 0 { u64::MAX } else { 0 }, 0)
         })
     }
+}
+
+/// Whether an `onDelete` of `topic` is committed above `seq` (a retained row or the one its prune mark kept).
+pub(super) async fn deleted_after_on<'e, E: sqlx::PgExecutor<'e>>(ex: E, topic: &str, seq: u64) -> io::Result<bool> {
+    let key = crate::events::topic_key(topic).to_vec();
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
+             OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
+    )
+    .bind(key)
+    .bind(topic.to_string())
+    .bind(seq)
+    .fetch_one(ex)
+    .await
+    .map_err(to_io)
+}
+
+/// Which of `topics` had an `onDelete` committed above `mark`, or may have lost history past it (a prune mark
+/// above it, or the marks floor above it, which answers every topic).
+async fn deleted_since_on<'e, E: sqlx::PgExecutor<'e>>(ex: E, topics: &[String], mark: u64) -> io::Result<Vec<String>> {
+    let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
+    let mark = i64::try_from(mark).unwrap_or(i64::MAX);
+    let (floor, found): (i64, Vec<String>) = sqlx::query_as(
+        "SELECT COALESCE((SELECT marks_floor FROM event_log_ledger LIMIT 1), 0), \
+                ARRAY(SELECT t.topic FROM unnest($1::bytea[], $2::text[]) AS t(k, topic) \
+                      WHERE EXISTS (SELECT 1 FROM event_log WHERE topic_key = t.k AND topic = t.topic AND name = 'onDelete' AND seq > $3) \
+                         OR EXISTS (SELECT 1 FROM event_prune_marks m WHERE m.topic_key = t.k AND (m.seq > $3 OR m.del_seq > $3)))",
+    )
+    .bind(keys)
+    .bind(topics.to_vec())
+    .bind(mark)
+    .fetch_one(ex)
+    .await
+    .map_err(to_io)?;
+    Ok(if floor > mark { topics.to_vec() } else { found })
 }
 
 /// The cluster's `(epoch, high-water)` mark (ADR-0158 D2), for the transport and for `restactd reown`, which
