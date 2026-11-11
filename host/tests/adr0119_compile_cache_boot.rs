@@ -55,7 +55,7 @@ fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
 
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 fn js_runner() -> Option<PathBuf> {
@@ -344,6 +344,7 @@ fn a_worker_process_never_sweeps() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())
@@ -395,6 +396,7 @@ fn a_worker_without_a_stripe_seed_fails_closed_and_mints_none() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", data.path())

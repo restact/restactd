@@ -185,7 +185,7 @@ builder = builder.register_route(
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
 maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
-[`RouteContext`](../host/src/lib.rs) gives it the method, path, raw query, headers (lowercased;
+[`RouteContext`](../host/src/custom_routes.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, the host-verified caller (`rc.caller()`), and a
 `RouteExecutor` (`rc.exec`), a narrowed
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
@@ -198,8 +198,8 @@ per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a s
 the request's own caller, not to the `&Principal` the call runs as. The quotas follow the
 `&Principal` the call runs as, under the data plane's rules and with no exemption for a route acting
 for the host. `invoke` and a JSON `object_put` count against its `RESTACT_QUOTA_CALLS`, and a JSON
-put is refused once the principal is over its fuel cap. `object_put_blob` is also checked and
-debited against its `RESTACT_QUOTA_STORAGE_BYTES`. To charge the request's caller, pass
+put is refused once the principal is over its fuel cap. `object_put_blob`'s stored bytes are
+held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To charge the request's caller, pass
 `rc.caller()`, the principal the host verified. A write that fires a lifecycle hook charges the
 hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
 second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
@@ -212,7 +212,7 @@ reaches the handler, and a request with no credential runs as anonymous. The hos
 gets `401`), so a route cannot accept its own bearer scheme; other schemes (`Signature`, `Basic`)
 reach the handler. Federation routes then verify their own HTTP signatures and choose the principal;
 a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/v1` would
-shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/lib.rs)
+shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory

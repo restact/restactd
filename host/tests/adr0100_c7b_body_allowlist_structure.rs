@@ -75,7 +75,7 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
     (
         "TARGET_SSE",
         &[SitePin {
-            file: "src/lib.rs",
+            file: "src/sse.rs",
             fragment: "sse subscribe",
             level: "debug",
             target: "TARGET_SSE",
@@ -85,7 +85,7 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
     (
         "TARGET_LIFECYCLE",
         &[SitePin {
-            file: "src/lib.rs",
+            file: "src/server/serve.rs",
             fragment: "shutdown signal received; draining in-flight requests",
             level: "info",
             target: "TARGET_LIFECYCLE",
