@@ -596,8 +596,8 @@ impl WasmtimeExecutor {
     /// — the same `manage` (owner-only) authority a direct `DELETE :verb/code`
     /// requires (ADR-0060 D3) — and refuses the whole delete (`Forbidden`) if any
     /// verb is not the caller's to remove. So an object owner cannot cascade away a
-    /// verb they do not own. The check + the cascade + the data
-    /// delete all run under the object's per-key lock, so the decision can't race a
+    /// verb they do not own. The check + the cascade + the data delete all run
+    /// under the object's per-key lock, so the decision can't race a
     /// concurrent mutation (SEC-6 / TOCTOU). A deploy of a definition anchored at this
     /// object, under a coupled object-binding mode, takes the same object lock
     /// (`management.rs`, before its verb key), so a deploy and this delete serialize: the
