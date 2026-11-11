@@ -35,7 +35,7 @@ done
 # A Location is a URI reference: resolve it against the request URL (RFC 3986 section 5),
 # not by joining text. A path starting with / replaces the path of the base, so the prefix
 # is the server's to write; an absolute URL is used as given.
-origin_of() { printf '%s\n' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://[^/?\#]*).*#\1#' | tr 'A-Z' 'a-z'; }
+origin_of() { printf '%s\n' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://[^/?\#]*).*#\1#' | tr '[:upper:]' '[:lower:]'; }
 BASE_ORIGIN="$(origin_of "$BASE")"
 case "$OP" in
   http://*|https://*) URL="$OP" ;;
