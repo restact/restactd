@@ -262,3 +262,24 @@ pub fn long_named_trap(name_len: usize) -> Vec<u8> {
         &format!("(call ${name} (i32.const 40)) i32.const 0"),
     )
 }
+
+/// Grows memory one page at a time, `attempts` times, and answers how many grows were served as
+/// four little-endian bytes.
+pub fn grow_in_steps(attempts: u32) -> Vec<u8> {
+    core_verb(
+        "",
+        &format!(
+            "(local $n i32) (local $i i32)
+         (loop $l
+           (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1))
+             (then (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+           (local.set $i (i32.add (local.get $i) (i32.const 1)))
+           (br_if $l (i32.lt_u (local.get $i) (i32.const {attempts}))))
+         (i32.store (i32.const 640) (local.get $n))
+         (i32.store8 (i32.const 512) (i32.const 0))
+         (i32.store (i32.const 516) (i32.const 640))
+         (i32.store (i32.const 520) (i32.const 4))
+         i32.const 512"
+        ),
+    )
+}

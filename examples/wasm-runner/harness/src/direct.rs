@@ -1,7 +1,8 @@
 //! "Direct" mode: a verb run natively under restactd's engine shape, with the same doubles. It is
 //! the reference side of every parity test. It shares restactd's engine config, import policy,
 //! trap classification (limiter denial, fuel, stack overflow) and limiter accounting for memory
-//! and tables, with the table cap fixed at 100,000 elements rather than read from configuration.
+//! and tables, with the table cap fixed at 100,000 elements rather than read from configuration, and
+//! restactd's 10,000-handle cap on the resource table and the store.
 //! It does not share the linker's clamps on the monotonic clock, output streams and poll, so a
 //! test of those must not read direct mode as "what restactd answers".
 use std::sync::OnceLock;

@@ -2,8 +2,25 @@
 //! and answers four little-endian bytes: the number the cell reports (a length, a result
 //! discriminant or a permit). A refusal is a trap, so a test tells "served" from "refused" by the
 //! answer. The caps are restactd's, and the tests pin the edges its own allocation-cap cells measure.
+/// Where a fixture's `body` runs: in `invoke`, or in the core module's start function, which
+/// executes at instantiation, before `invoke` is reachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Invoke,
+    Start,
+}
+
 /// A verb whose `invoke` runs `body` and returns the 4 bytes at `$out` (`$h`, little endian) as its output.
 pub fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, inst: &str) -> Vec<u8> {
+    component_in(Mode::Invoke, imports, lowers, core_imports, body, inst)
+}
+
+/// [`component`] with `body` placed per `mode`. Both functions declare the locals `$h $n $a $b $c`.
+pub fn component_in(mode: Mode, imports: &str, lowers: &str, core_imports: &str, body: &str, inst: &str) -> Vec<u8> {
+    let (invoke_body, start) = match mode {
+        Mode::Invoke => (body, String::new()),
+        Mode::Start => ("", format!("(func $st (local $h i32) (local $n i32) (local $a i32) (local $b i32) (local $c i32)\n      {body})\n    (start $st)")),
+    };
     let src = format!(
         r#"(component
   {imports}
@@ -14,8 +31,9 @@ pub fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, in
   (core module $m
     {core_imports}
     (import "libc" "memory" (memory 256))
-    (func (export "invoke") (param i32 i32) (result i32) (local $h i32) (local $n i32)
-      {body}
+    {start}
+    (func (export "invoke") (param i32 i32) (result i32) (local $h i32) (local $n i32) (local $a i32) (local $b i32) (local $c i32)
+      {invoke_body}
       i32.const 0 i32.const 0 i32.store
       i32.const 4 i32.const 16 i32.store
       i32.const 8 i32.const 4 i32.store
@@ -34,8 +52,14 @@ pub fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, in
 
 /// Calls `get-random-bytes(len)` (or the insecure twin) and returns the length of the list it got back.
 pub fn random(len: u64, insecure: bool) -> Vec<u8> {
+    random_in(Mode::Invoke, len, insecure)
+}
+
+/// [`random`] with the call made in `mode`.
+pub fn random_in(mode: Mode, len: u64, insecure: bool) -> Vec<u8> {
     let (iface, func) = if insecure { ("insecure", "get-insecure-random-bytes") } else { ("random", "get-random-bytes") };
-    component(
+    component_in(
+        mode,
         &format!(r#"(import "wasi:random/{iface}@0.2.0" (instance $r (export "{func}" (func (param "len" u64) (result (list u8))))))"#),
         &format!(r#"(core func $g (canon lower (func $r "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#),
         r#"(import "h" "g" (func $g (param i64 i32)))"#,
@@ -47,7 +71,13 @@ pub fn random(len: u64, insecure: bool) -> Vec<u8> {
 
 /// Creates `n` live `output-stream` handles through `wasi:cli/stdout.get-stdout`, never dropping one.
 pub fn handles(n: u32) -> Vec<u8> {
-    component(
+    handles_in(Mode::Invoke, n)
+}
+
+/// [`handles`] with the loop run in `mode`.
+pub fn handles_in(mode: Mode, n: u32) -> Vec<u8> {
+    component_in(
+        mode,
         r#"(import "wasi:io/streams@0.2.0" (instance $s (export "output-stream" (type $os (sub resource)))))
   (alias export $s "output-stream" (type $out))
   (import "wasi:cli/stdout@0.2.0" (instance $so
@@ -114,7 +144,13 @@ pub fn write(n: u32) -> Vec<u8> {
 
 /// `write` for `[method]output-stream.<method>` (`write` or `blocking-write-and-flush`: same signature).
 pub fn write_method(method: &str, n: u32) -> Vec<u8> {
-    component(
+    write_method_in(Mode::Invoke, method, n)
+}
+
+/// [`write_method`] with the call made in `mode`.
+pub fn write_method_in(mode: Mode, method: &str, n: u32) -> Vec<u8> {
+    component_in(
+        mode,
         &r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
   (alias export $e "error" (type $error))
   (import "wasi:io/streams@0.2.0" (instance $s
@@ -251,3 +287,160 @@ pub fn check_write() -> Vec<u8> {
     )
 }
 
+
+
+/// `exit(ok)`, called in `mode`.
+pub fn exit_ok(mode: Mode) -> Vec<u8> {
+    component_in(
+        mode,
+        r#"(import "wasi:cli/exit@0.2.0" (instance $x (export "exit" (func (param "status" (result))))))"#,
+        r#"(core func $e (canon lower (func $x "exit")))"#,
+        r#"(import "h" "e" (func $e (param i32)))"#,
+        "i32.const 0 call $e",
+        r#"(with "h" (instance (export "e" (func $e))))"#,
+    )
+}
+
+/// `n` live `subscribe-duration(0)` pollables, none dropped.
+pub fn clock_pollables(n: u32) -> Vec<u8> {
+    component(
+        r#"(import "wasi:io/poll@0.2.0" (instance $poll (export "pollable" (type $p (sub resource)))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (export "subscribe-duration" (func (param "when" u64) (result (own $pe))))))"#,
+        r#"(core func $sub (canon lower (func $clk "subscribe-duration")))"#,
+        r#"(import "h" "sub" (func $sub (param i64) (result i32)))"#,
+        &format!("(loop $l i64.const 0 call $sub local.set $h local.get $n i32.const 1 i32.add local.tee $n i32.const {n} i32.lt_u br_if $l)"),
+        r#"(with "h" (instance (export "sub" (func $sub))))"#,
+    )
+}
+
+/// The io and cli imports the stream fixtures share: both stream types with `subscribe`, `splice` and
+/// `blocking-splice`, `poll`, and the three standard handles.
+const STREAM_IMPORTS: &str = r#"(import "wasi:io/error@0.2.0" (instance $e (export "error" (type $er (sub resource)))))
+  (alias export $e "error" (type $error))
+  (import "wasi:io/poll@0.2.0" (instance $poll
+    (export "pollable" (type $p (sub resource)))
+    (export "poll" (func (param "in" (list (borrow $p))) (result (list u32))))))
+  (alias export $poll "pollable" (type $pollable))
+  (import "wasi:io/streams@0.2.0" (instance $s
+    (alias outer 1 $error (type $er))
+    (export "error" (type $ee (eq $er)))
+    (alias outer 1 $pollable (type $pp))
+    (export "pollable" (type $pe (eq $pp)))
+    (type $se (variant (case "last-operation-failed" (own $ee)) (case "closed")))
+    (export "stream-error" (type $see (eq $se)))
+    (export "input-stream" (type $is (sub resource)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.subscribe" (func (param "self" (borrow $os)) (result (own $pe))))
+    (export "[method]input-stream.subscribe" (func (param "self" (borrow $is)) (result (own $pe))))
+    (export "[method]output-stream.splice" (func (param "self" (borrow $os)) (param "src" (borrow $is)) (param "len" u64) (result (result u64 (error $see)))))
+    (export "[method]output-stream.blocking-splice" (func (param "self" (borrow $os)) (param "src" (borrow $is)) (param "len" u64) (result (result u64 (error $see)))))))
+  (alias export $s "output-stream" (type $out))
+  (alias export $s "input-stream" (type $in))
+  (import "wasi:cli/stdout@0.2.0" (instance $so
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stdout" (func (result (own $oe))))))
+  (import "wasi:cli/stderr@0.2.0" (instance $se2
+    (alias outer 1 $out (type $o))
+    (export "output-stream" (type $oe (eq $o)))
+    (export "get-stderr" (func (result (own $oe))))))
+  (import "wasi:cli/stdin@0.2.0" (instance $si
+    (alias outer 1 $in (type $i))
+    (export "input-stream" (type $ie (eq $i)))
+    (export "get-stdin" (func (result (own $ie))))))"#;
+
+/// The core funcs every stream fixture lowers; unused ones cost nothing.
+const STREAM_LOWERS: &str = r#"(core func $getout (canon lower (func $so "get-stdout")))
+  (core func $geterr (canon lower (func $se2 "get-stderr")))
+  (core func $getin (canon lower (func $si "get-stdin")))
+  (core func $subo (canon lower (func $s "[method]output-stream.subscribe")))
+  (core func $subi (canon lower (func $s "[method]input-stream.subscribe")))
+  (core func $poll (canon lower (func $poll "poll") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))
+  (core func $splice (canon lower (func $s "[method]output-stream.splice") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))
+  (core func $bsplice (canon lower (func $s "[method]output-stream.blocking-splice") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))
+  (core func $dropo (canon resource.drop $out))
+  (core func $dropi (canon resource.drop $in))
+  (core func $dropp (canon resource.drop $pollable))"#;
+
+const STREAM_CORE_IMPORTS: &str = r#"(import "h" "getout" (func $getout (result i32)))
+    (import "h" "geterr" (func $geterr (result i32)))
+    (import "h" "getin" (func $getin (result i32)))
+    (import "h" "subo" (func $subo (param i32) (result i32)))
+    (import "h" "subi" (func $subi (param i32) (result i32)))
+    (import "h" "poll" (func $poll (param i32 i32 i32)))
+    (import "h" "splice" (func $splice (param i32 i32 i64 i32)))
+    (import "h" "bsplice" (func $bsplice (param i32 i32 i64 i32)))
+    (import "h" "dropo" (func $dropo (param i32)))
+    (import "h" "dropi" (func $dropi (param i32)))
+    (import "h" "dropp" (func $dropp (param i32)))"#;
+
+const STREAM_INST: &str = r#"(with "h" (instance
+      (export "getout" (func $getout)) (export "geterr" (func $geterr)) (export "getin" (func $getin))
+      (export "subo" (func $subo)) (export "subi" (func $subi)) (export "poll" (func $poll))
+      (export "splice" (func $splice)) (export "bsplice" (func $bsplice))
+      (export "dropo" (func $dropo)) (export "dropi" (func $dropi)) (export "dropp" (func $dropp))))"#;
+
+fn streams(body: &str) -> Vec<u8> {
+    component(STREAM_IMPORTS, STREAM_LOWERS, STREAM_CORE_IMPORTS, body, STREAM_INST)
+}
+
+/// Opens stdout, then stderr, subscribes to stderr then stdout and `poll`s that list. The output
+/// packs the answer: its length, then its first and second element, a byte each.
+pub fn poll_order() -> Vec<u8> {
+    streams(
+        "call $getout local.set $a
+      call $geterr local.set $b
+      local.get $b call $subo local.set $c
+      i32.const 131072 local.get $c i32.store
+      local.get $a call $subo local.set $c
+      i32.const 131076 local.get $c i32.store
+      i32.const 131072 i32.const 2 i32.const 64 call $poll
+      (i32.or
+        (i32.or (i32.load (i32.const 68))
+                (i32.shl (i32.load (i32.load (i32.const 64))) (i32.const 8)))
+        (i32.shl (i32.load (i32.add (i32.load (i32.const 64)) (i32.const 4))) (i32.const 16)))
+      local.set $h",
+    )
+}
+
+/// Which standard stream a fixture drops.
+#[derive(Clone, Copy, Debug)]
+pub enum Std {
+    Stdout,
+    Stderr,
+    Stdin,
+}
+
+/// Takes `which`, subscribes to it and drops the stream. With `pollable_first` the pollable is
+/// dropped before the stream (the legal order); otherwise it is still alive when the stream goes.
+pub fn drop_stream(which: Std, pollable_first: bool) -> Vec<u8> {
+    let (get, sub, drop) = match which {
+        Std::Stdout => ("$getout", "$subo", "$dropo"),
+        Std::Stderr => ("$geterr", "$subo", "$dropo"),
+        Std::Stdin => ("$getin", "$subi", "$dropi"),
+    };
+    let release = if pollable_first { "local.get $c call $dropp" } else { "" };
+    streams(&format!(
+        "call {get} local.set $a
+      local.get $a call {sub} local.set $c
+      {release}
+      local.get $a call {drop}"
+    ))
+}
+
+/// `splice(stdout, stdin, len)`, or `blocking-splice` with `blocking`. The output packs the result:
+/// the tag in the low byte, the `u64` result's low word (or the error tag) above it.
+pub fn splice(blocking: bool, len: u64) -> Vec<u8> {
+    let call = if blocking { "$bsplice" } else { "$splice" };
+    streams(&format!(
+        "call $getout local.set $a
+      call $getin local.set $b
+      local.get $a local.get $b i64.const {len} i32.const 64 call {call}
+      (i32.or (i32.load8_u (i32.const 64)) (i32.shl (i32.load (i32.const 72)) (i32.const 8)))
+      local.set $h"
+    ))
+}

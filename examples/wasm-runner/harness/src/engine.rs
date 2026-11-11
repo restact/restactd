@@ -57,6 +57,10 @@ pub fn ticking(engine: Engine) -> Engine {
 
 /// The caps one store enforces. `denied` records that the limiter refused a growth, which is how a
 /// trap is told apart from a memory-limit.
+/// restactd's per-store cap on live host handles (`WasiLimits.handles`), applied to the table and to
+/// the store's component handles.
+pub const RESTACTD_HANDLES: usize = 10_000;
+
 pub struct Caps {
     pub memory: usize,
     pub denied: bool,
@@ -252,8 +256,8 @@ impl Reply {
 pub const OUTER_TRAP: &str = "harness-outer-trap";
 pub const OUTER_SETUP: &str = "harness-setup";
 
-/// Run one frame. With `classify`, a trap is mapped as restactd maps it: a limiter denial first,
-/// then fuel, then any other trap.
+/// Run one frame. With `classify`, the store gets restactd's handle caps and a trap is mapped as
+/// restactd maps it: a limiter denial first, then fuel, then any other trap.
 #[allow(clippy::too_many_arguments)]
 pub fn invoke(
     engine: &Engine,
@@ -297,6 +301,12 @@ fn invoke_here(
         State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory), wait_clamp_ns: env.wait_clamp_ns },
     );
     store.limiter(|s| &mut s.caps);
+    if classify {
+        // `classify` marks the restactd-shaped path, which holds the table and the store to the
+        // handle cap as `instantiate_and_call` does.
+        store.data_mut().table.set_max_capacity(RESTACTD_HANDLES);
+        store.set_max_component_handles(RESTACTD_HANDLES);
+    }
     store.set_epoch_deadline(deadline_secs());
     if let Some(f) = fuel {
         store.set_fuel(f).expect("fuel metering is on");
