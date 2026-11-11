@@ -12,31 +12,28 @@ use axum::http::{header, Request, StatusCode};
 use std::path::PathBuf;
 use tower::ServiceExt;
 
-const INVOCATION_ERROR: &str = r#"(record (field "code" string) (field "message" string))"#;
-
 /// A component importing one function of a host interface with the exact signature `wit/http.wit`
 /// gives it. The linker checks the signature, so an undefined interface and a mistyped one both fail.
 fn importing(interface: &str, func: &str, sig: &str) -> Vec<u8> {
-    wat::parse_str(format!(r#"(component (import "rest-act:plugin/{interface}@0.1.0" (instance (export "{func}" (func {sig})))))"#))
+    wat::parse_str(format!(r#"(component (import "rest-act:plugin/{interface}@0.1.0" (instance (type $e (record (field "code" string) (field "message" string))) (export "invocation-error" (type $e2 (eq $e))) (export "{func}" (func {sig})))))"#))
         .expect("fixture is valid WAT")
 }
 
 fn http_surface() -> Vec<(&'static str, Vec<u8>)> {
-    let err = INVOCATION_ERROR;
     vec![
         ("request.method", importing("request", "method", "(result string)")),
         (
             "request.header",
-            importing("request", "header", &format!(r#"(param "name" string) (result (result (option string) (error {err})))"#)),
+            importing("request", "header", r#"(param "name" string) (result (result (option string) (error $e2)))"#),
         ),
-        ("response.set-status", importing("response", "set-status", &format!(r#"(param "status" u16) (result (result (error {err})))"#))),
+        ("response.set-status", importing("response", "set-status", r#"(param "status" u16) (result (result (error $e2)))"#)),
         (
             "response.set-header",
-            importing("response", "set-header", &format!(r#"(param "name" string) (param "value" string) (result (result (error {err})))"#)),
+            importing("response", "set-header", r#"(param "name" string) (param "value" string) (result (result (error $e2)))"#),
         ),
         (
             "response.set-content-type",
-            importing("response", "set-content-type", &format!(r#"(param "value" string) (result (result (error {err})))"#)),
+            importing("response", "set-content-type", r#"(param "value" string) (result (result (error $e2)))"#),
         ),
     ]
 }
@@ -45,7 +42,7 @@ fn http_surface() -> Vec<(&'static str, Vec<u8>)> {
 fn the_linker_defines_every_request_and_response_function() {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn Store>).expect("executor");
     for (what, bytes) in http_surface() {
-        let component = wasmtime::component::Component::new(&exec.ctx.engine, &bytes).expect("fixture compiles");
+        let component = crate::compile_cache::load_component(None, &exec.ctx.engine, &bytes).expect("fixture compiles");
         if let Err(e) = exec.ctx.linker.instantiate_pre(&component) {
             panic!("the linker must define {what} with the signature wit/http.wit gives it: {e:#}");
         }
