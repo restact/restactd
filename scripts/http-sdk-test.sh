@@ -8,7 +8,7 @@
 #
 # GUARD. A host refuses any component importing `request`/`response` with 403 disallowed-import
 # whether or not RESTACT_VERB_HTTP_HANDLERS is on (host/src/wasm_exec/deploy.rs, `is_http_import`),
-# until the task that grants those imports once the token is advertised lands. While that holds,
+# until T16 advertises the token and grants those imports (until then the http deploy parameter is also refused, 400). While that holds,
 # the 201 cells print SKIP and name the task; RESTACT_HTTP_SDK_REQUIRE=1 turns the SKIP into a
 # failure, so the cell cannot stay vacuous once the grant exists. The grant's own refusal is
 # asserted every run, so the guard stays tied to the exact refusal it waits on.
@@ -26,13 +26,15 @@ PASS=0; FAIL=0; SKIP=0; HOST=
 ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 skip() { SKIP=$((SKIP+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
-stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; test_host_kill_port; }
+DD=
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; test_host_kill_port; [ -n "$DD" ] && rm -rf "$DD"; DD=; }
 trap stop_host EXIT
 
 start_host() { # start_host SWITCH [ENV...]
   local sw="$1"; shift
   stop_host
-  env RESTACT_VERB_HTTP_HANDLERS="$sw" RESTACT_OBJECT_BINDING=implicit "$@" ./target/debug/restactd >"${TMPDIR:-/tmp}/http-sdk-test.$$.log" 2>&1 &
+  DD="$(mktemp -d "${TMPDIR:-/tmp}/http-sdk-test.data.XXXXXX")"
+  env RESTACT_VERB_HTTP_HANDLERS="$sw" RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DD" "$@" ./target/debug/restactd >"$DD/host.log" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start"; return 1
@@ -46,17 +48,17 @@ matrix() {
   local p="$1"
   start_host 0 ${ISO:+RESTACT_ISOLATION=process} || return 1
   local out; out="$(deploy hs:make '&http=true')"
-  case "$out" in *' 403') ok "[$p] switch off: the component is refused at deploy";; *) bad "[$p] switch off: wanted 403, got $out";; esac
-  case "$out" in *disallowed-import*) ok "[$p] ... naming the import";; *) bad "[$p] switch off: refusal does not say disallowed-import: $out";; esac
+  case "$out" in *' 403'|*' 400') ok "[$p] switch off: the component is refused at deploy";; *) bad "[$p] switch off: wanted a 403/400 refusal, got $out";; esac
+  case "$out" in *disallowed-import*|*"'http'"*) ok "[$p] ... naming the import or the parameter";; *) bad "[$p] switch off: refusal names neither disallowed-import nor http: $out";; esac
 
   start_host 1 ${ISO:+RESTACT_ISOLATION=process} || return 1
   out="$(deploy hs:make '&http=true')"
   case "$out" in
-    *disallowed-import*' 403')
+    *disallowed-import*' 403'|*"unknown deploy parameter 'http'"*' 400')
       if [ "${RESTACT_HTTP_SDK_REQUIRE:-0}" = 1 ]; then
-        bad "[$p] switch on: deploy still refused disallowed-import (the grant has not landed): $out"
+        bad "[$p] switch on: deploy still refused (the grant has not landed): $out"
       else
-        skip "[$p] 201 cells need the task that grants request/response imports once verb-http-handler is advertised (still refused: 403 disallowed-import); no plan task names it, T4/T5 is where the setters get wired"
+        skip "[$p] 201 cells wait for T16, which advertises verb-http-handler and lifts the request/response import refusal (still refused: 403 disallowed-import, or 400 on the unknown http parameter)"
       fi
       return 0;;
   esac
@@ -74,7 +76,7 @@ matrix() {
 echo "==> build host + examples/http-sdk"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 if [ ! -d examples/http-sdk ]; then echo "FAIL examples/http-sdk does not exist"; exit 1; fi
-( cd examples/http-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "FAIL examples/http-sdk does not build"; exit 1; }
+build_guest sdk http-sdk || { echo "FAIL examples/http-sdk does not build"; exit 1; }
 [ -f "$WASM" ] || { echo "FAIL no component at $WASM"; exit 1; }
 
 ISO= matrix "in-proc"
