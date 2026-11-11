@@ -633,6 +633,63 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] the listing shows exactly the control's operation" || bad "[$p] expected exactly one operation, got $n: '$g2'"
+  # A key that is not visible ASCII is not a valid Structured Field String: refused 400 invalid-input
+  # naming the header, never dropped (a dropped key would let the retry run the verb twice). The
+  # sleeper would take 1.5 s, so a fast 400 also proves no run; a repeat is 400 again (no claim).
+  local knu kob
+  knu=$'caf\303\251-1'; kob=$'k\351y-1'
+  for kk in "$knu" "$kob"; do
+    g2="$(curl -gs -m 5 -w '\n%{http_code} %{time_total}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:1500' "$B/v1/ik:sleep")"
+    t="${g2##*$'\n'}"
+    case "$t" in 400\ *) ok "[$p] a non-ASCII key -> 400" ;; *) bad "[$p] a non-ASCII key: wanted 400, got '$t'" ;; esac
+    case "$g2" in *invalid-input*) ok "[$p] the non-ASCII refusal is invalid-input" ;; *) bad "[$p] non-ASCII refusal is not invalid-input: '$g2'" ;; esac
+    case "$g2" in *[Ii]dempotency-[Kk]ey*) ok "[$p] the non-ASCII refusal names the header" ;; *) bad "[$p] non-ASCII refusal does not name the header: '$g2'" ;; esac
+    awk -v t="${t#* }" 'BEGIN{exit !(t<1.0)}' && ok "[$p] the non-ASCII request did not run the verb" || bad "[$p] the non-ASCII request took ${t#* }s, so the verb ran"
+    code "[$p] a repeat of the non-ASCII key is 400 again (no claim left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kk" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  done
+  code "[$p] a non-ASCII key with respond-async -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $knu" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
+  n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
+  [ "$n" -eq 1 ] && ok "[$p] the refused non-ASCII async request created no operation" || bad "[$p] expected still one operation, got $n: '$g2'"
+  # A respond-async repeat with the same key replays the original 202 (same Location and body) and
+  # starts no second operation; another route or another caller with the key is a different key.
+  # Each replay cell compares against the first response, so a host that starts a second operation
+  # cannot pass.
+  local Bk r1 r2 l1 l2 l3 l4 b1 b2 lr
+  Bk="$(mint bob)"
+  code "[$p] alice deploys a second sleeper route" 201 -X POST -H "Authorization: Bearer $A" --data-binary @"$CLOCK" "$B/v1/modules?verb=ik:sleep2&kind=action&exec=public&wall_ms=10000"
+  r1="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/v1/ik:sleep" | tr -d '\r')"
+  case "$r1" in HTTP/*" 202"*) ok "[$p] the keyed async POST -> 202" ;; *) bad "[$p] the keyed async POST: '$(printf '%s' "$r1" | head -1)'" ;; esac
+  l1="$(printf '%s' "$r1" | sed -n 's/^[Ll]ocation: *//p')"; b1="$(printf '%s' "$r1" | tail -1)"
+  [ -n "$l1" ] && ok "[$p] the 202 carries a Location" || bad "[$p] the 202 has no Location"
+  r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:600' "$B/v1/ik:sleep" | tr -d '\r')"
+  case "$r2" in HTTP/*" 202"*) ok "[$p] the keyed async repeat -> 202" ;; *) bad "[$p] the keyed async repeat: '$(printf '%s' "$r2" | head -1)'" ;; esac
+  l2="$(printf '%s' "$r2" | sed -n 's/^[Ll]ocation: *//p')"; b2="$(printf '%s' "$r2" | tail -1)"
+  [ "$l1" = "$l2" ] && ok "[$p] the repeat names the original operation" || bad "[$p] repeat Location '$l2' differs from '$l1'"
+  [ "$b1" = "$b2" ] && ok "[$p] the repeat body is the original body" || bad "[$p] repeat body '$b2' differs from '$b1'"
+  l3="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep2" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
+  [ -n "$l3" ] && [ "$l3" != "$l1" ] && ok "[$p] the same key on another route is another operation" || bad "[$p] another route: Location '$l3' (first '$l1')"
+  l4="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $Bk" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep" | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')"
+  [ -n "$l4" ] && [ "$l4" != "$l1" ] && ok "[$p] the same key for another caller is another operation" || bad "[$p] another caller: Location '$l4' (first '$l1')"
+  for i in $(seq 1 50); do
+    g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B$l1")"
+    case "$g2" in *'"done": true'*|*'"done":true'*) break ;; esac
+    sleep 0.1
+  done
+  r2="$(curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-1' --data-binary 'sleep:10' "$B/v1/ik:sleep" | tr -d '\r')"
+  case "$r2" in HTTP/*" 202"*) ok "[$p] a repeat after the operation settled -> 202" ;; *) bad "[$p] settled repeat: '$(printf '%s' "$r2" | head -1)'" ;; esac
+  [ "$(printf '%s' "$r2" | sed -n 's/^[Ll]ocation: *//p')" = "$l1" ] && ok "[$p] the settled repeat still names the original operation" || bad "[$p] settled repeat Location differs from '$l1'"
+  g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
+  n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
+  [ "$n" -eq 3 ] && ok "[$p] alice has exactly three operations (control, ak-1 on two routes)" || bad "[$p] expected three operations, got $n: '$g2'"
+  # Concurrent repeats: one operation (a loser replays the 202 or is refused 409 while the claim is pending).
+  lr="$(for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/v1/ik:sleep" | tr -d '\r' & done; wait)"
+  n="$(printf '%s' "$lr" | sed -n 's/^[Ll]ocation: *//p' | sort -u | wc -l)"
+  [ "$n" -eq 1 ] && ok "[$p] six concurrent keyed async POSTs name one operation" || bad "[$p] concurrent repeats named $n operations: '$lr'"
+  sleep 0.5
+  g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
+  n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
+  [ "$n" -eq 4 ] && ok "[$p] the race added exactly one operation" || bad "[$p] expected four operations after the race, got $n: '$g2'"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$PI_DATA"
