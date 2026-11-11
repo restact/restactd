@@ -149,10 +149,9 @@ run_dir_init spike; LOG="$RUN_DIR/host.log"
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
-# SIGTERM (graceful) on exit. Under RESTACT_TEST_GRACEFUL (the coverage harness) also WAIT
-# for the host to finish draining + writing its profraw, so an instrumented binary's
-# coverage counters are flushed before the report runs (a not-waited or SIGKILL'd host
-# leaves a 0-byte profraw).
+# SIGTERM (graceful) on exit, then WAIT for the host to finish draining and writing its profraw, so the log
+# is closed and an instrumented binary's coverage counters are flushed (a not-waited or SIGKILL'd host leaves
+# a 0-byte profraw).
 spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
 trap spike_cleanup EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
