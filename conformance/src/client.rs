@@ -41,6 +41,14 @@ pub fn resolve_ref(request_url: &str, reference: &str) -> String {
     }
 }
 
+/// The resource id in a `Location`: the last non-empty path segment of the reference resolved
+/// against the request URL, ignoring query, fragment and a trailing slash. `None` when there is
+/// no segment to take.
+pub fn location_id(request_url: &str, location: &str) -> Option<String> {
+    let u = url::Url::parse(&resolve_ref(request_url, location)).ok()?;
+    u.path_segments()?.rfind(|s| !s.is_empty()).map(String::from)
+}
+
 /// `scheme://host:port` of a URL, for the same-origin test before a token is attached.
 fn origin_of(u: &str) -> Option<String> {
     url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization())
@@ -209,6 +217,11 @@ impl Client {
             req = req.header(*k, *v);
         }
         req
+    }
+
+    /// The id of the resource a `Location` names, resolved against the request made to `from_path`.
+    pub fn location_id(&self, location: &str, from_path: &str) -> Option<String> {
+        location_id(&join_base(&self.base, from_path), location)
     }
 
     /// Send to `reference` (a `Location` or a discovery member) resolved against the URL of the
@@ -523,5 +536,16 @@ mod tests {
         assert_eq!(resolve_ref(req, ""), "http://h/restact/v1/a:act?x=1");
         assert_eq!(resolve_ref(req, "/restact/./g"), "http://h/restact/g");
         assert_eq!(resolve_ref(req, "g/../h"), "http://h/restact/v1/h");
+    }
+
+    #[test]
+    fn location_id_is_the_last_non_empty_path_segment() {
+        let req = "http://h/restact/v1/conf:run";
+        assert_eq!(location_id(req, "/restact/operations/7/").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "/restact/operations/7?x=1#f").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "http://h/restact/operations/7").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "../operations/7").as_deref(), Some("7"));
+        assert_eq!(location_id(req, "http://h/").as_deref(), None);
+        assert_eq!(location_id(req, "//").as_deref(), None);
     }
 }

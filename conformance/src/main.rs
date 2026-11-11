@@ -4858,8 +4858,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", ah.as_str())], None)?, 200)?;
         // The LISTING is owner-scoped the same way (ADR-0049): alice's op
         // appears in her /operations and never in bob's.
-        let started: serde_json::Value = serde_json::from_str(&start.body).map_err(|e| format!("202 body JSON: {e}"))?;
-        let id = started["callId"].as_str().filter(|s| !s.is_empty()).ok_or("202 body has no callId")?;
+        let id = c
+            .location_id(&loc, "/v1/conf:run")
+            .ok_or_else(|| format!("the Location {loc:?} names no operation id"))?;
+        let id = id.as_str();
         let mine = c.send("GET", "/operations", &[("authorization", ah.as_str())], None)?;
         if mine.status == 404 {
             return Ok(()); // pre-ADR-0049 host: no listing route, nothing to scope
