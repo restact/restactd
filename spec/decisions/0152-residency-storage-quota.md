@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [44, 52, 57, 129, 151]
+amends: [44, 52, 57, 129, 151, 160]
 summary: >-
   RESTACT_QUOTA_STORAGE_BYTES caps the binary-value bytes each owner holds, replacing the per-node
   write meter. Each store keeps the bytes beside the ADR-0129 object count, moved by every write, so

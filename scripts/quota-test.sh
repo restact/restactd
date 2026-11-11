@@ -363,7 +363,7 @@ grep -q 'per-request worker process' "$LOG" || true
 # process isolation: that leg proves the parent handed the worker the resolved cap (a worker with
 # no cap, or the wrong one, fails the cells), and the in-invocation refusal proves the per-tree ledger.
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 SIXTY_FILE="$(mktemp "${TMPDIR:-/tmp}/restact-quota-60.XXXXXX")"
 head -c 60 /dev/zero | tr '\0' 'a' > "$SIXTY_FILE"
 sq_refused() { # sq_refused <desc> <curl-args...>: 429, code quota, storage in the detail, no Retry-After
