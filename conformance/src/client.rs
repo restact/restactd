@@ -236,9 +236,12 @@ impl Client {
     ) -> Result<Resp, String> {
         let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
         let target = resolve_ref(&from, reference);
-        // A reference to another origin never carries the bearer token.
+        // A reference to another origin carries no credentials: neither the client's token nor an
+        // explicit authorization header, or a hostile server could harvest them with a `Location`.
         if origin_of(&target) != origin_of(&from) {
-            return self.anonymous().send(method, &target, headers, body);
+            let kept: Vec<(&str, &str)> =
+                headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("authorization")).copied().collect();
+            return self.anonymous().send(method, &target, &kept, body);
         }
         self.send(method, &target, headers, body)
     }
@@ -405,9 +408,6 @@ mod tests {
     // A base URL may carry a path prefix. Paths the runner writes are joined to it as text;
     // a URI reference the server returned (`Location`, `service.openapi`) resolves against the
     // URL of the request that returned it. Resolving a path as a reference drops the prefix.
-    // Pinned API: `join_base(base, path) -> String`, `resolve_ref(request_url, reference) ->
-    // String`, and `Client::send_ref(method, reference, from_path, headers, body)`, which sends to
-    // `reference` resolved against the URL of the request made to `from_path`.
 
     #[test]
     fn join_base_appends_the_path_to_a_prefixed_base_as_text() {
@@ -547,5 +547,31 @@ mod tests {
         assert_eq!(location_id(req, "../operations/7").as_deref(), Some("7"));
         assert_eq!(location_id(req, "http://h/").as_deref(), None);
         assert_eq!(location_id(req, "//").as_deref(), None);
+    }
+
+    #[test]
+    fn an_off_origin_reference_carries_no_authorization_header() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = head.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                *sink.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let c = Client::new("http://127.0.0.1:1/restact".into(), Some("secret-token".into()));
+        let r = c
+            .send_ref("GET", &format!("http://{addr}/x"), "/v1/a", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+            .expect("send");
+        assert_eq!(r.status, 200);
+        let head = head.lock().expect("lock");
+        assert!(head.starts_with("get /x "), "{head}");
+        assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
+        assert!(head.contains("x-keep: 1"), "{head}");
     }
 }

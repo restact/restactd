@@ -81,7 +81,7 @@ def check_example(validator: Draft202012Validator, path: Path) -> bool:
     return False
 
 
-# Members whose value is a URI reference that carries a base URL's path prefix.
+# Members whose value is a URI reference; behind a base URL with a path prefix it includes the prefix.
 PREFIXED_REFERENCES = ("discovery", "openapi", "asyncStatusPath")
 
 
@@ -110,7 +110,7 @@ def check_base_url(schema: dict, validator: Draft202012Validator) -> bool:
     for name in PREFIXED_REFERENCES:
         text = props[name].get("description", "")
         if "base URL" not in text:
-            fail(f"info.x-restact.{name} does not say it is relative to the base URL and carries its path prefix")
+            fail(f"info.x-restact.{name} does not say a value behind a base URL with a path prefix includes the prefix")
             ok = False
     if ok:
         print("OK   base URL with a path prefix")

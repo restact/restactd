@@ -726,7 +726,7 @@ fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_c
                     "verbs": []
                 }),
             ),
-            ("POST", "/restact/v1/conf:run") => Reply::located(202, "/restact/operations/1", json!({"callId": "1", "statusUrl": "/restact/operations/1"})),
+            ("POST", "/restact/v1/conf:run") => Reply::located(202, "/restact/operations/1", json!({"name": "operations/1", "done": false})),
             ("GET", "/restact/operations/1") => Reply::json(200, json!({"done": true, "output": "polled"})),
             ("DELETE", "/restact/operations/1") => Reply::json(200, json!({})),
             ("GET", "/restact/openapi.json") => Reply::json(200, json!({"openapi": "3.1.0", "info": {"x-restact": {}}, "paths": {}})),
