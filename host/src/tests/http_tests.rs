@@ -20720,10 +20720,11 @@ async fn readers_in_write_policy_gates_verb_replacement_live() {
     assert_eq!(replace(&bob).await, StatusCode::FORBIDDEN, "revoked, live");
 }
 
-/// D7 write site (object DELETE cascade precheck, wasm_exec/data.rs): the
-/// caller must be able to write every verb bound to the object.
+/// The object DELETE cascade precheck asks for `manage` (owner-only), so a `readers:` entry in the
+/// verb's `write` list neither gates nor widens it: the owner cascades even when she cannot read the
+/// list's gate object.
 #[tokio::test]
-async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
+async fn readers_in_write_policy_do_not_gate_the_object_delete_cascade_live() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
@@ -20748,15 +20749,8 @@ async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
     .await;
     assert_eq!(
         delete_as(&st, "/v1/rdx", &alice).await,
-        StatusCode::FORBIDDEN,
-        "alice cannot read rdx/gate, so she may not cascade-remove the verb"
-    );
-    assert_eq!(get_as(&st, "/v1/rdx:v/meta", &alice).await.0, StatusCode::OK, "verb survived");
-    rd_put_object(&st, "rdx/gate", &bob, &["owner", "sub:alice"]).await;
-    assert_eq!(
-        delete_as(&st, "/v1/rdx", &alice).await,
         StatusCode::NO_CONTENT,
-        "granted read on the gate: the cascade is allowed"
+        "alice owns the verb, so she may manage and cascade-remove it whatever its write list says"
     );
 }
 

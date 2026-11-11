@@ -738,18 +738,19 @@ impl WasmtimeExecutor {
                 };
                 let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
                 // Fail-closed precheck: every definition anchored at the object (bound
-                // to it, or a pattern beneath it) must be the caller's to delete.
+                // to it, or a pattern beneath it) must be one the caller may remove
+                // directly, which is `manage` (ADR-0060 D3), not `write`.
                 let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
                 for rec in &recs {
                     let route = &rec.route;
-                    if !rec.policy().allows(crate::policy::Action::Write, principal, readers_resolver) {
+                    if !rec.policy().allows(crate::policy::Action::Manage, principal, readers_resolver) {
                         // A caller who may not read the object is answered as for an
                         // absent one; a reader gets the honest refusal.
                         if !can_read {
                             return Err(InvokeError::NotFound);
                         }
                         return Err(InvokeError::Forbidden(format!(
-                            "object '{object_path}' carries a verb ('{route}') you may not remove; \
+                            "object '{object_path}' carries a verb ('{route}') you may not manage, so you may not remove it; \
                              delete or reassign it before deleting the object"
                         )));
                     }
@@ -9110,7 +9111,7 @@ mod tests {
             allowed_calls: HashSet::new(),
             source_media_type: "application/wasm".to_string(),
             // Owned by "thing-owner" (not "anonymous") so the cascade's own
-            // fail-closed pre-check (`dv.policy.allows(Action::Write, principal)`)
+            // fail-closed pre-check (`dv.policy.allows(Action::Manage, principal)`)
             // admits the SAME principal that owns and deletes the object below —
             // a real end-to-end coupled-mode delete, not just the store-first
             // ordering in isolation.
