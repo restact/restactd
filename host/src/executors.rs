@@ -153,6 +153,8 @@ pub(crate) trait Executor: Send + Sync {
     /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
     /// the object's lock is released.
     fn object_fire_created(&self, object_path: &str, principal: &Principal);
+    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
+    fn object_publish_created(&self, object_path: &str, principal: &Principal);
 
     /// Remove an object [`Self::object_create_held`] just created, because the work it
     /// was created for failed. The caller still holds the object's lock.
@@ -281,7 +283,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
-    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL).
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL, ADR-0155).
     /// `None` when the route has no stored deployment or its owner is no longer `from`.
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
