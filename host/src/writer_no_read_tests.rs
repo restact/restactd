@@ -277,6 +277,23 @@ async fn wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner() {
     }
 }
 
+/// A write-only grantee of an ungoverned, unmarked object writes its members: write authority
+/// never depends on read authority, and the refusal path built for non-readers does not fire.
+#[tokio::test]
+async fn wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), false);
+        let path = fx.p("box");
+        fx.seed(&path, DROP_BOX).await;
+        let r = fx.put(&fx.bob, &path, r#"{"note":"hi"}"#, &[]).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] a write-only grantee writes a member: {}", r.body);
+        assert_eq!(fx.stored(&path).get("note"), Some(&json!("hi")), "[{n}] the member landed");
+        let r = fx.get(&fx.bob, &path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] vacuity: bob still cannot read it");
+    }
+}
+
 /// A marked anchor that is itself governed needs both owners: the outer anchor's (alice) and its
 /// own (bob, who created it). Neither alone may set its `$policy`, so neither reads it back; an
 /// object owned by alice under her own anchor, marked, is hers to set and to read.

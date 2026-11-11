@@ -944,9 +944,12 @@ impl WasmtimeExecutor {
             // does: R2/D6.3 — post-birth, `$`-member writes stay off the
             // mediated PUT path entirely. A caller who may not read an existing slot
             // is answered as at an absent one, by these gates too.
+            // The hidden presentation alone asks the absent-path question (empty attrs); the stored
+            // slot's own owner counts only when this write stamps `$policy`.
+            let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
             let policy_write_authorized = if gate_stamp {
                 self.ctx
-                    .authorize_policy_write(object_path, &fresh, principal)
+                    .authorize_policy_write(object_path, &gate_attrs, principal)
                     .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?
             } else {
                 false
@@ -1847,16 +1850,8 @@ impl ExecCtx {
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
         self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-        // Manage-tightening (ADR-0062 Q3, extended to the anchor itself by
-        // ADR-0064): a `$policy` write on a governed descendant requires the
-        // anchor's owner (Manage), not mere write access, AND — separately —
-        // a `$policy` write on an object whose OWN current record is itself a
-        // marked anchor requires THAT object's own owner. Both checks run in
-        // sequence via `?`, so "if both apply, both must pass" falls out for
-        // free: a descendant that is ALSO its own marked anchor (nested
-        // anchors) must clear the ancestor's owner check first, then its own.
-        // Each returns `false` (not an error) when it doesn't apply; the object's own
-        // owner then sets `$policy` (inside `check_object_write`).
+        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance,
+        // and a marked anchor's own owner too; ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
@@ -1874,7 +1869,10 @@ impl ExecCtx {
         };
         let removes_policy = removals.contains("$policy");
         let policy_write_authorized = if incoming.contains_key("$policy") || removes_policy || (hidden && hide_incoming.contains_key("$policy")) {
-            self.authorize_policy_write(object_path, &fresh, principal).map_err(hide)?
+            // The hidden presentation alone asks the absent-path question (empty attrs); the stored
+            // object's own owner counts only when this write carries or removes `$policy`.
+            let gate_attrs = if incoming.contains_key("$policy") || removes_policy { fresh.clone() } else { crate::store::Attrs::new() };
+            self.authorize_policy_write(object_path, &gate_attrs, principal).map_err(hide)?
         } else {
             false
         };
@@ -4823,15 +4821,11 @@ pub(crate) fn check_object_write(
                     // owner, ADR-0062 Q3) skips the own-owner check below.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if name == "$policy" && !current.is_empty() {
-                        // Only the owner (an ownerless object is owned by `anonymous`) sets the
-                        // policy of an existing object, and needs no `write` grant to do it;
-                        // a refusal is answered as absent to a caller who may not read.
-                        if !owns(principal, current) {
-                            return Err(InvokeError::Forbidden(format!(
-                                "writing '$policy' on '{object_path}' requires its owner"
-                            )));
-                        }
+                    } else if name == "$policy" {
+                        // Every `$policy` write is decided by `may_set_policy` before this point.
+                        return Err(InvokeError::Forbidden(format!(
+                            "writing '$policy' on '{object_path}' requires its owner"
+                        )));
                     } else if current.contains_key("$owner") {
                         // ADR-0111: an EXISTING ownerless object is owned by the
                         // anonymous identity, so a `$policy` write on it runs the same
@@ -9786,9 +9780,9 @@ mod tests {
     }
 
     /// The manage-tightening gate must not read "cannot tell whether an anchor
-    /// governs" as "no anchor". RED today: `authorize_policy_write` answers
-    /// `Ok(false)`, so alice (owner of the CHILD only) can rewrite its `$policy`
-    /// to public while the anchor that would forbid it is unreadable.
+    /// governs" as "no anchor". A write
+    /// of the child's `$policy` by its own owner (not the anchor's) is refused while the anchor
+    /// that would forbid it is unreadable.
     #[test]
     fn issue_205_ancestor_get_attrs_error_refuses_a_descendant_policy_rewrite() {
         let (exec, fs) = exec_inherit_faulty();
