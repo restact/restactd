@@ -41,7 +41,7 @@ x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the fo
 `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
 and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`; this host's `RESTACT_WEBHOOK_MAX_BODY_BYTES` (D17),
 `RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` (D21). The draft's
-names replace the `RESTACT_HTTP_VERB_*` names in the security review, which are older text.
+names replace the security review's `RESTACT_HTTP_VERB_*` names.
 
 ## Context
 
