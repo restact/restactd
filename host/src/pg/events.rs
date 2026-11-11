@@ -409,7 +409,7 @@ impl EventTransport for PgEventTransport {
         (events, missed)
     }
 
-    fn head(&self) -> u64 {
+    fn try_head(&self) -> Option<u64> {
         let pool = self.backend.pool();
         let r: io::Result<i64> = self.backend.block(async move {
             sqlx::query_scalar(
@@ -420,30 +420,18 @@ impl EventTransport for PgEventTransport {
             .map_err(to_io)
         });
         match r {
-            Ok(n) => n.max(0) as u64,
+            Ok(n) => Some(n.max(0) as u64),
             Err(e) => {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event head read failed: {e}");
-                0
+                None
             }
         }
     }
 
     fn deleted_after(&self, topic: &str, seq: u64) -> bool {
         let pool = self.backend.pool();
-        let key = crate::events::topic_key(topic).to_vec();
-        let (t, seq) = (topic.to_string(), i64::try_from(seq).unwrap_or(i64::MAX));
-        let r: io::Result<bool> = self.backend.block(async move {
-            sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
-                     OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
-            )
-            .bind(key)
-            .bind(t)
-            .bind(seq)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)
-        });
+        let (t, seq) = (topic.to_string(), seq);
+        let r: io::Result<bool> = self.backend.block(async move { deleted_after_on(&pool, &t, seq).await });
         r.unwrap_or_else(|e| {
             tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
             true
@@ -452,28 +440,53 @@ impl EventTransport for PgEventTransport {
 
     fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
         let pool = self.backend.pool();
-        let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
-        let names = topics.to_vec();
-        let mark = i64::try_from(mark).unwrap_or(i64::MAX);
-        let r: io::Result<(i64, Vec<String>)> = self.backend.block(async move {
-            sqlx::query_as(
-                "SELECT COALESCE((SELECT marks_floor FROM event_log_ledger LIMIT 1), 0), \
-                        ARRAY(SELECT t.topic FROM unnest($1::bytea[], $2::text[]) AS t(k, topic) \
-                              WHERE EXISTS (SELECT 1 FROM event_log WHERE topic_key = t.k AND topic = t.topic AND name = 'onDelete' AND seq > $3) \
-                                 OR EXISTS (SELECT 1 FROM event_prune_marks m WHERE m.topic_key = t.k AND (m.seq > $3 OR m.del_seq > $3)))",
-            )
-            .bind(keys)
-            .bind(names)
-            .bind(mark)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)
-        });
+        let (names, m) = (topics.to_vec(), mark);
+        let r: io::Result<Vec<String>> = self.backend.block(async move { deleted_since_on(&pool, &names, m).await });
         match r {
-            Ok((floor, found)) => Some(if floor > mark { topics.to_vec() } else { found }),
+            Ok(found) => Some(found),
             Err(e) => {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
                 None
+            }
+        }
+    }
+
+    fn publish_unless_deleted_since(&self, topic: &str, name: &str, data: &str, mark: u64) -> Option<u64> {
+        let pool = self.backend.pool();
+        let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
+        let now = crate::store::now_unix() as i64;
+        let charge = crate::events::event_charge(topic, name, data) as i64;
+        let key = crate::events::topic_key(topic).to_vec();
+        let (max_bytes, max_rows) = (self.bounds.max_bytes as i64, self.bounds.max_rows as i64);
+        let r: io::Result<Option<u64>> = self.backend.block(async move {
+            // Every append holds the ledger row lock, so taking it first means no delete can commit between the
+            // check and the append: the check reads committed state and the append lands behind it.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.map_err(to_io)?;
+            if !deleted_since_on(&mut *tx, std::slice::from_ref(&t), mark).await?.is_empty() {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            }
+            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8, NULL)")
+                .bind(&t)
+                .bind(&n)
+                .bind(&d)
+                .bind(now)
+                .bind(charge)
+                .bind(&key[..])
+                .bind(max_bytes)
+                .bind(max_rows)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(Some(seq as u64))
+        });
+        match r {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "worker event republish failed: {e}");
+                Some(0)
             }
         }
     }
@@ -547,6 +560,42 @@ impl EventTransport for PgEventTransport {
             (Vec::new(), if after > 0 { u64::MAX } else { 0 }, 0)
         })
     }
+}
+
+/// Whether an `onDelete` of `topic` is committed above `seq` (a retained row or the one its prune mark kept).
+pub(super) async fn deleted_after_on<'e, E: sqlx::PgExecutor<'e>>(ex: E, topic: &str, seq: u64) -> io::Result<bool> {
+    let key = crate::events::topic_key(topic).to_vec();
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
+             OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
+    )
+    .bind(key)
+    .bind(topic.to_string())
+    .bind(seq)
+    .fetch_one(ex)
+    .await
+    .map_err(to_io)
+}
+
+/// Which of `topics` had an `onDelete` committed above `mark`, or may have lost history past it (a prune mark
+/// above it, or the marks floor above it, which answers every topic).
+async fn deleted_since_on<'e, E: sqlx::PgExecutor<'e>>(ex: E, topics: &[String], mark: u64) -> io::Result<Vec<String>> {
+    let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
+    let mark = i64::try_from(mark).unwrap_or(i64::MAX);
+    let (floor, found): (i64, Vec<String>) = sqlx::query_as(
+        "SELECT COALESCE((SELECT marks_floor FROM event_log_ledger LIMIT 1), 0), \
+                ARRAY(SELECT t.topic FROM unnest($1::bytea[], $2::text[]) AS t(k, topic) \
+                      WHERE EXISTS (SELECT 1 FROM event_log WHERE topic_key = t.k AND topic = t.topic AND name = 'onDelete' AND seq > $3) \
+                         OR EXISTS (SELECT 1 FROM event_prune_marks m WHERE m.topic_key = t.k AND (m.seq > $3 OR m.del_seq > $3)))",
+    )
+    .bind(keys)
+    .bind(topics.to_vec())
+    .bind(mark)
+    .fetch_one(ex)
+    .await
+    .map_err(to_io)?;
+    Ok(if floor > mark { topics.to_vec() } else { found })
 }
 
 /// The cluster's `(epoch, high-water)` mark (ADR-0158 D2), for the transport and for `restactd reown`, which
@@ -1903,9 +1952,11 @@ mod tests {
 
     /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
     /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
-    /// Kills: a claim, single or batched, that locks `subscription_cursors` then `registrations` against a
-    /// TRUNCATE that takes them in the other order, on the hot path or on the insert arm (the registrations
-    /// read removed).
+    /// Three of the twelve claimers (t in 3, 7, 11) take the claim production takes, `claim_subscription_fires_on`,
+    /// whose topic arm reads the event log; the rest keep the no-topic claims, which share its insert arm.
+    /// Kills: a claim, single, batched or topic, that locks `subscription_cursors` before the tables the
+    /// TRUNCATE takes first (`event_log`, `event_prune_marks`, `registrations`), on the hot path or on the
+    /// insert arm.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_wipe_races_claims_without_deadlock() {
         use std::sync::atomic::AtomicU64;
@@ -1923,7 +1974,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let next = Arc::new(AtomicU64::new(1));
             let started = std::time::Instant::now();
-            let claimers: Vec<_> = (0..8)
+            let claimers: Vec<_> = (0..12)
                 .map(|t| {
                     let (co, stop, next, layer) = (pg.coordinator.clone(), stop.clone(), next.clone(), layer.clone());
                     std::thread::spawn(move || {
@@ -1933,9 +1984,13 @@ mod tests {
                             let seq = next.fetch_add(1, Ordering::SeqCst);
                             let live = format!("s683k{}", (seq / 2) % 4);
                             if t % 2 == 1 {
-                                // Half the claimers take the batched claim (restact#691), always with an
-                                // unregistered id beside a live one, so its insert arm races the TRUNCATE too.
-                                co.claim_subscription_fires(&[&live, "s683gone"], seq);
+                                // Always an unregistered id beside a live one, so the insert arm races the
+                                // TRUNCATE too. Three of the six odd claimers carry the topic.
+                                if t % 4 == 1 {
+                                    co.claim_subscription_fires(&[&live, "s683gone"], seq);
+                                } else {
+                                    co.claim_subscription_fires_on(&[&live, "s683gone"], seq, "pgev/race");
+                                }
                                 n += 1;
                                 continue;
                             }
@@ -1952,23 +2007,27 @@ mod tests {
             let store = pg.store.clone();
             let wipes = tokio::task::spawn_blocking(move || {
                 let mut failed = Vec::new();
+                let mut committed = 0usize;
                 for r in 0..ROUNDS {
                     for i in 0..4 {
                         store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).expect("register");
                     }
                     std::thread::sleep(Duration::from_millis(30));
-                    if let Err(e) = store.wipe_all() {
-                        failed.push(format!("round {r}: {e}"));
+                    match store.wipe_all() {
+                        Ok(()) => committed += 1,
+                        Err(e) => failed.push(format!("round {r}: {e}")),
                     }
                 }
-                failed
+                (failed, committed)
             })
             .await
             .expect("wipes");
             stop.store(true, Ordering::SeqCst);
             let claims: u64 = claimers.into_iter().map(|h| h.join().expect("claimer")).sum();
             assert!(claims > 100, "the claimers ran ({claims} claims)");
+            let (wipes, committed) = wipes;
             assert!(wipes.is_empty(), "every reset completes: {wipes:?}");
+            assert_eq!(committed, ROUNDS, "control: every reset committed");
             let text = layer.all_text();
             assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
             // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
@@ -2463,6 +2522,146 @@ mod tests {
             assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
         })
         .await;
+    }
+
+    // ---- ADR-0156 D6: an onDelete committed between a stream's receiver and its replay statement ------------
+
+    /// The real transport, except that the first replay statement first commits the armed delete: the stream's
+    /// receiver already exists when it commits and the replay runs after it.
+    type Commit = Box<dyn FnOnce(&PgEventTransport) + Send>;
+
+    struct CommitBeforeReplay {
+        inner: Arc<PgEventTransport>,
+        armed: std::sync::Mutex<Option<Commit>>,
+    }
+
+    impl EventTransport for CommitBeforeReplay {
+        fn publish(&self, topic: &str, name: &str, data: &str, read: Option<&crate::policy::PreDeleteRead>) -> u64 {
+            self.inner.publish(topic, name, data, read)
+        }
+        fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
+            self.inner.replay(topic, after, max_events, max_bytes)
+        }
+        fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
+            if let Some(commit) = self.armed.lock().unwrap().take() {
+                commit(&self.inner);
+            }
+            self.inner.replay_head(topic, after, max_events, max_bytes)
+        }
+        fn try_head(&self) -> Option<u64> {
+            self.inner.try_head()
+        }
+        fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
+            self.inner.deleted_since(topics, mark)
+        }
+        fn deleted_after(&self, topic: &str, seq: u64) -> bool {
+            self.inner.deleted_after(topic, seq)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            self.inner.replay_mark()
+        }
+        fn epoch(&self) -> Option<String> {
+            self.inner.epoch()
+        }
+        fn retains_under(&self, path: &str, up_to: u64) -> Option<bool> {
+            self.inner.retains_under(path, up_to)
+        }
+    }
+
+    /// How many `onDelete` frames an exact SSE stream shows for one delete. With `race`, the delete commits after
+    /// the stream's receiver exists and before its replay statement; without, after the stream is open. Either
+    /// way the node's catch-up drain then hands the stream the row, as the listener would.
+    async fn ondelete_frames_after_a_delete(race: bool) -> usize {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        let mut frames = 0;
+        with_scratch_db(big_bounds(), |pg, _url| {
+            let frames = &mut frames;
+            async move {
+                let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+                let bus = exec.event_bus();
+                let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
+                bus.set_transport(wrapper.clone());
+                let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+                Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+                let topic = "pgrace/x";
+                assert_eq!(http(&st, "PUT", "/v1/pgrace/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+                let pool = pg.event_transport.backend.pool();
+                let mut last_seen = 0i64;
+                deliver_since(&pool, &bus, &mut last_seen).await;
+
+                let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let commit = {
+                    let committed = committed.clone();
+                    move |t: &PgEventTransport| {
+                        let set = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
+                        committed.store(t.publish(topic, "onDelete", "{}", Some(&set)), Ordering::SeqCst);
+                    }
+                };
+                let mut commit = Some(commit);
+                if race {
+                    *wrapper.armed.lock().unwrap() = commit.take().map(|c| Box::new(c) as Box<dyn FnOnce(&PgEventTransport) + Send>);
+                }
+                let resp = crate::grants::test_router(&st)
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("GET")
+                            .uri("/v1/pgrace/x")
+                            .header(axum::http::header::ACCEPT, "text/event-stream")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), axum::http::StatusCode::OK);
+                if race {
+                    assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed inside the stream's open (the intercept did not fire)");
+                } else {
+                    (commit.take().expect("unarmed"))(&pg.event_transport);
+                    assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed");
+                }
+                deliver_since(&pool, &bus, &mut last_seen).await;
+                let mut stream = resp.into_body().into_data_stream();
+                let mut text = String::new();
+                while !text.contains("event: onDelete") {
+                    match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                        Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                        _ => break,
+                    }
+                }
+                while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+                    text.push_str(&String::from_utf8_lossy(&c));
+                }
+                *frames = text.matches("event: onDelete").count();
+            }
+        })
+        .await;
+        frames
+    }
+
+    /// A delete that commits after an exact stream's receiver exists and before its replay statement runs is
+    /// neither in the replay (it sits at the deletion floor) nor, today, delivered live (it is at or below the
+    /// snapshot head): the stream must still get it, once.
+    /// Kills: a live filter that drops the boundary row as already delivered; a replay that also serves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_stream_gets_the_ondelete_that_commits_between_its_receiver_and_its_replay() {
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        assert_eq!(ondelete_frames_after_a_delete(true).await, 1, "the stream must receive the racing onDelete exactly once");
+    }
+
+    /// Control: a delete committed after the stream is open arrives once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_stream_gets_a_later_ondelete_exactly_once() {
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        assert_eq!(ondelete_frames_after_a_delete(false).await, 1);
     }
 
     // ---- ADR-0158 D7/D8: a drain does not deliver late what an authorization change has since withheld ----

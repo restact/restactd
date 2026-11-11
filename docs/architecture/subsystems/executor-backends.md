@@ -36,11 +36,17 @@ execution. Two implementations exist, and **every observable behavior must hold 
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
-  the log's answer), because the worker's events carry no seq and cannot be ordered against the delete (ADR-0156).
-  It likewise drops those on a topic whose authorization floor is at or above `S0`, a sequence value the parent
-  reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the reservation fails), with one
-  seq-0 `gap` to the topic's live exact subscribers that can read it. The run's own `pending` commit counts, so an
-  isolated verb that changes a `prop:`-read property loses its events on that object (ADR-0158 D7, D10).
+  the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
+  log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
+  ordered against the delete (ADR-0156).
+  It likewise drops those on a topic whose authorization floor is at or above `S0` or cannot be read, where `S0` is a
+  sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
+  reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
+  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its events on
+  that object and on the objects whose floor it governs (ADR-0158 D7, D10).
+  On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
+  tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
+  A stream opened when the log head cannot be read is refused `503`.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
