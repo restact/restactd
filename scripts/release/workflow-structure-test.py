@@ -1122,6 +1122,7 @@ DOCS_MUTANTS = [
     ('docs without needs preflight', lambda d: d['jobs']['docs'].__setitem__('needs', []), 'R50-DOCS-NEEDS'),
     ('docs with cache: pnpm', _docs_cache, 'R50-DOCS-NOCACHE'),
     ('docs-tarball before the gate', _docs_tar_first, 'R50-DOCS-ORDER'),
+    ('docs with an apt install step', lambda d: d['jobs']['docs']['steps'].insert(1, {'run': 'sudo apt-get install -y x'}), 'R50-DOCS-SETUP'),
     ('docs without DOCS_SITE_IN_IMAGE', lambda d: d['jobs']['docs'].get('env', {}).pop('DOCS_SITE_IN_IMAGE', None), 'R50-DOCS-SETUP'),
     ('docs gate without DOCS_SITE', lambda d: _docs_env_del(d, 'DOCS_SITE'), 'R50-DOCS-ENV'),
     ('docs gate without DOCS_BASE', lambda d: _docs_env_del(d, 'DOCS_BASE'), 'R50-DOCS-ENV'),

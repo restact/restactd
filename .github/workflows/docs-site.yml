@@ -96,8 +96,6 @@ jobs:
       - id: pages
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      # The Astro build runs in the Makefile's pinned Playwright image (Chromium and its libraries
-      # included), so no step fetches from the distro mirrors.
       - run: make docs-site-install
       # configure-pages reports the real origin and base path (an empty base on a custom domain).
       # They reach the build unchanged through the environment; without the step the Makefile's
