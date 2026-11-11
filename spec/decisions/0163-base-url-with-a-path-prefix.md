@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0163 — Base URL with a path prefix
 
-Accepted 2026-11-11, recording Nathan Byrd's decision for the specification. It states what the Core
+Accepted 2026-11-11, recording Nathan Byrd's decision for the specification. It states what the core
 draft's base URL text requires, what the reference host does about it, and how the clients in this repo
 resolve what a server returns. **No `wit/`, x-restact schema shape or discovery-shape change.** The schema
 changed in its descriptions only.
@@ -110,5 +110,5 @@ client-facing docs describe the base URL.
 
 ## References
 
-ADR-0054, ADR-0055; the Core draft's section on the base URL; RFC 3986 sections 5 and 6;
+ADR-0054, ADR-0055; the core draft's "Base URL" section; RFC 3986 sections 5 and 6;
 `conformance/src/client.rs`.
