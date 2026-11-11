@@ -4065,6 +4065,183 @@ mod tests {
         assert_eq!(live, vec!["note", "onChange"], "and the subscriber gets them with no gap: {live:?}");
     }
 
+    // ---- ADR-0158 D7/D11: a run's events on a topic its own commit or a concurrent change marked are dropped ----
+
+    /// Store a worker's `pending` mark on `topic` as its commit would, qualified by the parent's epoch.
+    #[cfg(unix)]
+    fn store_pending(store: &FsStore, bus: &crate::events::EventBus, topic: &str) {
+        let epoch = bus.replay_mark().expect("an in-process bus has a mark").0;
+        let mut attrs = store.get_attrs(topic).unwrap();
+        attrs.insert(crate::replay_floor::ATTR.to_string(), format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into());
+        store.put_attrs(topic, &attrs).unwrap();
+    }
+
+    /// The reply of a run that published a verb event and then its own `onChange` on `wk/pp`, reporting the
+    /// object whose `pending` mark its commit stored, and an untouched control topic.
+    #[cfg(unix)]
+    fn pending_reply() -> String {
+        serde_json::json!({
+            "ok": true, "output_b64": "", "consumed_fuel": 0,
+            "events": [
+                ["wk/pp", "note", "{\"m\":\"PRE\"}", true],
+                ["wk/pp", "onChange", "{}", false],
+                ["wk/ok", "note", "{}", true]
+            ],
+            "pending_marks": ["wk/pp"]
+        })
+        .to_string()
+    }
+
+    /// The seq of the mark stored on `topic`, and whether it is a worker's `pending`.
+    #[cfg(unix)]
+    fn stored_mark(store: &FsStore, topic: &str) -> (bool, u64) {
+        let attrs = store.get_attrs(topic).unwrap();
+        let v = attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).expect("a mark").to_string();
+        let seq = v.rsplit_once(':').and_then(|(_, s)| s.parse().ok()).unwrap_or(u64::MAX);
+        (crate::replay_floor::is_pending(&v), seq)
+    }
+
+    /// A real authorization change lands on the topic a run reports a `pending` mark for, while the run is
+    /// under way. Whatever the run published there may predate that change, and the parent cannot say which,
+    /// so all of it is dropped and the subscribers get one gap. The reported topic is no exception.
+    /// Kills: a republish that exempts the topics a run reports `pending` marks for (the run's events are
+    /// delivered above a mark that postdates its dispatch).
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it() {
+        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
+        let bus = pe.inner.event_bus();
+        bus.publish("wk/elsewhere", "advance", "{}");
+        let before = bus.replay_mark().unwrap().1;
+        store_pending(&store, &bus, "wk/pp");
+        let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
+        let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = fired.clone();
+        let st = store.clone();
+        invoke_with(&pe, started, go, move |bus| {
+            mark_floor(&st, bus, "wk/pp");
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no real mark landed during the run");
+        let (pending, seq) = stored_mark(&store, "wk/pp");
+        assert!(!pending && seq > before, "setup: the real mark replaced the pending one (pending={pending}, seq={seq}, before={before})");
+        assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's events above a concurrent real mark were republished");
+        let pp = drain_rx(&mut rx_pp);
+        assert_eq!(pp, vec![(0, "gap".to_string())], "the subscriber gets one gap for the dropped run: {pp:?}");
+        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: a topic nobody marked keeps its event");
+        assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: and gets no gap");
+    }
+
+    /// The run's own commit stored `pending`. Everything the run published on that topic is dropped, its
+    /// `onChange` included, the parent dates the commit with a real mark, and the next run on the topic, which
+    /// is dispatched after that mark, keeps its events.
+    /// Kills: the exemption for a reported `pending` topic; a dating mark the next run's dispatch can equal.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_drops_events_on_a_topic_the_run_itself_marked() {
+        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
+        let bus = pe.inner.event_bus();
+        bus.publish("wk/elsewhere", "advance", "{}");
+        let before = bus.replay_mark().unwrap().1;
+        store_pending(&store, &bus, "wk/pp");
+        let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
+        let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
+        invoke_with(&pe, started, go, |_| {});
+        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "setup: the run's reply was republished (control topic)");
+        assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: the untouched topic gets no gap");
+        assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's own events on the topic its commit marked were republished");
+        let pp = drain_rx(&mut rx_pp);
+        assert_eq!(pp, vec![(0, "gap".to_string())], "one gap, and neither the note nor the onChange: {pp:?}");
+        let (pending, seq) = stored_mark(&store, "wk/pp");
+        assert!(!pending, "the parent dated the commit with a real mark");
+        assert!(seq > before, "and it is above everything published before the run ({seq} <= {before})");
+        // The same reply again: no new change, no pending, so this run is dispatched after the mark.
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(replay_names(&pe, "wk/pp"), vec!["note", "onChange"], "a later run on the topic is dispatched after the dating mark and keeps its events");
+        let again: Vec<String> = drain_rx(&mut rx_pp).into_iter().map(|e| e.1).collect();
+        assert_eq!(again, vec!["note", "onChange"], "and its subscriber gets them, with no gap: {again:?}");
+    }
+
+    /// Another run's parent dates the same `pending` mark while this run is under way. The mark it stamps is
+    /// a real one above this run's dispatch, so this run's events there are dropped too.
+    /// Kills: the exemption, on the second interleaving that overwrites the reported `pending`.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run() {
+        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
+        let bus = pe.inner.event_bus();
+        bus.publish("wk/elsewhere", "advance", "{}");
+        store_pending(&store, &bus, "wk/pp");
+        let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
+        let pe = Arc::new(pe);
+        let other = pe.clone();
+        let dated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = dated.clone();
+        let helper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !started.exists() {
+                assert!(std::time::Instant::now() < deadline, "the stub worker never started (the intercept did not fire)");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other.inner.replace_pending_replay_floor("wk/pp");
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::fs::write(go, "").unwrap();
+        });
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        helper.join().expect("helper thread");
+        assert!(dated.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no other parent dated the mark");
+        assert!(!stored_mark(&store, "wk/pp").0, "setup: the mark is a real one now");
+        assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's events above the other parent's mark were republished");
+        let pp = drain_rx(&mut rx_pp);
+        assert_eq!(pp, vec![(0, "gap".to_string())], "one gap for the dropped run: {pp:?}");
+        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the untouched topic keeps its event");
+    }
+
+    /// A run publishes for the reader the topic had, then its commit hands the topic to another. Nothing it
+    /// published reaches the bus, so no tap, ring or receiver can show it to a reader who was not one then; the
+    /// subscriber who can read the topic now gets one gap.
+    /// Kills: a republish that hands the pre-commit event to `fan_out` once the commit is stored.
+    #[test]
+    #[cfg(unix)]
+    fn an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit() {
+        let reply = serde_json::json!({
+            "ok": true, "output_b64": "", "consumed_fuel": 0,
+            "events": [["room/x", "note", "{\"m\":\"PLAN-FOR-BOB\"}", true], ["room/x", "onChange", "{}", false], ["room/ok", "note", "{}", true]],
+            "pending_marks": ["room/x"]
+        })
+        .to_string();
+        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+        let bus = pe.inner.event_bus();
+        let mut attrs = store.get_attrs("room/x").unwrap();
+        let rec = serde_json::json!({"read": ["owner", "prop:team"], "write": ["owner"], "delete": ["owner"]});
+        attrs.insert("$policy".to_string(), rec.to_string().into());
+        attrs.insert("team".to_string(), "bob".into());
+        store.put_attrs("room/x", &attrs).unwrap();
+        let mut tap = bus.tap_subscribe();
+        let (_, mut rx) = bus.subscribe("room/x", 0);
+        let st = store.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = fired.clone();
+        invoke_with(&pe, started, go, move |bus| {
+            // The worker's commit: the new team, and `pending` because it cannot read the parent's counter.
+            let mut a = st.get_attrs("room/x").unwrap();
+            a.insert("team".to_string(), "carol".into());
+            st.put_attrs("room/x", &a).unwrap();
+            store_pending(&st, bus, "room/x");
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: the worker's commit never landed");
+        let mut tapped = Vec::new();
+        while let Ok(ev) = tap.try_recv() {
+            tapped.push((ev.topic, ev.name));
+        }
+        assert!(tapped.contains(&("room/ok".to_string(), "note".to_string())), "control: the run's event on an unmarked topic reached the tap: {tapped:?}");
+        assert!(!tapped.iter().any(|(t, _)| t == "room/x"), "an event of the run on the handed-over topic reached the tap: {tapped:?}");
+        assert_eq!(replay_names(&pe, "room/x"), Vec::<String>::new(), "the topic's ring holds an event of the run");
+        assert_eq!(drain_rx(&mut rx), vec![(0, "gap".to_string())], "the subscriber holds only the gap");
+    }
+
     /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the
     /// republish asks the database: the worker's events on that topic are dropped, a topic nobody deleted keeps
     /// its events.

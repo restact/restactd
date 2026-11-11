@@ -2761,6 +2761,66 @@ mod tests {
         .await;
     }
 
+    // ---- ADR-0158 D7/D10: a dispatch reserves its sequence value, so a mark can never equal it -------------
+
+    /// A dispatch takes a value of its own from the cluster's sequence rather than reading its high-water, so
+    /// a mark stamped before it is strictly below it and one stamped after is at or above it.
+    /// Kills: a dispatch that reads `last_value` (it equals the mark a quiet cluster's last change stamped).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_dispatch_reserves_a_fresh_sequence_value() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let bus = EventBus::new();
+            bus.set_transport(pg.event_transport.clone());
+            pg.event_transport.publish("pgev/r", "n", "{}", None);
+            let m0 = bus.replay_mark().expect("a mark").1;
+            let s1 = bus.dispatch_mark();
+            let s2 = bus.dispatch_mark();
+            assert!(m0 < s1, "a dispatch is above a mark stamped before it ({m0} < {s1})");
+            assert!(s1 < s2, "and two dispatches differ ({s1} < {s2})");
+            let after = bus.replay_mark().expect("a mark").1;
+            assert!(after >= s2, "a mark stamped after a dispatch is at or above it ({after} >= {s2})");
+        })
+        .await;
+    }
+
+    /// A reserved value no event used leaves a hole in the log. Draining past it delivers the next event with
+    /// no gap, and a resume across it counts nothing missed.
+    /// Kills: a drain that requires contiguous seqs; a missed count measured as a distance.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_reserved_value_leaves_a_hole_the_drain_and_replay_pass_without_a_gap() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let bus = EventBus::new();
+            bus.set_transport(t.clone());
+            let e1 = t.publish("pgev/h", "first", "{}", None);
+            let reserved = bus.dispatch_mark();
+            let e2 = t.publish("pgev/h", "second", "{}", None);
+            assert!(e1 < reserved && reserved < e2, "setup: the dispatch took a value between the two events ({e1} < {reserved} < {e2})");
+            let seen = drained(&pg).await;
+            assert!(!seen.iter().any(|e| e.name == "gap"), "a hole is not a gap: {:?}", seen.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
+            assert_eq!(seen.iter().filter(|e| e.name == "second").count(), 1, "the event after the hole is delivered once");
+            let (rows, missed) = t.replay("pgev/h", e1, 256, 1 << 20);
+            assert_eq!((rows.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), missed), (vec!["second"], 0), "a resume across the hole replays the next event, none missed");
+        })
+        .await;
+    }
+
+    /// Both the mark's read of the sequence (ADR-0158 D2) and a dispatch's reservation depend on the sequence
+    /// handing out one value at a time, with no per-session block of cached values.
+    /// Kills: a sequence with a cache above one (a `last_value` read stops bounding what another session took).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_the_event_sequence_keeps_cache_one() {
+        with_scratch_db(big_bounds(), |_pg, url| async move {
+            let mut c = conn(&url).await;
+            let cache: i64 = sqlx::query_scalar("SELECT cache_size FROM pg_sequences WHERE sequencename = 'event_log_seq_seq'")
+                .fetch_one(&mut c)
+                .await
+                .expect("the event sequence");
+            assert_eq!(cache, 1, "event_log_seq_seq caches values per session");
+        })
+        .await;
+    }
+
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
 
     fn rset(atoms: Vec<crate::policy::ReadAtom>) -> crate::policy::PreDeleteRead {

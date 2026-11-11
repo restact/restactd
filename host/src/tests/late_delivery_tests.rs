@@ -173,3 +173,67 @@ async fn a_subtree_stream_sees_no_frame_for_the_topic_gap() {
     let p = quiet(&mut parent).await;
     assert!(!p.contains("event:"), "a subtree stream on an ancestor was sent a frame: {p:?}");
 }
+
+/// A verb under process isolation publishes while the topic is bob's, and its own commit hands the topic to
+/// carol (the worker stored a `pending` mark). The event was published under authority carol did not hold
+/// then, so it reaches neither her stream nor a stream whose subscriber cannot read the topic now: the run's
+/// events are dropped, carol is given one gap, and bob is given nothing at all.
+/// Kills: the republish exempting a topic the run itself marked (carol is shown PLAN-FOR-BOB); an ungated
+/// topic gap (bob is told something happened on a topic he cannot read).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_isolated_verbs_plan_reaches_neither_the_new_reader_nor_a_revoked_one() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reply = dir.path().join("reply.json");
+    let script = dir.path().join("stub-worker.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", reply.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"));
+    let inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    let bus = inner.event_bus();
+    let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string())).expect("process executor");
+    pe.set_exe(script);
+    let pe = Arc::new(pe);
+    let fx = Fx::over(store.clone(), pe.clone(), bus.clone(), false);
+    let team = |who: &str| {
+        serde_json::json!({"team": who, "$policy": {"read": ["owner", "prop:team"], "write": ["owner"], "delete": ["owner"]}}).to_string()
+    };
+    let topic = fx.p("room/x");
+    let carol = fx.carol();
+    fx.must_put(&fx.alice, &topic, &team("carol")).await;
+    let mut carol_s = open(&fx, &carol, &format!("/v1/{topic}")).await;
+    fx.must_put(&fx.alice, &topic, &team("bob")).await;
+    let mut bob_s = open(&fx, &fx.bob, &format!("/v1/{topic}")).await;
+    let _ = quiet(&mut carol_s).await;
+    let _ = quiet(&mut bob_s).await;
+
+    // The worker's commit: the topic is carol's, and the mark is `pending` because the worker cannot read this bus.
+    let mut attrs = store.get_attrs(&topic).expect("attrs");
+    attrs.insert("team".to_string(), "carol".into());
+    let epoch = bus.replay_mark().expect("mark").0;
+    attrs.insert(crate::replay_floor::ATTR.to_string(), format!("{}{epoch}", crate::replay_floor::PENDING_PREFIX).into());
+    store.put_attrs(&topic, &attrs).expect("the worker's commit");
+    let body = serde_json::json!({
+        "ok": true, "output_b64": "", "consumed_fuel": 0,
+        "events": [[topic, "note", r#"{"m":"PLAN-FOR-BOB"}"#, true], [topic, "onChange", r#"{"m":"RUN-ONCHANGE"}"#, false]],
+        "pending_marks": [topic]
+    });
+    std::fs::write(&reply, body.to_string()).unwrap();
+    let run = pe.clone();
+    tokio::task::spawn_blocking(move || {
+        use crate::executors::Executor as _;
+        let _ = run.invoke("any:thing", Some(crate::wasm_exec::VerbKind::Action), &Principal::anonymous(), Vec::new());
+    })
+    .await
+    .expect("the run");
+    fx.publish(&topic, "CTRL-after");
+
+    let c = quiet(&mut carol_s).await;
+    assert!(c.contains("CTRL-after"), "control: carol's stream is live and readable now (the run finished and a later publish arrived): {c:?}");
+    assert!(!c.contains("PLAN-FOR-BOB"), "carol was shown an event published while the topic was bob's: {c:?}");
+    assert!(!c.contains("RUN-ONCHANGE"), "carol was shown the run's own onChange: {c:?}");
+    assert_eq!(gaps(&c), 1, "carol, who can read the topic now, is told of the dropped run with one gap: {c:?}");
+    let b = quiet(&mut bob_s).await;
+    assert!(!b.contains("event:"), "bob cannot read the topic and learns nothing of the run, not even a gap: {b:?}");
+}

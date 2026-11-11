@@ -34,6 +34,10 @@
 #  (10) under isolation, a verb's events published while the topic's `$policy` changes are dropped by the
 #       parent's republish and replaced by one gap with no `missed`; a run with no change delivers them. A
 #       subscriber the change revoked is sent no gap at all.
+#  (11) under isolation, a verb that changes a `prop:` property loses every event it published on the topic,
+#       before or after its own commit, in favour of one gap for the new reader and nothing for a subscriber
+#       who cannot read it; in-process the earlier event reached only its then reader. Also at atomic-invocation.
+#  (12) under isolation, a resume across runs that publish nothing gets no gap.
 #
 # RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the same suite against the PostgreSQL
 # backend, with a `--features postgres` host and a fresh database for every host start. It runs the matrix,
@@ -616,6 +620,101 @@ late_cases() {
   rm -f "$f" "$f.code" "$f.owner"
 }
 
+# (11) A verb that changes a property a `prop:` matcher reads while it runs. Under isolation the parent cannot
+# tell what the run published before or after its own commit (the worker reads the store as of the spawn), so it
+# drops every event the run published on the topic and the new reader gets one gap. In-process the verb's
+# earlier event reached only the reader the topic had then. `mode` is inproc or iso; the verb spins between its
+# publish and its commit so an in-process stream's gate runs first.
+own_commit_cases() {
+  local p="$1" mode="$2" t out f cp bp vp e0
+  say "[$p] (11) a verb's event published before or after its own authorization commit"
+  code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  code "[$p] alice deploys $p/{id}:planset" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, "note", a.d); var s = Date.now(); while (Date.now() - s < 1500) {} obj.set("team", a.v); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:planset&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
+  code "[$p] alice deploys $p/{id}:setpub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set("team", a.v); publish(a.t, "note", a.d); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:setpub&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+  f="$(mktemp "$RUN_DIR/own.XXXXXX")"
+
+  # before: the event is published while bob may read the topic, then the run's commit hands it to carol
+  t="$p/oc1"
+  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/v1/$t"
+  e0="$(pubid "$AH" "$t" OC0)"
+  curl -gsN --max-time 14 -H "$CH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.carol" 2>/dev/null &
+  cp=$!
+  sleep 1
+  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.bob" 2>/dev/null &
+  bp=$!
+  sleep 1
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"PLAN-FOR-BOB\"}","v":"carol"}' "$B/v1/$t:planset" >"$f.code"
+  [ "$(cat "$f.code")" = 200 ] && ok "[$p] the verb ran and handed $t to carol" || bad "[$p] the verb answered $(cat "$f.code")"
+  pub "$AH" "$t" CTRL-pub-after >/dev/null
+  wait "$cp" 2>/dev/null; wait "$bp" 2>/dev/null
+  out="$(cat "$f.carol")"
+  has "[$p] carol's stream was live across the run (a later publish arrived)" CTRL-pub-after "$out"
+  lacks "[$p] carol is never given the event published while the topic was bob's" PLAN-FOR-BOB "$out"
+  if [ "$mode" = iso ]; then
+    [ "$(gaps "$out")" = 1 ] && ok "[$p] carol gets exactly one gap instead" || bad "[$p] wanted one gap on carol's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+    lacks "[$p] the run's own onChange is dropped with the rest of its events" 'event: onChange' "$out"
+  fi
+  out="$(cat "$f.bob")"
+  if [ "$mode" = iso ]; then
+    lacks "[$p] bob, who cannot read the topic now, is given nothing" PLAN-FOR-BOB "$out"
+    [ "$(gaps "$out")" = 0 ] && ok "[$p] ...no gap either" || bad "[$p] a subscriber who cannot read the topic was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  else
+    has "[$p] bob, who could read the topic then, was given the event (control)" PLAN-FOR-BOB "$out"
+  fi
+  out="$(sse "$CH" "$t" "$e0" hdr)"
+  resume "[$p] carol resumes" "$out" CTRL-pub-after PLAN-FOR-BOB
+
+  # after: the event is published after the run's own commit, so a capture point could not tell it from a late one
+  t="$p/oc2"
+  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/v1/$t"
+  curl -gsN --max-time 9 -H "$CH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.carol" 2>/dev/null &
+  cp=$!
+  sleep 1
+  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+  code "[$p] a verb hands $t to carol and then publishes" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"AFTER-THE-COMMIT\"}","v":"carol"}' "$B/v1/$t:setpub"
+  pub "$AH" "$t" CTRL-pub-later >/dev/null
+  wait "$cp" 2>/dev/null
+  out="$(cat "$f.carol")"
+  has "[$p] carol's stream was live across the run (a later publish arrived)" CTRL-pub-later "$out"
+  if [ "$mode" = iso ]; then
+    lacks "[$p] an event the run published after its own commit is dropped too" AFTER-THE-COMMIT "$out"
+    [ "$(gaps "$out")" = 1 ] && ok "[$p] ...and carol gets one gap" || bad "[$p] wanted one gap on carol's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  fi
+  rm -f "$f" "$f.code" "$f.carol" "$f.bob"
+}
+
+# (12) Under isolation a run that publishes nothing still takes a dispatch value from the event sequence. A
+# subscriber resuming across such runs sees the next event with no gap: the values no event used are not events
+# the log lost.
+quiet_runs_case() {
+  local p="$1" t e1 i out
+  say "[$p] (12) a resume across isolated runs that publish nothing gets no gap"
+  code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  code "[$p] alice deploys rfp/{id}:nop" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:nop&kind=action&lang=text/javascript&exec=public&$WALL"
+  t="$p/qr"
+  code "[$p] alice creates $t" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$t"
+  e1="$(pubid "$AH" "$t" QR1)"
+  [ -n "$e1" ] && ok "[$p] the cursor event has an id ($e1)" || bad "[$p] no id for the cursor event"
+  for i in 1 2 3; do
+    code "[$p] a run that publishes nothing ($i)" 200 -H "$AH" -X POST -H "$JA" -d '{}' "$B/v1/rfp/qr$i:nop"
+  done
+  pub "$AH" "$t" QR2 >/dev/null
+  out="$(sse "$AH" "$t" "$e1" hdr)"
+  has "[$p] the next event is replayed" QR2 "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a resume across quiet runs got a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+}
+
 say "Build host"
 if [ -n "$PG_ADMIN_URL" ]; then
   command -v docker >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
@@ -634,11 +733,17 @@ if [ -n "$PG_ADMIN_URL" ]; then
   start_host || exit 1
   matrix pginproc
   prop_cases pginproc
+  own_commit_cases pginproc inproc
   say "Under process isolation (PostgreSQL)"
   start_host RESTACT_ISOLATION=process || exit 1
   matrix pgisolation
   prop_cases pgisolation
   late_cases pgisolation
+  own_commit_cases pgisolation iso
+  quiet_runs_case pgisolation
+  say "Under process isolation at atomic-invocation (PostgreSQL)"
+  start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
+  own_commit_cases pgatomic iso
   say "Results: $PASS passed, $FAIL failed"
   [ "$FAIL" = 0 ] || exit 1
   exit 0
@@ -648,6 +753,7 @@ say "In-process"
 start_host || exit 1
 matrix inproc
 prop_cases inproc
+own_commit_cases inproc inproc
 tombstone_cases inproc
 durable_cases inprocd ""
 
@@ -657,8 +763,14 @@ matrix isolation
 prop_cases isolation
 tombstone_cases isolation
 late_cases isolation
+own_commit_cases isolation iso
+quiet_runs_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
+
+say "Under process isolation at atomic-invocation"
+start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
+own_commit_cases atomic iso
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
