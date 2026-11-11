@@ -99,6 +99,7 @@ impl WasmtimeExecutor {
             invoker_grant: dv.invoker_grant,
             paused: false,
             deployed_by,
+            http: dv.http.clone(),
             stamp,
         }
     }
@@ -250,6 +251,7 @@ impl WasmtimeExecutor {
                         invoker_grant: dv.invoker_grant,
                         paused: dv.paused,
                         deployed_by,
+                        http: dv.http.clone(),
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
                     Some(bound),
@@ -283,6 +285,7 @@ impl WasmtimeExecutor {
                     invoker_grant: dv.invoker_grant,
                     paused: dv.paused,
                     deployed_by,
+                    http: dv.http.clone(),
                     stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                 },
             )
@@ -510,6 +513,7 @@ impl WasmtimeExecutor {
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
             &crate::store::StampCtx { via, rollback_of: None },
         );
+        crate::http_verb::stamp_record(&mut rec);
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
@@ -697,11 +701,6 @@ impl WasmtimeExecutor {
         self.ctx.quotas.debit(principal, fuel);
     }
 
-    /// Would storing `additional` blob bytes exceed `principal`'s storage quota?
-    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
-    }
-
     /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
     /// about to run?
     pub fn quota_egress_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
@@ -740,6 +739,7 @@ mod remove_tests {
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -840,6 +840,7 @@ mod ownership_fixed_tests {
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),

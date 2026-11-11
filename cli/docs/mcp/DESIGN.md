@@ -166,9 +166,9 @@ special-case failure, it forwards it.
   against so far preserves GET bodies end to end.
 - **Async actions surfaced as synchronous successes.** A `202 Accepted` (an action accepted for
   async processing) is currently returned to the agent as an ordinary successful tool result
-  carrying the operation URL as text — there's no MCP progress-notification mapping yet. An agent
-  that wants to poll has to do so by issuing another `tools/call` at the operation URL itself,
-  which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
+  carrying the operation resource (`{"name":"operations/<id>","done":false}`) as text — there's no
+  MCP progress-notification mapping yet. An agent that wants to poll calls `get_operation` with
+  that id, which works but isn't ergonomic. Deferred to a milestone that actually exercises an async verb.
 - **Collision suffixes are deterministic within a route set, but MCP tool names still aren't a
   stable long-lived identifier space** (see Tool-name encoding above) — sorting before assigning
   suffixes only guarantees two runs against the *same* route set agree; adding or removing a route

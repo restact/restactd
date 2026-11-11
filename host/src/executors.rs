@@ -215,6 +215,9 @@ pub(crate) trait Executor: Send + Sync {
     /// Give the executor the feature tokens the server advertises, so it refuses a verb that
     /// requires one outside the set (draft, Deployment profile, "Required features").
     fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>);
+    /// The set last given to `set_advertised_features`; none until then, and a verb that requires a
+    /// token is refused and hidden against none, so invocation and discovery share one predicate.
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>>;
     /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
     /// Meta-only; never in `VerbInfo` or discovery.
     fn verb_paused(&self, route: &str) -> bool;
@@ -418,9 +421,9 @@ pub(crate) trait Executor: Send + Sync {
     /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
     /// the object's current tag (ADR-0148, as `GET` serves) under the
     /// write lock after the write authorization gate. `origin` is the request's
-    /// creation-exemption status. Every implementation charges the stored bytes to
-    /// `principal`'s storage quota before the lifecycle reaction; the caller makes the
-    /// pre-check and the call debit (the data plane and `RouteExecutor` both do).
+    /// creation-exemption status. The store charges the stored bytes to the row's `$owner`
+    /// under the object lock, before the lifecycle reaction (ADR-0152); the caller makes
+    /// only the call-quota pre-check (the data plane and `RouteExecutor` both do).
     fn object_put_blob_origin(
         &self,
         object_path: &str,
@@ -595,7 +598,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// ADR-0094 D6: `Some(hit)` when `tenant` is at or over one of the three
     /// egress caps, counting the call about to run. Checked BEFORE a mediated
-    /// call (the `quota_storage_exceeded` precedent). Default `None` — a backend
+    /// call. Default `None` — a backend
     /// with no egress accounting never gates.
     fn quota_egress_exceeded(&self, _tenant: &str) -> Option<QuotaHit> {
         None
@@ -604,14 +607,6 @@ pub(crate) trait Executor: Send + Sync {
     /// ADR-0094 D6: record one mediated call's measured bytes + wall time
     /// against `tenant`. Default no-op; the in-process executor tallies it.
     fn quota_debit_egress(&self, _tenant: &str, _bytes: u64, _wall_ms: u64) {}
-
-    /// `Some(hit)` when storing `additional` blob bytes would push `tenant` over
-    /// its storage quota (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). Checked before
-    /// a blob `PUT`. The default is `None` (no storage cap); the in-process
-    /// executor consults its quotas.
-    fn quota_storage_exceeded(&self, _tenant: &str, _additional: u64) -> Option<QuotaHit> {
-        None
-    }
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
     /// is `If-None-Match: *` (restact#182): an existing slot is refused

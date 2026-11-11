@@ -296,9 +296,21 @@ if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
   ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
 else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 
+# 3b. An over-long Idempotency-Key (the cap is 255 bytes) is refused 400 before the shared claim
+# table is touched, on either node; the 255-byte key is the positive control.
+ik255=$(printf 'k%.0s' $(seq 1 255)); ik256="${ik255}k"
+for n in "$A" "$B"; do
+  ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik256" "$n/v1/counters/idem:increment")
+  [ "$ic" = "400" ] && ok "256-byte Idempotency-Key refused 400 on $n" || bad "256-byte Idempotency-Key on $n: HTTP $ic (want 400)"
+done
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idem")
+printf '%s' "$c" | grep -q '"1"' && ok "the refused keys ran no verb (count still 1)" || bad "refused keys changed the counter: $c"
+ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik255" "$A/v1/counters/idem:increment")
+[ "$ic" = "200" ] && ok "255-byte Idempotency-Key accepted" || bad "255-byte Idempotency-Key: HTTP $ic (want 200)"
+
 # 4. Async op cross-node: start on A, poll on B (owner-scoped).
 acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/v1/counters/async:increment")
-opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)
+opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=$POLL_GOT
 pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
@@ -1705,6 +1717,33 @@ for r in 1 2 3 4 5 6; do
 done
 [ "$RACE_BAD" = 0 ] && ok "R: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
   || bad "R: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
+stop_hosts
+
+# ============================================================================
+# Phase R2 (restact#183, ADR-0152): the storage residency cap is cluster-wide. One owner fills the cap on
+# node A, node B refuses a further object, a delete on B frees the bytes, and node A admits again.
+say "Phase R2: storage residency cap across nodes (RESTACT_QUOTA_STORAGE_BYTES=100; restact#183)"
+R2TAG="r2$$x$(date +%s)"
+R2O="Content-Type: application/octet-stream"
+R2F="$(mktemp "${TMPDIR:-/tmp}/postgres-test.XXXXXX")"
+head -c 60 /dev/zero | tr '\0' 'a' > "$R2F"
+r2put() { # r2put <node> <subject> <path> -> status
+  code_of -X PUT -H "Authorization: Bearer $(mint "$2")" -H "$R2O" --data-binary @"$R2F" "$1/v1/$3"
+}
+start_two RESTACT_QUOTA_STORAGE_BYTES=100 || exit 2
+R2U="sq$R2TAG"
+c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 201 ] && ok "R2: node A stores 60 bytes (HTTP $c)" || bad "R2: node A store: HTTP $c"
+c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 204 ] && ok "R2: overwriting the held object on A fits (HTTP $c)" || bad "R2: overwrite on A: HTTP $c"
+r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$R2U")" -H "$R2O" --data-binary @"$R2F" "$B/v1/$R2TAG/b" | tr -d '\r')
+case "$r" in HTTP/*" 429"*) ok "R2: a second object on node B is 429 (the holdings are cluster-wide)";; *) bad "R2: second object on B: $(printf '%s' "$r" | head -1)";; esac
+case "$r" in *'"restact_code":"quota"'*) ok "R2: ... with code quota";; *) bad "R2: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
+case "$r" in *storage*) ok "R2: ... naming storage";; *) bad "R2: ... detail does not name storage";; esac
+printf '%s' "$r" | grep -qi '^retry-after:' && bad "R2: ... a Retry-After" || ok "R2: ... no Retry-After"
+c=$(code_of -H "Authorization: Bearer $(mint "$R2U")" "$A/v1/$R2TAG/b"); [ "$c" = 404 ] && ok "R2: the refused object stored nothing" || bad "R2: the refused object exists (HTTP $c)"
+c=$(code_of -X DELETE -H "Authorization: Bearer $(mint "$R2U")" "$B/v1/$R2TAG/a"); [ "$c" = 204 ] && ok "R2: a delete on node B (HTTP $c)" || bad "R2: delete on B: HTTP $c"
+c=$(r2put "$A" "$R2U" "$R2TAG/b"); [ "$c" = 201 ] && ok "R2: node A admits the freed bytes (HTTP $c)" || bad "R2: store on A after the delete: HTTP $c"
+c=$(r2put "$B" "$R2U" "$R2TAG/c"); [ "$c" = 429 ] && ok "R2: ... and node B now sees them held (HTTP $c)" || bad "R2: store on B at the cap: HTTP $c"
+rm -f "$R2F"
 stop_hosts
 
 # ============================================================================

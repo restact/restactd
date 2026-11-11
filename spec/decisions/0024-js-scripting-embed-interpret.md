@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0024 — JavaScript scripting tier: embed-and-interpret, not compile
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the runner frame gains mode `0x03`, which runs an HTTP verb's `handle` and applies its return as the response.
+
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload

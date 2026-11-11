@@ -108,6 +108,9 @@ impl Executor for WasmtimeExecutor {
     fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
         WasmtimeExecutor::set_advertised_features(self, features)
     }
+    fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        WasmtimeExecutor::advertised_features(self)
+    }
     fn verb_paused(&self, route: &str) -> bool {
         WasmtimeExecutor::verb_paused(self, route)
     }
@@ -352,9 +355,6 @@ impl Executor for WasmtimeExecutor {
     }
     fn quota_debit(&self, tenant: &str, fuel: u64) {
         WasmtimeExecutor::quota_debit(self, tenant, fuel)
-    }
-    fn quota_storage_exceeded(&self, tenant: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        WasmtimeExecutor::quota_storage_exceeded(self, tenant, additional)
     }
     fn secret_mount_put(
         &self,

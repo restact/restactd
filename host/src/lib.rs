@@ -81,6 +81,7 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod http_verb;
 mod install_layout;
 mod invoke;
 mod runner_pin;
@@ -283,6 +284,9 @@ mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
+/// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
+#[cfg(test)]
+mod storage_quota_tests;
 /// restactd#722: reclaiming data blobs that no object references any more (store level).
 #[cfg(test)]
 mod blob_gc_tests;
@@ -305,6 +309,14 @@ mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 mod strict_deploy_params_1153_tests;
+
+// The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
+#[cfg(test)]
+mod http_verb_deploy_tests;
+
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+mod http_verb_off_switch_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
@@ -490,14 +502,14 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
 /// that path is unchanged.
-fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>) -> Backends {
+fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Backends {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
         if let Err(e) = pg::resync_interval() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
         }
-        match pg::connect_with_object_cap(url, object_cap) {
+        match pg::connect_with_caps(url, object_cap, storage_cap) {
             Ok(b) => {
                 println!("store: postgresql (durable, active-active capable)");
                 let transport = b.event_transport; // Arc<PgEventTransport>
@@ -542,7 +554,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match FsStore::open_with_object_cap(dir, object_cap) {
+        Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
             Ok(s) => {
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
@@ -565,7 +577,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
         },
         None => {
             println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist");
-            Arc::new(MemStore::with_object_cap(object_cap))
+            Arc::new(MemStore::with_caps(object_cap, storage_cap))
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
@@ -756,8 +768,9 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read). The in-flight slot is billed to the request's caller; the quotas
-/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// for a public read). The in-flight slot is billed to the request's caller; the call and
+/// fuel quotas are billed to the `&Principal` a method is given; stored blob bytes are charged by
+/// the store to the row's `$owner` (ADR-0152). To charge
 /// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
@@ -869,8 +882,9 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
-    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
-    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
+    /// `principal` pays one call; the stored bytes are charged to the row's `$owner` against
+    /// `RESTACT_QUOTA_STORAGE_BYTES` (ADR-0152), as a data-plane blob `PUT` does. An over-cap write
+    /// is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -883,10 +897,10 @@ impl RouteExecutor {
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
         let _admitted = self.admit()?;
-        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
-        // charged to the passed principal; a request origin carries no creation exemption.
+        // The same call pre-check as the data plane's blob PUT, billed to the passed principal; the
+        // store charges the bytes to the row's owner. A request origin carries no creation exemption.
         let tenant = principal.label();
-        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant) {
             return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
         }
         let created = self
@@ -1719,6 +1733,14 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    // The per-owner stored-bytes cap (ADR-0152 D5): a set-but-unusable value refuses boot too.
+    let storage_cap = match quota::storage_cap_from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // The per-owner deployed-verb cap: a set-but-unusable value refuses boot too.
     let verb_cap = match quota::verb_cap_from_env() {
         Ok(c) => c,
@@ -1741,7 +1763,7 @@ async fn serve(
         event_transport,
         listeners,
         data_dir_lock,
-    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap);
+    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap, storage_cap);
     // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
     // directory locked until the runtime is gone.
     lock_out.clone_from(&data_dir_lock);
@@ -1816,7 +1838,7 @@ async fn serve(
     // One startup line echoing the resolved quota posture + a warning on an
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
-    quotas.log_config();
+    quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
     // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
@@ -1894,6 +1916,16 @@ async fn serve(
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
+    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
+        Ok(c) => c,
+        Err(e) => {
+            // The release gate's refusal is already a whole `fatal:` line.
+            let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            std::process::exit(1);
+        }
+    };
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -2307,6 +2339,7 @@ async fn serve(
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
         egress,
+        http_verbs,
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before
@@ -3650,6 +3683,7 @@ fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
+    storage_cap: Option<u64>,
     wasi_limits: wasi_limits::WasiLimits,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
@@ -3657,7 +3691,7 @@ fn build_worker_executor(
         .ok()
         .filter(|s| !s.is_empty())
     {
-        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap)?;
+        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
@@ -3666,7 +3700,7 @@ fn build_worker_executor(
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap, storage_cap)?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
@@ -3728,7 +3762,14 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
     // (`off` or a number), so a worker without a usable value is a broken spawn.
-    let object_cap = quota::object_cap_for_worker(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+    let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::anyhow!(m)
+        })?;
+
+    // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
+    let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
             anyhow::anyhow!(m)
@@ -3767,7 +3808,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if !req.blob_scope.is_empty() {
             store::set_worker_blob_scope(&req.blob_scope);
         }
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, wasi_limits)?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
@@ -5139,10 +5180,13 @@ async fn handle_v1_inner(
                                     .await
                             }
                             VerbKind::Action => {
-                                let idem = headers
-                                    .get("idempotency-key")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(String::from);
+                                let idem = match invoke::idempotency_key(&headers, &route) {
+                                    Ok(k) => k,
+                                    Err(resp) => {
+                                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                        return *resp;
+                                    }
+                                };
                                 invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
@@ -5407,6 +5451,14 @@ async fn handle_v1_inner(
                 {
                     return precondition_refused(&format!("/v1/{route}"), &route);
                 }
+                // The cap is a validity check on the header, so it holds in async mode too.
+                let idem = match invoke::idempotency_key(&headers, &route) {
+                    Ok(k) => k,
+                    Err(resp) => {
+                        log_invocation_access("POST", &route, principal.label(), resp.status());
+                        return *resp;
+                    }
+                };
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")
@@ -5429,11 +5481,6 @@ async fn handle_v1_inner(
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
-                // F-3: Idempotency-Key replays a prior successful result.
-                let idem = headers
-                    .get("idempotency-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
                 let who = principal.label().to_string();
                 let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("POST", &route, &who, resp.status());
