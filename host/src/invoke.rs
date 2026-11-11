@@ -163,7 +163,7 @@ pub(crate) async fn invoke_op(
     })
     .await;
     #[cfg(test)]
-    crate::http_tests::after_run_seam(route);
+    crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
@@ -401,7 +401,7 @@ pub(crate) async fn invoke_action(
     })
     .await;
     #[cfg(test)]
-    crate::http_tests::after_run_seam(route);
+    crate::tests::http_tests::after_run_seam(route);
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {

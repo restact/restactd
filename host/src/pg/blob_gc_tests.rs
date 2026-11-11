@@ -3,7 +3,7 @@
 //! database is shared and the tests run in parallel, so every cell derives its bytes and paths from a
 //! unique tag; the one cell that resets the store runs in a scratch database of its own.
 
-use crate::blob_gc_tests::sc;
+use crate::tests::blob_gc_tests::sc;
 use crate::store::{Attrs, Store};
 use sqlx::{Executor, Row};
 use std::sync::Arc;

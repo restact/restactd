@@ -5,6 +5,10 @@ name: >-
   egress
 sources:
   - path: host/src/lib.rs
+  - path: host/src/server
+  - path: host/src/edge_auth.rs
+  - path: host/src/sse.rs
+  - path: host/src/custom_routes.rs
   - path: host/src/app_state.rs
   - path: host/src/invoke.rs
   - path: host/src/management.rs
@@ -26,10 +30,11 @@ sources:
 # HTTP surface
 
 `host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
-embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`),
-`build_router` (the route table), `custom_route_handler` (adapts embedder routes and resolves the
-request's principal ONCE, before the handler runs — ADR-0094 amendment A1), and `handle_v1`, the
-`/v1/...` dispatcher. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
+embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`).
+`host/src/server/router.rs` holds `build_router` (the route table), `host/src/custom_routes.rs` the
+`custom_route_handler` (adapts embedder routes and resolves the request's principal ONCE, before the
+handler runs — ADR-0094 amendment A1), and `host/src/server/dispatch.rs` `handle_v1`, the
+`/v1/...` dispatcher. `host/src/edge_auth.rs` walks the identity chain per request. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
 contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
 before authentication. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
@@ -46,7 +51,7 @@ before authentication. Handlers are split per concern over the shared `AppState`
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.
 
-- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization floor
+- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `sse.rs`) and the authorization floor
   of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
   high-water)`, in the same write, as does a committed change to a property the object's own `$policy.read` names with
   `prop:` (`ReadProps` compares the values around the write). An isolation worker stores `pending:<parent epoch>` and

@@ -159,7 +159,7 @@ percentage would conflate code that is verifiable in two different ways:
 | `make coverage-functional` | Functional line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary and its worker subprocesses. |
 
 The optional PostgreSQL backend (`host/src/pg/*.rs`) and the cross-node
-wiring in `lib.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
+wiring in `boot.rs`, `server/` and `worker.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
 are not unit-testable in-process, because they need a real database or a separate worker process. A
 real-database "unit" test would exercise Postgres, not the type under test. So the PostgreSQL backend is
 excluded from the unit number (`make coverage` builds default features, so `pg/*.rs` isn't compiled)
@@ -317,7 +317,7 @@ A new image pinned outside a Dockerfile or compose file needs a `FROM` line in t
 
 | You want to… | Start in… |
 |---|---|
-| Add or change a route | `host/src/lib.rs` (the axum router + `handle_v1` dispatch). |
+| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_v1` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
 | Add an executor backend | implement the `Executor` trait in `host/src/executors.rs`. |

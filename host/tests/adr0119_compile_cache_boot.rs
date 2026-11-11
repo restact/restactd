@@ -55,7 +55,7 @@ fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
 
-#[path = "../src/require_artifact.rs"]
+#[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
 fn js_runner() -> Option<PathBuf> {

@@ -5693,7 +5693,7 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -5743,11 +5743,11 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
         node.deploy("early:run", &demo, deploy_opts()).expect("early deploy");
         node.ctx.registry.insert("ghost", "boo", verb_with_prop(inherit_pdef("x", "y")));
@@ -5781,11 +5781,11 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
         node.deploy("pol:run", &demo, deploy_opts()).expect("deploy pol");
         node.deploy("gone:run", &demo, deploy_opts()).expect("deploy gone");
@@ -5816,11 +5816,11 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
         node.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
         let racer = node.clone();
@@ -5839,18 +5839,18 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let other = match word_count_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
         let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
@@ -5873,11 +5873,11 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("same:run", &demo, deploy_opts()).expect("deploy");
         let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
@@ -5899,8 +5899,8 @@ mod tests {
     /// component with no imports): no blob read, and the route still resolves after reload.
     #[test]
     fn reload_all_skips_the_blob_read_for_unchanged_no_import_code() {
-        let bytes = crate::link_at_deploy_tests::verb_component("");
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let bytes = crate::tests::link_at_deploy_tests::verb_component("");
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("noimp:run", &bytes, deploy_opts()).expect("deploy");
         let rec = store.deployments().expect("records").into_iter().find(|r| r.route == "noimp:run").expect("record");
@@ -5922,11 +5922,11 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("pol:run", &demo, deploy_opts()).expect("deploy");
         let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
@@ -5973,11 +5973,11 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
-        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
         node.deploy("wipe:run", &demo, deploy_opts()).expect("deploy");
         let seen = Arc::new(std::sync::Mutex::new(None::<bool>));
@@ -6011,14 +6011,14 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let wc = match word_count_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
                 return;
             }
         };
@@ -6081,7 +6081,7 @@ mod tests {
         let js_runner = match js_runner_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -6147,14 +6147,14 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let js_runner = match js_runner_component() {
             Some(b) => b,
             None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -8047,7 +8047,7 @@ mod tests {
     #[test]
     fn the_ondelete_gate_decides_from_the_set_without_a_store_read() {
         use crate::policy::ReadAtom::Sub;
-        let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let store: Arc<dyn VerbStore> = fs.clone();
         let exec = exec_on(store);
         for path in ["room", "room/x"] {
@@ -8185,7 +8185,7 @@ mod tests {
         );
     }
 
-    use crate::test_support::OrderProbe;
+    use crate::tests::test_support::OrderProbe;
 
     /// An executor wired to an [`OrderProbe`] whose racing delete is `delete(exec)`. Not armed until [`arm`].
     fn order_probe(exec: WasmtimeExecutor, delete: impl Fn(&WasmtimeExecutor) + Send + Sync + 'static) -> (Arc<WasmtimeExecutor>, Arc<OrderProbe>) {
@@ -8303,8 +8303,8 @@ mod tests {
     }
 
     /// A durable (store-backed) bus over a fault store: the Fs `RESTACT_DURABLE_EVENTS` shape.
-    fn durable_exec(events_enabled: bool) -> (WasmtimeExecutor, Arc<crate::fault_store_tests::FaultStore>) {
-        let fault = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    fn durable_exec(events_enabled: bool) -> (WasmtimeExecutor, Arc<crate::tests::fault_store_tests::FaultStore>) {
+        let fault = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let mut exec = WasmtimeExecutor::new(fault.clone()).expect("executor");
         exec.ctx.event_bus = Arc::new(crate::events::EventBus::with_store(fault.clone()));
         exec.ctx.events_enabled = events_enabled;
@@ -9107,7 +9107,7 @@ mod tests {
     /// technique as `wasm_exec::manage::remove_tests::tiny_component`, avoiding
     /// the unbuilt `demo.wasm` fixture this cluster's other cascade tests need.
     fn r2i1_tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn r2i1_opts() -> crate::wasm_exec::DeployOptions {
@@ -9203,7 +9203,7 @@ mod tests {
     /// (ADR-0158 D4). Asserts the fault fired. Kills: the tombstone written after the cascade.
     #[test]
     fn a_tombstone_fault_on_a_cascade_delete_leaves_the_bound_verb_in_place() {
-        let faulty = crate::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let faulty = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
         let mut exec = WasmtimeExecutor::new(faulty.clone()).expect("executor");
         exec.set_policy_inheritance(true);
         exec.deploy("thing:poke", &r2i1_tiny_component(), r2i1_opts()).expect("deploy the bound verb");
@@ -9284,7 +9284,7 @@ mod tests {
             }
         }
         const PATH: &str = "ws/w1/secrets/k";
-        let faulty = crate::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
+        let faulty = crate::tests::fault_store_tests::FaultStore::new(Arc::new(crate::store::MemStore::new()));
         let mut exec = WasmtimeExecutor::new(faulty.clone()).expect("executor");
         exec.set_policy_inheritance(true);
         exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
@@ -9799,8 +9799,8 @@ mod tests {
     /// armed to error per path, modelling a transient PG pool/connection error).
     /// Seeds, BEFORE any fault: a marked owner-only anchor `ws`, alice's policy-less
     /// child `ws/p1`, and a public sibling tree `other/x1`.
-    fn exec_inherit_faulty() -> (WasmtimeExecutor, Arc<crate::fault_store_tests::FaultStore>) {
-        let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    fn exec_inherit_faulty() -> (WasmtimeExecutor, Arc<crate::tests::fault_store_tests::FaultStore>) {
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let store: Arc<dyn VerbStore> = fs.clone();
         let mut exec = WasmtimeExecutor::new(store).expect("executor");
         exec.set_policy_inheritance(true);
@@ -10144,7 +10144,7 @@ mod tests {
 
     #[test]
     fn query_log_store_error_never_carries_the_prefix() {
-        let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let store: Arc<dyn VerbStore> = fs.clone();
         let exec = WasmtimeExecutor::new(store).expect("executor");
         fs.fail_query();
@@ -10182,7 +10182,7 @@ mod tests {
     /// The commit reload fails AFTER the snapshot read succeeded (the object turns unreadable in
     /// between). Returns the `(target, message)` of every event the commit logged.
     fn commit_reload_fault_events(atomic: bool, shared: bool) -> Vec<(String, String)> {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use tracing_subscriber::layer::SubscriberExt as _;
         let store = FaultStore::new(Arc::new(MemStore::new()));
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");

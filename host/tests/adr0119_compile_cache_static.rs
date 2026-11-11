@@ -298,10 +298,12 @@ fn after_block() { MARK_AFTER_BLOCK }
     }
 }
 
+// sse.rs keeps `event_to_sse_frame_tests` above `sse_subscribe`, so it is a real file whose production
+// code sits below an inline `#[cfg(test)]` module.
 #[test]
-fn the_scan_covers_serve_in_the_real_lib_rs() {
-    let lib = non_test_sources().into_iter().find(|(rel, _)| rel == "lib.rs").expect("lib.rs is scanned").1;
-    assert!(lib.contains("async fn serve("), "lib.rs is scanned past its first #[cfg(test)] mod, through serve()");
+fn the_scan_covers_production_code_below_an_inline_test_module_in_the_real_sse_rs() {
+    let sse = non_test_sources().into_iter().find(|(rel, _)| rel == "sse.rs").expect("sse.rs is scanned").1;
+    assert!(sse.contains("fn sse_subscribe("), "sse.rs is scanned past its inline #[cfg(test)] mod, through sse_subscribe()");
 }
 
 // ---- compile-time guarantees behind D1 (re-review R4, restact#323; also #384). The substring

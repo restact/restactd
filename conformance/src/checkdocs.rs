@@ -201,6 +201,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CONS/ATOMIC-DISCARD" Core "Consistency";
     "CORE/ADDR-01" Core "Addressing";
     "CORE/ADDR-02" Core "Verb Resolution and Inheritance";
+    "CORE/ADDR-03" Core "Grammar";
+    "CORE/ADDR-04" Core "Grammar";
+    "CORE/ADDR-05" Core "Grammar";
     "CORE/BASE-01" Core "Base URL";
     "CORE/BASE-02" Core "Base URL";
     "CORE/BASE-03" Core "Base URL";

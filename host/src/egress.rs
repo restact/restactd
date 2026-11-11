@@ -1585,7 +1585,7 @@ fn audit(
 /// `principal` — a caller that predates ADR-0100), and ADR-0100's guest
 /// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
 /// still on this escaper, because it is that line's last, free-form field.
-/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `lib.rs`,
+/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,
 /// the guest line's route and its drop marker's route in `wasm_exec.rs` /
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
 /// interpolates) moved to [`escape_field`] in fix round 2.
@@ -1665,7 +1665,7 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// spaces and read each field at its FIRST occurrence — true now, not
 /// merely "unsplittable" (ADR-0100 D10's superseded wording).
 ///
-/// Applied at: `access_log`'s `path=`/`subject=` (`lib.rs`, the one place
+/// Applied at: `access_log`'s `path=`/`subject=` (`server/access_log.rs`, the one place
 /// every `access ` line is built — every call site inherits it), the guest
 /// `host.log` line's `<route>` and its drop marker's `route=`
 /// (`wasm_exec.rs`, `guest_log.rs` — the MESSAGE stays on
@@ -3837,7 +3837,7 @@ mod tests {
         }
         let exec =
             Arc::new(crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor"));
-        let state = crate::http_tests::mk_state(exec.clone(), None, Default::default());
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
         (state, exec)
     }
 
@@ -4470,7 +4470,7 @@ mod tests {
                     r#"{"headers":{"authorization":"Bearer ${secret:ws/1/secrets/key}"}}"#,
                 ),
             ]);
-            let st = crate::http_tests::with_secrets(
+            let st = crate::tests::http_tests::with_secrets(
                 state_with(&[(CONN, conn), (SECRET, sec)]),
                 MOUNT,
                 backend.clone(),
@@ -4821,7 +4821,7 @@ mod tests {
             }
         }
         let st = state_with(&objects);
-        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         (st, backend)
     }
 
@@ -4906,7 +4906,7 @@ mod tests {
             ),
             ("ws/1/plain/key", m),
         ]);
-        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         let e = refused(&st, &alice(), &req(), SECRET_NOT_MOUNT);
         assert_rule(&e, "secret-not-mount");
         assert_eq!(backend.resolves(), 0);
@@ -5144,12 +5144,12 @@ mod tests {
     /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
     /// (restact#1033, restact#1054); its `addr`, `port` and `handle` read through `Deref`.
     struct Listener {
-        server: crate::test_support::LoopbackServer,
+        server: crate::tests::test_support::LoopbackServer,
         seen: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl std::ops::Deref for Listener {
-        type Target = crate::test_support::LoopbackServer;
+        type Target = crate::tests::test_support::LoopbackServer;
         fn deref(&self) -> &Self::Target {
             &self.server
         }
@@ -5201,7 +5201,7 @@ mod tests {
             use std::io::{Read, Write};
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let server = crate::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
+            let server = crate::tests::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
                 let mut served = 0usize;
                 while served < serves {
                     // `None` once `Drop` has begun: its wake-up connect is never served.
@@ -5746,7 +5746,7 @@ mod tests {
         // The call dials `localhost`, which may resolve to `::1` first. A bound-but-never-listening
         // dual-stack socket holds the port on every loopback address and refuses the connect, and it
         // stays held through the dial (restact#1045).
-        let closed = crate::test_support::ClosedPort::bind();
+        let closed = crate::tests::test_support::ClosedPort::bind();
         let (st, cfg) = loopback_call(closed.port());
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
         let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
@@ -5761,7 +5761,7 @@ mod tests {
         let origin = Listener::start(ok_reply("{}"), 1);
         let proxy = Listener::start(ok_reply("{}"), 1);
         let (st, cfg) = loopback_call(origin.port);
-        let _env = crate::test_support::ProxyEnv::route_all_to(&format!("http://127.0.0.1:{}", proxy.port));
+        let _env = crate::tests::test_support::ProxyEnv::route_all_to(&format!("http://127.0.0.1:{}", proxy.port));
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
         dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
         let seen = origin.requests();
@@ -6170,7 +6170,7 @@ mod tests {
         let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
         exec.set_egress_quota_caps(calls, None, None);
         let exec = Arc::new(exec);
-        let state = crate::http_tests::mk_state(exec.clone(), None, Default::default());
+        let state = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
         (state, exec)
     }
 
@@ -6390,7 +6390,7 @@ mod tests {
             ),
             (SECRET, secret_obj(&[])),
         ]);
-        let st = crate::http_tests::with_secrets(st, MOUNT, backend.clone());
+        let st = crate::tests::http_tests::with_secrets(st, MOUNT, backend.clone());
         let cfg = EgressConfig {
             allow: vec![AllowEntry {
                 host: "localhost".into(),
@@ -6926,13 +6926,13 @@ mod tests {
     /// Its bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
     /// (restact#1033, restact#1054).
     struct TlsListener {
-        server: crate::test_support::LoopbackServer,
+        server: crate::tests::test_support::LoopbackServer,
         /// The serving thread's report on the one connection (restact#1045).
         saw: std::sync::mpsc::Receiver<TlsSaw>,
     }
 
     impl std::ops::Deref for TlsListener {
-        type Target = crate::test_support::LoopbackServer;
+        type Target = crate::tests::test_support::LoopbackServer;
         fn deref(&self) -> &Self::Target {
             &self.server
         }
@@ -6975,7 +6975,7 @@ mod tests {
             let (tx, saw) = std::sync::mpsc::channel();
             // Bound where the call will go: `tls_call` dials `localhost` and the production
             // resolver pins its FIRST address, which may be `::1`.
-            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+            let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
                 let Some(mut sock) = incoming.next() else {
                     return;
                 };

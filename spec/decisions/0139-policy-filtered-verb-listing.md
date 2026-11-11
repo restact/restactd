@@ -91,13 +91,13 @@ verb. No capability is added, and run-as-caller is untouched.
 
 ### D2 — Authentication
 
-Both handlers call `crate::authenticate_in_span(&state, &headers)` (`lib.rs`). That is the helper
+Both handlers call `crate::authenticate_in_span(&state, &headers)` (`edge_auth.rs`). That is the helper
 every new call site must use, pinned by `spans_tests.rs`. `grants.rs` and `registrations.rs` call it
 the same way. No credential is the anonymous caller. A credential that fails (bad or expired HS256,
 failed OIDC, a refused trusted-header subject, a delegated token where delegation is not advertised)
 returns that helper's `401` unchanged. The `service` object is the same for every principal. The
 router-level layer that marks delegation as recognised already covers both routes. The handlers
-gain a `HeaderMap` argument and return `Response`, so their route lines in `lib.rs` do not change.
+gain a `HeaderMap` argument and return `Response`, so their route lines in `server/router.rs` do not change.
 
 ### D3 — What a listed entry carries
 
@@ -393,6 +393,6 @@ caller", with a comment citing this ADR.
 restactd#834, #460, #511; stackumi/restact#47, #35; ADR-0033, ADR-0044, ADR-0054, ADR-0055,
 ADR-0084, ADR-0092, ADR-0093, ADR-0102, ADR-0108, ADR-0109, ADR-0111, ADR-0116, ADR-0137, ADR-0138.
 Code in `host/src/`: `discovery.rs`, `openapi_doc.rs`, `mcp_facet.rs`, `registry.rs`, `policy.rs`,
-`executors.rs` (`ExecutorReaders`), `process_exec.rs`, `wasm_exec/data.rs` (`shape`), `lib.rs`
+`executors.rs` (`ExecutorReaders`), `process_exec.rs`, `wasm_exec/data.rs` (`shape`), `edge_auth.rs`
 (`authenticate_in_span`), `invoke.rs` (MOD-S1); `cli/src/mcp/bridge.rs` (`refresh_catalog`,
 `list_tools`); `conformance/src/main.rs` (`authz_checks`).

@@ -185,7 +185,7 @@ builder = builder.register_route(
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
 maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
-[`RouteContext`](../host/src/lib.rs) gives it the method, path, raw query, headers (lowercased;
+[`RouteContext`](../host/src/custom_routes.rs) gives it the method, path, raw query, headers (lowercased;
 `rc.header("user-agent")`), body bytes, the host-verified caller (`rc.caller()`), and a
 `RouteExecutor` (`rc.exec`), a narrowed
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
@@ -212,7 +212,7 @@ reaches the handler, and a request with no credential runs as anonymous. The hos
 gets `401`), so a route cannot accept its own bearer scheme; other schemes (`Signature`, `Basic`)
 reach the handler. Federation routes then verify their own HTTP signatures and choose the principal;
 a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/v1` would
-shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/lib.rs)
+shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory

@@ -4,7 +4,7 @@
 //! sets. Never compiled into a non-test build: this whole module is behind
 //! the `#[cfg(test)]` on its `mod test_capture;` declaration in
 //! `telemetry.rs`, mirroring `http_tests.rs`'s own `#[cfg(test)] mod
-//! http_tests;` gating in `lib.rs`.
+//! http_tests;` gating in `tests.rs`.
 //!
 //! Deliberately independent of the stderr `StderrFormat`/`FieldVisitor`
 //! above in this file — that formatter renders TEXT for a human; this layer

@@ -393,7 +393,7 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
 
 ## Testing
 
-Tests come first. Engine cells go in a new `host/src/reown_tests.rs`, command cells in a new
+Tests come first. Engine cells go in a new `host/src/tests/reown_tests.rs`, command cells in a new
 `host/tests/cli_reown_392.rs` that drives the built binary on its own port block (the audit tests
 hold 9318 to 9320). PostgreSQL cells are named `pg_*`, fail under `RESTACT_TEST_REQUIRE_PG=1`, and
 join the CI PostgreSQL leg's filter. Seeding uses a real host with HS256 auth, and every host-side
