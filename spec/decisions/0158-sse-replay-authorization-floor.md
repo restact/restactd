@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
+
 Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). From the design for restactd#1278. He approved the behaviour on 2026-11-10
 (stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
