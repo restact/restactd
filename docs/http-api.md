@@ -332,6 +332,10 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
+  The floor also holds back an event that reaches a stream late, which is any event on PostgreSQL (it arrives
+  through the shared log) and the events of an isolated verb whose run overlapped the change. An exact-topic
+  stream gets one `gap` frame without `missed` for a run of events withheld that way, a subtree stream gets
+  nothing for them, and a verb subscription skips them as `not-readable`.
   Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not
   marked.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is

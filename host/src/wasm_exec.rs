@@ -5076,6 +5076,11 @@ impl WasmtimeExecutor {
         self.ctx.event_bus.clone()
     }
 
+    /// The topic's authorization floor, `None` when no mark governs it.
+    pub(crate) fn replay_floor_marked(&self, topic: &str) -> std::result::Result<Option<u64>, InvokeError> {
+        self.ctx.replay_floor_marked(topic)
+    }
+
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
     pub fn replace_pending_replay_floor(&self, object_path: &str) {
         self.ctx.replace_pending_replay_floor(object_path);

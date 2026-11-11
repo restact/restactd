@@ -113,6 +113,11 @@ pub struct Event {
     /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
+    /// ADR-0158 D7: set on an event drained from the shared log rather than published on this node. Its
+    /// delivery gates hold it to the topic's authorization floor, computed once for all subscribers (`None`
+    /// inside the cell is a failed floor read, which refuses). Never serialized.
+    #[serde(skip, default)]
+    pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
 }
 
 struct Topic {
@@ -962,6 +967,7 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
+                late: None,
             }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -976,11 +982,12 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
+                late: None,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1098,6 +1105,20 @@ impl EventBus {
         let _ = self.tap.send(gap(""));
     }
 
+    /// Tell `topic`'s live subscribers, exact and subtree, that events on it were withheld because an
+    /// authorization change overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained.
+    pub fn signal_topic_gap(&self, topic: &str) {
+        let data = with_host_publisher(serde_json::json!({})).to_string();
+        let rings = self.topics.lock_safe();
+        if let Some(t) = rings.map.get(topic) {
+            for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
+                if tx.receiver_count() > 0 {
+                    let _ = tx.send(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() });
+                }
+            }
+        }
+    }
+
     /// Subscribe to `topic`'s DESCENDANT events (ADR-0083 half 2, `?scope=subtree`):
     /// a live-only receiver fed by the ancestor-walk in [`Self::fan_out`] — no
     /// replay (subtree deliveries are never retained/replayed; see the ADR's
@@ -1193,6 +1214,17 @@ impl EventBus {
         self.seq.load(Ordering::SeqCst).max(self.head.load(Ordering::SeqCst))
     }
 
+    /// The seq a worker's run is dated against for the authorization floor (ADR-0158 D7): a floor at or above
+    /// it was stamped after the dispatch. In-process the counter moves past every earlier stamp first, so a
+    /// change committed just before the dispatch, with no event since, reads as below it; with a transport the
+    /// cluster's own high-water is read, where that case reads as above (a gap, never a leak).
+    pub fn dispatch_mark(&self) -> u64 {
+        if self.transport.get().is_none() && !self.is_capturing() {
+            return self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        self.replay_mark().map_or_else(|| self.deletion_mark(), |m| m.1)
+    }
+
     /// Raise the locally known head, so a node that starts on a long log does not read its history as new.
     #[cfg(feature = "postgres")]
     pub fn note_head(&self, seq: u64) {
@@ -1218,7 +1250,7 @@ impl EventBus {
             self.publish(topic, name, data);
             return true;
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 

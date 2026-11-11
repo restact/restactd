@@ -531,6 +531,7 @@ impl ProcessExecutor {
         // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
         // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
         let spawn_mark = self.inner.event_bus().deletion_mark();
+        let floor_mark = self.inner.event_bus().dispatch_mark();
         let mut cmd = self.worker_command();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -754,11 +755,39 @@ impl ProcessExecutor {
             topics.dedup();
             bus.topics_deleted_since(&topics, spawn_mark)
         };
+        // ADR-0158 D7: a topic whose authorization floor moved while the worker ran (at or above the
+        // dispatch mark) may hold events the worker wrote under the old policy, and a failed floor read
+        // cannot say, so both withhold the run's events there and tell the topic's live subscribers.
+        let mut moved: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for (topic, ..) in &resp.events {
+                // The worker's own pending mark (ADR-0158 D11) reads as above everything, yet it dates the
+                // worker's own commit, which its events follow.
+                if overlapped.contains(topic) || resp.pending_marks.contains(topic) || !seen.insert(topic.as_str()) {
+                    continue;
+                }
+                let floor_moved = match self.inner.replay_floor_marked(topic) {
+                    Ok(f) => f.is_some_and(|f| f >= floor_mark),
+                    Err(_) => true,
+                };
+                if floor_moved {
+                    moved.insert(topic.clone());
+                }
+            }
+        }
         let mut dropped_deleted = 0usize;
+        let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (topic, name, data, by_verb) in &resp.events {
             // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
             if overlapped.contains(topic) {
                 dropped_deleted += 1;
+                continue;
+            }
+            if moved.contains(topic) {
+                if gapped.insert(topic.as_str()) {
+                    bus.signal_topic_gap(topic);
+                }
                 continue;
             }
             // ADR-0120 D2: a worker is not trusted to have validated the name.
@@ -3932,6 +3961,108 @@ mod tests {
         invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/mid"));
         assert_eq!(replay_names(&pe, "wk/old"), vec!["onDelete", "note"], "a delete before the spawn does not drop the worker's events");
         assert_eq!(replay_names(&pe, "wk/mid"), vec!["onDelete"], "control: a delete during the run does");
+    }
+
+    // ---- ADR-0158 D8: the republish drops events on a topic whose authorization floor moved during the run ----
+
+    /// [`gated_stub_worker`] that also hands the test the executor's own store, so it can commit an
+    /// authorization mark on the parent while the "worker" runs.
+    #[cfg(unix)]
+    fn gated_stub_worker_with_store(
+        reply: &str,
+    ) -> (ProcessExecutor, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, Arc<FsStore>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                started.display(),
+                go.display(),
+                body.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script);
+        (pe, dir, started, go, store)
+    }
+
+    /// Commit an authorization mark on `topic` at the bus's current high-water, as a `$policy` change would.
+    #[cfg(unix)]
+    fn mark_floor(store: &FsStore, bus: &crate::events::EventBus, topic: &str) {
+        let mark = bus.replay_mark().expect("an in-process bus has a mark");
+        let mut attrs = store.get_attrs(topic).unwrap();
+        crate::replay_floor::stamp(&mut attrs, &mark);
+        store.put_attrs(topic, &attrs).unwrap();
+    }
+
+    /// Every event a live receiver holds right now, as `(seq, name)`.
+    #[cfg(unix)]
+    fn drain_rx(rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push((ev.seq, ev.name));
+        }
+        out
+    }
+
+    /// A topic whose authorization floor reaches the dispatch high-water while the worker runs loses the
+    /// worker's events on it, lifecycle and verb alike, because the parent cannot tell which were published
+    /// under the old authority. Its live subscribers get one seq-0 `gap` for the lot, nothing is retained, and
+    /// a topic whose floor did not move keeps its events and gets no gap.
+    /// Kills: a republish that ignores the floor (both events reach the subscriber); one gap per dropped
+    /// event; a gap for the untouched topic; a retained gap.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run() {
+        let reply = events_reply(serde_json::json!([
+            ["wk/pol", "note", "{\"m\":\"PRE-CHANGE\"}", true],
+            ["wk/pol", "onChange", "{\"m\":\"PRE-CHANGE\"}", false],
+            ["wk/ok", "note", "{}", true]
+        ]));
+        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+        let bus = pe.inner.event_bus();
+        let (_, mut rx_pol) = bus.subscribe("wk/pol", 0);
+        let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
+        let floor_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = floor_written.clone();
+        invoke_with(&pe, started, go, move |bus| {
+            mark_floor(&store, bus, "wk/pol");
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(floor_written.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: the mark was never committed during the run");
+        assert_eq!(replay_names(&pe, "wk/pol"), Vec::<String>::new(), "the worker's events on the moved topic were republished or the gap was retained");
+        let pol = drain_rx(&mut rx_pol);
+        assert_eq!(pol.len(), 1, "the live subscriber gets exactly one frame for the dropped run: {pol:?}");
+        assert_eq!(pol[0], (0, "gap".to_string()), "and it is the bus's seq-0 gap: {pol:?}");
+        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the topic whose floor did not move keeps its event");
+        assert_eq!(drain_rx(&mut rx_ok).iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), vec!["note"], "control: and its subscriber gets no gap");
+    }
+
+    /// A floor below the dispatch high-water belongs to a change the worker had already seen when it was
+    /// dispatched, so what it publishes afterwards is republished as before and no gap is sent.
+    /// Kills: a drop on any non-zero floor.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark() {
+        let reply = events_reply(serde_json::json!([["wk/pol", "note", "{}", true], ["wk/pol", "onChange", "{}", false]]));
+        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+        let bus = pe.inner.event_bus();
+        mark_floor(&store, &bus, "wk/pol");
+        bus.publish("wk/elsewhere", "advance", "{}");
+        let (_, mut rx) = bus.subscribe("wk/pol", 0);
+        invoke_with(&pe, started, go, |_| {});
+        assert_eq!(replay_names(&pe, "wk/pol"), vec!["note", "onChange"], "a change before the dispatch must not drop the worker's events");
+        let live: Vec<String> = drain_rx(&mut rx).into_iter().map(|e| e.1).collect();
+        assert_eq!(live, vec!["note", "onChange"], "and the subscriber gets them with no gap: {live:?}");
     }
 
     /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the

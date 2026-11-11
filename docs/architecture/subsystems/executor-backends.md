@@ -37,6 +37,8 @@ execution. Two implementations exist, and **every observable behavior must hold 
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
   the log's answer), because the worker's events carry no seq and cannot be ordered against the delete (ADR-0156).
+  It likewise drops those on a topic whose authorization floor is at or above that mark, with one seq-0 `gap` to the
+  topic's live subscribers (ADR-0158 D7).
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the

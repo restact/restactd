@@ -31,6 +31,8 @@
 #       authorization change (ADR-0158 D11), by data-plane PUT and by a verb (under isolation: the worker's
 #       pending mark replaced by the parent): replay from before is cut with a gap that has no `missed`, and a
 #       restated value or an unnamed property cuts nothing.
+#  (10) under isolation, a verb's events published while the topic's `$policy` changes are dropped by the
+#       parent's republish and replaced by one gap with no `missed`; a run with no change delivers them.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -511,6 +513,51 @@ durable_toggle_cases() {
   resume "[$p] after the toggle" "$(sse "$BH" "$t" "$e1" hdr)" G3-after G2-secret
 }
 
+# (10) Under process isolation the parent republishes a worker's events after the run (ADR-0158 D8): a topic
+# whose authorization floor reached the dispatch mark while the worker ran loses them, and its subscriber gets
+# a gap. The verb publishes, then spins for the given milliseconds; the policy change lands well inside that
+# window (a worker reads the store as it was at spawn, so it cannot be released by a write).
+late_cases() {
+  local p="$1" t out f vp sp
+  say "[$p] (10) a verb's events published while the topic's policy changes are replaced by a gap"
+  code "[$p] alice deploys rfp/{id}:late" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); var s = Date.now(); while (Date.now() - s < a.s) {} return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:late&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
+  f="$(mktemp "${TMPDIR:-/tmp}/restact-late.XXXXXX")"
+  late_body() { printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}","s":%s}' "$1" "$2" "$3"; }
+
+  # control: no policy change during the run, so the verb's event is delivered and no gap is sent
+  t="$p/lv0"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  curl -gsN --max-time 6 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  sp=$!
+  sleep 1
+  code "[$p] the verb runs (control)" 200 -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LC-live 0)" "$B/v1/rfp/lc0:late"
+  wait "$sp" 2>/dev/null
+  out="$(cat "$f")"
+  has "[$p] with no change during the run the verb's event is delivered" LC-live "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a run with no policy change produced a gap"
+
+  # the race: the policy change commits while the worker spins
+  t="$p/lv1"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  sp=$!
+  sleep 1
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-hidden 6000)" "$B/v1/rfp/lc1:late" >"$f.code" &
+  vp=$!
+  sleep 1.5
+  code "[$p] alice changes $t's policy while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/v1/$t"
+  wait "$vp" 2>/dev/null; wait "$sp" 2>/dev/null
+  [ "$(cat "$f.code")" = 200 ] && ok "[$p] the verb ran to completion across the change" || bad "[$p] the held verb call answered $(cat "$f.code")"
+  out="$(cat "$f")"
+  has "[$p] the stream was live across the change (its own onChange arrived)" onChange "$out"
+  lacks "[$p] the subscriber is not given the verb's event" LV-hidden "$out"
+  [ "$(gaps "$out")" = 1 ] && ok "[$p] ...it gets exactly one gap instead" || bad "[$p] wanted one gap frame, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  gap_has_missed "$out" && bad "[$p] the gap names no count" || ok "[$p] the gap carries no missed"
+  rm -f "$f" "$f.code"
+}
+
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 if [ ! -f "$JS_RUNNER" ]; then
@@ -531,6 +578,7 @@ start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
 prop_cases isolation
 tombstone_cases isolation
+late_cases isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
 

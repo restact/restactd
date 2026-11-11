@@ -307,7 +307,10 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                         }
                         set.map(Arc::new)
                     });
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read });
+                    // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
+                    // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
+                    let late = Some(Arc::new(std::sync::OnceLock::new()));
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late });
                     *last_seen = seq;
                 }
             }
@@ -2578,6 +2581,201 @@ mod tests {
             return;
         }
         assert_eq!(ondelete_frames_after_a_delete(false).await, 1);
+    }
+
+    // ---- ADR-0158 D7/D8: a drain does not deliver late what an authorization change has since withheld ----
+
+    /// A node whose bus reads the shared log, with an open exact-topic stream and an open subtree stream on
+    /// the object's parent. Both streams are open BEFORE the events below exist, so every one of those rows
+    /// sits above their snapshot heads, as a peer's rows do on a node that drains late.
+    struct LateNode {
+        st: Arc<crate::app_state::AppState>,
+        bus: Arc<EventBus>,
+        exact: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
+        subtree: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>,
+    }
+
+    async fn open_stream(st: &Arc<crate::app_state::AppState>, uri: &str) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>> {
+        use tower::ServiceExt as _;
+        let resp = crate::grants::test_router(st)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(axum::http::header::ACCEPT, "text/event-stream")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "open {uri}");
+        Box::pin(resp.into_body().into_data_stream())
+    }
+
+    /// Everything the stream delivers until it has been quiet for a moment.
+    async fn read_quiet(stream: &mut std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>>) -> String {
+        use tokio_stream::StreamExt as _;
+        let mut text = String::new();
+        while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(700), stream.next()).await {
+            text.push_str(&String::from_utf8_lossy(&c));
+        }
+        text
+    }
+
+    /// The object `topic` exists and is public, a peer then publishes `LATE-A` and `LATE-B`, the owner changes
+    /// the object's `$policy` (a mark above both, still readable by everyone), and the peer publishes
+    /// `AFTER`. Nothing has reached this node's bus yet. Returns the node and the three events' seqs.
+    async fn late_node(pg: &crate::pg::PgBackends, topic: &str, subscription: Option<&str>) -> (LateNode, [u64; 3]) {
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+        let bus = exec.event_bus();
+        bus.set_transport(pg.event_transport.clone());
+        let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+        Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+        if let Some(id) = subscription {
+            let rec = sub_rec(id, topic);
+            pg.store.put_registration(&rec).expect("put");
+            let regs = Arc::new(crate::registrations::RegState::new(pg.store.clone(), true, 1, 1000, 1000, 0));
+            regs.live.write().unwrap().insert(rec.id.clone(), rec);
+            st = crate::tests::http_tests::with_regs(st, regs);
+        }
+        assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+        let parent = topic.rsplit_once('/').map(|(p, _)| p).expect("a nested topic");
+        assert_eq!(http(&st, "PUT", &format!("/v1/{parent}"), r#"{"k":"anchor"}"#).await, axum::http::StatusCode::CREATED);
+        let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
+        let mut subtree = open_stream(&st, &format!("/v1/{parent}?scope=subtree")).await;
+        // The streams are open past their replay once their keep-alive-free preamble has been read.
+        let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut exact)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut subtree)).await;
+        let t = &pg.event_transport;
+        let a = t.publish(topic, "note", "{\"m\":\"LATE-A\"}", None);
+        let b = t.publish(topic, "note", "{\"m\":\"LATE-B\"}", None);
+        assert!(a > 0 && b > a, "setup: both events are in the log");
+        assert_eq!(
+            http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2","$policy":{"read":["public"]}}"#).await,
+            axum::http::StatusCode::NO_CONTENT,
+            "setup: the policy change commits"
+        );
+        let after = t.publish(topic, "note", "{\"m\":\"AFTER\"}", None);
+        assert!(after > b, "setup: the event after the change follows");
+        (LateNode { st, bus, exact, subtree }, [a, b, after])
+    }
+
+    /// The exact-topic subscriber of a topic whose `$policy` changed after two events were published but
+    /// before this node drained them is told one `gap` with no `missed` for the pair, never given the events;
+    /// the change's own `onChange` and the event after it arrive normally.
+    /// Kills: a drain that delivers late rows through the open-time decision (LATE-A and LATE-B arrive); a gap
+    /// per refused event; a gap with a count (the floor cannot split what it withheld).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_late_drain_gives_an_exact_subscriber_a_gap_not_the_events_before_a_policy_change() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let (mut n, _) = late_node(&pg, "pglate/exact", None).await;
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &n.bus, &mut last_seen).await;
+            let text = read_quiet(&mut n.exact).await;
+            assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
+            assert!(text.contains("event: onChange"), "control: the change's own onChange arrives: {text:?}");
+            assert!(!text.contains("LATE-A") && !text.contains("LATE-B"), "a drained event from before the policy change reached the subscriber: {text:?}");
+            assert_eq!(text.matches("event: gap").count(), 1, "one gap for the whole refused run: {text:?}");
+            let gap = text.split("event: gap").nth(1).and_then(|g| g.split("\n\n").next()).unwrap_or_default();
+            assert!(!gap.contains("missed"), "the gap must not count what the floor withheld: {gap:?}");
+        })
+        .await;
+    }
+
+    /// A subtree subscriber has no gap to carry the news: the late events are simply not delivered, and the
+    /// event after the change is.
+    /// Kills: a subtree path that skips the late floor; a gap frame on a subtree stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_late_drain_gives_a_subtree_subscriber_nothing_from_before_a_policy_change() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let (mut n, _) = late_node(&pg, "pglate/sub/x", None).await;
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &n.bus, &mut last_seen).await;
+            let text = read_quiet(&mut n.subtree).await;
+            assert!(text.contains("AFTER"), "control: the event published after the change arrives: {text:?}");
+            assert!(!text.contains("LATE-A") && !text.contains("LATE-B"), "a drained event from before the policy change reached the subtree subscriber: {text:?}");
+            assert!(!text.contains("event: gap"), "a subtree stream is told nothing about what the floor withheld: {text:?}");
+        })
+        .await;
+    }
+
+    /// A verb subscription skips the late events as `not-readable` (ADR-0110 D3's reason set does not grow),
+    /// though its registrant can read the object now, and runs for the event after the change.
+    /// Kills: a delivery gate that decides late events against current state only (both LATE events run the
+    /// target); a new reason word in the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_late_drain_is_skipped_by_a_verb_subscription_as_not_readable() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let (n, seqs) = late_node(&pg, "pglate/sub2/x", Some("s1278late")).await;
+            let st = n.st.clone();
+            let mut tap = n.bus.tap_subscribe();
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &n.bus, &mut last_seen).await;
+            let mut drained = Vec::new();
+            while let Ok(ev) = tap.try_recv() {
+                if ev.name == "note" {
+                    drained.push(ev);
+                }
+            }
+            assert_eq!(drained.len(), 3, "setup: the drain handed the bus all three notes: {drained:?}");
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            tracing::callsite::rebuild_interest_cache();
+            let mut delivered = Vec::new();
+            for ev in &drained {
+                if crate::registrations::deliver_event(&st, ev).await == 1 {
+                    delivered.push(ev.seq);
+                }
+            }
+            st.regs.firings_idle().await;
+            assert_eq!(delivered, vec![seqs[2]], "only the event after the change is delivered to the subscription");
+            let lines: Vec<String> = layer
+                .events()
+                .iter()
+                .filter_map(|e| e.fields.get("message").cloned())
+                .filter(|m| m.contains("delivery skipped by the read gate"))
+                .collect();
+            for late in &seqs[..2] {
+                assert!(
+                    lines.iter().any(|m| m.contains("reason=not-readable") && m.contains(&format!("seq={late}"))),
+                    "the late event {late} is skipped as not-readable: {lines:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Without any authorization change the same drain delivers everything normally, to the stream and to the
+    /// subscription: the late-delivery floor costs nothing where nothing changed.
+    /// Kills: a floor that refuses every drained event.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_drain_with_no_policy_change_delivers_every_event() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            bus.set_transport(pg.event_transport.clone());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            let topic = "pglate/plain/x";
+            assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), tokio_stream::StreamExt::next(&mut exact)).await;
+            let t = &pg.event_transport;
+            t.publish(topic, "note", "{\"m\":\"ONE\"}", None);
+            assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v2"}"#).await, axum::http::StatusCode::NO_CONTENT);
+            t.publish(topic, "note", "{\"m\":\"TWO\"}", None);
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let text = read_quiet(&mut exact).await;
+            assert!(text.contains("ONE") && text.contains("TWO"), "an unchanged object's drained events must arrive: {text:?}");
+            assert!(!text.contains("event: gap"), "and no gap: {text:?}");
+        })
+        .await;
     }
 
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
