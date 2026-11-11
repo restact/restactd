@@ -37,6 +37,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 - Breaking for embedders: `restactd::run` and `restactd::run_default` return `Result<(), restactd::BootError>` instead of `anyhow::Result<()>`, and the library no longer ends the process on a boot refusal. The refusal is logged as before and returned, and the library now also logs a runtime failure (a bind, the runtime start, the server loop) as one `fatal:` line that obeys `RESTACT_LOG`, so an embedder should not print the error again; `BootError::exit_code()` is 1, as the binary exits. Map it with `fn main() -> ExitCode` (`Err(e) => e.into()`).
 - Breaking: an asynchronous invocation's `202` body is the operation resource in its first state, `{"name":"operations/<id>","done":false}`, instead of an object with `callId` and `statusUrl`. Take the id from `name` or from the `Location` header, which is unchanged. The `asyncAccepted` schema in the x-restact extension changes to match, and `estimatedDurationSeconds` is gone from it.
+- The `object`, `compose`, `event` and `llm` deploy parameters take only `allow` or `deny`. Any other value used to grant the capability and is now `400 invalid-input`, refused before anything is stored.
 
 ### Fixed
 

@@ -304,6 +304,23 @@ async fn c1153_put_code_detail_says_it_takes_no_parameters() {
 
 // ---- the capability-grant parameters take allow or deny and nothing else -------------------------------
 
+/// An auth-configured state with mediated egress on, over the backend's own store.
+fn egress_state(store: Arc<dyn Store>) -> Arc<AppState> {
+    let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_egress_config(cfg.clone());
+    let st = crate::tests::http_tests::with_egress(
+        crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default()),
+        cfg,
+    );
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    Arc::new(st)
+}
+
 fn stored_record(st: &Arc<AppState>, route: &str) -> Option<Value> {
     st.store
         .deployments()
@@ -331,9 +348,14 @@ async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
         for (param, field) in [("object", "granted_data"), ("compose", "granted_compose"), ("event", "granted_event"), ("llm", "granted_llm")] {
             for (ok, want) in [("allow", true), ("deny", false)] {
                 let route = format!("{}:strictok", uniq("s1351"));
-                let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{param}={ok}")).await;
+                // A grant is recorded only for a capability the component declares.
+                let component = crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "rest-act:plugin/{param}@0.1.0" (instance))"#));
+                // `llm` is deployable only on a host configured for mediated egress.
+                let llm_host = (param == "llm").then(|| egress_state(be.store.clone()));
+                let st = llm_host.as_ref().unwrap_or(&st);
+                let r = send(st, "POST", &format!("/v1/modules?verb={route}&kind=action&{param}={ok}"), Some(&alice), "application/wasm", component).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{}] {param}={ok}: {}", be.name, r.text);
-                let rec = stored_record(&st, &route).unwrap_or_else(|| panic!("[{}] {param}={ok} stored", be.name));
+                let rec = stored_record(st, &route).unwrap_or_else(|| panic!("[{}] {param}={ok} stored", be.name));
                 assert_eq!(rec[field], Value::Bool(want), "[{}] {param}={ok} sets {field}: {rec}", be.name);
             }
         }

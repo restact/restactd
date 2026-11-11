@@ -439,7 +439,8 @@ grant can only withhold, never add) — `event` is the event-publish capability;
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
 that declares `llm` at all. A source-language verb is never refused at deploy time; its
 effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
-since it never has the grant `deny` would withhold.
+since it never has the grant `deny` would withhold. `object`, `compose`, `event` and `llm` each take
+exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
