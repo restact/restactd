@@ -98,8 +98,31 @@ fn verb_operation(
             }
         }
     });
+    // An HTTP verb (ADR-0161 D24) lists the statuses its kind and grant admit and its declared
+    // request headers; the statuses the draft refuses never appear.
+    let mut parameters: Vec<serde_json::Value> = Vec::new();
+    if let Some(h) = descriptor.get("httpVerb") {
+        let action = kind.as_str() != "function";
+        let mut codes: Vec<&str> = vec!["200", "204", "400", "403", "404", "409", "410", "415", "422"];
+        if action {
+            codes.extend(["201", "202"]);
+        }
+        if h["redirects"].as_str().is_some_and(|r| r != "none") {
+            codes.push(if action { "303" } else { "302" });
+        }
+        codes.sort_unstable();
+        let responses = op["responses"].as_object_mut();
+        if let Some(responses) = responses {
+            for c in codes {
+                responses.entry(c).or_insert_with(|| serde_json::json!({ "description": http_status_text(c) }));
+            }
+        }
+        for name in h["requestHeaders"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+            parameters.push(serde_json::json!({ "name": name, "in": "header", "required": false, "schema": { "type": "string" } }));
+        }
+    }
     if !param_names.is_empty() {
-        let parameters: Vec<serde_json::Value> = param_names
+        let path_parameters: Vec<serde_json::Value> = param_names
             .iter()
             .map(|name| {
                 serde_json::json!({
@@ -110,9 +133,29 @@ fn verb_operation(
                 })
             })
             .collect();
+        parameters.splice(0..0, path_parameters);
+    }
+    if !parameters.is_empty() {
         op["parameters"] = serde_json::Value::Array(parameters);
     }
     op
+}
+
+fn http_status_text(code: &str) -> &'static str {
+    match code {
+        "201" => "Created",
+        "202" => "Accepted",
+        "204" => "No content",
+        "302" | "303" => "Redirect",
+        "400" => "Bad request",
+        "403" => "Forbidden",
+        "404" => "Not found",
+        "409" => "Conflict",
+        "410" => "Gone",
+        "415" => "Unsupported media type",
+        "422" => "Invalid input",
+        _ => "Invocation result",
+    }
 }
 
 /// One generated `components.schemas` entry and the operation site that must still reference it
