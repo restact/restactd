@@ -9190,6 +9190,75 @@ mod tests {
         assert_ne!(before, after);
     }
 
+    /// ADR-0030: the object-delete cascade removes a verb only for a caller who could remove it directly,
+    /// and removing a verb needs `manage` (owner-only, ADR-0060 D3). A `write` grantee who owns the object
+    /// is refused, with the object and the verb left in place; the verb's owner deleting it cascades.
+    /// Kills: the cascade precheck asking for `write` instead of `manage`.
+    #[test]
+    fn object_delete_cascade_needs_manage_on_each_bound_verb_not_write() {
+        let deputy = || Principal {
+            subject: Some("deputy".into()),
+            ..Default::default()
+        };
+        let verb_owner = || Principal {
+            subject: Some("verb-owner".into()),
+            ..Default::default()
+        };
+        let build = || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store: Arc<dyn VerbStore> =
+                Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            let mut opts = r2i1_opts();
+            opts.policy = Policy::default_for("verb-owner");
+            opts.policy.write = vec![
+                crate::policy::Subject::Owner,
+                crate::policy::Subject::Sub("deputy".into()),
+            ];
+            exec.deploy("thing:poke", &r2i1_tiny_component(), opts)
+                .expect("deploy the bound verb");
+            (dir, exec)
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("body".to_string(), serde_json::Value::from("hi".to_string()));
+
+        // The deputy owns the object and holds only `write` on the verb.
+        let (_dir, exec) = build();
+        exec.object_put("thing", &deputy(), attrs.clone(), None)
+            .expect("deputy creates the object");
+        assert!(exec.resolve_kind("thing:poke").is_some(), "sanity: the verb is served");
+        let refused = exec.object_delete("thing", &deputy(), true, None);
+        assert!(
+            matches!(refused, Err(InvokeError::Forbidden(_))),
+            "a write-only grantee must not cascade-remove a verb it cannot DELETE :code; got {refused:?}"
+        );
+        assert!(
+            exec.resolve_kind("thing:poke").is_some(),
+            "the refused cascade must leave the verb deployed"
+        );
+        assert!(
+            exec.verb_code("thing:poke").is_some(),
+            "the refused cascade must leave the verb's code served"
+        );
+        assert!(
+            exec.object_get("thing", &deputy()).is_some(),
+            "the refused cascade must leave the object in place"
+        );
+
+        // Control: the verb's owner, who owns the object too, cascades.
+        let (_dir2, exec2) = build();
+        exec2
+            .object_put("thing", &verb_owner(), attrs, None)
+            .expect("owner creates the object");
+        exec2
+            .object_delete("thing", &verb_owner(), true, None)
+            .expect("the verb's owner may cascade-delete");
+        assert!(
+            exec2.resolve_kind("thing:poke").is_none(),
+            "the owner's cascade removes the bound verb"
+        );
+    }
+
     /// The tombstone of a marked anchor is written before the cascade removes anything, so a write fault
     /// refuses the whole delete: the bound verb is still served and still stored, and the object stays
     /// (ADR-0158 D4). Asserts the fault fired. Kills: the tombstone written after the cascade.
