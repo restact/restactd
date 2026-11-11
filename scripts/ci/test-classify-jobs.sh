@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test for classify-jobs.sh and classify-event.sh's gate outputs (restact#439): path lists ->
-# expected otel / postgres / plugins_e2e / mcp. Run by `make ci-classify-test` and CI's `static` job.
+# expected otel / postgres / plugins_e2e / mcp (and wasm_runner, by tw/wev below). Run by `make ci-classify-test` and CI's `static` job.
 # classify-jobs.sh checks HEAD content from the repo root, so the content-triggered cases name real
 # repo files (the comments say which text they rely on); renaming one breaks this test loudly.
 set -u
@@ -23,7 +23,9 @@ F="false false false false"; T="true true true true"
 # wasm_runner is its own key (the gate for the wasm-runner test step): want true|false, then the paths.
 tw() {
   local want="$1"; shift; PATHS="$*"
-  local got; got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+  local got
+  if [ "$#" -eq 0 ]; then got="$(printf '' | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+  else got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"; fi
   if [ "$got" = "$want" ]; then echo "ok   wasm_runner=$want <- $PATHS"; else echo "FAIL wasm_runner want '$want' got '$got' <- $PATHS"; fail=1; fi
 }
 [ -x scripts/ci/classify-jobs.sh ] || { echo "FAIL scripts/ci/classify-jobs.sh missing or not executable"; fail=1; }
@@ -79,8 +81,10 @@ for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true t
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
 # wasm_runner: only its own paths, not the rest of the common set.
 for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit host/Cargo.toml Cargo.lock Makefile \
-         scripts/check-unsafe.sh scripts/build-wasm-runner.sh scripts/release/package.sh .github/workflows/ci.yml; do tw true "$p"; done
-for p in .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml rust-toolchain.toml mise.toml \
+         scripts/check-unsafe.sh scripts/build-wasm-runner.sh scripts/build-examples.sh rust-toolchain.toml \
+         host/src/wasm_exec/lifecycle.rs host/src/wasi_limits.rs examples/demo/src/lib.rs examples/word-count/src/lib.rs examples/netizen/src/lib.rs \
+         .github/workflows/ci.yml; do tw true "$p"; done
+for p in scripts/release/package.sh .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml mise.toml \
          host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
 tw true            # empty stdin
 tw true ''         # a blank line

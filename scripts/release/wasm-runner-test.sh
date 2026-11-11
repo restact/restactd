@@ -186,6 +186,6 @@ fi
 # ---- release-local.sh and the notes call ------------------------------------------------------------------
 RL="$R/scripts/release/release-local.sh"
 chk "release-local.sh passes --wasm-runner-sums to notes.sh" grep -q -- '--wasm-runner-sums' "$RL"
-chk "release-local.sh checks for the wasm-runner directory before it packs the runners tarball" grep -q 'wasm-runner/SHA256SUMS' "$RL"
+chk "release-local.sh checks for the wasm-runner directory before it packs the runners tarball" grep -qE '^for f in [^;]*wasm-runner/SHA256SUMS; do \[ -s ' "$RL"
 
 [ "$fail" = 0 ] && echo "wasm-runner-test: PASS" || { echo "wasm-runner-test: FAIL"; exit 1; }

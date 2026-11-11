@@ -359,7 +359,7 @@ package-check-test: ## Fixture tests of scripts/release/package-check.sh (file l
 crate-metadata-test: ## crates.io publish metadata on every publishable crate (repository, readme, keywords, categories, include)
 	bash scripts/release/crate-metadata-test.sh
 
-release-runners: ## Build the JS + Python runner components from the pinned inputs in release/versions.env (Docker); OUT=dist/runners
+release-runners: ## Build the JS + Python runners and the wasm-runner pair from the pinned inputs in release/versions.env (Docker); OUT=dist/runners
 	bash scripts/release/build-runners.sh $(OUT)
 
 package-test: ## package.sh (names, layout, modes, determinism, fail-closed), check-glibc-floor.sh and smoke.sh contract tests; stub inputs, no build
