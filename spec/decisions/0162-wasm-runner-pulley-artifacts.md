@@ -196,11 +196,13 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
 - The runtime build declares a maximum linear memory of 2112 MiB (amended 2026-11-11, Chris Byrd).
   Inner memory is Wasmtime's `MallocMemory`, which doubles its capacity and copies on growth, so the
   last doubling holds the old and the new capacity and every earlier one at once: under 4 x the
-  header's cap (2048 MiB at 512 MiB), plus the runner's own 64 MiB. A host may allow the header's full
+  header's cap (2048 MiB at 512 MiB; the worst case, growth by `memory.size + 1` from one page,
+  peaks at 2,046.9 MiB), plus the runner's own 64 MiB. A host may allow the header's full
   512 MiB, and a JavaScript host cannot cap an instance from outside, so this maximum and the
-  platform's own limit are what bound an escaped verb. On Node that is now 2112 MiB of inner memory
-  (was 576 MiB). The 4x peak applies at every header cap: at workerd's 32 MiB default, 1-page growth
-  from 127 pages peaks at about 119 MiB plus the runner's own use, close to workerd's 128 MiB isolate limit.
+  platform's own limit are what bound an escaped verb. On Node that is now 2112 MiB of the
+  runner's linear memory (was 576 MiB). The 4x peak applies at every header cap: at workerd's 32 MiB
+  default, a verb restactd serves can need more than 128 MiB of the runner's linear memory before the
+  JS heap is counted, which is over workerd's 128 MiB isolate limit.
 - The compiler build declares no maximum. Its peak grows with the component's size, so a host bounds
   it with the size cap (H6, H12).
 - restact-js plans 32 MiB on workerd and 512 MiB on Node, with 32 MiB as the default (H13).

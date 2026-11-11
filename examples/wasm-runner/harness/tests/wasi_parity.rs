@@ -183,24 +183,44 @@ fn growth_in_one_page_steps_is_served_as_far_as_restactd_serves_it() {
 }
 
 // The runner grows memory by doubling and copying, so its peak depends on where the verb starts.
-// 255 and 127 pages are the starts whose last doubling peaks highest under the 512 MiB cap (about
-// 2024 MiB), so a declared maximum below that stops these two early.
+// Growing a page at a time, 255 and 127 pages are the starts whose last doubling peaks highest under
+// the 512 MiB cap (about 2024 MiB), so a declared maximum below that stops them early.
+fn growth_from(start: u32) {
+    let attempts = 8_192 - start;
+    let wasm = fixtures::grow_in_steps_from(start, attempts);
+    let env = fixtures::compiled(&wasm);
+    let runner = Pair::get().run_envelope(&env, FUEL, MAX_INNER_MEMORY, b"", Doubles::default());
+    let restactd = Direct::get().run(&wasm, b"", FUEL, MAX_INNER_MEMORY, Doubles::default());
+    let count = |r: &Reply| u32::from_le_bytes(r.ok().try_into().expect("four bytes"));
+    assert_eq!(count(&restactd), attempts, "restactd serves every step from {start} pages");
+    assert_eq!(count(&runner), count(&restactd), "the runner stopped serving growth early from {start} pages");
+}
+
 #[test]
-fn growth_from_255_and_127_pages_is_served_as_far_as_restactd_serves_it() {
-    for start in [255u32, 127] {
-        let attempts = 8_192 - start;
-        let wasm = fixtures::grow_in_steps_from(start, attempts);
-        let env = fixtures::compiled(&wasm);
-        let runner = Pair::get().run_envelope(&env, FUEL, MAX_INNER_MEMORY, b"", Doubles::default());
-        let restactd = Direct::get().run(&wasm, b"", FUEL, MAX_INNER_MEMORY, Doubles::default());
-        let count = |r: &Reply| u32::from_le_bytes(r.ok().try_into().expect("four bytes"));
-        assert_eq!(count(&restactd), attempts, "restactd serves every step from {start} pages");
-        assert_eq!(count(&runner), count(&restactd), "the runner stopped serving growth early from {start} pages");
-    }
+fn growth_from_255_pages_is_served_as_far_as_restactd_serves_it() {
+    growth_from(255);
+}
+
+#[test]
+fn growth_from_127_pages_is_served_as_far_as_restactd_serves_it() {
+    growth_from(127);
+}
+
+// Growing by `memory.size + 1` from one page is the true worst case, about 2046.9 MiB: just under
+// 4 x the cap, so a declared maximum of 2048 MiB stops it one grow short.
+#[test]
+fn growth_by_size_plus_one_is_served_as_far_as_restactd_serves_it() {
+    let wasm = fixtures::grow_by_size_plus_one();
+    let env = fixtures::compiled(&wasm);
+    let runner = Pair::get().run_envelope(&env, FUEL, MAX_INNER_MEMORY, b"", Doubles::default());
+    let restactd = Direct::get().run(&wasm, b"", FUEL, MAX_INNER_MEMORY, Doubles::default());
+    let count = |r: &Reply| u32::from_le_bytes(r.ok().try_into().expect("four bytes"));
+    assert_eq!(count(&restactd), 13, "restactd serves every grow");
+    assert_eq!(count(&runner), count(&restactd), "the runner stopped serving size+1 growth early");
 }
 
 #[test]
 fn subscribing_and_dropping_clock_pollables_never_fills_the_table() {
-    let (_, d) = same(&wf::clock_churn(6_000), "6000 subscribe-and-drop cycles with one live pollable");
+    let (_, d) = same(&wf::clock_churn(12_000), "12000 subscribe-and-drop cycles with one live pollable");
     assert!(d.starts_with("ok"), "restactd serves it: {d}");
 }

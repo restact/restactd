@@ -295,3 +295,25 @@ pub fn grow_in_steps_from(pages: u32, attempts: u32) -> Vec<u8> {
         ),
     )
 }
+
+/// From one page, grows by `memory.size + 1` until 8,191 pages, then by one page, and answers how
+/// many grows were served as four little-endian bytes: the doubling worst case for the 512 MiB cap.
+pub fn grow_by_size_plus_one() -> Vec<u8> {
+    core_verb_pages(
+        1,
+        "",
+        "(local $n i32)
+  (block $done (loop $l
+    (br_if $done (i32.ge_u (memory.size) (i32.const 8191)))
+    (br_if $done (i32.eq (memory.grow (i32.add (memory.size) (i32.const 1))) (i32.const -1)))
+    (local.set $n (i32.add (local.get $n) (i32.const 1)))
+    (br $l)))
+  (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1))
+    (then (local.set $n (i32.add (local.get $n) (i32.const 1)))))
+  (i32.store (i32.const 640) (local.get $n))
+  (i32.store8 (i32.const 512) (i32.const 0))
+  (i32.store (i32.const 516) (i32.const 640))
+  (i32.store (i32.const 520) (i32.const 4))
+  i32.const 512",
+    )
+}

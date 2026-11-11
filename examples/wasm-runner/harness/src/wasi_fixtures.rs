@@ -318,7 +318,8 @@ pub fn clock_pollables(n: u32) -> Vec<u8> {
 }
 
 /// One live `subscribe-duration(0)` pollable, then `n` subscribe-and-drop cycles: a dropped clock
-/// pollable must free its hidden parent, or the table fills.
+/// pollable must free its hidden parent, or the table fills: a leak costs one slot a cycle, so it
+/// shows only past the table's 10,000 entries.
 pub fn clock_churn(n: u32) -> Vec<u8> {
     component(
         r#"(import "wasi:io/poll@0.2.0" (instance $poll (export "pollable" (type $p (sub resource)))))
