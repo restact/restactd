@@ -33,6 +33,15 @@ fn bare_server(doc: Value) -> stub::Stub {
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             Reply::json(200, doc.clone())
+        } else if req.path().split('/').any(|seg| {
+            matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some(".."))
+        }) {
+            Reply {
+                status: 400,
+                content_type: "application/problem+json",
+                body: json!({"title": "bad request", "restact_code": "invalid-input"}).to_string(),
+                location: None,
+            }
         } else if req.path() == "/v1/nocolon" {
             Reply::json(400, json!({"title": "bad request"}))
         } else if req.path().starts_with("/v1/") && req.path().contains(':') {
@@ -133,7 +142,7 @@ fn an_unset_fixture_skips_its_checks_instead_of_exiting_2() {
     );
     assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
     assert_no_fail(&rep);
-    for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ERR-01"] {
+    for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ADDR-03", "CORE/ADDR-04", "CORE/ADDR-05", "CORE/ERR-01"] {
         assert_eq!(rep.tag(id), "PASS", "{id} needs no fixture and must still run: {}", rep.dump());
     }
 }
