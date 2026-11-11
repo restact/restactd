@@ -37,6 +37,12 @@ survive a restart (D21), webhook verification only over a durable store (D1, D21
 sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The
 x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on a maintainer, and each readiness flip waits until PR #90 carries its token's sentences (D2).
 
+**Names.** The tokens `verb-http-handler` and `webhook-verification`; the draft's variables
+`RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
+and `RESTACT_VERB_HTTP_REDIRECT_ORIGINS`; this host's `RESTACT_WEBHOOK_MAX_BODY_BYTES` (D17),
+`RESTACT_WEBHOOK_MAX_REPLAY_IDS` and `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` (D21). The draft's
+names replace the `RESTACT_HTTP_VERB_*` names in the security review, which are older text.
+
 ## Context
 
 The draft lets a verb set its status, four response header fields and its content type, and read
@@ -868,6 +874,9 @@ Several of the draft's rules meet the engine as it stands:
   CORS exposure of `Content-Disposition` (D14), new runner hashes, and the derived `requires`
   tokens, which appear in stored records and in `requiresFeatures`. stackumi's Rust surface is
   untouched. The bridge work is about 180 turns, in two halves, one per token.
+- **Host-side only.** The key cache, the owner cap, the clock rules, the store artifact and the
+  release gate change nothing a client sends. A client sees them only as the `503` and boot
+  behaviour described above.
 
 ## Residual risk
 
