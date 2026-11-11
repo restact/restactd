@@ -16366,17 +16366,22 @@ async fn assert_slot_owner_only_for_editor(
     assert!(!lb.contains(MOUNT_PATH), "{what}: the slot must be absent from the editor's listing: {lb}");
 }
 
-/// A write-only grantee of an ungoverned secrets slot rotates it and writes its members: the
+/// A write-only grantee of an ungoverned (self-marked) secrets slot rotates it and writes its members: the
 /// non-reader presentation changes the refusal's shape, never who may write.
 #[tokio::test]
 async fn secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes_members() {
     let store = Arc::new(MemStore::new());
     let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
     exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
     let backend = TestSecretsBackend::new();
     exec.set_secrets_backend(backend.clone());
     let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
-    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let uri = format!("/v1/{MOUNT_PATH}");
@@ -16384,12 +16389,15 @@ async fn secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes
     let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
     attrs.insert(
         "$policy".into(),
-        serde_json::json!(r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+        serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}"#),
     );
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "vacuity: bob cannot read the slot");
+    let v0 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
     assert_eq!(put_json_as(&st, &uri, &bob, br#"{"note":"n"}"#).await, StatusCode::NO_CONTENT, "member write");
+    assert_eq!(store.get_attrs(MOUNT_PATH).unwrap().get("note"), Some(&serde_json::json!("n")), "the member landed");
     assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"sk_two"}"#).await, StatusCode::NO_CONTENT, "rotation");
+    assert_ne!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v0, "the rotation reached the backend");
 }
 
 /// `PUT {}` alone: the slot is owner-only BEFORE any value exists.

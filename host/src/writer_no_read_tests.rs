@@ -294,6 +294,26 @@ async fn wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members() {
     }
 }
 
+/// A write-only grantee who does not own a hidden, self-marked object may write its members (write
+/// authority never depends on read authority) and still may not set `$policy`.
+#[tokio::test]
+async fn wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_policy() {
+    const MARKED_BOX: &str = r#"{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}"#;
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), true);
+        let path = fx.p("mbox");
+        fx.seed(&path, MARKED_BOX).await;
+        let r = fx.put(&fx.bob, &path, r#"{"note":"hi"}"#, &[]).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] member write: {}", r.body);
+        assert_eq!(fx.stored(&path).get("note"), Some(&json!("hi")), "[{n}] the member landed");
+        let r = fx.put(&fx.bob, &path, &format!(r#"{{"$policy":{GRAB}}}"#), &[]).await;
+        assert!(matches!(r.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN), "[{n}] $policy stays refused: {} {}", r.status, r.body);
+        let r = fx.put(&fx.alice, &path, &format!(r#"{{"$policy":{MARKED_BOX}}}"#), &[]).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: the owner sets it: {}", r.body);
+    }
+}
+
 /// A marked anchor that is itself governed needs both owners: the outer anchor's (alice) and its
 /// own (bob, who created it). Neither alone may set its `$policy`, so neither reads it back; an
 /// object owned by alice under her own anchor, marked, is hers to set and to read.

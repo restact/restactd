@@ -67,10 +67,11 @@ caller to match the object's own `$owner`.
 
 `ExecCtx::may_set_policy` in `wasm_exec/data.rs` (wrapped by `authorize_policy_write` on the write paths): the
 nearest marked anchor's owner, and, when the object's own record is marked and the feature is on, its own owner too.
-`write_object_props_pre` calls it alongside the descendant check whenever a write touches
-`$policy`; either clearing its gate sets `policy_write_authorized`, which `check_object_write` uses
-to skip the object's own write-policy `$policy` self-gate (the owner may not be in the very list
-being rewritten). No WIT, js-runner, store or wire change; no new token.
+`write_object_props_pre` calls `authorize_policy_write` whenever a write carries or removes
+`$policy`; its `Ok(true)` sets `policy_write_authorized`, and `check_object_write` refuses a
+`$policy` member without that flag, so the object's own write-policy never decides `$policy` (the
+owner may not be in the very list being rewritten). A non-reader's ordinary member write asks the
+same helper with empty attrs, the absent-path question, so write authority never depends on read. No WIT, js-runner, store or wire change; no new token.
 
 ## Alternatives considered
 

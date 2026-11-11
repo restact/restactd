@@ -4652,8 +4652,7 @@ fn with_removals(
 /// arguments, named so a call site cannot transpose them.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteFlags {
-    /// A `$policy` write on a GOVERNED descendant (or a marked anchor's own
-    /// record) already cleared its manage-authority gate (ADR-0062 Q3 / ADR-0064).
+    /// A `$policy` write already cleared `ExecCtx::may_set_policy` (ADR-0062 Q3 / ADR-0064).
     pub policy_write_authorized: bool,
     /// The object is being CREATED by this writer (a buffered object the invocation
     /// is still creating): the writer is its pending owner for `owner` matchers.
@@ -4728,10 +4727,8 @@ pub(crate) fn write_stateless_refusal(
 /// the inheritance feature is off it is exactly `object_policy_from_attrs(current)`
 /// against the object's own `$owner`, so this path is byte-identical to before.
 /// `flags.policy_write_authorized` is set by the caller (which has store access to
-/// resolve the anchor) when a `$policy` write on a GOVERNED descendant has already
-/// cleared the manage-authority gate (anchor owner, ADR-0062 Q3); it then skips
-/// the own-owner check, which the anchor owner may not satisfy against a child
-/// owned by another principal.
+/// resolve the anchor) once `ExecCtx::may_set_policy` has admitted a `$policy` write;
+/// a `$policy` member without it is refused here.
 pub(crate) fn check_object_write(
     registry: &Registry,
     object_path: &str,
@@ -4816,9 +4813,8 @@ pub(crate) fn check_object_write(
                 } else {
                     // `$policy` and `$owner` are the only reserved fields a
                     // client may write (ADR-0031/ADR-0034); every other `$`-name
-                    // is a host-managed system field. `$policy` is owner-only.
-                    // A `$policy` write that already cleared the manage gate (anchor
-                    // owner, ADR-0062 Q3) skips the own-owner check below.
+                    // is a host-managed system field. `$policy` is the owner's alone, decided
+                    // by `may_set_policy` before this point.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
                     } else if name == "$policy" {
