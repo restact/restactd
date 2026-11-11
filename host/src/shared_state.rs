@@ -176,6 +176,16 @@ impl InProcessSharedState {
     }
 }
 
+/// The principal label of an idempotency cache key: its first NUL-delimited field. A label
+/// never holds a control character (auth.rs `classify` refuses one), so the split is exact.
+fn idem_principal(ck: &str) -> &str {
+    ck.split('\0').next().unwrap_or_default()
+}
+
+fn is_done(e: &IdemEntry) -> bool {
+    matches!(e, IdemEntry::Done(_))
+}
+
 impl SharedState for InProcessSharedState {
     fn idem_claim(&self, ck: &str) -> IdemOutcome {
         // Single-flight under one lock: replay a completed result, refuse a
@@ -187,23 +197,20 @@ impl SharedState for InProcessSharedState {
             None => {
                 // Like the operations table: evict only settled entries, never
                 // an in-flight claim, whose eviction would let a second run start.
-                let is_done = |e: &IdemEntry| matches!(e, IdemEntry::Done(_));
                 if cache.count_non_evictable(is_done) >= MAX_IDEMPOTENCY_ENTRIES {
                     return IdemOutcome::Saturated;
                 }
                 // One principal may hold only a share of the in-flight claims, so it
                 // cannot fill the table and refuse everyone else's keyed requests.
-                // The label is the cache key's first NUL-delimited field; principal labels
-                // never hold a control character (auth.rs `classify` refuses one).
-                let principal = ck.split('\0').next().unwrap_or(ck);
+                let principal = idem_principal(ck);
                 let held = cache
                     .entries()
-                    .filter(|(k, e)| !is_done(e) && k.split('\0').next() == Some(principal))
+                    .filter(|(k, e)| !is_done(e) && idem_principal(k) == principal)
                     .count();
                 if held >= MAX_IDEMPOTENCY_PENDING_PER_PRINCIPAL {
                     return IdemOutcome::PrincipalSaturated;
                 }
-                cache.insert_evicting(ck.to_string(), IdemEntry::Pending, |e| matches!(e, IdemEntry::Done(_)));
+                cache.insert_evicting_fair(ck.to_string(), IdemEntry::Pending, is_done, idem_principal);
                 IdemOutcome::Claimed
             }
         }
@@ -214,7 +221,7 @@ impl SharedState for InProcessSharedState {
         // when dropping a full table's insert loses nothing a retry needs.
         self.idempotency
             .lock_safe()
-            .insert_evicting(ck.to_string(), IdemEntry::Done(result), |e| matches!(e, IdemEntry::Done(_)));
+            .insert_evicting_fair(ck.to_string(), IdemEntry::Done(result), is_done, idem_principal);
     }
 
     fn idem_release(&self, ck: &str) {
@@ -243,13 +250,14 @@ impl SharedState for InProcessSharedState {
             self.op_counter.fetch_add(1, Ordering::Relaxed),
             crate::invoke::random_op_suffix()
         );
-        ops.insert_evicting(
+        ops.insert_evicting_fair_by(
             id.clone(),
             Operation {
                 owner: owner.to_string(),
                 ..Operation::default()
             },
             |op| op.done,
+            |_, op| op.owner.as_str(),
         );
         OpCreate::Created(id)
     }
@@ -317,6 +325,70 @@ impl SharedState for InProcessSharedState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // ---- the in-process operations table: one owner's churn cannot evict another's ----
+
+    fn new_op(s: &InProcessSharedState, owner: &str) -> String {
+        match s.op_create(owner) {
+            OpCreate::Created(id) => id,
+            OpCreate::Saturated => panic!("{owner}: the table refused a new operation"),
+        }
+    }
+
+    fn settled_op(s: &InProcessSharedState, owner: &str) -> String {
+        let id = new_op(s, owner);
+        s.op_settle(&id, Ok(b"r".to_vec()));
+        id
+    }
+
+    #[test]
+    fn one_owners_flood_does_not_evict_another_owners_settled_operations() {
+        let s = InProcessSharedState::new();
+        let bob: Vec<String> = (0..64).map(|_| settled_op(&s, "bob")).collect();
+        for _ in 0..MAX_OPERATIONS * 3 {
+            settled_op(&s, "alice");
+        }
+        let lost = bob.iter().filter(|id| s.op_get(id, "bob").is_none()).count();
+        assert_eq!(lost, 0, "alice evicted {lost} of bob's settled operations");
+        assert!(s.op_get(&bob[0], "bob").map(|v| v.done).unwrap_or(false), "bob's operation must still be settled");
+    }
+
+    #[test]
+    fn the_flooding_owners_own_oldest_operations_are_evicted_first() {
+        let s = InProcessSharedState::new();
+        for _ in 0..64 {
+            settled_op(&s, "bob");
+        }
+        let n = MAX_OPERATIONS * 2;
+        let ids: Vec<String> = (0..n).map(|_| settled_op(&s, "alice")).collect();
+        let kept: Vec<usize> = (0..n).filter(|&i| s.op_get(&ids[i], "alice").is_some()).collect();
+        assert!(!kept.is_empty() && kept.len() < n, "alice keeps some but not all: kept {}", kept.len());
+        let first = kept[0];
+        assert!(kept.len() == n - first && kept.iter().all(|&i| i >= first), "alice keeps her newest contiguous run");
+        assert!(s.op_get(&ids[0], "alice").is_none(), "alice's oldest operation must be evicted");
+        assert!(s.op_get(&ids[n - 1], "alice").is_some());
+    }
+
+    #[test]
+    fn an_unsettled_operation_is_never_evicted() {
+        let s = InProcessSharedState::new();
+        let running = new_op(&s, "alice");
+        for _ in 0..MAX_OPERATIONS * 2 {
+            settled_op(&s, "alice");
+        }
+        let v = s.op_get(&running, "alice").expect("alice's running operation was evicted");
+        assert!(!v.done);
+        s.op_settle(&running, Ok(b"late".to_vec()));
+        assert_eq!(s.op_get(&running, "alice").and_then(|v| v.result), Some(b"late".to_vec()), "its result must land");
+    }
+
+    #[test]
+    fn a_lone_owner_keeps_a_full_table_of_settled_operations() {
+        let s = InProcessSharedState::new();
+        let ids: Vec<String> = (0..MAX_OPERATIONS).map(|_| settled_op(&s, "alice")).collect();
+        let lost = ids.iter().filter(|id| s.op_get(id, "alice").is_none()).count();
+        assert_eq!(lost, 0, "a lone owner lost {lost} of a full table of its own operations");
+    }
 
     #[test]
     fn idem_claim_is_single_flight_then_replays_and_releases() {

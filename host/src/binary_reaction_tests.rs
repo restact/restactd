@@ -732,8 +732,9 @@ async fn br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth() {
 #[tokio::test]
 async fn br15_the_bytes_are_held_before_the_reaction() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
-    // Control: a cap of 200 holds both writes, so the hook's write is not refused for any other reason.
-    for b in crate::storage_quota_tests::backends(200) {
+    // Control: a cap of exactly 120 holds both writes (a double count of the PUT would not), so the
+    // hook's write is not refused for any other reason.
+    for b in crate::storage_quota_tests::backends(120) {
         let n = b.name;
         let (fx, who) = Fx::new_owned(b.store.clone(), &probe, &runner).await;
         let pattern = fx.probe_hook(&probe, "alice").await;
@@ -744,7 +745,7 @@ async fn br15_the_bytes_are_held_before_the_reaction() {
         let r = fx.put_bin(&fx.alice, &o, "image/png", &[7u8; 60]).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
         let q2 = format!("{pattern}/q2");
-        assert_eq!(fx.get_bytes_len(&q2), Some(60), "[{n}] control: under a roomy cap the hook's write lands");
+        assert_eq!(fx.get_bytes_len(&q2), Some(60), "[{n}] control: under a cap that fits both, the hook's write lands");
         assert_eq!(b.store.owner_stored_bytes(&who).expect("held"), 120, "[{n}] control: both writes are held");
     }
     for b in crate::storage_quota_tests::backends(100) {
@@ -762,11 +763,13 @@ async fn br15_the_bytes_are_held_before_the_reaction() {
         let names: Vec<String> = fx.events(&o).split_off(m).into_iter().map(|e| e.0).collect();
         assert_eq!(names, ["onChange"], "[{n}] the PUT publishes its event");
         let q2 = format!("{pattern}/q2");
-        assert_eq!(fx.get_bytes_len(&q2), None, "[{n}] the hook's 60 bytes do not fit beside the PUT's 60, so its write is refused");
+        assert!(b.store.get_attrs(&q2).expect("get_attrs").is_empty(), "[{n}] the hook's 60 bytes do not fit beside the PUT's 60, so its write is refused");
         assert_eq!(b.store.owner_stored_bytes(&who).expect("held"), 60, "[{n}] the PUT's 60 bytes are held, once");
-        // The same 60 bytes written directly are refused for the quota, so that is why the hook's was.
-        let out = fx.run(&who, "run", &fx.p("direct"), "setbytesn text/plain 60");
-        assert!(out[0].starts_with("ERR:quota"), "[{n}] the refusal is the storage quota: {out:?}");
+        // The hook's own operation, made directly as the owner, is refused for the storage quota, so
+        // that is why the hook's was; the detail tells the storage cap from the call and object caps.
+        let op = format!("setbytesat {q2} text/plain {sixty}");
+        let out = fx.run(&who, "run", &fx.p("direct"), &op);
+        assert!(out[0].starts_with("ERR:quota") && out[0].contains("storage quota"), "[{n}] the refusal is the storage quota: {out:?}");
     }
 }
 

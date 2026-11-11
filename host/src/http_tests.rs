@@ -4824,6 +4824,115 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
     }
 }
 
+/// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
+/// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
+/// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
+/// frame's `missed` is mallory's own evictions only, never alice's.
+#[tokio::test]
+async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    let pol = br#"{"k":"v","$policy":{"read":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/rooms/gf", &alice, pol).await, StatusCode::CREATED);
+    for _ in 0..5 {
+        st.event_bus.publish("rooms/gf", "n", "{}");
+    }
+    let (hist, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let cursor = hist[0].seq;
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/gf")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let del_seq = hist.iter().find(|e| e.name == "onDelete").expect("setup: the delete's boundary is recorded").seq;
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/gf")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    for _ in 0..300 {
+        st.event_bus.publish("rooms/gf", "n", "{}");
+    }
+    let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let oldest = held[0].seq;
+    assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
+    let want = oldest - del_seq - 1;
+
+    let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
+    assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
+    assert!(
+        text.contains(&format!("\"missed\":{want}")),
+        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
+    );
+}
+
+/// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
+/// `onDelete` (a late cross-node delivery) belongs to the earlier incarnation; the replay must not carry it.
+#[tokio::test]
+async fn sse_replay_drops_a_late_ring_entry_below_the_deletion_floor() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    let pol = br#"{"k":"v","$policy":{"read":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/rooms/ooo", &alice, pol).await, StatusCode::CREATED);
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/ooo")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/ooo", 0);
+    let d = hist.iter().find(|e| e.name == "onDelete").expect("setup: boundary recorded").seq;
+    st.event_bus.publish_local(crate::events::Event {
+        seq: d - 1,
+        topic: "rooms/ooo".into(),
+        name: "late-note".into(),
+        data: "{\"msg\":\"alice-late-payload\"}".into(),
+        ..Default::default()
+    });
+    let (hist, _rx) = st.event_bus.subscribe("rooms/ooo", 0);
+    assert!(hist.iter().any(|e| e.name == "late-note"), "setup: the late entry sits in the ring");
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/ooo")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8]))
+        .unwrap();
+    assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    st.event_bus.publish("rooms/ooo", "mine-note", "{\"msg\":\"mallory-own\"}");
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/rooms/ooo")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .header("last-event-id", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    use tokio_stream::StreamExt;
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(text.contains("event: mine-note"), "control: the replay still carries the new incarnation's own event: {text:?}");
+    assert!(!text.contains("late-note") &&!text.contains("alice-late-payload"), "a ring entry below the deletion floor was replayed: {text:?}");
+}
+
 /// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
 /// incarnation's `onCreate` still resumes normally.
 #[tokio::test]
@@ -4963,7 +5072,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// real data-plane write's auto-publish: this in-process harness's `AppState`
 /// deliberately builds its OWN `event_bus` (`mk_state_bound` above, "this
 /// in-process helper just needs a bus to satisfy the struct"), separate from the
-/// `WasmtimeExecutor`'s internal bus that a real write's `on_object_write`/
+/// `WasmtimeExecutor`'s internal bus that a real write's `publish_write_event`/
 /// `on_object_delete` publish to. In PRODUCTION (`lib.rs`'s `run()`) they are the
 /// SAME `Arc` (`let event_bus = wexec.event_bus(); … event_bus,` on `AppState`) —
 /// every pre-existing SSE test in this file (`sse_delivers_replay_and_honors_
@@ -30647,6 +30756,65 @@ mod issue_999_native_blob_read {
         fs.hide_blob(&sha);
         assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
     }
+}
+
+// ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
+
+/// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
+/// bus records into a [`crate::test_support::OrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
+fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, Arc<crate::test_support::OrderProbe>) {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let exec = Arc::new(
+        WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
+            .expect("exec"),
+    );
+    let probe = Arc::new(crate::test_support::OrderProbe {
+        armed: std::sync::atomic::AtomicBool::new(armed),
+        delete: Default::default(),
+        order: Default::default(),
+        deleter: Default::default(),
+    });
+    let e = exec.clone();
+    let del: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = e.object_delete("ws/notyet", &crate::auth::Principal::anonymous(), false, None);
+    });
+    assert!(probe.delete.set(del).is_ok());
+    exec.event_bus().set_transport(probe.clone());
+    let st = mk_state_bound(exec, None, Default::default(), crate::policy::ObjectBinding::AutoCreate);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.coordinator = coord;
+    (Arc::new(st), fs, probe)
+}
+
+#[tokio::test]
+async fn issue_1020_deploy_auto_create_event_precedes_a_racing_delete() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _fs, probe) = deploy_order_fx(true);
+    deploy_demo(&st, "verb=ws/notyet:squat&kind=action", &demo).await;
+    let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the auto-create published an event");
+    h.join().expect("the racing delete thread");
+    assert_eq!(
+        *probe.order.lock().unwrap(),
+        ["onCreate", "onDelete"],
+        "the auto-create's onCreate must be on the bus before a racing delete's boundary"
+    );
+}
+
+#[tokio::test]
+async fn issue_1020_failed_deploy_publishes_no_oncreate_for_the_object_it_removes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs, probe) = deploy_order_fx(false);
+    fs.fail_put_deployment();
+    let (s, body) = upload(&st, "verb=ws/notyet:squat&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
+    assert!(!s.is_success(), "the injected put_deployment fault must fail the deploy: {s} {body}");
+    assert_eq!(get(&st, "/v1/ws/notyet").await.0, StatusCode::NOT_FOUND, "the failed deploy removed the object it auto-created");
+    assert!(
+        !probe.order.lock().unwrap().iter().any(|n| n == "onCreate"),
+        "a discarded auto-create must leave no onCreate on the bus: {:?}",
+        probe.order.lock().unwrap()
+    );
 }
 
 // =========================================================================
