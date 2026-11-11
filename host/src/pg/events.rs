@@ -406,6 +406,10 @@ impl EventTransport for PgEventTransport {
     }
 
     fn head(&self) -> u64 {
+        self.try_head().unwrap_or(0)
+    }
+
+    fn try_head(&self) -> Option<u64> {
         let pool = self.backend.pool();
         let r: io::Result<i64> = self.backend.block(async move {
             sqlx::query_scalar(
@@ -416,10 +420,10 @@ impl EventTransport for PgEventTransport {
             .map_err(to_io)
         });
         match r {
-            Ok(n) => n.max(0) as u64,
+            Ok(n) => Some(n.max(0) as u64),
             Err(e) => {
                 tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event head read failed: {e}");
-                0
+                None
             }
         }
     }
@@ -460,6 +464,7 @@ impl EventTransport for PgEventTransport {
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.map_err(to_io)?;
             if !deleted_since_on(&mut *tx, std::slice::from_ref(&t), mark).await?.is_empty() {
+                tx.rollback().await.map_err(to_io)?;
                 return Ok(None);
             }
             let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8, NULL)")

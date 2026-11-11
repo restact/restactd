@@ -271,3 +271,48 @@ fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     assert!(sent > 30, "the cap is the ring budget, not a handful of events ({sent})");
     assert_eq!(run(2), "ok:2", "a new invocation has its own total");
 }
+
+/// A transport whose head read always fails and whose log is otherwise empty.
+struct HeadDown;
+impl crate::events::EventTransport for HeadDown {
+    fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+        0
+    }
+    fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
+        (Vec::new(), 0)
+    }
+    fn try_head(&self) -> Option<u64> {
+        None
+    }
+    fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+        false
+    }
+    fn replay_mark(&self) -> Option<(String, u64)> {
+        None
+    }
+}
+
+/// A stream that cannot read the log head at subscribe is refused `503`, plain and subtree-scoped alike, since
+/// opening it against a head of 0 would let an older `onDelete` through out of order.
+#[tokio::test]
+async fn a_stream_is_refused_when_the_head_read_fails() {
+    let exec = exec();
+    let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
+    let put = Request::builder().method("PUT").uri("/v1/head503/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
+    assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
+    let open = |st: &Arc<crate::AppState>, uri: &str| {
+        let req = Request::builder().method("GET").uri(uri.to_string()).header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+        crate::grants::test_router(st).oneshot(req)
+    };
+    assert_eq!(open(&st, "/v1/head503/t").await.unwrap().status(), StatusCode::OK, "control: a readable head opens the stream");
+    st.event_bus.set_transport(Arc::new(HeadDown));
+    for uri in ["/v1/head503/t", "/v1/head503/t?scope=subtree"] {
+        let resp = open(&st, uri).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("unavailable"), "{uri}");
+    }
+}

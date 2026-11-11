@@ -50,6 +50,11 @@ pub(crate) fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String
         .unwrap_or(0)
 }
 
+/// The `503` for a stream whose log head could not be read at subscribe.
+fn head_unavailable_problem(topic: &str) -> Response {
+    problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the event log could not be read; retry".into(), topic)
+}
+
 /// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
 /// An unknown count (`u64::MAX`, a failed replay read) leaves `missed` out: it is optional, and the
 /// value is past what most clients can hold exactly.
@@ -317,7 +322,9 @@ pub(crate) fn sse_subscribe(
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
-    let crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head, pre_head } = state.event_bus.subscribe_live(topic, after);
+    let Ok(crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head, pre_head }) = state.event_bus.subscribe_live(topic, after) else {
+        return head_unavailable_problem(topic);
+    };
     // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
     // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
     // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
@@ -424,7 +431,9 @@ pub(crate) fn sse_subscribe(
     type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
     let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
         if subtree_scope && !crate::wasm_exec::is_host_topic(topic) {
-            let (subtree_rx, subtree_head) = state.event_bus.subscribe_subtree_live(topic);
+            let Ok((subtree_rx, subtree_head)) = state.event_bus.subscribe_subtree_live(topic) else {
+                return head_unavailable_problem(topic);
+            };
             let subtree_bus = state.event_bus.clone();
             let mut subtree_past_head = false;
             let exec = state.exec.clone();

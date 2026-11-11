@@ -39,6 +39,9 @@ execution. Two implementations exist, and **every observable behavior must hold 
   the log's answer, decided again under the log's ledger lock in the append's transaction), because the worker's events carry no seq and cannot be ordered against the delete (ADR-0156).
   It likewise drops those on a topic whose authorization floor is at or above that mark, with one seq-0 `gap` to the
   topic's live subscribers (ADR-0158 D7).
+  On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
+  tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
+  A stream opened when the log head cannot be read is refused `503`.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
