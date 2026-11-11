@@ -2442,6 +2442,144 @@ mod tests {
         .await;
     }
 
+    // ---- ADR-0156 D6: an onDelete committed between a stream's receiver and its replay statement ------------
+
+    /// The real transport, except that the first replay statement first commits the armed delete: the stream's
+    /// receiver already exists when it commits and the replay runs after it.
+    struct CommitBeforeReplay {
+        inner: Arc<PgEventTransport>,
+        armed: std::sync::Mutex<Option<Box<dyn FnOnce(&PgEventTransport) + Send>>>,
+    }
+
+    impl EventTransport for CommitBeforeReplay {
+        fn publish(&self, topic: &str, name: &str, data: &str, read: Option<&crate::policy::PreDeleteRead>) -> u64 {
+            self.inner.publish(topic, name, data, read)
+        }
+        fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
+            self.inner.replay(topic, after, max_events, max_bytes)
+        }
+        fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
+            if let Some(commit) = self.armed.lock().unwrap().take() {
+                commit(&self.inner);
+            }
+            self.inner.replay_head(topic, after, max_events, max_bytes)
+        }
+        fn head(&self) -> u64 {
+            self.inner.head()
+        }
+        fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
+            self.inner.deleted_since(topics, mark)
+        }
+        fn deleted_after(&self, topic: &str, seq: u64) -> bool {
+            self.inner.deleted_after(topic, seq)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            self.inner.replay_mark()
+        }
+        fn epoch(&self) -> Option<String> {
+            self.inner.epoch()
+        }
+        fn retains_under(&self, path: &str, up_to: u64) -> Option<bool> {
+            self.inner.retains_under(path, up_to)
+        }
+    }
+
+    /// How many `onDelete` frames an exact SSE stream shows for one delete. With `race`, the delete commits after
+    /// the stream's receiver exists and before its replay statement; without, after the stream is open. Either
+    /// way the node's catch-up drain then hands the stream the row, as the listener would.
+    async fn ondelete_frames_after_a_delete(race: bool) -> usize {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        let mut frames = 0;
+        with_scratch_db(big_bounds(), |pg, _url| {
+            let frames = &mut frames;
+            async move {
+                let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+                let bus = exec.event_bus();
+                let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
+                bus.set_transport(wrapper.clone());
+                let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+                Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+                let topic = "pgrace/x";
+                assert_eq!(http(&st, "PUT", "/v1/pgrace/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+                let pool = pg.event_transport.backend.pool();
+                let mut last_seen = 0i64;
+                deliver_since(&pool, &bus, &mut last_seen).await;
+
+                let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let commit = {
+                    let committed = committed.clone();
+                    move |t: &PgEventTransport| {
+                        let set = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
+                        committed.store(t.publish(topic, "onDelete", "{}", Some(&set)), Ordering::SeqCst);
+                    }
+                };
+                let mut commit = Some(commit);
+                if race {
+                    *wrapper.armed.lock().unwrap() = commit.take().map(|c| Box::new(c) as Box<dyn FnOnce(&PgEventTransport) + Send>);
+                }
+                let resp = crate::grants::test_router(&st)
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("GET")
+                            .uri("/v1/pgrace/x")
+                            .header(axum::http::header::ACCEPT, "text/event-stream")
+                            .body(axum::body::Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), axum::http::StatusCode::OK);
+                if race {
+                    assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed inside the stream's open (the intercept did not fire)");
+                } else {
+                    (commit.take().expect("unarmed"))(&pg.event_transport);
+                    assert!(committed.load(Ordering::SeqCst) > 0, "setup: the delete committed");
+                }
+                deliver_since(&pool, &bus, &mut last_seen).await;
+                let mut stream = resp.into_body().into_data_stream();
+                let mut text = String::new();
+                while !text.contains("event: onDelete") {
+                    match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                        Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                        _ => break,
+                    }
+                }
+                while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+                    text.push_str(&String::from_utf8_lossy(&c));
+                }
+                *frames = text.matches("event: onDelete").count();
+            }
+        })
+        .await;
+        frames
+    }
+
+    /// A delete that commits after an exact stream's receiver exists and before its replay statement runs is
+    /// neither in the replay (it sits at the deletion floor) nor, today, delivered live (it is at or below the
+    /// snapshot head): the stream must still get it, once.
+    /// Kills: a live filter that drops the boundary row as already delivered; a replay that also serves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_stream_gets_the_ondelete_that_commits_between_its_receiver_and_its_replay() {
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        assert_eq!(ondelete_frames_after_a_delete(true).await, 1, "the stream must receive the racing onDelete exactly once");
+    }
+
+    /// Control: a delete committed after the stream is open arrives once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_stream_gets_a_later_ondelete_exactly_once() {
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        assert_eq!(ondelete_frames_after_a_delete(false).await, 1);
+    }
+
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
 
     fn rset(atoms: Vec<crate::policy::ReadAtom>) -> crate::policy::PreDeleteRead {

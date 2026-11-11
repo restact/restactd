@@ -4055,6 +4055,153 @@ mod tests {
         assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
     }
 
+    /// What a PostgreSQL republish left in the log.
+    #[cfg(all(unix, feature = "postgres"))]
+    struct RacedRepublish {
+        /// Event names on the raced topic in seq order, the delete and the re-create included.
+        raced_rows: Vec<String>,
+        /// What a subscriber of the re-created object replays.
+        replay_after_recreate: Vec<String>,
+        /// Event names on a topic nobody deleted.
+        kept_rows: Vec<String>,
+    }
+
+    /// One isolation invocation on a scratch PostgreSQL whose event-log ledger lock the test holds, so the parent's
+    /// republish append waits behind it: the parent's deletion check has already run when it waits. With
+    /// `commit_delete` the held transaction then commits an `onDelete` of the topic and releases; without, it only
+    /// releases. `None` when no database is configured.
+    #[cfg(all(unix, feature = "postgres"))]
+    fn republish_with_the_log_locked(commit_delete: bool) -> Option<RacedRepublish> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+            return None;
+        };
+        let _scope = crate::pg::test_support::scope_for(1, 2);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+        let db = format!("rprace{}x{n}", std::process::id());
+        let scratch_url = format!("{}/{db}{query}", &base[..base.rfind('/').expect("database url has a database name")]);
+        let (raced, kept) = (format!("rprace{n}/obj"), format!("rprace{n}/kept"));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut admin = rt.block_on(crate::pg::test_support::raw_connect(&url)).expect("admin connection");
+        rt.block_on(sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}"))).execute(&mut admin)).expect("create scratch database");
+        let pg = crate::pg::test_support::connect(&scratch_url).expect("connect the parent's backend");
+
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("reply.json");
+        std::fs::write(
+            &body,
+            events_reply(serde_json::json!([
+                [raced, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+                [kept, "note", "{}", true]
+            ])),
+        )
+        .unwrap();
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", body.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+        inner.event_bus().set_transport(pg.event_transport.clone());
+        let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_exe(script);
+
+        let mut holder = rt.block_on(crate::pg::test_support::raw_connect(&scratch_url)).expect("holder connection");
+        rt.block_on(async {
+            sqlx::query("BEGIN").execute(&mut holder).await.expect("begin");
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut holder).await.expect("lock the ledger");
+        });
+        let holder_pid: i32 = rt.block_on(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut holder)).expect("holder pid");
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let waiting: i64 = rt
+                    .block_on(
+                        sqlx::query_scalar(
+                            "SELECT count(*) FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+                        )
+                        .bind(holder_pid)
+                        .fetch_one(&mut admin),
+                    )
+                    .expect("probe");
+                if waiting > 0 {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the republish never waited on the log lock (the intercept did not fire)");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            rt.block_on(async {
+                if commit_delete {
+                    sqlx::query(
+                        "SELECT restact_event_append($1, 'onDelete', '{}', 0, 70, sha256(convert_to($1, 'UTF8')), 1073741824, 100000, '[]')",
+                    )
+                    .bind(&raced)
+                    .execute(&mut holder)
+                    .await
+                    .expect("the delete commits behind the republish's check");
+                }
+                sqlx::query("COMMIT").execute(&mut holder).await.expect("commit");
+            });
+            run.join().expect("the invocation thread");
+        });
+
+        let mut names = |topic: &str| -> Vec<String> {
+            rt.block_on(sqlx::query_scalar("SELECT name FROM event_log WHERE topic = $1 ORDER BY seq").bind(topic.to_string()).fetch_all(&mut holder))
+                .expect("read the log")
+        };
+        let (raced_rows, kept_rows) = (names(&raced), names(&kept));
+        let mut out = RacedRepublish { raced_rows, replay_after_recreate: Vec::new(), kept_rows };
+        if commit_delete {
+            assert!(out.raced_rows.iter().any(|r| r == "onDelete"), "setup: the delete is in the log");
+            assert!(crate::events::EventTransport::publish(&*pg.event_transport, &raced, "onCreate", "{}", None) > 0, "setup: the re-create");
+            out.replay_after_recreate = crate::events::EventTransport::replay(&*pg.event_transport, &raced, 0, 64, 1 << 20)
+                .0
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+        }
+        drop(pg);
+        let _ = rt.block_on(sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))).execute(&mut admin));
+        Some(out)
+    }
+
+    /// A delete that commits after the parent's deletion check and before its republish append is not seen by the
+    /// check, so one pre-delete event lands after the boundary and a subscriber of the re-created object replays it.
+    /// The test holds the log's ledger lock so the append waits behind the delete; a fix that checks and appends
+    /// under one statement or lock decides after the delete commits.
+    #[test]
+    #[cfg(all(unix, feature = "postgres"))]
+    fn pg_a_delete_between_the_republish_check_and_its_append_drops_the_event() {
+        let Some(out) = republish_with_the_log_locked(true) else { return };
+        assert!(
+            !out.raced_rows.iter().skip_while(|r| *r != "onDelete").any(|r| r == "note"),
+            "a pre-delete event was appended after the deletion boundary: {:?}",
+            out.raced_rows
+        );
+        assert!(
+            !out.replay_after_recreate.iter().any(|r| r == "note"),
+            "a subscriber of the re-created object replays the earlier incarnation's event: {:?}",
+            out.replay_after_recreate
+        );
+        assert_eq!(out.kept_rows, vec!["note"], "control: a topic nobody deleted keeps its event");
+    }
+
+    /// Control: the same held append with no delete behind it is only delayed, never lost or doubled.
+    #[test]
+    #[cfg(all(unix, feature = "postgres"))]
+    fn pg_a_delayed_republish_append_with_no_delete_lands_once() {
+        let Some(out) = republish_with_the_log_locked(false) else { return };
+        assert_eq!(out.raced_rows, vec!["note"]);
+        assert_eq!(out.kept_rows, vec!["note"]);
+    }
+
     /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
     /// on a topic over the length cap they still reach the bus. The same events marked as a verb's are not.
     #[test]

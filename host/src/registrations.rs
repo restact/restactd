@@ -1635,6 +1635,9 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
     });
 }
 
+#[cfg(all(test, feature = "postgres"))]
+mod claim_race_tests;
+
 #[cfg(test)]
 mod cap_tests;
 
