@@ -301,3 +301,61 @@ async fn c1153_put_code_detail_says_it_takes_no_parameters() {
     let d = r.json["detail"].as_str().unwrap_or("");
     assert!(d.contains("'frobnicate'") && d.contains("takes no parameters"), "{d}");
 }
+
+// ---- the capability-grant parameters take allow or deny and nothing else -------------------------------
+
+fn stored_record(st: &Arc<AppState>, route: &str) -> Option<Value> {
+    st.store
+        .deployments()
+        .expect("deployments")
+        .into_iter()
+        .find(|r| r.route == route)
+        .map(|r| serde_json::to_value(r).expect("record"))
+}
+
+/// Any value but `allow` or `deny` used to grant: `object=no` or `llm=Deny` was a grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
+    for be in backends() {
+        let st = auth_state(be.store.clone());
+        let alice = token("alice");
+        for (param, bad) in [("object", "Deny"), ("compose", "false"), ("event", "1"), ("llm", "no"), ("object", ""), ("object", "deny%20")] {
+            let route = format!("{}:strict", uniq("s1351"));
+            let what = format!("[{}] {param}={bad}", be.name);
+            let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{param}={bad}")).await;
+            assert_refused_naming(&r, &what, &[param]);
+            assert!(r.json["detail"].as_str().unwrap_or("").contains("'allow' or 'deny'"), "{what}: states the rule: {}", r.text);
+            assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "{what}: nothing was deployed");
+            assert!(stored_record(&st, &route).is_none(), "{what}: nothing was stored");
+        }
+        for (param, field) in [("object", "granted_data"), ("compose", "granted_compose"), ("event", "granted_event"), ("llm", "granted_llm")] {
+            for (ok, want) in [("allow", true), ("deny", false)] {
+                let route = format!("{}:strictok", uniq("s1351"));
+                let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{param}={ok}")).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{}] {param}={ok}: {}", be.name, r.text);
+                let rec = stored_record(&st, &route).unwrap_or_else(|| panic!("[{}] {param}={ok} stored", be.name));
+                assert_eq!(rec[field], Value::Bool(want), "[{}] {param}={ok} sets {field}: {rec}", be.name);
+            }
+        }
+    }
+}
+
+/// The refusal quotes at most 64 characters of the value, escaped, so a hostile value cannot flood
+/// or forge the problem detail.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_refusal_detail_truncates_and_escapes_the_value() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:strict", uniq("s1351"));
+    let long = "a".repeat(200);
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&object={long}")).await;
+    assert_refused_naming(&r, "200-char value", &["object"]);
+    let d = r.json["detail"].as_str().unwrap_or("");
+    assert!(d.contains(&"a".repeat(64)) && !d.contains(&"a".repeat(65)), "cut to 64 characters: {d}");
+
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&llm=x%0Ay")).await;
+    assert_refused_naming(&r, "control character", &["llm"]);
+    let d = r.json["detail"].as_str().unwrap_or("");
+    assert!(!d.contains('\n'), "the control character is escaped, not echoed raw: {d:?}");
+    assert!(stored_record(&st, &route).is_none(), "nothing was stored");
+}
