@@ -200,6 +200,7 @@ pub fn run_conformance_args(base: &str, env: &[(&str, &str)], args: &[&str]) -> 
         "RESTACT_CONFORMANCE_ONLY",
         "RESTACT_CONFORMANCE_TIMING",
         "RESTACT_CONFORMANCE_SECRETS_PATH",
+        "RESTACT_CONFORMANCE_NORMALIZED_PATHS",
         "RESTACT_FIX_DEMO",
         "RESTACT_FIX_WC",
         "RESTACT_FIX_NET",
