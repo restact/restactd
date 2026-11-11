@@ -1,0 +1,218 @@
+//! The RESTACT_WORKER subprocess side of process isolation.
+
+use crate::*;
+
+/// Build the executor a worker subprocess runs the verb tree on, over the SAME durable
+/// backend the parent uses (ADR-0019 / ADR-0050 Phase 8). When `RESTACT_DATABASE_URL`
+/// is set and this binary was built with the `postgres` feature, the worker shares the
+/// parent's PostgreSQL database (a small migration-skipping pool — the parent already
+/// migrated; no prune loop / event transport, since the parent owns those); otherwise
+/// it opens an `FsStore` over `RESTACT_DATA_DIR`. The worker's quota ledger is always
+/// the ephemeral default — `RESTACT_QUOTA_*` is stripped by the parent, which owns the
+/// real ledger and debits the fuel the worker reports.
+///
+/// **The worker's coordinator is not the default one** (ADR-0072). `WasmtimeExecutor::new`
+/// builds its own `InProcessCoordinator`, whose lock stripes are process-local — so a
+/// worker built that way serializes its object writes against nothing, which is exactly
+/// the defect this fix closes. It goes through `select_fs_coordinator` instead, the same
+/// predicate the parent uses, so parent and workers contend on ONE set of locks. Note the
+/// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
+/// which is why that predicate also keys on `RESTACT_WORKER`.
+fn build_worker_executor(
+    compile_cache: Option<compile_cache::CompileCacheConfig>,
+    hook_allowance: Option<Vec<quota::HookAllowance>>,
+    object_cap: Option<u64>,
+    storage_cap: Option<u64>,
+    wasi_limits: wasi_limits::WasiLimits,
+) -> anyhow::Result<WasmtimeExecutor> {
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
+        let quotas = Arc::new(Quotas::for_worker(hook_allowance));
+        // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
+        let key = page_token::worker_key(store.as_ref())?;
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits);
+    }
+    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
+        anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
+    })?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap, storage_cap)?);
+    let coordinator = select_fs_coordinator(
+        Some(dir.as_str()),
+        env_wants_cross_process_locks(Some(dir.as_str())),
+        true,
+        store.clone(),
+    );
+    let quotas = Arc::new(Quotas::for_worker(hook_allowance));
+    let key = page_token::worker_key(store.as_ref())?;
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
+}
+
+/// Worker process (ADR-0019): read one request from stdin, run it in this
+/// process against the shared durable store, write the response to stdout
+/// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
+/// carries the embedder's native verbs so they resolve here as in the parent.
+pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+
+    // The ancestor-creation guard's switch comes from the parent only; a worker without it is a
+    // broken spawn and refuses to start (stderr only: stdout carries the response).
+    let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::anyhow!(m)
+        })?;
+
+    // The object cap comes from the parent only, like the guard's switch: it is always handed over
+    // (`off` or a number), so a worker without a usable value is a broken spawn.
+    let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::anyhow!(m)
+        })?;
+
+    // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
+    let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::anyhow!(m)
+        })?;
+
+    // The WASI and table caps come from the parent only, like the object cap: it always hands over all
+    // six, so a worker without a usable value is a broken spawn.
+    let wasi_limits = wasi_limits::WasiLimits::for_worker().map_err(|m| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+        anyhow::anyhow!(m)
+    })?;
+
+    // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    std::io::stdin().read_to_end(&mut buf)?;
+    let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
+    // Run all Wasmtime work on a plain OS thread, NOT a Tokio runtime thread:
+    // wasmtime-wasi's sync shims `block_on` internally (e.g. a guest panic writing to
+    // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
+    // handler Arcs are cheap to clone) so the worker can register the native verbs.
+    let builder = builder.clone();
+    std::thread::spawn(move || -> anyhow::Result<()> {
+        // ADR-0100 C.8 (D9): held for the whole invocation so every span
+        // this worker creates gets a real trace id for stderr correlation
+        // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
+        // local id when it was absent or malformed (pin 9b).
+        let _worker_root = telemetry::enter_worker_root();
+        // ADR-0119 D3: root and key come from the parent's request, never from the environment.
+        let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
+            _ => None,
+        };
+        if let Some(ms) = req.deadline_unix_ms {
+            wasm_exec::set_worker_deadline(ms);
+        }
+        if !req.blob_scope.is_empty() {
+            store::set_worker_blob_scope(&req.blob_scope);
+        }
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
+        exec.set_ancestry_guard(ancestry_guard);
+        if let Some(f) = &req.advertised_features {
+            exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
+        }
+        // Native verbs (ADR-0052) are host code, not stored — register them in the
+        // worker too (it re-runs the same binary + builder), so a native verb resolves
+        // identically here and in the parent.
+        builder.apply(&exec);
+        // Capture events the verb publishes (guest event.publish or host
+        // auto-publish during the invoke) so they can be forwarded to the parent's
+        // SSE bus — the worker's own bus is ephemeral (ADR-0039).
+        let bus = exec.event_bus();
+        bus.start_capture();
+        bus.set_parent_epoch(req.replay_epoch.clone());
+        let principal = Principal {
+            subject: req.principal,
+            scopes: req.scopes,
+            roles: req.roles,
+            groups: req.groups,
+            claims: req.claims,
+            // The sub-token enforcement gate (ADR-0092 D4) runs entirely at the
+            // HTTP layer in the PARENT process, before a request ever reaches a
+            // worker — so a request that got this far was already scope-checked
+            // (or was never sub-scoped). The worker wire format carries no
+            // `sub_scope` field, so it is always reconstructed as `None` here.
+            // It DOES carry the delegation actor (`req.actor`, ADR-0109 D6 a), which
+            // is not a field of `Principal` and rides the root frame instead.
+            sub_scope: None,
+        };
+        let required = req.required.as_deref().map(VerbKind::from_str);
+        let input = process_exec::unb64(&req.input_b64);
+        // Meter without debiting: the worker's quota state is ephemeral, so it
+        // reports consumed fuel and the parent debits the tenant (ADR-0019).
+        // ADR-0109 D6 a: the root frame carries the actor the parent sent.
+        let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
+            exec.invoke_metered(&req.root, required, &principal, input)
+        });
+        let events = bus.drain_captured();
+        let pending_marks = bus.take_pending();
+        let hook_usage = exec.take_hook_usage();
+        // Classify NATIVELY, in-process, on the
+        // fully-typed `result` — BEFORE it is flattened to a `code` string a
+        // guest could otherwise steer — via the SAME `facade::invoke_outcome`
+        // the parent's in-process backend uses. Computed on `&result` so
+        // `result` is still available to move into the `match` below. This
+        // is `facade::wire_tag_for`, the ONE
+        // function both this call site and the oracle pin
+        // (`b1_oracle_isolated_outcome_matches_in_process_for_every_native_
+        // class`, `telemetry/facade.rs`) call, so the oracle actually pins
+        // THIS call site rather than a copy of its logic.
+        let outcome = telemetry::facade::wire_tag_for(&result);
+        let resp = match result {
+            Ok(out) => process_exec::WireResponse {
+                ok: true,
+                output_b64: Some(process_exec::b64(&out)),
+                status: None,
+                code: None,
+                detail: None,
+                consumed_fuel,
+                events,
+                pending_marks,
+                outcome: None,
+                hook_usage,
+                unlinkable: exec.take_unlinkable_reports(),
+                ran_produces,
+            },
+            Err(e) => {
+                let unlinkable = exec.take_unlinkable_reports();
+                let (status, code, detail) = invoke_error_parts(e);
+                // A guest picks both strings; the parent reads only a bounded reply.
+                let code = process_exec::truncate_to(code, process_exec::WORKER_CODE_MAX_BYTES);
+                let detail = process_exec::truncate_to(detail, process_exec::WORKER_DETAIL_MAX_BYTES);
+                process_exec::WireResponse {
+                    ok: false,
+                    output_b64: None,
+                    status: Some(status.as_u16()),
+                    code: Some(code),
+                    detail: Some(detail),
+                    consumed_fuel,
+                    events,
+                    pending_marks,
+                    outcome: Some(outcome),
+                    hook_usage,
+                    unlinkable,
+                    ran_produces,
+                }
+            }
+        };
+        // The response goes out before the executor and the telemetry guard are dropped, which
+        // takes a noticeable part of the margin before the parent's kill; a kill that lands
+        // after this point still finds the whole response in the pipe.
+        let json = serde_json::to_vec(&resp)?;
+        let mut out = std::io::stdout();
+        out.write_all(&json)?;
+        out.flush()?;
+        Ok(())
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
+    Ok(())
+}

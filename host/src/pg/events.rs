@@ -55,6 +55,7 @@ impl PgEventTransport {
         let pool = self.backend.pool();
         let listen_pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
         let start_head = self.start_head;
+        event_bus.note_head(start_head.max(0) as u64);
         self.backend.spawn(async move {
             let mut last_seen: i64 = start_head;
             loop {
@@ -397,21 +398,96 @@ impl EventTransport for PgEventTransport {
     }
 
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
+        let (events, missed, _head) = self.replay_head(topic, after, max_events, max_bytes);
+        (events, missed)
+    }
+
+    fn head(&self) -> u64 {
+        let pool = self.backend.pool();
+        let r: io::Result<i64> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT GREATEST(COALESCE((SELECT max(seq) FROM event_log), 0), COALESCE((SELECT trimmed_to FROM event_log_ledger LIMIT 1), 0))",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        match r {
+            Ok(n) => n.max(0) as u64,
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event head read failed: {e}");
+                0
+            }
+        }
+    }
+
+    fn deleted_after(&self, topic: &str, seq: u64) -> bool {
+        let pool = self.backend.pool();
+        let key = crate::events::topic_key(topic).to_vec();
+        let (t, seq) = (topic.to_string(), i64::try_from(seq).unwrap_or(i64::MAX));
+        let r: io::Result<bool> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM event_log WHERE topic_key = $1 AND topic = $2 AND name = 'onDelete' AND seq > $3) \
+                     OR EXISTS (SELECT 1 FROM event_prune_marks WHERE topic_key = $1 AND del_seq > $3)",
+            )
+            .bind(key)
+            .bind(t)
+            .bind(seq)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        r.unwrap_or_else(|e| {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
+            true
+        })
+    }
+
+    fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
+        let pool = self.backend.pool();
+        let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
+        let names = topics.to_vec();
+        let mark = i64::try_from(mark).unwrap_or(i64::MAX);
+        let r: io::Result<(i64, Vec<String>)> = self.backend.block(async move {
+            sqlx::query_as(
+                "SELECT COALESCE((SELECT marks_floor FROM event_log_ledger LIMIT 1), 0), \
+                        ARRAY(SELECT t.topic FROM unnest($1::bytea[], $2::text[]) AS t(k, topic) \
+                              WHERE EXISTS (SELECT 1 FROM event_log WHERE topic_key = t.k AND topic = t.topic AND name = 'onDelete' AND seq > $3) \
+                                 OR EXISTS (SELECT 1 FROM event_prune_marks m WHERE m.topic_key = t.k AND (m.seq > $3 OR m.del_seq > $3)))",
+            )
+            .bind(keys)
+            .bind(names)
+            .bind(mark)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        match r {
+            Ok((floor, found)) => Some(if floor > mark { topics.to_vec() } else { found }),
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
         let pool = self.backend.pool();
         let t = topic.to_string();
         let key = crate::events::topic_key(topic).to_vec();
         let after_i = after as i64;
         let limit = max_events as i64;
-        let r: io::Result<(Vec<Event>, u64)> = self.backend.block(async move {
+        let r: io::Result<(Vec<Event>, u64, u64)> = self.backend.block(async move {
             // OFFSET 0 keeps the planner from inlining the onDelete lookup at each use of d.f.
             // One statement, so the newest rows, the count of the topic's rows after the cursor, its
             // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
             // read stops at the count cap whatever the log holds.
-            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64);
+            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64, i64);
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT e.seq, e.topic, e.name, e.data, \
                         CASE WHEN $3 > 0 THEN (SELECT count(*) FROM event_log WHERE topic_key = $1 AND topic = $2 AND seq > GREATEST($3, d.f)) ELSE 0 END, \
-                        m.seq, m.n, l.marks_floor, d.f \
+                        m.seq, m.n, l.marks_floor, d.f, \
+                        GREATEST(COALESCE((SELECT max(seq) FROM event_log), 0), l.trimmed_to) \
                  FROM event_log_ledger l \
                  LEFT JOIN event_prune_marks m ON m.topic_key = $1 \
                  CROSS JOIN LATERAL (SELECT GREATEST(COALESCE((SELECT seq FROM event_log \
@@ -430,10 +506,10 @@ impl EventTransport for PgEventTransport {
             .map_err(to_io)?;
             // The topic's last deletion (a retained onDelete row, or the one its prune mark kept) floors the count
             // (ADR-0156): the earlier incarnation's events are not the re-creator's gap.
-            let (total, mark, floor, del_floor) = rows
+            let (total, mark, floor, del_floor, head) = rows
                 .first()
-                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64, r.8.max(0) as u64))
-                .unwrap_or((0, None, 0, 0));
+                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64, r.8.max(0) as u64, r.9.max(0) as u64))
+                .unwrap_or((0, None, 0, 0, 0));
             let mut kept: Vec<Event> = Vec::with_capacity(rows.len());
             let mut bytes = 0usize;
             for (seq, topic, name, data, ..) in rows {
@@ -452,7 +528,7 @@ impl EventTransport for PgEventTransport {
             if after > 0 {
                 missed = total.saturating_sub(kept.len() as u64).saturating_add(pruned_missed(after.max(del_floor), mark, floor));
             }
-            Ok((kept, missed))
+            Ok((kept, missed, head))
         });
         r.unwrap_or_else(|e| {
             // A failed read is a gap, never silence: the cursor may have missed anything. Without a cursor
@@ -461,7 +537,7 @@ impl EventTransport for PgEventTransport {
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "event replay failed: {e}"
             );
-            (Vec::new(), if after > 0 { u64::MAX } else { 0 })
+            (Vec::new(), if after > 0 { u64::MAX } else { 0 }, 0)
         })
     }
 }
@@ -1925,10 +2001,10 @@ mod tests {
     /// An AppState whose registration registry is `store` (a node of the cluster), holding `rec`.
     fn node_state(store: Arc<dyn crate::store::Store>, rec: &crate::store::RegistrationRecord) -> Arc<crate::app_state::AppState> {
         let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
-        let st = crate::http_tests::mk_state(exec, None, Default::default());
+        let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
         let regs = Arc::new(crate::registrations::RegState::new(store, true, 1, 1000, 1000, 0));
         regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
-        crate::http_tests::with_regs(st, regs)
+        crate::tests::http_tests::with_regs(st, regs)
     }
 
     async fn outcome_row(c: &mut sqlx::PgConnection, id: &str) -> (Option<String>, Option<String>, i64, i64) {
@@ -2218,6 +2294,150 @@ mod tests {
             assert!(missed > 0, "a failed replay with a cursor must report a gap, not silence");
             sqlx::query("ALTER TABLE event_log_renamed RENAME TO event_log").execute(&mut c).await.expect("restore");
             assert_eq!(t.replay("pgev/err", e1, 256, 1 << 20).0.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![e2]);
+        })
+        .await;
+    }
+
+    // ---- ADR-0156 D6: live delivery stops at the snapshot head and the deletion floor ----------------------
+
+    /// One request to the in-process router; the body, for a non-stream answer.
+    async fn http(st: &Arc<crate::app_state::AppState>, method: &str, uri: &str, body: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt as _;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        crate::grants::test_router(st).oneshot(req).await.unwrap().status()
+    }
+
+    /// A node's catch-up drain handing a stream rows the stream's own replay already cut or delivered: the
+    /// earlier incarnation's event, then its onDelete, then the re-created object's own onCreate again. Only
+    /// events published after the stream opened reach it. The drain runs the listener's `deliver_since`
+    /// by hand, so no reconnect race decides what the node had already drained.
+    /// Kills: no live filter (the earlier incarnation's event, the boundary and the duplicate arrive).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_catch_up_drain_does_not_hand_a_live_stream_events_from_before_the_delete() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            bus.set_transport(pg.event_transport.clone());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            let t = &pg.event_transport;
+            let topic = "pgfl/x";
+            assert_eq!(http(&st, "PUT", "/v1/pgfl/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            let earlier = t.publish(topic, "note", "{\"m\":\"EARLIER-INCARNATION\"}", None);
+            assert!(earlier > 0, "setup: the earlier incarnation's event is in the log");
+            assert_eq!(http(&st, "DELETE", "/v1/pgfl/x", "").await, axum::http::StatusCode::NO_CONTENT);
+            assert_eq!(http(&st, "PUT", "/v1/pgfl/x", r#"{"k":"again"}"#).await, axum::http::StatusCode::CREATED);
+
+            let resp = crate::grants::test_router(&st)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/pgfl/x")
+                        .header(axum::http::header::ACCEPT, "text/event-stream")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            // The replay carries the re-created object's onCreate, so the stream is open and past its replay.
+            while !text.contains("event: onCreate") {
+                match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: onCreate"), "setup: the replay holds the new incarnation's onCreate: {text:?}");
+            assert!(!text.contains("EARLIER-INCARNATION"), "setup: the replay already cut the earlier incarnation: {text:?}");
+            let creates_in_replay = text.matches("event: onCreate").count();
+
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let fresh = t.publish(topic, "mine-note", "{\"m\":\"own\"}", None);
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, fresh as i64, "setup: the drain reached the newest row");
+            while !text.contains("mine-note") {
+                match tokio::time::timeout(Duration::from_secs(15), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: mine-note"), "control: an event published after the stream opened arrives: {text:?}");
+            while let Ok(Some(Ok(c))) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+                text.push_str(&String::from_utf8_lossy(&c));
+            }
+            assert!(!text.contains("EARLIER-INCARNATION"), "the drain handed the stream an event from before the delete: {text:?}");
+            assert!(!text.contains("event: onDelete"), "the drain handed the stream the earlier incarnation's onDelete: {text:?}");
+            assert_eq!(text.matches("event: onCreate").count(), creates_in_replay, "a row the replay already delivered arrived again live: {text:?}");
+        })
+        .await;
+    }
+
+    /// ADR-0156 D7: the claim's log check counts a later `onDelete` of the topic only: a topic with newer events
+    /// of other names, or another topic's delete, does not read as deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_deleted_after_counts_only_a_later_ondelete_of_the_topic() {
+        let Some(pg) = connect() else { return };
+        let t = &pg.event_transport;
+        let (topic, other) = (unique_topic("da"), unique_topic("da-other"));
+        let first = t.publish(&topic, "note", "{}", None);
+        let later = t.publish(&topic, "note", "{}", None);
+        assert!(!t.deleted_after(&topic, first), "a later event is not a deletion");
+        t.publish(&other, "onDelete", "{}", None);
+        assert!(!t.deleted_after(&topic, first), "another topic's delete does not count");
+        let del = t.publish(&topic, "onDelete", "{}", None);
+        assert!(t.deleted_after(&topic, later), "an onDelete above the seq counts");
+        assert!(!t.deleted_after(&topic, del), "the onDelete itself does not");
+    }
+
+    /// ADR-0156 D7: rows trimmed from a topic that was never deleted leave a prune mark but no deletion, so the
+    /// claim's log check says not deleted.
+    /// Kills: a prune-mark clause on `seq` in `deleted_after` (a trimmed topic reads as deleted).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_deleted_after_does_not_count_a_trim_of_a_never_deleted_topic() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
+            let t = &pg.event_transport;
+            let topic = "pgda/trim";
+            let first = t.publish(topic, "note", "{}", None);
+            for _ in 0..8 {
+                t.publish(topic, "note", "{}", None);
+            }
+            let mut c = conn(&url).await;
+            assert!(!mark_seqs(&mut c).await.is_empty(), "setup: the trim left a prune mark");
+            assert!(!t.deleted_after(topic, first), "a trim is not a deletion");
+        })
+        .await;
+    }
+
+    /// ADR-0156 D6: once the delete reaches this node's bus, an earlier event of the topic is below the floor
+    /// whatever the stream, and the `onDelete` at it is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_the_floor_refuses_an_event_below_a_drained_delete() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let bus = EventBus::new();
+            bus.set_transport(pg.event_transport.clone());
+            let t = &pg.event_transport;
+            let topic = "pgfl/pin";
+            t.publish(topic, "note", "{}", None);
+            let (rows, _) = t.replay(topic, 0, 10, 1 << 20);
+            let note = rows.into_iter().next().expect("the note");
+            t.publish(topic, "onDelete", "{}", Some(&rset(vec![])));
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(bus.live_floor_refusal(&note, 0), Some("pre-delete"));
+            let del = Event { seq: bus.deletion_floor(topic), topic: topic.to_string(), name: "onDelete".to_string(), ..note.clone() };
+            assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
         })
         .await;
     }

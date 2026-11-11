@@ -1362,7 +1362,8 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
 /// ADR-0110 D3: the ONE read gate for an event delivered to a principal, shared
 /// by `deliver_event` (the verb-subscription gate) and the subtree SSE branch so
 /// the two cannot drift. `Ok(())` admits. `Err(reason)` is the closed skip-reason
-/// set `not-readable` | `no-pre-delete-snapshot`. Object topics only — host
+/// set `not-readable` | `no-pre-delete-snapshot` (a delivery path adds `pre-delete`,
+/// see [`delivery_gate_refusal`]). Object topics only — host
 /// topics (`@host/…`) have no backing object and are decided by the caller.
 ///
 /// An `onDelete` is gated on the read set the host computed under the delete lock (ADR-0159), with no
@@ -1388,12 +1389,16 @@ pub(crate) fn event_read_gate(
     }
 }
 
-/// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table).
+/// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table). The pre-delete check comes
+/// first: the event belongs to a deleted incarnation whatever the registrant may read (ADR-0156 D7).
 fn delivery_gate_refusal(
     state: &Arc<AppState>,
     rec: &RegistrationRecord,
     ev: &crate::events::Event,
 ) -> Option<&'static str> {
+    if let Some(reason) = state.event_bus.live_floor_refusal(ev, 0) {
+        return Some(reason);
+    }
     let registrant = registrant_principal(&rec.owner);
     if is_host_topic(&ev.topic) {
         if state.auth_configured() && registrant.is_anonymous() {
@@ -1423,6 +1428,13 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             .collect()
     };
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
+    // The shared log's answer, only with a transport (PostgreSQL), where this node's bus may not have seen a
+    // peer's delete yet: one read per event, only when a subscription matches and this node's own floor did
+    // not already decide.
+    let log_pre_delete = ev.seq > 0
+        && !matches.is_empty()
+        && state.event_bus.live_floor_refusal(ev, 0).is_none()
+        && state.event_bus.deleted_after_in_log(&ev.topic, ev.seq);
     // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
     // subscriptions on a topic delayed every tenant's deliveries on the node.
@@ -1435,6 +1447,10 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         // cross-node claim, the quota and the payload — against the registrant
         // (attenuated, subject-only) and current store state. A refusal is a
         // final skip: no invocation, no quota, no min-gap trace, no retry.
+        if log_pre_delete {
+            pending.push((rec, Err("pre-delete")));
+            continue;
+        }
         if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
             // The skip takes the same claim a delivery takes, so a pair already
             // decided is never delivered later by a peer.
@@ -1634,7 +1650,7 @@ mod strict_tests;
 #[cfg(test)]
 mod r3_i1_tests {
     use super::*;
-    use crate::http_tests::{mk_state, with_regs};
+    use crate::tests::http_tests::{mk_state, with_regs};
     use crate::wasm_exec::WasmtimeExecutor;
     use std::fs;
 
@@ -1646,7 +1662,7 @@ mod r3_i1_tests {
     /// DELETE arm through `management::store_error_problem`, the same
     /// generic-body-plus-server-log treatment M-1 gave the deploy paths.
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> crate::wasm_exec::DeployOptions {

@@ -73,7 +73,7 @@ this; the "MUST" here is a reference-host rule until the draft says so.
   byte-identical to before; empty explicit publishes now arrive as `data: {}`. `gap` events (always
   carrying `n`) are unaffected.
 - Pinned by `event_to_sse_frame_tests::empty_data_publish_still_carries_a_data_line` in
-  `host/src/lib.rs`, which renders through axum's real `Sse` body encoder rather than asserting on
+  `host/src/sse.rs`, which renders through axum's real `Sse` body encoder rather than asserting on
   the builder.
 
 ## Channel reach

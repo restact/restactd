@@ -274,7 +274,7 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
 }
 
 /// The WORKER's tag computation, extracted to ONE function so the
-/// `RESTACT_WORKER` path (`lib.rs`'s `run_worker`) and the oracle pin
+/// `RESTACT_WORKER` path (`worker.rs`'s `run_worker`) and the oracle pin
 /// (`b1_oracle_isolated_outcome_matches_in_process_for_every_native_class`
 /// below) call the SAME code, rather than the oracle re-implementing
 /// `invoke_outcome(&result)` as its own copy — a copy pins only that two
@@ -522,7 +522,7 @@ pub(crate) fn record_auth_success(
     // `restact.auth` (the `/v1/{*path}` dispatch path and `upload_module`,
     // each of which mints its own); `http.server` (B3 made it ROUTER-WIDE, so
     // it is ambient-current for every embedder-registered custom/native
-    // route's `authenticate_request` call in `lib.rs`'s generic `on(...)`
+    // route's `authenticate_request` call in `custom_routes.rs`'s generic `on(...)`
     // wrapper — a route with no dedicated `restact.auth` span, exactly the
     // "static/custom route" case this comment originally described as
     // `Span::none()`); `restact.mcp.call_tool` (`mcp_facet.rs`'s `call_tool`
@@ -1110,7 +1110,7 @@ pub(crate) fn record_invoke_fuel_metric(route_pattern: &str, kind: &'static str,
 
 /// `restact.isolation` (D4: resource-only; §6-5 additionally admits it as a
 /// per-point LABEL on `restact.invoke.inflight` only). Set once at boot
-/// (`main`'s isolation-backend decision, `lib.rs`); read by
+/// (`main`'s isolation-backend decision, `server/serve.rs`); read by
 /// [`record_invoke_inflight`] below. `OnceLock` rather than a plain global:
 /// tests that never call the setter get the documented default.
 static ISOLATION_POSTURE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -1487,13 +1487,13 @@ pub(crate) const TARGET_ACCESS: &str = "restact.access";
 // this file is the pin's ONE exemption, so every `restact.`-prefixed
 // literal a non-facade call site needs is minted here, once, and
 // interpolated everywhere else.
-/// `lib.rs`'s SSE-subscribe event target (D4: "SSE subscriptions get an
+/// `sse.rs`'s SSE-subscribe event target (D4: "SSE subscriptions get an
 /// event … never a long-lived span" — a bare, static message, never the
 /// concrete topic).
 ///
 /// **body exported: path-free** (ADR-0100 D6;
 /// re-audited 2026-09-25 at 3b78013): ONE production site,
-/// `host/src/lib.rs:2843`, `tracing::debug!(target: TARGET_SSE, "sse
+/// `host/src/sse.rs`, `tracing::debug!(target: TARGET_SSE, "sse
 /// subscribe")` — a compile-time string literal, no interpolation, DEBUG
 /// level. Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_SSE: &str = "restact.sse";
@@ -1522,7 +1522,7 @@ pub(crate) const TARGET_REGISTRATIONS: &str = "restact.registrations";
 /// excludes that whole prefix — never hands it to an exporter (D4 never-list).
 pub(crate) const TARGET_GUEST_REGISTRATIONS: &str = "restact.guest.registrations";
 /// ADR-0100 B.6 cluster 1: event diagnostics — `events.rs`'s durable event log
-/// persist-failure line, and the SSE framing refusals in `lib.rs`
+/// persist-failure line, and the SSE framing refusals in `sse.rs`
 /// (`event_to_sse`, `event_to_sse_no_id`) and `process_exec.rs` — same reasoning as [`TARGET_REGISTRATIONS`] above (two consts
 /// back; [`TARGET_GUEST_REGISTRATIONS`] sits between them for the unrelated,
 /// guest-text reason documented on it).
@@ -1669,7 +1669,7 @@ pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// `count`/`reason` are host-computed, and `window` is a compile-time
 /// constant, so nothing on this line is guest-authored text.
 pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
-/// ADR-0100 B.6 cluster 6: `lib.rs`'s boot-time configuration diagnostics —
+/// ADR-0100 B.6 cluster 6: `boot.rs`'s boot-time configuration diagnostics —
 /// store/coordinator selection (`open_backends`, `select_fs_coordinator`),
 /// the governed-creation interlock, the isolation-fallback notice, the
 /// trusted-header-plus-OIDC warning, the `RESTACT_OBJECT_BINDING` warning,
@@ -1702,18 +1702,18 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// (escaped), so the body is NOT in [`EXPORT_BODY_TARGETS`]: it reaches stderr and no exporter.
 /// Under the default filter (`restact.` at info) these lines print.
 pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
-/// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
+/// ADR-0100 B.6 cluster 6: `server/serve.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
 /// Fully static text; never guest- or caller-authored.
 ///
 /// **body exported: path-free** (ADR-0100 D6;
 /// re-audited 2026-09-25 at 3b78013): ONE production site,
-/// `host/src/lib.rs:2164-2167`, `tracing::info!(target: TARGET_LIFECYCLE,
+/// `host/src/server/serve.rs`, `tracing::info!(target: TARGET_LIFECYCLE,
 /// "shutdown signal received; draining in-flight requests")` — a
 /// compile-time string literal, no interpolation, INFO level. Listed in
 /// [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
-/// ADR-0100 B.6 cluster 6: `lib.rs`'s per-request auth diagnostic — today,
+/// ADR-0100 B.6 cluster 6: `edge_auth.rs`'s per-request auth diagnostic — today,
 /// only the OIDC-token-rejection warning (`auth: OIDC rejected token:
 /// {e}`). `{e}` is `oidc::OidcError`'s own `Display` (`oidc.rs`) — MOST
 /// variants are fixed host strings or wrap `jsonwebtoken`'s own fixed-tag
@@ -2005,7 +2005,7 @@ mod tests {
     /// The REAL mechanism: under isolation the worker never leaves the
     /// parent to re-interpret a bare `code`. It classifies its OWN failure
     /// natively, in-process, on the fully-typed `InvokeError`, via
-    /// `invoke_outcome(&result)` — the exact call `lib.rs`'s
+    /// `invoke_outcome(&result)` — the exact call `worker.rs`'s
     /// `RESTACT_WORKER` path makes before flattening to `code`/`detail` —
     /// and sends that tag (as a `WireOutcomeTag`) on `WireResponse.outcome`.
     /// (a) below reproduces that computation for every native class AND,
