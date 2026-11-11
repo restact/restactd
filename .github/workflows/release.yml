@@ -10,7 +10,7 @@
 #   preflight, verify                          routed arc-light
 #   runners, build-linux-x86_64, image         routed arc-restact
 #   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped in the private repository
-#   docs                                       hosted: Docker for Structurizr, Playwright system libraries (root) and public
+#   docs                                       hosted: Docker for Structurizr and the Playwright image, and public
 #                                              registries; skipped in the private repository
 #   publish                                    the literal ubuntu-latest, never a self-hosted pool; runs only
 #                                              for a v* tag push in stackumi/restactd, never the private repository
@@ -183,7 +183,7 @@ jobs:
           retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   # The built docs site as a release asset, for restact.org/docs (restact#901). Hosted for the reasons
-  # docs-site.yml's build job is: Docker, Playwright's system libraries (root) and public registries. The
+  # docs-site.yml's build job is: Docker (Structurizr, the Playwright image) and public registries. The
   # private dry run skips it and checksums.sh --x86-only does not expect its files. No cache.
   docs:
     name: docs site
@@ -191,6 +191,8 @@ jobs:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The Makefile runs the Astro build in its pinned Playwright image, so no step fetches from the distro mirrors.
+    env: { DOCS_SITE_IN_IMAGE: "1" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,8 +204,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: 24, package-manager-cache: false }
       - run: make docs-site-install
-      # Chromium itself comes from `make docs-site-install`; the system libraries need root.
-      - run: cd docs-site && pnpm exec playwright install-deps chromium
       # The full gate (C4 drift, anchors, the embargo leak scan, structure) under the settings restact.org serves.
       - name: docs gate, built for restact.org/docs
         env:
