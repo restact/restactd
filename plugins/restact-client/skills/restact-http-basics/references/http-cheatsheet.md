@@ -112,6 +112,8 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 
 ## Discovery & health
 
+Every path in this sheet is relative to the base URL you were given, which may carry a path prefix. Append it as text; resolve `Location` and `service.openapi` against the request URL.
+
 | What | Request |
 |---|---|
 | Service manifest | `GET /.well-known/restact` |

@@ -608,7 +608,7 @@ learn it from `OPTIONS` (the `Allow` header) and the discovery manifest, never b
 
 ## Discovery
 
-Clients never assume a feature; they ask.
+Clients never assume a feature; they ask. Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty): append a path to the base as text, and resolve `Location` and `service.openapi` against the URL of the request that returned them.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest
