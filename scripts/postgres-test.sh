@@ -17,8 +17,10 @@ cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-LOGA="${TMPDIR:-/tmp}/restact-pg-A.log"
-LOGB="${TMPDIR:-/tmp}/restact-pg-B.log"
+# One directory per run: concurrent suites on one machine must not share log or scratch files.
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg.XXXXXX") || exit 2
+LOGA="$RUN_DIR/A.log"
+LOGB="$RUN_DIR/B.log"
 PASS=0
 FAIL=0
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
@@ -138,6 +140,7 @@ cleanup() {
   stop_hosts
   [ -n "$PHASE_C_DATA" ] && rm -rf "$PHASE_C_DATA"
   [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1
+  if [ "${FAIL:-0}" -gt 0 ]; then echo "logs kept in $RUN_DIR"; else rm -rf "$RUN_DIR"; fi
 }
 trap cleanup EXIT
 
@@ -307,7 +310,7 @@ curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: applic
 # The topic is visible on B (the bare-object SSE GET streams only an existing object).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/room/9" \
   || bad "cross-node SSE setup: room/9 not visible on B (last HTTP '$POLL_GOT')"
-SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"; : > "$SSEF"
+SSEF="$RUN_DIR/sse.txt"; : > "$SSEF"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "$SSEF" ) &
 sse=$!
 # B's stream is established once the shared-log REPLAY (onCreate) arrives; only then publish, so
@@ -476,7 +479,7 @@ if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"coun
 else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 / stored 2)"; fi
 
 # Worker-published events are captured and republished to the parent's SSE bus.
-SSEC="${TMPDIR:-/tmp}/restact-pg-iso-sse.txt"
+SSEC="$RUN_DIR/iso-sse.txt"
 : > "$SSEC"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/v1/counters/iso" > "$SSEC" ) &
 ssec=$!
@@ -1158,7 +1161,7 @@ for i in 1 2 3 4 5 6; do
     -d "{\"n\":\"$i\"}" "$A/v1/kpr$$/1" -o /dev/null
 done
 # B replays exactly the newest 3 at once: no waiting for a tick (the default interval is 300 s).
-PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"
+PF="$RUN_DIR/prune-sse.txt"
 sse_events() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
 sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
@@ -1191,6 +1194,33 @@ for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
   elif [ "$rc" != 0 ] && grep -aq "${kv%%=*}" "$LOGA"; then ok "$kv refused at boot (exit $rc, the message names the variable)"
   else bad "$kv: exit $rc, log: $(head -c 200 "$LOGA" | tr '\n' ' ')"; fi
 done
+
+# ============================================================================
+# Phase K2 (restact#1020, ADR-0156): the gap frame's `missed` count starts after the topic's last onDelete,
+# even once the log trimmed the onDelete row itself. Alice's events, her delete, then mallory's re-create and
+# more writes than the cap, so alice's events, the onDelete and mallory's first events are all trimmed.
+say "Phase K2: missed counts only the re-creator's trimmed events, not the earlier incarnation's (ADR-0156)"
+truncate_all
+start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
+KD="k2del$$/1"
+KJ() { curl -sf -m 10 -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/v1/$KD" -o /dev/null; }
+KJ "$ALICE" '{"a":"1"}'
+PF="${TMPDIR:-/tmp}/restact-pg-k2-sse.txt"
+sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/$KD" >/dev/null
+sse_k2 "$KD"
+AID=$(sed -n 's/^id: *//p' "$PF" | head -1)
+KJ "$ALICE" '{"a":"2"}'; KJ "$ALICE" '{"a":"3"}'
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$KD"); [ "$c" = 204 ] || bad "K2: alice's delete returned HTTP $c"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"m":"0"}' "$A/v1/$KD"); [ "$c" = 201 ] || bad "K2: mallory's re-create returned HTTP $c"
+for i in 1 2 3 4 5 6 7 8; do KJ "$MALLORY" "{\"m\":\"$i\"}"; done
+if [ -z "$AID" ]; then bad "K2: no event id captured for alice's first event (the intercept did not fire; stream: $(head -c 200 "$PF" | tr '\n' ' '))"; else
+  sse_k2 "$KD" "$AID"
+  g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
+  # 9 mallory events (onCreate + 8 onChange) against a cap of 6: exactly her first 3 were trimmed.
+  { [ "$g" = 1 ] && [ "$m" = 3 ]; } && ok "K2: alice's cursor resumed by mallory gets a gap counting only mallory's 3 trimmed events" \
+    || bad "K2: $g gap frame(s), missed='$m' (want 1, 3: alice's trimmed events must not count)"
+fi
 
 # ============================================================================
 say "Phase L: ordered/predicate/keyset query over PG (PgStore::query SQL override; ADR-0053)"
@@ -1527,6 +1557,19 @@ else
     # The revoke: reaches the store, sends no notification.
     n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record, '{execute}', '[\"owner\"]') WHERE route = 'resync:echo'")
     [ "$n" = "UPDATE 1" ] && ok "P/$sub: execute grant revoked in the store ($n)" || { bad "P/$sub: store edit did not hit one row: '$n'"; continue; }
+    if [ "${RESTACT_ISOLATION:-}" = process ]; then
+      # Each request's worker reads the deployment from the store, so B enforces the stored revoke at
+      # once and never lags it: assert that, and skip only the parent-convergence half, which has
+      # no lag to heal.
+      c=$(resync_code "$B")
+      [ "$c" = 403 ] && ok "P/$sub: B's worker applied the stored revoke at once (HTTP $c)" \
+        || bad "P/$sub: B's worker served bob HTTP $c after the store edit (want 403)"
+      c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1/resync:echo")
+      [ "$c" = 200 ] && ok "P/$sub: the owner still invokes the verb on B (HTTP $c)" \
+        || bad "P/$sub: the owner got HTTP $c on B (want 200)"
+      echo "  (skip) P/$sub: parent-registry convergence; process isolation reads the store per request"
+      continue
+    fi
     # The edit sent no notification, so B has not applied it (this fails loudly if a later
     # change makes the edit notify, which would turn the case into a vacuous pass).
     sleep 1
@@ -1887,6 +1930,30 @@ c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: applicati
 stop_hosts
 
 # ============================================================================
+# Phase U: restact#1020 (ADR-0156 D3) -- a delete made by a node running with RESTACT_DISABLE_EVENTS still
+# records its boundary in the shared event_log, so a re-creator's replay (on a node with events on) holds
+# nothing of the earlier owner.
+say "Phase U: a delete on an events-disabled node still records its boundary (restact#1020)"
+truncate_all
+MALLORY=$(mint mallory)
+UPOL='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$UPOL}" "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: alice creates rooms1020/x with events on ($c)" || bad "U: create: HTTP $c (want 201)"
+start_one RESTACT_DISABLE_EVENTS=1 || exit 2
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: alice deletes on the events-disabled node ($c)" || bad "U: delete: HTTP $c (want 204)"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: mallory re-creates on the events-disabled node ($c)" || bad "U: re-create: HTTP $c (want 201)"
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine2"}' "$B/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: mallory updates on an events-enabled node ($c)" || bad "U: update: HTTP $c (want 204)"
+o1020=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)
+case "$o1020" in *"event: onChange"*) ok "U: control: mallory's replay shows her own onChange";; *) bad "U: control: no onChange on mallory's stream (got: $o1020)";; esac
+case "$o1020" in *alice*|*"event: onDelete"*) bad "U: alice's incarnation crossed a delete made under the kill switch (got: $o1020)";; *) ok "U: nothing of alice's incarnation in mallory's replay";; esac
+stop_hosts
+
+# ============================================================================
 # Phase V (restactd#722): a blob nothing references is deleted, on every path that drops the last
 # reference, observed in the shared `blobs` table. Cross-node: written on A, dropped on B.
 say "Phase V: orphaned blobs are reclaimed on PostgreSQL (restactd#722)"
@@ -2023,7 +2090,7 @@ for kind in plain anchor; do
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d "$body" "$A/v1/$wp")
   [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
   # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
-  PF="${TMPDIR:-/tmp}/restact-pg-wcap.txt"; : > "$PF"
+  PF="$RUN_DIR/wcap.txt"; : > "$PF"
   ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
   sleep 0.5
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
