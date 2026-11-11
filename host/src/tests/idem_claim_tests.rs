@@ -738,11 +738,11 @@ mod key_cap {
         let (s, b) = post(&st, "alice", over.as_bytes()).await;
         assert_refused(s, &b);
         assert_eq!(runs.load(Ordering::SeqCst), 0);
-        // Positive control: 127 two-byte characters plus one ASCII byte is exactly 255 bytes.
-        let at = format!("{}k", "\u{e9}".repeat(127));
-        assert_eq!(at.len(), LIMIT);
+        // Positive control: an ASCII key of exactly 255 bytes is within the limit (a multibyte key is
+        // refused for its characters, not its length).
+        let at = "k".repeat(LIMIT);
         let (s, b) = post(&st, "alice", at.as_bytes()).await;
-        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "a 255-byte multibyte key is within the limit: {b}");
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "a 255-byte key is within the limit: {b}");
     }
 
     #[tokio::test]

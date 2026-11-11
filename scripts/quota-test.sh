@@ -623,13 +623,14 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   awk -v t="${t#* }" 'BEGIN{exit !(t<1.0)}' && ok "[$p] the refused request did not run the verb" || bad "[$p] the refused request took ${t#* }s, so the verb ran"
   code "[$p] a repeat of the refused key is 400 again, not 409 (no claim was left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep"
   code "[$p] a 256-byte multibyte key (128 two-byte characters) -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb256" --data-binary 'sleep:10' "$B/v1/ik:sleep"
-  code "[$p] a 255-byte multibyte key is accepted" 200 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a multibyte key is refused for its characters, whatever its length" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
   # The cap holds in async mode too: 400, no operation created, no run; the 255-byte key is accepted (202).
   g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep")"
   case "$g2" in *invalid-input*$'\n'400) ok "[$p] a 256-byte key with respond-async -> 400 invalid-input" ;; *) bad "[$p] 256-byte key with respond-async: '$g2'" ;; esac
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   case "$g2" in *operations/*) bad "[$p] the refused async request created an operation: '$g2'" ;; *) ok "[$p] the refused async request created no operation" ;; esac
-  code "[$p] a 255-byte key with respond-async -> 202" 202 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  # A different 255-byte key: k255 is already settled by the synchronous run above, so it would replay that.
+  code "[$p] a 255-byte key with respond-async -> 202" 202 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: j${k255#k}" --data-binary 'sleep:10' "$B/v1/ik:sleep"
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] the listing shows exactly the control's operation" || bad "[$p] expected exactly one operation, got $n: '$g2'"
