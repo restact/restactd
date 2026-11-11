@@ -277,6 +277,36 @@ async fn wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner() {
     }
 }
 
+/// A marked anchor that is itself governed needs both owners: the outer anchor's (alice) and its
+/// own (bob, who created it). Neither alone may set its `$policy`, so neither reads it back; an
+/// object owned by alice under her own anchor, marked, is hers to set and to read.
+#[tokio::test]
+async fn wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back() {
+    const MARKED: &str = r#"{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), true);
+        let outer = fx.p("outer");
+        fx.must_put(&fx.alice, &outer, &format!(r#"{{"$policy":{MARKED}}}"#)).await;
+        let bobs = format!("{outer}/bobs");
+        fx.must_put(&fx.bob, &bobs, r#"{"k":"v"}"#).await;
+        let mark = fx.put(&fx.alice, &bobs, &format!(r#"{{"$policy":{MARKED}}}"#), &[]).await;
+        assert_eq!(mark.status, StatusCode::NO_CONTENT, "[{n}] setup: the anchor's owner marks the child: {}", mark.body);
+        for (who, label) in [(&fx.alice, "the outer owner"), (&fx.bob, "the nested owner")] {
+            let set = fx.put(who, &bobs, &format!(r#"{{"$policy":{GRAB}}}"#), &[]).await;
+            assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] {label} alone may not set it: {}", set.body);
+            let read = fx.meta(who, &bobs, false).await;
+            assert_eq!(read.status, StatusCode::NOT_FOUND, "[{n}] {label} alone may not read it: {}", read.body);
+        }
+        let hers = format!("{outer}/hers");
+        fx.must_put(&fx.alice, &hers, &format!(r#"{{"k":"v","$policy":{MARKED}}}"#)).await;
+        let set = fx.put(&fx.alice, &hers, &format!(r#"{{"$policy":{MARKED}}}"#), &[]).await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "[{n}] control: the owner of both sets it: {}", set.body);
+        let read = fx.meta(&fx.alice, &hers, false).await;
+        assert_eq!(read.status, StatusCode::OK, "[{n}] control: and reads it: {}", read.body);
+    }
+}
+
 /// An object created before auth was configured is owned by `anonymous`; with auth on, an
 /// anonymous caller may not set its `$policy`, so it may not read it back either.
 #[tokio::test]

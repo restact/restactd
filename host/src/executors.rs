@@ -498,7 +498,7 @@ pub(crate) trait Executor: Send + Sync {
     /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
     /// representation (concepts §13), so this is the only way to read it back.
     /// Gated on whoever may SET `$policy`: the nearest marked anchor's owner when one
-    /// governs the object, else the object's own owner (an ownerless object is owned by
+    /// governs the object (plus the object's own owner when it is itself a marked anchor), else the object's own owner (an ownerless object is owned by
     /// `anonymous`); no `write` grant admits it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).

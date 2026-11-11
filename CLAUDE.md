@@ -144,7 +144,7 @@ below are the ones a session can break by not knowing them:
   is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
-  public action invocation stay open. With no auth configured the deployment is intentionally
+  public action invocation stay open (but `?meta=policy` is `404` to it, since it may set no `$policy`). With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
   stored grant whose subject is `anonymous` never yields a delegated principal. An anonymous
   caller also owns no async operations, schedules or subscriptions (respond-async ignored,

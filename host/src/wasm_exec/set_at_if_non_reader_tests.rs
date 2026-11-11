@@ -203,3 +203,26 @@ fn nr_unstored_inherit_member_the_caller_cannot_read_never_compares_expected() {
     assert_eq!(stored(&e, "inh/1", "m"), None, "nothing was written");
     cas(&e, "inh/1", "m", "alice-was-here", None, &who("alice")).expect("control: the owner's create-if-absent lands");
 }
+
+/// The admitting half: an unstored `inherit` member the caller reads through its holder is readable,
+/// so the compare runs. bob owns the holder `hold` and stores `m`; alice's child `hold/1` declares `m`
+/// as `inherit` with `read: [owner]`. get-at gives bob his value, a matching `expected` swaps and a
+/// wrong one is `precondition-failed`.
+#[test]
+fn nr_unstored_inherit_member_read_through_its_holder_compares_as_usual() {
+    let e = exec();
+    declare_with(&e, "hold/1", "m", false, true, Subject::Owner, Subject::Public);
+    let mut holder = crate::store::Attrs::new();
+    holder.insert("$owner".into(), json!("bob"));
+    holder.insert("$policy".into(), json!(OPEN_WRITE));
+    holder.insert("m".into(), json!("held"));
+    e.ctx.store.put_attrs("hold", &holder).expect("seed the holder");
+    seed(&e, "hold/1", OPEN_WRITE, &[("other", "o")]);
+    let bob = who("bob");
+    assert_eq!(e.ctx.object_get_at("hold/1", "m", &bob), Some(json!("held")), "vacuity: bob reads it through the holder");
+    let r = cas(&e, "hold/1", "m", "x", Some("wrong"), &bob);
+    assert!(is_precondition_failed(&r), "a wrong expected fails: {r:?}");
+    assert_eq!(stored(&e, "hold/1", "m"), None);
+    cas(&e, "hold/1", "m", "mine", Some("held"), &bob).expect("the matching value swaps");
+    assert_eq!(stored(&e, "hold/1", "m"), Some(json!("mine")));
+}

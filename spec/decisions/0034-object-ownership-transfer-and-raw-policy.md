@@ -41,7 +41,7 @@ rendering choice, not a new authorization surface.
 ## Amendment (2026-11-11)
 
 `$policy` is no longer gated by the object's `write` policy. Only the object's owner sets it (the
-nearest marked anchor's owner under inheritance, `anonymous` for an ownerless object), needing no
+nearest marked anchor's owner (and, for an anchor that is itself governed, its own owner too) under inheritance, `anonymous` for an ownerless object), needing no
 `write` grant, and `?meta=policy` (raw and effective) answers only that principal. The raw view
 and the effective view share the one gate.
 
