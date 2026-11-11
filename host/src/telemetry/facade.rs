@@ -1818,10 +1818,8 @@ pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets
 /// only, whose `DisallowedImport` variant can carry a WASM **component
 /// author's own import name** (m-6): still ruled a HOST
 /// target, because these are operator-configured artifacts and the
-/// mechanism is host validation, not guest output, and the name itself is
-/// confined to wasmparser's extern-name grammar — a name containing a
-/// newline is rejected outright with a fixed message, so no line can be
-/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
+/// mechanism is host validation, not guest output, and `DeployError`'s `Display` cleans the
+/// name, so no line can be forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
 /// table for the per-site trace and its live-driven `DisallowedImport` pins).
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
