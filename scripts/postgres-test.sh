@@ -333,7 +333,8 @@ for n in "$A" "$B"; do
   [ "$ic" = "400" ] && ok "non-ASCII Idempotency-Key refused 400 on $n" || bad "non-ASCII Idempotency-Key on $n: HTTP $ic (want 400)"
 done
 c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idem")
-printf '%s' "$c" | grep -q '"1"' && ok "the non-ASCII keys ran no verb (count still 1)" || bad "non-ASCII keys changed the counter: $c"
+# The accepted 255-byte key above ran once, so the counter stands at 2; the refusals add nothing.
+printf '%s' "$c" | grep -q '"2"' && ok "the non-ASCII keys ran no verb (count still 2)" || bad "non-ASCII keys changed the counter: $c"
 
 # 5. Cross-node SSE: create the topic on A (so the bare-object SSE GET streams), then
 # subscribe on B and publish again on A — B sees the onCreate via shared-event_log
