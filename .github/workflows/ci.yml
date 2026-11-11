@@ -414,6 +414,9 @@ jobs:
       # missing doc fails here, not on the first publish.
       - name: restact-sdk docs build clean (restact#497)
         run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml
+      # The restactd library's docs are its embedding API: a missing doc or a broken intra-doc link fails here.
+      - name: restactd library docs build clean
+        run: make host-doc
       # `cargo publish --dry-run` on the crate, then word-count-sdk and summarize-sdk built against the
       # unpacked package instead of the path dependency (restact#497). Uploads nothing.
       - name: restact-sdk packages and builds from the packed crate (restact#497)
