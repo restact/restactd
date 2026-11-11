@@ -103,12 +103,6 @@ const MAX_INTERRUPT_TICKS: u32 = 4_000_000;
 const MIN_FUEL_PER_TICK: u64 = 250_000;
 const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_000_000);
 
-/// Every this many handler calls the handler reads the monotonic clock and discards it, so a host
-/// with no fuel or epochs can end a runaway script by trapping in its clock import at its deadline.
-/// 1: on the costliest simple loop measured the handler runs about every 7.8M fuel (under a
-/// millisecond), and the read costs well under 1%.
-const CLOCK_POLL_TICKS: u32 = 1;
-
 /// Handler calls allowed after a trip before the instance is stopped. After a trip each further
 /// call means the script ran about 10,000 more poll points, so a legitimate unwind never gets here.
 const BACKSTOP_CALLS: u32 = 8;
@@ -145,9 +139,11 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>),
     let mut after_trip: u32 = 0;
     rt.set_interrupt_handler(Some(Box::new(move || {
         ticks = ticks.saturating_add(1);
-        if ticks % CLOCK_POLL_TICKS == 0 {
-            core::hint::black_box(std::time::Instant::now());
-        }
+        // Read the monotonic clock and discard it, so a host with no fuel or epochs can end a
+        // runaway script by trapping in its clock import at its deadline. On the costliest simple
+        // loop measured the handler runs about every 7.8M fuel (under a millisecond), and the read
+        // costs well under 1%.
+        core::hint::black_box(std::time::Instant::now());
         if ticks > max_ticks {
             flag.set(true);
         }
