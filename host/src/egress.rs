@@ -190,6 +190,9 @@ pub struct MediatedRequest {
 }
 
 impl MediatedRequest {
+    /// A request to `connector` with no headers and an empty body; add them with
+    /// [`with_header`](Self::with_header) and [`with_body`](Self::with_body). The connector's
+    /// configured destination is the origin; the caller supplies only the path.
     pub fn new(
         connector: impl Into<String>,
         method: impl Into<String>,
@@ -233,6 +236,7 @@ pub struct EgressMetering {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MediatedResponse {
+    /// The origin's HTTP status code.
     pub status: u16,
     /// The D6 allowlisted subset, never `set-cookie` and never auth echoes.
     pub headers: Vec<(String, String)>,
@@ -241,6 +245,7 @@ pub struct MediatedResponse {
     /// True when the body was cut at the response ceiling — never silently
     /// complete.
     pub truncated: bool,
+    /// What the call cost in time and bytes.
     pub metering: EgressMetering,
 }
 
@@ -250,7 +255,9 @@ pub struct MediatedResponse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EgressError {
+    /// A stable `restact_code` naming the rule that refused.
     pub code: &'static str,
+    /// Which rule refused and the connector path; never a resolved secret value.
     pub detail: String,
     /// What the refused call actually COST (D6). A refusal that reached the
     /// network spent time and bytes, and reporting zeros for it made the two
@@ -851,13 +858,13 @@ pub(crate) enum EgressBoot {
     /// is configured. No token, no warning, `mediated_call` → `None`.
     Absent,
     /// A misconfiguration that must not boot: the message is printed to
-    /// stderr as one `error:` line and the process exits — **at the default
+    /// stderr as one `error:` line and the host refuses to start — **at the default
     /// `RESTACT_LOG`.** Since ADR-0100 B.6 cluster 4's conversion to a
     /// `tracing::error!(target: TARGET_EGRESS, …)` event (m-1, review
     /// B6-c34.md — this doc previously stated the line unconditionally), an
     /// explicit `RESTACT_LOG` that disables `restact.egress` (e.g. `off`, or
     /// `info,restact.egress=off`) silences this line too, so the process
-    /// still exits 1 but with NO reason on stderr. See ADR-0100 D3 residual
+    /// still refuses to start (exit 1) but with NO reason on stderr. See ADR-0100 D3 residual
     /// (c) for the general operator-silencing posture this falls under.
     Fatal(String),
     /// The feature exists. `warnings` are printed to stderr as `warning:` lines
@@ -1129,11 +1136,11 @@ pub(crate) fn connector_prefix_from_env() -> Option<String> {
 /// boot-verified backend) — the SAME source discovery's `secrets-management`
 /// token reads, so the two halves of this interlock can't disagree.
 ///
-/// FATAL outcomes print one `error:` line to **stderr** and exit, matching the
+/// FATAL outcomes print one `error:` line to **stderr** and return a `BootError`, matching the
 /// `open_backends` / governed-creation / secrets-backend precedents. Called from
 /// `serve()` only — never on the `RESTACT_WORKER` re-exec path, which returns
 /// through `run_worker` before `serve` is ever reached.
-pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig>> {
+pub(crate) fn egress_from_env(mount_in_service: bool) -> Result<Option<Arc<EgressConfig>>, crate::BootError> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok();
     let prefix = std::env::var("RESTACT_EGRESS_CONNECTOR_PREFIX").ok();
     let ceilings = EgressCeilings {
@@ -1167,7 +1174,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
         Ok(b) => b,
         Err(e) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "error: {e}");
-            std::process::exit(1);
+            return Err(crate::BootError::refused(e));
         }
     };
     match decide_egress_boot(
@@ -1181,11 +1188,11 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             // D8: no token, no warning, no quota dimension, `mediated_call` →
             // `None`. A host with the mount in service and no allowlist boots
             // exactly as it did before this ADR.
-            None
+            Ok(None)
         }
         EgressBoot::Fatal(msg) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "{msg}");
-            std::process::exit(1);
+            Err(crate::BootError::refused(msg))
         }
         EgressBoot::On { config, warnings } => {
             for w in warnings {
@@ -1201,7 +1208,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
                     ""
                 }
             );
-            Some(config)
+            Ok(Some(config))
         }
     }
 }
@@ -1251,10 +1258,10 @@ impl crate::RouteContext {
     /// could spend any principal's credential. Neither may this method consult
     /// [`crate::RouteContext::headers`]: that field is `pub` and the context is
     /// owned by the handler, so a handler could append a trusted-identity header
-    /// or swap the bearer and be judged as whoever it named (found by execution
-    /// in fix round 1 — an anonymous request reached the send seam as the
-    /// connector's owner). An anonymous caller is refused `egress-denied`, rule `anonymous`; a
-    /// path-scoped sub-token (ADR-0092) is refused, rule `sub-token`.
+    /// or swap the bearer and be judged as whoever it named (an anonymous request
+    /// would otherwise reach the send seam as the connector's owner). An anonymous caller is
+    /// refused `egress-denied`, rule `anonymous`; a path-scoped sub-token (ADR-0092) is
+    /// refused, rule `sub-token`.
     ///
     /// ```compile_fail
     /// // A1, pinned at COMPILE time: no downstream crate can build a

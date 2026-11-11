@@ -124,6 +124,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/ASYNC-OWNER" Core "Asynchronous Operations";
     "AUTHZ/BADTOKEN-401" Core "Authentication";
     "AUTHZ/BORN-PRIVATE" Core "Verb declaration (deployment profile)";
+    "AUTHZ/CAS-NONREADER" Objects "Object Data Access";
     "AUTHZ/CASCADE-FAILCLOSED" Objects "Object Binding";
     "AUTHZ/COND-VERB-AUTHZ-FIRST" Objects "Conditional verb management";
     "AUTHZ/COND-VERB-CODE" Objects "Conditional verb management";
@@ -170,6 +171,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
+    "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";
     "AUTHZ/OBJPOL-ENFORCE" Core "Authorization policy";
     "AUTHZ/OTHER-403" Core "Authorization and Identity";
     "AUTHZ/OWNER-01" Core "Authorization and Identity";
@@ -177,6 +179,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/OWNER-FIXED-OBJ" Core "Ownership is fixed";
     "AUTHZ/OWNER-FIXED-VERB" Core "Ownership is fixed";
     "AUTHZ/OWNER-GIVER-CODE" Core "Ownership is fixed";
+    "AUTHZ/POLICY-OWNER-ONLY" Core "Authorization policy";
+    "AUTHZ/POLICY-READBACK-OWNER" Core "Authorization policy";
     "AUTHZ/PY-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/PY-OTHER-403" Core "Execution identity";
     "AUTHZ/READERS-COMPOSE" Core "Execution identity";
@@ -204,6 +208,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "CORE/ADDR-03" Core "Grammar";
     "CORE/ADDR-04" Core "Grammar";
     "CORE/ADDR-05" Core "Grammar";
+    "CORE/BASE-01" Core "Base URL";
+    "CORE/BASE-02" Core "Base URL";
+    "CORE/BASE-03" Core "Base URL";
+    "CORE/BASE-04" Core "Security Considerations";
     "CORE/CONS-01" Core "Consistency";
     "CORE/DISC-01" Core "Discovery";
     "CORE/DISC-02" Core "Discovery";

@@ -654,6 +654,14 @@ pub(crate) fn meta_op(
         );
     }
     match facet {
+        // The set of `$policy` is refused to an anonymous caller under any auth (the M3 posture), so
+        // its readback is too: an ownerless object is owned by `anonymous`, which must not read it.
+        "policy" if state.is_anonymous_under_auth(principal) => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no readable object policy at /v1/{object_path}"),
+            object_path,
+        ),
         "policy" => match state.exec.object_policy(object_path, principal, raw) {
             Err(_) => store_fault_problem(object_path),
             Ok(Some((owner, rec, source))) => {

@@ -122,7 +122,7 @@ pub(crate) fn mk_state_bound(
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -581,7 +581,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -5848,7 +5848,7 @@ async fn prop_matcher_per_instance_acl() {
 async fn object_policy_read_back_gated_by_manage_authority() {
     // `$policy` is write-only in the representation; the `?meta=policy` channel
     // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
-    // authority (the object's `write` policy) — owner + delegated managers may read
+    // authority (the owner alone, as for setting `$policy`) — only the owner may read
     // it; everyone else, and a missing object, get 404 (no oracle). The plain
     // representation never carries `$policy`.
     let st = auth_state();
@@ -5878,9 +5878,9 @@ async fn object_policy_read_back_gated_by_manage_authority() {
         "effective delete: {body}"
     );
 
-    // Delegated manager (in the write set) may also read it.
+    // A delegated writer is not the owner, so cannot read it back.
     let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
     assert_eq!(
@@ -6529,12 +6529,10 @@ async fn adr64_manage_gates_the_anchors_own_policy_rewrite() {
     );
 }
 
-/// ADR-0064 compatibility pin: with the feature flag OFF, a write-admitted
-/// editor's rewrite of an (inert, never-live) marked record behaves exactly as
-/// at the pre-ADR-0064 rev — allowed, because the manage-tightening gate never
-/// fires when `RESTACT_POLICY_INHERITANCE` is off.
+/// With the feature flag OFF, a write-admitted editor's rewrite of an (inert,
+/// never-live) marked record is refused like any non-owner's `$policy` write.
 #[tokio::test]
-async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
+async fn adr64_flag_off_anchor_policy_rewrite_is_the_owners_alone() {
     let st = auth_state(); // inheritance OFF
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -6556,8 +6554,13 @@ async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
             br#"{"$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#
         )
         .await,
+        StatusCode::FORBIDDEN,
+        "only the owner sets $policy, even a marked record with the feature off"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &alice, br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await,
         StatusCode::NO_CONTENT,
-        "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record"
+        "control: the owner rewrites it"
     );
 }
 
@@ -11008,7 +11011,7 @@ async fn js_data_properties_shared_instance_final() {
 // world imports llm" is a per-component, compile-time fact there. For a
 // SOURCE-LANGUAGE (js/py) verb it is NOT: every script verb of a language
 // shares ONE runner, and from this task on that runner's own world is the
-// superset (`plugin-object-compose-event-llm`) for EVERY verb of that
+// superset (`plugin-object-compose-event-llm-http-handler`) for EVERY verb of that
 // language — function, view, and action alike, regardless of what that
 // verb's own source does. `deploy_source`'s own scope note
 // (`host/src/wasm_exec/deploy.rs`, at `validate_function_llm_purity` and
@@ -11844,8 +11847,8 @@ async fn a_verb_on_the_current_runner_has_the_llm_global() {
 ///
 /// Replaced with a POSITIVE pin against files every checkout has, however
 /// shallow: the committed `wit/llm.wit` declares the world that imports
-/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets that
-/// exact world. [`a_verb_on_the_current_runner_has_the_llm_global`] above
+/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets a world
+/// that includes it. [`a_verb_on_the_current_runner_has_the_llm_global`] above
 /// pins the DYNAMIC half (the built artifact actually exposes the
 /// global); this pins the STATIC half (the source declares the import) —
 /// together they cover presence tracking the runner, not the script,
@@ -11867,8 +11870,13 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
     let current_manifest = std::fs::read_to_string(root.join("examples/js-runner/Cargo.toml"))
         .expect("read the current js-runner Cargo.toml");
     assert!(
-        current_manifest.contains(r#"world = "plugin-object-compose-event-llm""#),
-        "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
+        current_manifest.contains(r#"world = "plugin-object-compose-event-llm-http-handler""#),
+        "the CURRENT js-runner manifest must target the superset world that includes the llm-importing one; got:\n{current_manifest}"
+    );
+    let http_wit = std::fs::read_to_string(root.join("wit/http.wit")).expect("read wit/http.wit");
+    assert!(
+        http_wit.contains("include plugin-object-compose-event-llm;"),
+        "wit/http.wit's superset world must include the llm-importing world; got:\n{http_wit}"
     );
 }
 
@@ -12857,7 +12865,7 @@ fn oidc_state() -> Arc<AppState> {
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -16394,6 +16402,40 @@ async fn assert_slot_owner_only_for_editor(
     assert!(!lb.contains(MOUNT_PATH), "{what}: the slot must be absent from the editor's listing: {lb}");
 }
 
+/// A write-only grantee of an ungoverned (self-marked) secrets slot rotates it and writes its members: the
+/// non-reader presentation changes the refusal's shape, never who may write.
+#[tokio::test]
+async fn secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes_members() {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_one"}"#).await, StatusCode::CREATED);
+    let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    attrs.insert(
+        "$policy".into(),
+        serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+    );
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "vacuity: bob cannot read the slot");
+    let v0 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"note":"n"}"#).await, StatusCode::NO_CONTENT, "member write");
+    assert_eq!(store.get_attrs(MOUNT_PATH).unwrap().get("note"), Some(&serde_json::json!("n")), "the member landed");
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"sk_two"}"#).await, StatusCode::NO_CONTENT, "rotation");
+    assert_ne!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v0, "the rotation reached the backend");
+}
+
 /// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
 #[tokio::test]
 async fn secret_slot_valueless_put_is_born_owner_only() {
@@ -19698,7 +19740,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 /// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
 pub(crate) fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
     let rec = Arc::new(ClaimRecorder {
-        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
+        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator"),
         claims: Default::default(),
         batches: Default::default(),
         lose: Default::default(),
@@ -22591,7 +22633,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
 
 /// The production server boot: `with_backends(.., StoreRole::Server)` (`server/serve.rs`).
 fn r5_server_exec(store: Arc<dyn crate::store::Store>) -> anyhow::Result<WasmtimeExecutor> {
-    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let quotas = Arc::new(crate::quota::Quotas::from_env());
     WasmtimeExecutor::with_backends(store, coordinator, quotas, crate::wasm_exec::StoreRole::Server)
 }
@@ -26185,12 +26227,10 @@ async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
     }
 }
 
-/// `If-Match: *` means "a current representation exists", the test `If-None-Match: *`
-/// uses. A caller who may write but not read an existing object passes it (2xx), and
-/// learns nothing more than `If-None-Match: *` already tells them. A caller with no
-/// write authority is still refused 403.
+/// A caller who may write but not read an existing object holds no tag, so `If-Match: *`
+/// is 412 for them. A caller with no write authority is still refused 403.
 #[tokio::test]
-async fn if_match_star_works_for_a_write_only_caller() {
+async fn if_match_star_is_412_for_a_write_only_caller() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
     assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::CREATED);
@@ -26200,7 +26240,7 @@ async fn if_match_star_works_for_a_write_only_caller() {
     let inm = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")])).await;
     assert_eq!(status_of(&inm), StatusCode::PRECONDITION_FAILED, "{}", body_str(&inm));
     let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
-    assert!(r.0.is_success(), "write-only caller with If-Match: * on an existing object: {} {}", r.0, body_str(&r));
+    assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "write-only caller with If-Match: *: {}", body_str(&r));
     // Negative: no write authority, no pass.
     assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::CREATED);
     let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
@@ -27441,7 +27481,7 @@ async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Opti
     // The executor and the state share ONE coordinator, as the running host wires them, so a
     // verb-property write and a DELETE of its anchor contend on the same object lock.
     let coord: Arc<dyn crate::coordinator::Coordinator> =
-        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let exec = WasmtimeExecutor::with_backends(
         store,
         coord.clone(),
@@ -27871,7 +27911,7 @@ async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_e
     let AnchorFx { st, alice, url_route, .. } = fx;
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     let store = st.store.clone();
-    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store) });
+    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store).expect("coordinator") });
     let st = Arc::new(st);
     let (s, h, b) = send(
         &st,
@@ -29124,10 +29164,10 @@ async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
     let r = exec.ctx().check_creation_gate("t815i/anc/new", &crate::store::Attrs::new(), &anon, false);
     assert!(r.is_err(), "anonymous creation under a non-string-owner anchor must be refused, got {r:?}");
     // (c) the two manage gates (ADR-0060 D3) deny the same way.
-    let r = exec.ctx().authorize_governed_policy_write("t815i/anc/new", &anon);
+    let r = exec.ctx().authorize_policy_write("t815i/anc/new", &crate::store::Attrs::new(), &anon);
     assert!(r.is_err(), "governed $policy write under a non-string-owner anchor must be refused, got {r:?}");
     let cur = store.get_attrs("t815i/anc").unwrap();
-    let r = exec.ctx().authorize_marked_self_policy_rewrite("t815i/anc", &cur, &anon);
+    let r = exec.ctx().authorize_policy_write("t815i/anc", &cur, &anon);
     assert!(r.is_err(), "self $policy rewrite on a non-string-owner anchor must be refused, got {r:?}");
 }
 
@@ -30803,7 +30843,7 @@ mod issue_999_native_blob_read {
 fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::tests::fault_store_tests::FaultStore>, Arc<crate::tests::test_support::OrderProbe>) {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn crate::store::Store> = fs.clone();
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let exec = Arc::new(
         WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
             .expect("exec"),

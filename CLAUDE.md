@@ -124,7 +124,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
-make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's sixteen milestone black-box suites (cli/scripts/mcp/m0..m13); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
@@ -144,7 +144,7 @@ below are the ones a session can break by not knowing them:
   is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
-  public action invocation stay open. With no auth configured the deployment is intentionally
+  public action invocation stay open (but `?meta=policy` is `404` to it, since it may set no `$policy`). With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
   stored grant whose subject is `anonymous` never yields a delegated principal. An anonymous
   caller also owns no async operations, schedules or subscriptions (respond-async ignored,

@@ -349,7 +349,7 @@ fn connect_inner(
     };
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
-        coordinator: Arc::new(PgCoordinator::new(backend.clone())),
+        coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
         shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
@@ -440,7 +440,7 @@ pub fn connect_worker(url: &str, object_cap: Option<u64>, storage_cap: Option<u6
     let backend = PgBackend::connect_worker(url)?;
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+        coordinator: Arc::new(PgCoordinator::new(backend)?),
     })
 }
 
@@ -472,9 +472,10 @@ pub fn connect_reown(url: &str) -> Result<PgReownBackends, ReownConnectError> {
     let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
     check_schema(&backend, url)?;
     let seq_backend = backend.clone();
+    let coordinator = PgCoordinator::new(backend.clone()).map_err(|e| ReownConnectError::Io(e.to_string()))?;
     Ok(PgReownBackends {
-        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend, None)),
+        coordinator: Arc::new(coordinator),
         sequence: Arc::new(move || events::sequence_mark(&seq_backend)),
     })
 }
@@ -502,7 +503,7 @@ pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
     }
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
-        coordinator: Arc::new(PgCoordinator::new(backend)),
+        coordinator: Arc::new(PgCoordinator::new(backend)?),
     })
 }
 

@@ -529,7 +529,7 @@ impl SharedState for PgSharedState {
     // The replay guard fails closed: a database error answers `InFlight` (a 409 the sender retries), never a claim.
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
         let Some(token) = HolderToken::random() else {
-            eprintln!("webhook replay guard: the system random source failed; refusing the claim");
+            tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard: the system random source failed; refusing the claim");
             return WebhookClaim::Full(FullScope::Host);
         };
         let caps = self.replay.cfg.caps;

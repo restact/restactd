@@ -483,10 +483,9 @@ impl WasmtimeExecutor {
     /// the metadata channel `GET /v1/<obj>?meta=policy`. `$policy` is never part of
     /// the representation (filtered in `object_get`), so this is the read-back path.
     ///
-    /// **Manage-authority gate:** only a principal the object's `write` policy admits
-    /// may read the policy — that is exactly who may *set* `$policy` (the data plane
-    /// gates `$policy` writes on the object's `write` policy), so "if you can change
-    /// it, you can read it" (read-before-write). A denial — and a non-existent object
+    /// **Manage-authority gate:** only whoever may *set* `$policy` may read it
+    /// ([`ExecCtx::policy_manage_owner`]: the governing anchor's owner, else the object's own
+    /// owner), with no `write` grant involved. A denial — and a non-existent object
     /// — return `None` (the handler maps that to `404`), so the read is
     /// absent-indistinguishable: no existence or authorization oracle, matching the
     /// object read gate. The returned record is the **effective** policy (defaults
@@ -512,10 +511,7 @@ impl WasmtimeExecutor {
             .str_of("$owner")
             .unwrap_or("anonymous")
             .to_string();
-        // Gate on the EFFECTIVE write policy (manage authority) regardless of the
-        // view requested — "if you can change it, you can read it" (ADR-0031). Under
-        // inheritance (ADR-0062) the effective policy may come from a governing
-        // anchor, so a workspace owner can read the policy of a governed child.
+        // The gate is the same for the raw and the effective view.
         let eff = self
             .ctx
             .effective_object_policy_checked(object_path, &attrs)
@@ -523,13 +519,11 @@ impl WasmtimeExecutor {
         if matches!(eff.source, PolicySource::Unresolvable) {
             return Ok(None); // handler: `object_governance_fault` -> 503
         }
-        // ADR-0100 D4: `restact.policy` — the raw
-        // `$policy` READ's manage-authority gate, mirroring
-        // `check_object_write`'s span for the SAME authority ("if you can
-        // change it, you can read it") — previously ungated by any span.
+        // ADR-0100 D4: `restact.policy` — the `$policy` read's manage-authority gate, mirroring
+        // `check_object_write`'s span for the same authority.
         let policy_span = crate::telemetry::facade::policy_span();
         let _policy_entered = policy_span.enter();
-        let manage_allowed = eff.allows_write(principal);
+        let manage_allowed = self.ctx.may_set_policy(object_path, &attrs, principal)?;
         if manage_allowed {
             crate::telemetry::facade::record_policy_allow(&policy_span);
         } else {
@@ -855,8 +849,7 @@ impl WasmtimeExecutor {
     ///
     /// Routes through the SAME per-object write lock, creation-admission gate,
     /// and manage-tightening checks an ordinary `$policy`-bearing PUT would
-    /// clear (`check_creation_gate`, `authorize_governed_policy_write`,
-    /// `authorize_marked_self_policy_rewrite`, `check_object_write`) — so ACL,
+    /// clear (`check_creation_gate`, `authorize_policy_write`, `check_object_write`) — so ACL,
     /// governed-creation admission (D6: a mediated creation self-anchors under
     /// branch 2, and a marked anchor makes it a manage act reserved to the
     /// anchor's owner), size caps, and lifecycle hook/event firing (R6) all
@@ -977,16 +970,13 @@ impl WasmtimeExecutor {
             // does: R2/D6.3 — post-birth, `$`-member writes stay off the
             // mediated PUT path entirely. A caller who may not read an existing slot
             // is answered as at an absent one, by these gates too.
+            // The hidden presentation alone asks the absent-path question (empty attrs); the stored
+            // slot's own owner counts only when this write stamps `$policy`.
+            let gate_attrs = if stamp_policy { fresh.clone() } else { crate::store::Attrs::new() };
             let policy_write_authorized = if gate_stamp {
-                let governed_descendant = self
-                    .ctx
-                    .authorize_governed_policy_write(object_path, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
-                let marked_self = self
-                    .ctx
-                    .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
-                governed_descendant || marked_self
+                self.ctx
+                    .authorize_policy_write(object_path, &gate_attrs, principal)
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?
             } else {
                 false
             };
@@ -1886,17 +1876,8 @@ impl ExecCtx {
         // already-owned. Placed before the precondition's comparison, so a CAS create
         // under a governed anchor still passes the admission gate.
         self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-        // Manage-tightening (ADR-0062 Q3, extended to the anchor itself by
-        // ADR-0064): a `$policy` write on a governed descendant requires the
-        // anchor's owner (Manage), not mere write access, AND — separately —
-        // a `$policy` write on an object whose OWN current record is itself a
-        // marked anchor requires THAT object's own owner. Both checks run in
-        // sequence via `?`, so "if both apply, both must pass" falls out for
-        // free: a descendant that is ALSO its own marked anchor (nested
-        // anchors) must clear the ancestor's owner check first, then its own.
-        // Each returns `false` (not an error) when it doesn't apply — an
-        // ungoverned/unmarked object is unaffected and ADR-0031's write-gated
-        // `$policy` rule (inside `check_object_write`) stands unchanged.
+        // Setting `$policy` is the owner's act (the nearest marked anchor's owner under governance,
+        // and a marked anchor's own owner too; ADR-0062 Q3, ADR-0064), decided by `may_set_policy`.
         // The readability decision comes first: a caller who may not read an
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
@@ -1914,13 +1895,10 @@ impl ExecCtx {
         };
         let removes_policy = removals.contains("$policy");
         let policy_write_authorized = if incoming.contains_key("$policy") || removes_policy || (hidden && hide_incoming.contains_key("$policy")) {
-            let governed_descendant = self
-                .authorize_governed_policy_write(object_path, principal)
-                .map_err(hide)?;
-            let marked_self = self
-                .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                .map_err(hide)?;
-            governed_descendant || marked_self
+            // The hidden presentation alone asks the absent-path question (empty attrs); the stored
+            // object's own owner counts only when this write carries or removes `$policy`.
+            let gate_attrs = if incoming.contains_key("$policy") || removes_policy { fresh.clone() } else { crate::store::Attrs::new() };
+            self.authorize_policy_write(object_path, &gate_attrs, principal).map_err(hide)?
         } else {
             false
         };
@@ -1933,7 +1911,21 @@ impl ExecCtx {
             &effective,
             WriteFlags { policy_write_authorized, pending_create: false },
         )
-        .map_err(hide)?;
+        .or_else(|e| {
+            Err(match (e, precondition) {
+                // A set-at-if on a final property would tell a non-reader the member is already set.
+                (InvokeError::PropertyFinal(m), Some(WritePrecondition::Cas { name, .. })) if !fresh.is_empty() => {
+                    if self.may_read_property(object_path, name, principal, &fresh)? {
+                        hide(InvokeError::PropertyFinal(m))
+                    } else {
+                        InvokeError::PreconditionFailed(format!(
+                            "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                        ))
+                    }
+                }
+                (e, _) => hide(e),
+            })
+        })?;
         drop(effective);
         // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
         // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
@@ -3523,6 +3515,13 @@ impl ExecCtx {
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
+                // A principal who may not read the property is told only that the swap did not
+                // apply, whatever `expected` is: a comparison would otherwise leak the value.
+                if !current.is_empty() && !self.may_read_property(object_path, name, principal, current)? {
+                    return Err(InvokeError::PreconditionFailed(format!(
+                        "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                    )));
+                }
                 let observed = self.object_get_at_in(object_path, name, principal, current, false)?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
@@ -3532,6 +3531,31 @@ impl ExecCtx {
                 Ok(())
             }
         }
+    }
+
+    /// May `principal` read member `name` of the stored object `attrs`: the object-level read
+    /// grant and, for a declared member, its ACL, as `get-at` applies them.
+    pub(crate) fn may_read_property(
+        &self,
+        object_path: &str,
+        name: &str,
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !self.object_read_allowed_checked(object_path, attrs, principal)? {
+            return Ok(false);
+        }
+        Ok(match self.registry.resolve_property(object_path, name) {
+            Some((p, decl_owner, _)) => {
+                let owner = if p.scope == PropScope::Shared { decl_owner } else { acl_owner_of(attrs, None) };
+                p.acl.allows_read_ctx(principal, &owner, Some(attrs))
+                    // An unstored `inherit` member reads through its nearest readable holder.
+                    || (p.inherit
+                        && !attrs.contains_key(name)
+                        && self.inherited_holder_value(object_path, &p, principal)?.is_some())
+            }
+            None => true,
+        })
     }
 
     /// A write's whole precondition (the atomic compare and the data-plane `If-Match` /
@@ -3616,9 +3640,8 @@ impl ExecCtx {
     /// object's freshly reloaded `current` attrs, `If-Match` first (RFC 9110
     /// 13.2.2). Called only inside the object's write lock and only AFTER the write
     /// authorization gates, so an unauthorized caller never learns whether the
-    /// object exists. `If-Match` is a strong comparison: `*` is satisfied by any
-    /// object with stored data, while a tag list needs a representation the caller
-    /// can read, so an absent or unreadable object fails it. `If-None-Match: *`
+    /// object exists. `If-Match` is a strong comparison and needs a representation the
+    /// caller can read (`*` included), so an absent or unreadable object fails it. `If-None-Match: *`
     /// refuses when the object has any stored data, a tag list refuses when a member
     /// weakly matches the current ETag.
     pub(crate) fn check_http_preconditions(
@@ -3635,14 +3658,12 @@ impl ExecCtx {
         }
         let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
-            // `*` asks only whether a current representation exists, the same
-            // test `If-None-Match: *` uses, so a caller who may write an object
-            // but not read it can pass it and learns nothing new. A tag list
-            // needs a representation the caller can compare.
-            let satisfied = match want {
-                crate::EntityTags::Star => !current.is_empty(),
-                tags => etag.as_deref().is_some_and(|t| tags.admits_strong(t)),
-            };
+            // A caller who may not read the object holds no tag, so `If-Match` (`*`
+            // included) never holds for them: a pass would tell them the object exists.
+            let satisfied = etag.as_deref().is_some_and(|t| match want {
+                crate::EntityTags::Star => true,
+                tags => tags.admits_strong(t),
+            });
             if !satisfied {
                 return Err(InvokeError::PreconditionFailed(format!(
                     "If-Match did not match the current state of /v1/{object_path}"
@@ -3731,26 +3752,37 @@ impl ExecCtx {
     /// governance walk reads. Events at or below it were published under authority that has since changed.
     /// A host topic has no object and no floor. `Err` is a store fault or a walk that failed closed.
     pub(crate) fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        Ok(self.replay_floor_marked(topic)?.unwrap_or(0))
+    }
+
+    /// [`replay_floor`](Self::replay_floor), but `None` when no authorization mark governs `topic` at all, so a
+    /// caller can tell an unmarked topic from one marked at seq 0.
+    pub(crate) fn replay_floor_marked(&self, topic: &str) -> std::result::Result<Option<u64>, InvokeError> {
         if !is_addressable_object_path(topic) {
-            return Ok(0);
+            return Ok(None);
         }
         let (epoch, boot_seq) = match self.event_bus.floor_basis() {
             Some(b) => b,
             // A worker's bus has no mark and serves no subscriber.
-            None if self.event_bus.is_capturing() => return Ok(0),
+            None if self.event_bus.is_capturing() => return Ok(None),
             None => return Err(InvokeError::Unavailable("the event sequence could not be read".to_string())),
         };
         let own = self.store.get_attrs(topic).map_err(|e| store_fault(topic, "read", &e))?;
+        let mut marked = own.contains_key(crate::replay_floor::ATTR);
         let mut floor = crate::replay_floor::mark_seq(&own, &epoch, boot_seq);
         if !own.contains_key("$policy") {
             // A deleted marked anchor leaves a tombstone at its path (ADR-0158 D4), read at every path the
             // walk crosses, present or not, so a re-created anchor cannot lift it.
             let mut fault: Option<std::io::Error> = None;
             self.walk_governing_ancestors(topic, &mut |anc, a| {
+                marked |= a.contains_key(crate::replay_floor::ATTR);
                 floor = floor.max(crate::replay_floor::mark_seq(a, &epoch, boot_seq));
                 if fault.is_none() {
                     match self.store.get_attrs(&crate::replay_floor::tombstone_key(anc)) {
-                        Ok(t) => floor = floor.max(crate::replay_floor::mark_seq(&t, &epoch, boot_seq)),
+                        Ok(t) => {
+                            marked |= t.contains_key(crate::replay_floor::ATTR);
+                            floor = floor.max(crate::replay_floor::mark_seq(&t, &epoch, boot_seq));
+                        }
                         Err(e) => fault = Some(e),
                     }
                 }
@@ -3760,7 +3792,7 @@ impl ExecCtx {
                 return Err(store_fault(topic, "read", &e));
             }
         }
-        Ok(floor)
+        Ok(marked.then_some(floor))
     }
 
     /// Record the authorization mark into `fresh`, the map a `$policy` change is about to commit
@@ -4163,7 +4195,7 @@ impl ExecCtx {
             let effective = self.effective_object_policy(object_path, &empty);
             effective.require_resolved()?;
             let policy_write_authorized =
-                if has_policy { self.authorize_governed_policy_write(object_path, principal)? } else { false };
+                if has_policy { self.authorize_policy_write(object_path, &empty, principal)? } else { false };
             check_object_write(
                 &self.registry,
                 object_path,
@@ -4272,83 +4304,50 @@ impl ExecCtx {
         }
     }
 
-    /// Manage-authority decision for writing `$policy` on a GOVERNED descendant
-    /// (ADR-0062 Q3): when a marked anchor governs `object_path`,
-    /// rewriting the descendant's own `$policy` (including the `{}` opt-out) is a
-    /// MANAGE act that requires the **anchor's owner**, not mere write access — so
-    /// an editor the anchor merely admits to `write` cannot un-private a child.
-    /// Returns `Ok(true)` when governed AND authorized (the caller then skips the
-    /// object's own write-policy `$policy` self-gate, which the anchor owner may
-    /// not satisfy against a child owned by someone else); `Ok(false)` when the
-    /// path is NOT a governed descendant (the ordinary write-gated `$policy` rule
-    /// of ADR-0031 applies, unchanged); `Err` when governed but the writer is not
-    /// the anchor owner.
-    pub(crate) fn authorize_governed_policy_write(
+    /// May `principal` set the `$policy` of the object whose stored attrs are `own` (empty for a
+    /// creating write), and so read it back: the nearest marked anchor's owner under governance
+    /// (ADR-0062 Q3; and, when the object is itself a marked anchor, its own owner too, ADR-0064),
+    /// else the object's own owner. A creating write at an ungoverned path is the creator's. The one
+    /// decision behind every `$policy` write and the readback.
+    pub(crate) fn may_set_policy(
         &self,
         object_path: &str,
+        own: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        let anchor = self
+        match self
             .nearest_marked_anchor(object_path)
-            .map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
-        let Some((anchor, a_attrs)) = anchor else {
-            return Ok(false); // ungoverned → ADR-0031 write-gated `$policy` stands.
-        };
-        let anchor_owner = acl_owner_of(&a_attrs, None); // D6: non-string → matches no caller
-        // Manage = the implicit owner-only rule (ADR-0060 D3) against the anchor's
-        // owner. Reuse `Subject::Owner` so the anonymous-owner special case matches
-        // the rest of the codebase.
-        if crate::policy::Subject::Owner.matches_ctx(principal, &anchor_owner, Some(&a_attrs)) {
-            Ok(true)
-        } else {
-            Err(InvokeError::Forbidden(format!(
-                "writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'"
-            )))
+            .map_err(|e| self.anchor_walk_refusal(object_path, &e))?
+        {
+            Some((_, a_attrs)) => {
+                let marked_self = self.policy_inheritance
+                    && own.str_of("$policy").is_some_and(crate::store::object_policy_marked_inherit);
+                Ok(owns(principal, &a_attrs) && (!marked_self || owns(principal, own)))
+            }
+            None => Ok(own.is_empty() || owns(principal, own)),
         }
     }
 
-    /// Manage-authority decision for rewriting a MARKED ANCHOR's OWN `$policy`
-    /// (ADR-0064, extending ADR-0062's manage-tightening principle from governed
-    /// descendants to the anchor record itself): when the object's own CURRENTLY
-    /// STORED `$policy` (`current`, the freshly reloaded pre-merge attrs) carries
-    /// `inherit:true` — it is a governing anchor — any write that touches
-    /// `$policy` on this SAME object (rewrite, re-mark, un-mark, or a `{}` clear)
-    /// is a MANAGE act requiring the object's own `$owner`, not mere membership
-    /// in its `write` list. Without this, any principal the anchor's `write`
-    /// admits could rewrite the anchor's own grant matrix — or un-mark it
-    /// outright — seizing governance of the whole tree with no more authority
-    /// than an ordinary editor grant. The gate reads `current`, never the
-    /// incoming payload, so a write-admitted editor cannot dodge it by
-    /// submitting an unmarked replacement. Returns `Ok(false)` — the ordinary
-    /// ADR-0031 write-gated `$policy` rule stands, unchanged — when the feature
-    /// is off, `current` holds no `$policy`, or that `$policy` is unmarked;
-    /// `Ok(true)` when marked and the caller matches the object's own `$owner`
-    /// (the caller then skips the effective-policy `$policy` self-gate in
-    /// `check_object_write`, which the owner may not satisfy against a `write`
-    /// list that does not name them); `Err` when marked and the caller does not.
-    pub(crate) fn authorize_marked_self_policy_rewrite(
+    /// The write-side use of [`may_set_policy`](Self::may_set_policy): `Ok(true)` (the caller then skips
+    /// `check_object_write`'s own-owner fallback) or the `Forbidden` refusal, which the write paths
+    /// answer as absent to a caller who may not read.
+    pub(crate) fn authorize_policy_write(
         &self,
         object_path: &str,
-        current: &crate::store::Attrs,
+        own: &crate::store::Attrs,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        if !self.policy_inheritance {
-            return Ok(false); // the whole tightening is opt-in with the feature.
+        if self.may_set_policy(object_path, own, principal)? {
+            return Ok(true);
         }
-        let Some(raw) = current.str_of("$policy") else {
-            return Ok(false); // no current record (or a non-string one, D6) → nothing to manage-gate yet.
+        let detail = match self.nearest_marked_anchor(object_path) {
+            Ok(Some((anchor, a_attrs))) if !owns(principal, &a_attrs) => {
+                format!("writing '$policy' on '{object_path}' requires the owner of governing anchor '{anchor}'")
+            }
+            Ok(Some(_)) => format!("writing '$policy' on governing anchor '{object_path}' requires its own owner"),
+            _ => format!("writing '$policy' on '{object_path}' requires its owner"),
         };
-        if !crate::store::object_policy_marked_inherit(raw) {
-            return Ok(false); // unmarked → ADR-0031 write-gated `$policy` stands.
-        }
-        let owner = acl_owner_of(current, None); // D6: non-string → matches no caller
-        if crate::policy::Subject::Owner.matches_ctx(principal, &owner, Some(current)) {
-            Ok(true)
-        } else {
-            Err(InvokeError::Forbidden(format!(
-                "writing '$policy' on governing anchor '{object_path}' requires its own owner"
-            )))
-        }
+        Err(InvokeError::Forbidden(detail))
     }
 }
 
@@ -4736,8 +4735,7 @@ fn with_removals(
 /// arguments, named so a call site cannot transpose them.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteFlags {
-    /// A `$policy` write on a GOVERNED descendant (or a marked anchor's own
-    /// record) already cleared its manage-authority gate (ADR-0062 Q3 / ADR-0064).
+    /// A `$policy` write already cleared `ExecCtx::may_set_policy` (ADR-0062 Q3 / ADR-0064).
     pub policy_write_authorized: bool,
     /// The object is being CREATED by this writer (a buffered object the invocation
     /// is still creating): the writer is its pending owner for `owner` matchers.
@@ -4812,10 +4810,8 @@ pub(crate) fn write_stateless_refusal(
 /// the inheritance feature is off it is exactly `object_policy_from_attrs(current)`
 /// against the object's own `$owner`, so this path is byte-identical to before.
 /// `flags.policy_write_authorized` is set by the caller (which has store access to
-/// resolve the anchor) when a `$policy` write on a GOVERNED descendant has already
-/// cleared the manage-authority gate (anchor owner, ADR-0062 Q3); it then skips
-/// the object's own write-policy `$policy` self-gate, which the anchor owner may
-/// not satisfy against a child owned by another principal.
+/// resolve the anchor) once `ExecCtx::may_set_policy` has admitted a `$policy` write;
+/// a `$policy` member without it is refused here.
 pub(crate) fn check_object_write(
     registry: &Registry,
     object_path: &str,
@@ -4900,16 +4896,16 @@ pub(crate) fn check_object_write(
                 } else {
                     // `$policy` and `$owner` are the only reserved fields a
                     // client may write (ADR-0031/ADR-0034); every other `$`-name
-                    // is a host-managed system field. `$policy` is gated by the
-                    // object's write policy below.
-                    // A `$policy` write on a governed descendant that already
-                    // cleared the manage gate (anchor owner, ADR-0062 Q3) skips
-                    // the object's own write-policy self-gate below.
+                    // is a host-managed system field. `$policy` is the owner's alone, decided
+                    // by `may_set_policy` before this point.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if current.contains_key("$owner")
-                        || (name == "$policy" && !current.is_empty())
-                    {
+                    } else if name == "$policy" {
+                        // Every `$policy` write is decided by `may_set_policy` before this point.
+                        return Err(InvokeError::Forbidden(format!(
+                            "writing '$policy' on '{object_path}' requires its owner"
+                        )));
+                    } else if current.contains_key("$owner") {
                         // ADR-0111: an EXISTING ownerless object is owned by the
                         // anonymous identity, so a `$policy` write on it runs the same
                         // owner-gated check (`effective` resolves a missing owner to
@@ -4942,6 +4938,12 @@ pub(crate) fn check_object_write(
         }
     }
     Ok(())
+}
+
+/// Is `principal` the `$owner` recorded in `attrs`? A missing owner is `anonymous`; a
+/// non-string one matches no caller (ADR-0136 D6).
+fn owns(principal: &Principal, attrs: &crate::store::Attrs) -> bool {
+    crate::policy::Subject::Owner.matches_ctx(principal, &acl_owner_of(attrs, None), Some(attrs))
 }
 
 /// The three members of an object's binary reference. A verb's `set-bytes` is the only verb path
@@ -7556,10 +7558,10 @@ mod tests {
         assert_eq!(exec.object_owner("ws2").unwrap().as_deref(), Some("bob"));
     }
 
-    /// (e) An UNMARKED stored `$policy` is unaffected by this ADR — a write-
-    /// admitted member may still rewrite it (today's ADR-0031 behavior, unchanged).
+    /// (e) An UNMARKED stored `$policy` is rewritten by its owner only: a write-admitted
+    /// member may write the data members but not the policy.
     #[test]
-    fn adr64_unmarked_record_rewrite_by_write_admitted_member_still_allowed() {
+    fn adr64_unmarked_record_rewrite_is_the_owners_alone() {
         let exec = exec_inherit();
         seed(
             &exec,
@@ -7571,15 +7573,17 @@ mod tests {
         rewrite.insert(
             "$policy".to_string(),
             serde_json::Value::from(policy_json(false, &["public"], &["owner", "sub:bob"], &["owner"])),);
-        exec.object_put("plain", &bob(), rewrite, None)
-            .expect("an unmarked stored $policy stays plain write-gated (ADR-0031), unchanged by ADR-0064");
+        assert!(matches!(
+            exec.object_put("plain", &bob(), rewrite.clone(), None),
+            Err(InvokeError::Forbidden(_))
+        ));
+        exec.object_put("plain", &alice(), rewrite, None).expect("the owner rewrites its own unmarked policy");
     }
 
-    /// (f) Flag OFF: an editor's rewrite of an (inert, un-live) marked record
-    /// behaves exactly as at the pre-ADR-0064 rev — allowed. Pins the
-    /// compatibility claim: the whole tightening is opt-in with the feature.
+    /// (f) Flag OFF: an editor's rewrite of an (inert, un-live) marked record is
+    /// refused like any non-owner's policy write; the owner's is allowed.
     #[test]
-    fn adr64_flag_off_editor_rewrite_of_marked_record_unaffected() {
+    fn adr64_flag_off_editor_rewrite_of_marked_record_is_the_owners_alone() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
         seed(
@@ -7592,9 +7596,8 @@ mod tests {
         rewrite.insert(
             "$policy".to_string(),
             serde_json::Value::from(policy_json(true, &["sub:bob"], &["sub:bob"], &["sub:bob"])),);
-        exec.object_put("ws", &bob(), rewrite, None).expect(
-            "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record",
-        );
+        assert!(matches!(exec.object_put("ws", &bob(), rewrite.clone(), None), Err(InvokeError::Forbidden(_))));
+        exec.object_put("ws", &alice(), rewrite, None).expect("the owner may rewrite its record");
     }
 
     #[test]
@@ -8059,6 +8062,7 @@ mod tests {
             name: "onDelete".into(),
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
+            late: None,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");
@@ -9871,14 +9875,14 @@ mod tests {
     }
 
     /// The manage-tightening gate must not read "cannot tell whether an anchor
-    /// governs" as "no anchor". RED today: `authorize_governed_policy_write` answers
-    /// `Ok(false)`, so alice (owner of the CHILD only) can rewrite its `$policy`
-    /// to public while the anchor that would forbid it is unreadable.
+    /// governs" as "no anchor". A write
+    /// of the child's `$policy` by its own owner (not the anchor's) is refused while the anchor
+    /// that would forbid it is unreadable.
     #[test]
     fn issue_205_ancestor_get_attrs_error_refuses_a_descendant_policy_rewrite() {
         let (exec, fs) = exec_inherit_faulty();
         fs.fail_get_attrs("ws");
-        let r = exec.ctx.authorize_governed_policy_write("ws/p1", &alice());
+        let r = exec.ctx.authorize_policy_write("ws/p1", &exec.ctx.store.get_attrs("ws/p1").unwrap(), &alice());
         assert!(r.is_err(), "unresolvable governance must not read as 'ungoverned', got {r:?}");
         let mut open = BTreeMap::new();
         open.insert("$policy".to_string(), serde_json::Value::from(policy_json(false, &["public"], &["owner"], &["owner"])));
@@ -10848,7 +10852,7 @@ mod tests {
 
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let (tx, rx) = mpsc::channel();
-        let coord = Arc::new(Tap { inner: InProcessCoordinator::new(store.clone()), tx: Mutex::new(tx) });
+        let coord = Arc::new(Tap { inner: InProcessCoordinator::new(store.clone()).expect("coordinator"), tx: Mutex::new(tx) });
         let exec = WasmtimeExecutor::with_backends(
             store,
             coord.clone(),

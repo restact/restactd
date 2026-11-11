@@ -1033,6 +1033,152 @@ fn main() {
     report_and_exit(&r.records);
 }
 
+/// The path prefix of the base URL, without surrounding slashes; empty for a root server.
+fn base_prefix(base: &str) -> String {
+    url::Url::parse(base).map(|u| u.path().trim_matches('/').to_string()).unwrap_or_default()
+}
+
+/// Every string leaf of a JSON value (a `$links` member may be a string or a list of them).
+fn string_leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| string_leaves(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| string_leaves(x, out)),
+        _ => {}
+    }
+}
+
+/// The checks a base URL with a path prefix turns on (core, Base URL). At the root they are not recorded.
+fn base_url_checks(r: &mut Runner, disc: &Resp) {
+    use Level::*;
+    let base = r.c.base().to_string();
+    let prefix = base_prefix(&base);
+    if prefix.is_empty() {
+        return;
+    }
+    let doc: serde_json::Value = serde_json::from_str(&disc.body).unwrap_or(serde_json::Value::Null);
+    let disc_url = client::join_base(&base, "/.well-known/restact");
+    let has_async = r.features.contains("async-operations");
+    let has_data = r.features.contains("data-plane");
+
+    r.run("CORE/BASE-01", Must, |_c| {
+        let svc = doc.get("service").filter(|s| s.is_object()).ok_or("the base's /.well-known/restact has no `service` object")?;
+        if svc.get("features").is_some_and(|f| f.is_array()) {
+            Ok(())
+        } else {
+            Err("the base's /.well-known/restact has no `service.features` list".into())
+        }
+    });
+
+    // Under the base means the base's origin and its path prefix: a reference to another host is not the server's.
+    let base_origin = url::Url::parse(&base).map(|u| u.origin());
+    let under = |resolved: &str| {
+        let Ok(u) = url::Url::parse(resolved) else { return false };
+        if Ok(u.origin()) != base_origin {
+            return false;
+        }
+        u.path().strip_prefix(&format!("/{prefix}")).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    r.run("CORE/BASE-02", Must, |c| {
+        // (what, URL of the request that returned it, the reference)
+        let mut refs: Vec<(&str, String, String)> = Vec::new();
+        if let Some(o) = doc.get("service").and_then(|s| s.get("openapi")).and_then(|o| o.as_str()) {
+            refs.push(("service.openapi", disc_url.clone(), o.to_string()));
+        }
+        if has_async {
+            let from = "/v1/conf:run";
+            let post = c.send("POST", from, &[("prefer", "respond-async")], Some(b"echo base"))?;
+            if let Some(loc) = post.location.clone() {
+                refs.push(("Location", client::join_base(&base, from), loc.clone()));
+                let _ = c.send_ref("DELETE", &loc, from, &[], None);
+            }
+        }
+        if has_data {
+            let path = "/v1/confbase/1";
+            let put = c.send("PUT", path, &[("content-type", "application/json")], Some(br#"{"n":1}"#))?;
+            if put.status < 300 {
+                let got = c.send("GET", path, &[], None)?;
+                let obj: serde_json::Value = serde_json::from_str(&got.body).unwrap_or(serde_json::Value::Null);
+                for key in ["$links", "$verbs"] {
+                    let mut vals = Vec::new();
+                    if let Some(v) = obj.get(key) {
+                        string_leaves(v, &mut vals);
+                    }
+                    for v in vals {
+                        refs.push((key, client::join_base(&base, path), v));
+                    }
+                }
+                let _ = c.send("DELETE", path, &[], None);
+            }
+        }
+        for (what, from, reference) in &refs {
+            let resolved = client::resolve_ref(from, reference);
+            if !under(&resolved) {
+                return Err(format!("{what} '{reference}' resolves to {resolved}, outside the base {base}"));
+            }
+        }
+        Ok(())
+    });
+
+    // Read after setup: on a fresh server the fixtures are the only routes there are to examine.
+    r.run_cond("CORE/BASE-03", |c| {
+        let fresh = c.send("GET", "/.well-known/restact", &[], None)?;
+        let fresh: serde_json::Value = serde_json::from_str(&fresh.body).unwrap_or(serde_json::Value::Null);
+        let routes = fresh.get("verbs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if routes.is_empty() {
+            return Ok(Some("discovery lists no verb route to examine".into()));
+        }
+        for v in &routes {
+            let route = v.get("route").and_then(|x| x.as_str()).unwrap_or_default();
+            if route.trim_start_matches('/').starts_with(&format!("{prefix}/")) {
+                return Err(format!("discovery route '{route}' carries the base prefix /{prefix}"));
+            }
+        }
+        Ok(None)
+    });
+
+    r.run("CORE/BASE-04", Must, |c| {
+        let got = c.send("GET", "/v1/conf:wc?input=a%20b", &[], None)?;
+        status(&got, 200)?;
+        let csp = got.csp.clone().unwrap_or_default();
+        match csp_weakness(&csp) {
+            None => Ok(()),
+            Some(why) => Err(format!("verb output Content-Security-Policy is not strict ({why}): '{csp}'")),
+        }
+    });
+}
+
+/// Why `csp` does not allow no script, load no frames and submit no forms (core draft, Security
+/// Considerations), or `None` when it is strict. `default-src` and `form-action` must each be
+/// exactly `'none'` (`form-action` does not fall back to `default-src`); a script, worker, object
+/// or frame directive that is present must be `'none'` too. A browser ignores `'none'` in a list
+/// that holds other sources, so the value is compared whole, not searched.
+fn csp_weakness(csp: &str) -> Option<String> {
+    let dirs: Vec<(String, Vec<&str>)> = csp
+        .split(';')
+        .filter_map(|d| {
+            let mut t = d.split_whitespace();
+            t.next().map(|name| (name.to_ascii_lowercase(), t.collect()))
+        })
+        .collect();
+    let get = |n: &str| dirs.iter().find(|(name, _)| name == n).map(|(_, v)| v);
+    let none = |v: &Vec<&str>| v.len() == 1 && v[0].eq_ignore_ascii_case("'none'");
+    for need in ["default-src", "form-action"] {
+        match get(need) {
+            Some(v) if none(v) => {}
+            Some(v) => return Some(format!("{need} is '{}', not 'none'", v.join(" "))),
+            None => return Some(format!("no {need}")),
+        }
+    }
+    for (name, v) in &dirs {
+        let gated = name.starts_with("script-src") || ["worker-src", "object-src", "frame-src", "child-src", "fenced-frame-src"].contains(&name.as_str());
+        if gated && !none(v) {
+            return Some(format!("{name} is '{}', not 'none'", v.join(" ")));
+        }
+    }
+    None
+}
+
 /// Extract the advertised optional-feature set from the discovery document.
 fn parse_features(body: &str) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -1072,6 +1218,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // is advertised when EITHER scripting runtime is registered, so the Python
     // checks below gate on this finer signal to skip cleanly on a JS-only host.
     let has_py = disc.body.contains("text/x-python");
+
+    base_url_checks(r, disc);
 
     // OPTIONAL data plane (draft §Object data), a bare path is the object noun
     // (GET/PUT) so a POST is 405; otherwise it is a malformed address (400).
@@ -4936,6 +5084,129 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
+    // Writing `$policy` is the owner's alone (core draft, the `$policy` row): a caller the `write`
+    // policy admits still gets `403` on an object it may read and the absent answer (`404`) on one
+    // it may not, and nothing of the write is stored. Controls: that caller's ordinary write and the
+    // owner's `$policy` write land, so a server that refuses everything fails.
+    r.run("AUTHZ/POLICY-OWNER-ONLY", Level::Optional("object-policy"), |c| {
+        let uid = run_uid();
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let a_only = [("authorization", ah.as_str())];
+        let grab = r#""$policy":{"read":["public"],"write":["public"],"delete":["public"]}"#;
+        for (name, policy, want) in [
+            ("readable", r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#, 403u16),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#, 404u16),
+        ] {
+            let path = format!("/v1/confowner{uid}/{name}");
+            stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            stored(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?).map_err(|e| format!("control: the writer's ordinary write on the {name}: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!("{{{grab}}}").as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` alone: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!(r#"{{"k":"x",{grab}}}"#).as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` beside a member: {e}"))?;
+            let after = c.send("GET", &path, &a_only, None)?;
+            status(&after, 200)?;
+            contains(&after.body, "\"k\":\"bob\"").map_err(|e| format!("{name}: the refused write stored a member: {e}"))?;
+            if status(&c.send("GET", &path, &[("authorization", bh.as_str())], None)?, 200).is_ok() != (name == "readable") {
+                return Err(format!("{name}: the refused `$policy` write changed who may read the object"));
+            }
+            stored(&c.send("PUT", &path, &aj, Some(format!("{{{grab}}}").as_bytes()))?).map_err(|e| format!("control: the owner's `$policy` write on the {name}: {e}"))?;
+        }
+        Ok(())
+    });
+    // The read-back is gated on the same authority (feature `object-policy-read`): the owner reads it,
+    // every other caller, a writer included, gets not-found.
+    r.run("AUTHZ/POLICY-READBACK-OWNER", Level::Optional("object-policy-read"), |c| {
+        let uid = run_uid();
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        for (name, policy) in [
+            ("readable", r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+        ] {
+            let path = format!("/v1/confreadback{uid}/{name}");
+            stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{path}{q}"), &[("authorization", ah.as_str())], None)?, 200)
+                    .map_err(|e| format!("control: the owner's {name}{q}: {e}"))?;
+                status(&c.send("GET", &format!("{path}{q}"), &[("authorization", bh.as_str())], None)?, 404)
+                    .map_err(|e| format!("a writer who is not the owner, {name}{q}: {e}"))?;
+            }
+        }
+        Ok(())
+    });
+    // A caller who may write an object and may not read it has no representation and so no entity tag:
+    // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
+    // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.
+    if gate(r, "AUTHZ/NONREADER-PRECONDITION", "conditional-requests") && gate(r, "AUTHZ/NONREADER-PRECONDITION", "object-policy") {
+        r.run("AUTHZ/NONREADER-PRECONDITION", Level::Optional("conditional-requests"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let path = format!("/v1/confnrpre{uid}/box");
+            stored(&c.send("PUT", &path, &aj, Some(br#"{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            let real = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+            status(&real, 200)?;
+            let tag = real.etag.clone().ok_or("control: the owner's GET carries no ETag")?;
+            let with = |extra: (&'static str, &str), body: &'static [u8]| -> Result<Resp, String> {
+                c.send("PUT", &path, &[("authorization", bh.as_str()), ("content-type", "application/json"), extra], Some(body))
+            };
+            for want in [tag.as_str(), "\"deadbeef\"", "*"] {
+                let got = with(("if-match", want), br#"{"k":"guess"}"#)?;
+                status(&got, 412).map_err(|e| format!("If-Match {want}: {e}"))?;
+                if got.etag.is_some() {
+                    return Err(format!("the 412 to a caller who may not read carried an ETag: {:?}", got.etag));
+                }
+            }
+            contains(&c.send("GET", &path, &[("authorization", ah.as_str())], None)?.body, "\"k\":\"v\"")
+                .map_err(|e| format!("a refused If-Match wrote: {e}"))?;
+            let got = with(("if-none-match", tag.as_str()), br#"{"k":"proceeds"}"#)?;
+            stored(&got).map_err(|e| format!("a listed If-None-Match tag must not stop the write: {e}"))?;
+            if got.etag.is_some() {
+                return Err(format!("the write answer sent a caller who may not read an ETag: {:?}", got.etag));
+            }
+            status(&with(("if-none-match", "*"), br#"{"k":"x"}"#)?, 412).map_err(|e| format!("If-None-Match: * on an existing object: {e}"))?;
+            let fresh = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+            let tag = fresh.etag.clone().ok_or("control: no ETag after the write")?;
+            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag.as_str())], Some(br#"{"k":"owner"}"#))?)
+                .map_err(|e| format!("control: the owner's real tag: {e}"))?;
+            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "*")], Some(br#"{"k":"owner2"}"#))?)
+                .map_err(|e| format!("control: the owner's *: {e}"))
+        });
+    }
+    // `set-at-if` by a principal who may write a property and may not read it (objects draft, "Object
+    // Data Access"): `expected` is never compared, so the stored value, a wrong one and none all fail
+    // `precondition-failed` and the stored value stands. Controls: the owner's matching swap lands and
+    // its stale one fails; at a path that holds no object, none creates it and a second call fails.
+    if js_gate(r, has_js, "AUTHZ/CAS-NONREADER", "object-cas") {
+        r.run("AUTHZ/CAS-NONREADER", Level::Optional("object-cas"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ var o=JSON.parse(i); try { obj.setAtIf(o.path,o.k,o.v,o.exp); return "swapped"; } catch(e) { return String((e&&e.message)||e).indexOf("precondition-failed")>=0 ? "precondition-failed" : "other:"+String((e&&e.message)||e); } }"#;
+            let path = format!("/v1/confcasnr{uid}:swap");
+            let dep = c.send("POST", &format!("/v1/modules?verb=confcasnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(src.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            let call = |who: &str, target: &str, body: &str| -> Result<String, String> {
+                let input = format!(r#"{{"path":"{target}",{body}}}"#);
+                let got = c.send("POST", &path, &[("authorization", who)], Some(input.as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                Ok(got.body)
+            };
+            let boxp = format!("confcasbox{uid}");
+            stored(&c.send("PUT", &format!("/v1/{boxp}"), &aj, Some(br#"{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            for (label, body) in [("the stored value", r#""k":"k","v":"bob","exp":"x""#), ("a wrong value", r#""k":"k","v":"bob","exp":"zzz""#), ("none", r#""k":"k","v":"bob""#)] {
+                let got = call(bh.as_str(), &boxp, body)?;
+                contains(&got, "precondition-failed").map_err(|e| format!("expected = {label}: {e}"))?;
+            }
+            contains(&c.send("GET", &format!("/v1/{boxp}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            contains(&call(ah.as_str(), &boxp, r#""k":"k","v":"alice","exp":"zzz""#)?, "precondition-failed").map_err(|e| format!("control: the owner's stale expected: {e}"))?;
+            contains(&call(ah.as_str(), &boxp, r#""k":"k","v":"alice","exp":"x""#)?, "swapped").map_err(|e| format!("control: the owner's matching swap: {e}"))?;
+            let free = format!("confcasfree{uid}");
+            contains(&call(bh.as_str(), &free, r#""k":"k","v":"first""#)?, "swapped").map_err(|e| format!("control: none creates at a free path: {e}"))?;
+            contains(&call(bh.as_str(), &free, r#""k":"k","v":"second""#)?, "precondition-failed").map_err(|e| format!("a second create-if-absent: {e}"))
+        });
+    }
     // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the

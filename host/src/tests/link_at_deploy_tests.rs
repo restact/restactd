@@ -461,6 +461,54 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
     }
 }
 
+/// An import name holding an escape sequence, a bidi override and a newline around a visible word.
+const HOSTILE_IMPORT: &str = r#"(component (import "url=<\1b[31m\u{202e}EVIL\0a>" (instance)))"#;
+
+/// The refusal detail, as a client sees it after JSON decoding, carries no character that can
+/// repaint, reorder or split the text of whatever prints it.
+fn assert_detail_is_clean(body: &Value, ctx: &str) {
+    let detail = body["detail"].as_str().unwrap_or_else(|| panic!("{ctx}: no detail in {body}"));
+    for c in detail.chars() {
+        let cp = c as u32;
+        let bad = c.is_control()
+            || crate::auth::is_format_char(c)
+            || matches!(cp, 0x2060..=0x206F | 0xE0000..=0xE007F | 0x2028 | 0x2029);
+        assert!(!bad, "{ctx}: U+{cp:04X} survived in {detail:?}");
+    }
+    assert!(detail.contains("EVIL"), "{ctx}: the import name stays readable: {detail:?}");
+}
+
+#[tokio::test]
+async fn http_deploy_refusal_of_a_hostile_import_name_is_clean_text() {
+    let alice = token("alice");
+    let bytes = wasm(HOSTILE_IMPORT);
+    for (ctx, st, _store, _keep) in states() {
+        let route = format!("{}:probe", tag());
+        let (s, body, text) =
+            req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
+        assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
+        assert_detail_is_clean(&body, &ctx);
+    }
+}
+
+#[tokio::test]
+async fn http_code_replace_refusal_of_a_hostile_import_name_is_clean_text() {
+    let alice = token("alice");
+    let good = with_invoke(WELL_FORMED_BASE);
+    let bytes = wasm(HOSTILE_IMPORT);
+    for (ctx, st, _store, _keep) in states() {
+        let route = format!("{}:keep", tag());
+        let (s, _, text) =
+            req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&good)).await;
+        assert_eq!(s, StatusCode::CREATED, "{ctx}: {text}");
+        let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
+        assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
+        assert_detail_is_clean(&body, &ctx);
+    }
+}
+
 #[tokio::test]
 async fn http_deploy_still_accepts_well_formed_components_of_every_world() {
     let alice = token("alice");

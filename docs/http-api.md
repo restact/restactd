@@ -121,9 +121,10 @@ Boundaries:
 - **An accessor is not a read boundary.** An accessor's `execute` policy governs only the method it serves. Every other path (a verb's `get-at`, `get-bytes-at` and `query`, the `GET /v1` listing, an event subscription, `?meta=`, a sub-token `GET`, `readers:`) reads under the object's `$policy.read` and property ACLs, and a write accessor has the same relation to `$policy.write` and `delete`. To keep data private, set `$policy` on the object or under a governing anchor; the accessor shapes the response and does not guard the data. See the `Restact-Warning` advisory under [Deploy a verb](#deploy-a-verb).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
   through the data plane (every other `$`- or `@`-prefixed member is in a reserved namespace — `400`, nothing stored, and that includes a `null` member):
-  - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
-    current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
-    `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
+  - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), set only by the object's
+    owner (the governing anchor's owner under inheritance; an ownerless object is owned by `anonymous`), who needs no `write`
+    grant for it. A caller who may read the object and is not the owner gets `403`; one who may not read it gets `404`. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
+    `$owner`, answered only to whoever may set `$policy`; any other caller, an anonymous caller once authentication is configured, or a missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty). The `?meta=policy` response carries no `ETag`: the effective view can change without the object's tag changing (an anchor's policy, the defaults). To edit a policy without losing a race, `GET /v1/<obj>` and keep its `ETag`, then `GET /v1/<obj>?meta=policy&raw=1`, then `PUT` the new `$policy` (or `"$policy": null`) with `If-Match: <that ETag>`, and on `412` start again. Read the tag first: one read after the policy could describe a later policy than the one you edited.
     `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
   - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`) returns
@@ -332,6 +333,13 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   earlier events; the host removes a tombstone once it can no longer cut anything. The tombstone is an
   internal store key that no request can address, list or write (`400`), and a delete that cannot record it
   is refused `503`.
+  The floor also holds back an event that reaches a stream late, which is any event on PostgreSQL (it arrives
+  through the shared log) and the events of an isolated verb whose run overlapped the change. An isolated verb
+  that itself changes a property a `prop:` matcher reads loses its events on that object and on the objects
+  whose floor it governs, its own `onChange` included. An exact-topic stream gets one `gap` frame without
+  `missed` for a run of events withheld that way,
+  and only when its subscriber can read the topic. A subtree stream gets nothing for them, and a verb
+  subscription skips them as `not-readable`.
   Changes at the identity provider, and operator settings such as `RESTACT_POLICY_INHERITANCE`, are not
   marked.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
@@ -533,7 +541,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
-| `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
+| `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
 | `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`, never truncated; a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a wrapper member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
@@ -772,9 +780,9 @@ is evaluated first. A secrets-mount value is never readable and has no `ETag`, s
 `If-None-Match: *` is accepted (`412` when the slot exists, with the backend untouched); a malformed header,
 `If-Match` or any other `If-None-Match` is `400 invalid-input`, answered after the authority check.
 
-`If-Match: *` asks whether a current representation exists, the same test `If-None-Match: *` uses, so a
-caller who may write an object but not read it can pass it. A list of validators needs a representation
-the caller can read.
+A caller who may write an object but not read it is sent no `ETag`, so `If-Match` (a list or `*`) is
+always `412` for them and an `If-None-Match` list never matches; `If-None-Match: *` still refuses an
+existing object.
 
 `DELETE /v1/<obj>` follows the same rule, evaluated in the delete's critical section after the existence
 and delete-authority checks: `If-Match` with a stale validator is `412` and the object stays, a binary

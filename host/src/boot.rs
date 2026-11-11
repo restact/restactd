@@ -56,19 +56,19 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
 /// that path is unchanged.
-pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Backends {
+pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Result<Backends, BootError> {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
         if let Err(e) = pg::resync_interval() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
         match pg::connect_with_caps(url, object_cap, storage_cap) {
             Ok(b) => {
                 println!("store: postgresql (durable, active-active capable)");
                 let transport = b.event_transport; // Arc<PgEventTransport>
                 let transport_dyn: Arc<dyn EventTransport> = transport.clone();
-                return Backends {
+                return Ok(Backends {
                     store: b.store,
                     coordinator: b.coordinator,
                     shared: b.shared,
@@ -80,14 +80,18 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
                         transport.spawn_registration_listener(regs);
                     })),
                     data_dir_lock: None,
-                };
+                });
+            }
+            // The database connected; the stripes' own seeding failed, which is not the URL's fault.
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<coordinator::RandomSourceError>()) => {
+                return Err(fatal_random_source(&e));
             }
             Err(e) => {
                 tracing::error!(
                     target: telemetry::facade::TARGET_BOOT,
                     "fatal: cannot connect to RESTACT_DATABASE_URL: {e}"
                 );
-                std::process::exit(1);
+                return Err(BootError::refused(format!("cannot connect to RESTACT_DATABASE_URL: {e}")));
             }
         }
     }
@@ -97,7 +101,7 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
             target: telemetry::facade::TARGET_BOOT,
             "fatal: {NO_POSTGRES_MESSAGE}"
         );
-        std::process::exit(1);
+        return Err(BootError::refused(NO_POSTGRES_MESSAGE));
     }
     // Whether the durable store really IS an `FsStore` over `data_dir`. Only that case
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
@@ -106,7 +110,7 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     // Decided once, from the parsed environment, and handed to the data-directory lock and the
     // coordinator alike, so the two cannot disagree about process isolation.
     let cross_process = env_wants_cross_process_locks(data_dir);
-    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
+    let data_dir_lock = data_dir.map(|dir| lock_data_dir(dir, cross_process)).transpose()?.flatten();
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
             Ok(s) => {
@@ -121,12 +125,12 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
                 // the same pass over the rows. The unreferenced blobs are deleted later, once the
                 // bootstrap has registered the runners.
                 if let Err(e) = s.rebuild_derived_state() {
-                    fatal_cannot_open_data_dir(dir, &format_args!("cannot recount the object tally: {e}"));
+                    return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot recount the object tally: {e}")));
                 }
                 Arc::new(s)
             }
             Err(e) => {
-                fatal_cannot_open_data_dir(dir, &e);
+                return Err(fatal_cannot_open_data_dir(dir, &e));
             }
         },
         None => {
@@ -134,26 +138,26 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
             Arc::new(MemStore::with_caps(object_cap, storage_cap))
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone())?;
     // The replay guard's store follows the store type: a file under the data directory on a filesystem
     // store, memory otherwise (ADR-0161 D21). A bad cap refuses boot.
     let replay_cfg = match webhook_replay::ReplayConfig::from_env() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     let clock = Arc::new(webhook_replay::SystemClock);
     let shared: Arc<dyn SharedState> = match fs_dir {
         Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
             Ok(s) => Arc::new(s),
-            Err(e) => fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}")),
+            Err(e) => return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}"))),
         },
         None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
     };
     let quotas = Arc::new(Quotas::from_env());
-    Backends {
+    Ok(Backends {
         store,
         coordinator,
         shared,
@@ -161,12 +165,12 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         event_transport: None,
         listeners: None,
         data_dir_lock,
-    }
+    })
 }
 
 /// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
 /// for the store's own open and for the lock file's.
-fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
+fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> BootError {
     // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
     // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
     // falling back to an ephemeral MemStore would lose every write at
@@ -183,7 +187,7 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
         target: telemetry::facade::TARGET_BOOT,
         "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
     );
-    std::process::exit(1);
+    BootError::refused(format!("cannot open RESTACT_DATA_DIR={dir}: {e}"))
 }
 
 /// Take the one-server-per-directory lock before the store opens (restact#508, ADR-0125 D1).
@@ -192,10 +196,10 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
 /// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
 /// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
 /// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
-/// standing in `locks` exits through the coordinator's own fatal pair; any other failure to create
+/// standing in `locks` is refused through the coordinator's own fatal pair; any other failure to create
 /// it is the cannot-open pair. Parent-only: a worker
 /// never calls this and inherits the descriptor instead.
-fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::DataDirLock>> {
+fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lock::DataDirLock>>, BootError> {
     let path = std::path::Path::new(dir);
     let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
         Ok(datadir_lock::ServerLock::Held(lock)) => Some(lock),
@@ -215,14 +219,14 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::Dat
                 ) =>
         {
             let locks = path.join(coordinator::LOCK_SUBDIR);
-            fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e))
+            return Err(fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e)))
         }
         Err(
             datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e),
-        ) => fatal_cannot_open_data_dir(dir, &e),
+        ) => return Err(fatal_cannot_open_data_dir(dir, &e)),
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     if datadir_lock::restore_marker_present(path) {
@@ -233,13 +237,18 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::Dat
             datadir_lock::RESTORE_MARKER,
             datadir_lock::interrupted_restore_source(path)
         );
-        std::process::exit(1);
+        return Err(BootError::refused(format!(
+            "data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from {}` before starting the server",
+            datadir_lock::one_line(&path.display().to_string()),
+            datadir_lock::RESTORE_MARKER,
+            datadir_lock::interrupted_restore_source(path)
+        )));
     }
-    let lock = held?;
+    let Some(lock) = held else { return Ok(None) };
     if cross_process {
         lock.inherit_across_exec();
     }
-    Some(Arc::new(lock))
+    Ok(Some(Arc::new(lock)))
 }
 
 /// Whether this process coordinates object writes with other processes over `data_dir`, read
@@ -251,7 +260,7 @@ pub(crate) fn env_wants_cross_process_locks(data_dir: Option<&str>) -> bool {
 }
 
 /// The fatal pair for cross-process object-write locks that cannot be established (ADR-0072).
-fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
+fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
         target: telemetry::facade::TARGET_BOOT,
         "fatal: cannot establish cross-process object-write locks: {e}"
@@ -260,12 +269,18 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
         target: telemetry::facade::TARGET_BOOT,
         "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
     );
-    std::process::exit(1);
+    BootError::refused(format!("cannot establish cross-process object-write locks: {e}"))
+}
+
+/// The OS random source failed while seeding the in-process lock stripes.
+fn fatal_random_source(e: &dyn std::fmt::Display) -> BootError {
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+    BootError::refused(e)
 }
 
 /// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
 /// remedy is the file's, not the isolation setting (ADR-0072).
-fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
+fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
         target: telemetry::facade::TARGET_BOOT,
         "fatal: cross-process object-write locks need their stripe seed: {e}"
@@ -274,7 +289,7 @@ fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
         target: telemetry::facade::TARGET_BOOT,
         "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one."
     );
-    std::process::exit(1);
+    BootError::refused(format!("cross-process object-write locks need their stripe seed: {e}"))
 }
 
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
@@ -304,7 +319,7 @@ pub(crate) fn select_fs_coordinator(
     wanted: bool,
     is_worker: bool,
     store: Arc<dyn Store>,
-) -> Arc<dyn Coordinator> {
+) -> Result<Arc<dyn Coordinator>, BootError> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
             let path = std::path::Path::new(dir);
@@ -321,19 +336,22 @@ pub(crate) fn select_fs_coordinator(
                         target: telemetry::facade::TARGET_BOOT,
                         "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)"
                     );
-                    Arc::new(c)
+                    Ok(Arc::new(c))
                 }
-                Err(e) if coordinator::is_seed_error(&e) => fatal_stripe_seed(&e),
-                Err(e) => fatal_cross_process_locks(&e),
+                Err(e) if coordinator::is_seed_error(&e) => Err(fatal_stripe_seed(&e)),
+                Err(e) => Err(fatal_cross_process_locks(&e)),
             }
         }
-        _ => Arc::new(InProcessCoordinator::new(store)),
+        _ => match InProcessCoordinator::new(store) {
+            Ok(c) => Ok(Arc::new(c)),
+            Err(e) => Err(fatal_random_source(&e)),
+        },
     }
 }
 
 /// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
 /// when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1` it logs the
-/// refusal and returns true; the caller exits.
+/// refusal and returns true; the caller refuses to start.
 pub(crate) fn governed_creation_refused() -> bool {
     if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
         return false;
@@ -624,12 +642,12 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
 }
 

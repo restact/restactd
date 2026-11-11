@@ -276,7 +276,7 @@ impl ReplayTable {
         }
         let Some(token) = HolderToken::random() else {
             // No entropy, no claim: refuse rather than mint a guessable token.
-            eprintln!("webhook replay guard: the system random source failed; refusing the claim");
+            tracing::error!(target: crate::telemetry::facade::TARGET_STORE, "webhook replay guard: the system random source failed; refusing the claim");
             return (WebhookClaim::Full(FullScope::Host), None);
         };
         let retain_until = match retention {

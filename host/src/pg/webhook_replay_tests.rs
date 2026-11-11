@@ -52,9 +52,9 @@ impl Drop for DropScratch {
         let (url, name) = (self.url.clone(), self.name.clone());
         let _ = std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+            let _scope = test_support::scope_for(0, 1);
             rt.block_on(async {
-                use sqlx::Connection;
-                if let Ok(mut c) = sqlx::PgConnection::connect(&url).await {
+                if let Ok(mut c) = test_support::raw_connect(&url).await {
                     let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut c).await;
                 }
             });

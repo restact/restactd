@@ -94,6 +94,8 @@ The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`.
 
 The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `DISCOVERY/`, `IDENT/`, `OPENAPI/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 
+When the base URL carries a path prefix, four more core checks run: `CORE/BASE-01` to `CORE/BASE-04` (discovery at the base, the async `Location`, `service.openapi`, `$links` and `$verbs` references resolving to the base's origin and prefix, no route carrying the prefix, a strict Content-Security-Policy on verb output: `default-src` and `form-action` exactly `'none'`, and any script, worker, object or frame directive `'none'`). `CORE/BASE-03` reads discovery after setup and cannot tell a route that carries the prefix from an object that happens to be named like it. At a root base URL they are not recorded.
+
 ## Limits
 
 The suite does not check requirements with no observable HTTP behavior, such as a `GET` never changing state or the use of TLS. It does not validate OpenAPI documents. `python3 openapi/scripts/validate.py` separately checks the `x-restact` extension schema and the example OpenAPI documents in `openapi/examples/`.

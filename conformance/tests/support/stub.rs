@@ -37,17 +37,23 @@ pub struct Reply {
     pub content_type: &'static str,
     pub body: String,
     pub location: Option<String>,
+    /// Further response headers, written as given.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
     pub fn json(status: u16, body: serde_json::Value) -> Self {
-        Reply { status, content_type: "application/json", body: body.to_string(), location: None }
+        Reply { status, content_type: "application/json", body: body.to_string(), location: None, headers: Vec::new() }
     }
     pub fn located(status: u16, location: &str, body: serde_json::Value) -> Self {
         Reply { location: Some(location.to_string()), ..Reply::json(status, body) }
     }
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
     pub fn empty(status: u16) -> Self {
-        Reply { status, content_type: "application/json", body: String::new(), location: None }
+        Reply { status, content_type: "application/json", body: String::new(), location: None, headers: Vec::new() }
     }
 }
 
@@ -117,8 +123,9 @@ fn handle(mut stream: TcpStream, handler: &(dyn Fn(&Req) -> Reply + Send + Sync)
     let _ = reader.read_exact(&mut body);
     let reply = handler(&Req { method, target, body });
     let location = reply.location.as_ref().map(|l| format!("location: {l}\r\n")).unwrap_or_default();
+    let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let head = format!(
-        "HTTP/1.1 {} X\r\ncontent-type: {}\r\n{location}content-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} X\r\ncontent-type: {}\r\n{location}{extra}content-length: {}\r\nconnection: close\r\n\r\n",
         reply.status,
         reply.content_type,
         reply.body.len()
