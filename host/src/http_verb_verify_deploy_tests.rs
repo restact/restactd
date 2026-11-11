@@ -223,6 +223,9 @@ async fn grant_write(st: &Arc<AppState>, owner: &str, route: &str, to: &str) {
     let got = send(st, "GET", &format!("/v1/{route}/policy"), Some(&token(owner)), "application/json", Vec::new()).await;
     assert_eq!(got.status, StatusCode::OK, "{}", got.text);
     let mut p = got.json.clone();
+    if let Some(w) = p["write"].as_str() {
+        p["write"] = json!([w]);
+    }
     p["write"].as_array_mut().expect("write list").push(Value::String(format!("sub:{to}")));
     let r = send(st, "PUT", &format!("/v1/{route}/policy"), Some(&token(owner)), "application/json", p.to_string().into_bytes()).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "setup: write granted: {}", r.text);
@@ -612,7 +615,7 @@ async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_head
         assert!(resp.json["http"].to_string().contains("github"), "[{}] {}", be.name, resp.text);
 
         // The kept record is re-checked: the same omission with execute no longer public is refused.
-        let tight = deploy(&st, "alice", &format!("verb={r}&kind=action")).await;
+        let tight = deploy(&st, "alice", &format!("verb={r}&kind=action&exec=owner")).await;
         assert_invalid(&tight, &format!("[{}] a kept gate on an owner-only execute", be.name));
         assert!(tight.detail().contains("exec=public"), "[{}] {}", be.name, tight.text);
         assert_eq!(record_json(&st, &r).expect("record")["http"], before["http"], "[{}] unchanged on refusal", be.name);
@@ -717,7 +720,7 @@ async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning()
         // The control: the same on a verb whose execute does not admit the anonymous principal.
         let r2 = route("f5o2");
         gated_ok(&st, "alice", &r2, "&runs_as=owner").await;
-        let quiet = deploy(&st, "alice", &format!("verb={r2}&kind=action&verify=none&runs_as=owner")).await;
+        let quiet = deploy(&st, "alice", &format!("verb={r2}&kind=action&verify=none&runs_as=owner&exec=owner")).await;
         assert_eq!(quiet.status, StatusCode::CREATED, "[{}] {}", be.name, quiet.text);
         assert!(quiet.warnings().is_empty(), "[{}] owner-only execute needs no warning: {}", be.name, quiet.text);
     }
