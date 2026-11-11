@@ -25,7 +25,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
                     invoke = component "invoke" "Verb invocation, idempotency, and asynchronous operations." "Rust module" "Component"
-                    lib = component "lib" "REST:ACT reference host." "Rust module" "Component"
+                    lib = component "lib" "REST:ACT reference host, as a library." "Rust module" "Component"
                     management = component "management" "The management plane: verb upload + verb-property CRUD." "Rust module" "Component"
                     object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
                     principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
