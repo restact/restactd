@@ -7,9 +7,13 @@
 # count whatever each function's size, so a small upload of empty functions must be refused cheaply.
 #
 # The count is what compiling the component builds: the defined functions of every core module, every
-# function type in a core type section, and two functions per component canonical entry, over the whole
-# binary at every nesting level. A module instantiated twice counts once; imports are not counted. The observable for "before any compile"
-# is the compile cache: a compile leaves `<sha256>.cwasm` in the cache dir, a refusal must not.
+# function type in a core type section (those inside component type declarations too), and two
+# functions per component canonical entry plus an eighth of that entry's function-type size, over the
+# whole binary at every nesting level, with component-level work counted once per flattened
+# instantiation. A module instantiated twice counts once; imports are not counted. A component-typed
+# import and an instance-export alias of a component are refused outright. The observable for "before
+# any compile" is the compile cache: a compile leaves `<sha256>.cwasm` in the cache dir, a refusal
+# must not.
 # Both backends.
 set -u
 
@@ -46,7 +50,10 @@ done
 # functions (not defined, so not counted) beside one defined function; `tN` N distinct function
 # types and no functions; `lN` a nested component with N lowerings (2N units); `kD` a chain D levels
 # deep that instantiates the level below twice at each level, the root instantiating the top (2^D leaf
-# instances of a component with 2 canonical entries, so 4 * 2^D units); `x` a module holding
+# instances of a component with 2 canonical entries, so 4 * 2^D units); `sNxM` a nested component whose
+# M lowerings share one function type over an N-field record (2 + (N+3)/8 units each); `mN` a nested
+# component whose import-style instance type declares N core function types; `h` a nested component
+# with a component-typed import; `a` one that aliases a component out of an instance; `x` a module holding
 # an externref table; an `n` prefix wraps the rest in one more nested component (`nf50`, `nnf50`).
 cat > "$WORK/fx.py" <<'PY'
 import sys, re
@@ -96,6 +103,24 @@ def lowering_component(n):
     return (b"\0asm\x0d\0\x01\0" + section(7, b"\x01\x40\x00\x01\x00") + section(10, b"\x01\x00\x01f\x01\x00")
             + section(8, leb(n) + b"\x01\x00\x00\x00" * n))
 
+def names(t):
+    return leb(len(t)) + t.encode()
+
+def sig_component(fields, n):
+    # record -> imported alias of it -> function over that alias -> imported function -> n lowerings
+    rec = b"\x72" + leb(fields) + b"".join(names("f%d" % i) + b"\x79" for i in range(fields))
+    fn = b"\x40\x01" + names("x") + b"\x01\x01\x00"
+    return (b"\0asm\x0d\0\x01\0" + section(7, b"\x01" + rec) + section(10, b"\x01\x00\x01r\x03\x00\x00")
+            + section(7, b"\x01" + fn) + section(10, b"\x01\x00\x01f\x01\x02")
+            + section(8, leb(n) + b"\x01\x00\x00\x00" * n))
+
+def decl_types_component(n):
+    decls = b""
+    for i in range(n):
+        bits = bin(i + 1)[3:]
+        decls += b"\x00\x60" + leb(len(bits)) + b"".join(b"\x7f" if c == "0" else b"\x7e" for c in bits) + b"\x00"
+    return b"\0asm\x0d\0\x01\0" + section(7, b"\x01\x42" + leb(n) + decls)
+
 def chain(depth):
     # leaf: one resource type and two canonical entries; each level defines the one below and
     # instantiates it twice
@@ -112,6 +137,16 @@ def parse(spec):
     if spec.startswith("n"):
         sid, body, twice = parse(spec[1:])
         return 4, b"\0asm\x0d\0\x01\0" + section(sid, body), twice
+    if spec == "h":
+        return 4, b"\0asm\x0d\0\x01\0" + section(7, b"\x01\x41\x00") + section(10, b"\x01\x00\x01c\x04\x00"), False
+    if spec == "a":
+        return 4, b"\0asm\x0d\0\x01\0" + section(6, b"\x01\x04\x00\x00\x01c"), False
+    ms = re.fullmatch(r"s(\d+)x(\d+)", spec)
+    if ms:
+        return 4, sig_component(int(ms.group(1)), int(ms.group(2))), False
+    md = re.fullmatch(r"m(\d+)", spec)
+    if md:
+        return 4, decl_types_component(int(md.group(1))), False
     if spec == "x":
         return 1, b"\0asm\x01\0\0\0" + section(4, b"\x01\x6f\x00\x01"), False
     mt = re.fullmatch(r"([tl])(\d+)", spec)
@@ -153,37 +188,10 @@ def sections(b):
         yield sid, b[i:i + ln]
         i += ln
 
-def defined(mod):
-    # defined functions + function types (every entry of these fixtures' type sections is a function type)
-    total = 0
-    for sid, body in sections(mod[8:]):
-        if sid in (1, 3):
-            total += rd(body, 0)[0]
-    return total
-
-def count(comp):
-    total = 0
-    for sid, body in sections(comp[8:]):
-        if sid == 1:
-            total += defined(body)
-        elif sid == 4:
-            total += count(body)
-        elif sid == 3:
-            total += rd(body, 0)[0]
-        elif sid == 8:
-            total += 2 * rd(body, 0)[0]
-    return total
-
-if sys.argv[1] == "count":
-    print(count(open(sys.argv[2], "rb").read()))
-elif sys.argv[1] == "build":
+if sys.argv[1] == "build":
     open(sys.argv[3], "wb").write(build(sys.argv[2], sys.argv[4:]))
 PY
 fx() { python3 -I "$WORK/fx.py" "$@"; }
-
-BASE="$(fx count "$DEMO")"
-case "$BASE" in ''|*[!0-9]*) echo "could not count the demo's functions ($BASE)"; exit 2;; esac
-LIMIT=$((BASE + 50))
 
 start_host() { # start_host <limit|default> [KEY=VAL env...]
   local lim="$1"; shift
@@ -213,6 +221,17 @@ req() {
 }
 rcode() { printf '%s' "$BODY" | python3 -I -c 'import sys,json; print(json.load(sys.stdin).get("restact_code",""))' 2>/dev/null; }
 
+# BASE: what the host counts for the demo alone, read off its own refusal at limit 1 (the demo's
+# lifts and lowers weigh by their signatures, so no separate oracle is kept).
+read_base() {
+  start_host 1 || exit 2
+  req POST "modules?verb=cl:base&kind=action&$WALL" "$DEMO"
+  BASE="$(printf '%s' "$BODY" | sed -n 's/.*compiles \([0-9][0-9]*\) functions.*/\1/p')"
+  case "$BASE" in ''|*[!0-9]*) echo "could not read the demo's count ($CODE: $BODY)"; exit 2;; esac
+  LIMIT=$((BASE + 50))
+  stop_host
+}
+
 # accepted <desc> <method> <url> <file> <want-status>: passes the cap, so it is compiled and cached.
 accepted() {
   req "$2" "$3" "$4"
@@ -232,6 +251,15 @@ refused() {
   fi
   if cached "$4"; then bad "$1 — refused, but the component was compiled first (cache entry exists)"; return; fi
   ok "$1 (400 invalid-component naming $5 and $6, nothing compiled)"
+}
+
+# refused_construct <desc> <file> <phrase>: 400 invalid-component naming the construct, nothing compiled.
+refused_construct() {
+  req POST "modules?verb=cl:construct&kind=action&$WALL" "$2"
+  if [ "$CODE" != 400 ] || [ "$(rcode)" != invalid-component ]; then bad "$1 — wanted 400 invalid-component, got $CODE: $BODY"; return; fi
+  case "$BODY" in *"$3"*) ;; *) bad "$1 — the refusal does not name the construct ($3): $BODY"; return;; esac
+  if cached "$2"; then bad "$1 — refused, but the component was compiled first (cache entry exists)"; return; fi
+  ok "$1 (400 invalid-component, nothing compiled)"
 }
 
 matrix() { # matrix <label> [KEY=VAL env...]
@@ -278,6 +306,17 @@ matrix() { # matrix <label> [KEY=VAL env...]
   # units, 16 is 64, though the leaf is defined once.
   fx build "$DEMO" "$WORK/k3.wasm" k3;         accepted "[$p] a chain of 8 leaf instances, at the limit (32 units)" POST "modules?verb=cl:k3&kind=action&$WALL" "$WORK/k3.wasm" 201
   fx build "$DEMO" "$WORK/k4.wasm" k4;         refused  "[$p] a chain of 16 leaf instances is over once weighted (64 units)" POST "modules?verb=cl:k4&kind=action&$WALL" "$WORK/k4.wasm" $((BASE + 64)) "$LIMIT"
+  # A lift or lower weighs an eighth of its function type's size on top of its two functions: lowerings
+  # over a 16-field record are 4 units each (record 17 + function 3 = 20, 2 + 20/8), so twelve are 48 and
+  # thirteen are 52.
+  fx build "$DEMO" "$WORK/sg12.wasm" s16x12;   accepted "[$p] signature-weighted lowerings, at the limit (12 x 4 units)" POST "modules?verb=cl:sg12&kind=action&$WALL" "$WORK/sg12.wasm" 201
+  fx build "$DEMO" "$WORK/sg13.wasm" s16x13;   refused  "[$p] signature-weighted lowerings, one over (13 x 4 units)" POST "modules?verb=cl:sg13&kind=action&$WALL" "$WORK/sg13.wasm" $((BASE + 52)) "$LIMIT"
+  # Core function types declared inside a component type declaration are compiled and counted.
+  fx build "$DEMO" "$WORK/mt50.wasm" m50;      accepted "[$p] core types in a type declaration, at the limit (50)" POST "modules?verb=cl:mt50&kind=action&$WALL" "$WORK/mt50.wasm" 201
+  fx build "$DEMO" "$WORK/mt51.wasm" m51;      refused  "[$p] core types in a type declaration, one over (51)" POST "modules?verb=cl:mt51&kind=action&$WALL" "$WORK/mt51.wasm" $((LIMIT + 1)) "$LIMIT"
+  # A component-typed import and an instance-export alias of a component are refused, naming the construct.
+  fx build "$DEMO" "$WORK/hi.wasm" h;          refused_construct "[$p] a component-typed import is refused" "$WORK/hi.wasm" 'component-typed import'
+  fx build "$DEMO" "$WORK/al.wasm" a;          refused_construct "[$p] an instance-export alias of a component is refused" "$WORK/al.wasm" 'aliases a component out of an instance'
   # The refusal names the whole total, not the count where the limit was first passed.
   fx build "$DEMO" "$WORK/tot.wasm" f60 f5 t5; refused  "[$p] the refusal names the whole total" POST "modules?verb=cl:tot&kind=action&$WALL" "$WORK/tot.wasm" $((LIMIT + 22)) "$LIMIT"
 
@@ -310,6 +349,15 @@ default_limit() { # a host with the setting unset applies the built-in default
     ok "[$p] a chain one level over the cap is refused naming 4096 and 2048, nothing compiled"
   else
     bad "[$p] a chain one level over the cap must be refused naming 4096 and 2048, uncompiled; got $CODE: $BODY"
+  fi
+  # A few signature-heavy lowerings are over the default though the upload is small: 60 lowerings over an
+  # 8000-field record are 1002 units each.
+  fx build "$DEMO" "$WORK/sig.wasm" s8000x60
+  req POST "modules?verb=cl:sig&kind=action&$WALL" "$WORK/sig.wasm"
+  if [ "$CODE" = 400 ] && [ "$(rcode)" = invalid-component ] && printf '%s' "$BODY" | grep -q "$((BASE + 60120))" && ! cached "$WORK/sig.wasm"; then
+    ok "[$p] 60 lowerings over an 8000-field record are refused naming $((BASE + 60120)), nothing compiled"
+  else
+    bad "[$p] 60 lowerings over an 8000-field record must be refused naming $((BASE + 60120)), uncompiled; got $CODE: $(printf '%.300s' "$BODY")"
   fi
   # Every shipped example verb stays well under the default.
   local ex n=0 nbad=0
@@ -344,6 +392,7 @@ gc_types() { # externref is refused whatever the function cap is
 
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+read_base
 
 say "Function cap: in-process backend"
 matrix "cap-inproc"
