@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Only the host attests host codes. A verb that returns (Wasm) or forges (JS, Python) a reserved
 # error code must not get the host's status or headers: no 401 + WWW-Authenticate, no 429 +
 # Retry-After, nothing but the verb's own error. Only invalid-input, forbidden, not-found and
@@ -16,8 +17,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-attested.log"
-HDR="${TMPDIR:-/tmp}/restact-attested.$$.hdr"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init attested; LOG="$RUN_DIR/host.log"
+HDR="$RUN_DIR/restact-attested.$$.hdr"
 PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
@@ -37,7 +38,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; rm -f "$HDR"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; rm -f "$HDR"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() { # [KEY=VAL...]

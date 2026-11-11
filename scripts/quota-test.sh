@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone C-3 — per-tenant quota test (ADR-0016 / draft §Security).
 #
 # Starts the host with a small per-principal invocation cap and confirms the
@@ -15,13 +16,14 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
-LOG="${TMPDIR:-/tmp}/restact-quota.log"
+run_dir_init quota
+LOG="$RUN_DIR/host.log"
 PASS=0; FAIL=0; HOST=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 code() { # code <desc> <want> <curl-args...>

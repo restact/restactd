@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 (pulled forward) — process-isolation backend test (ADR-0019).
 #
 # Runs the host with RESTACT_ISOLATION=process: every invocation executes in a
@@ -19,13 +20,14 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 SUM=examples/summarize/target/wasm32-wasip1/release/summarize.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-iso.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-iso.log"
+run_dir_init isolation
+LOG="$RUN_DIR/host.log"
 PASS=0; FAIL=0; HOST=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d (got: $g)";; *) bad "$d — wanted *$w*, got '$g'";; esac; }

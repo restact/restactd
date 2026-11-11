@@ -104,6 +104,7 @@ say "Building host + guests"
 # rebuild here would replace the instrumented binary. The example/runner builds below are
 # left intact so the JS/Python checks still run.
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+. ./scripts/lib/run-dir.sh
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
   cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 fi
@@ -141,8 +142,8 @@ DPORT="${RESTACT_SPIKE_DELEG_PORT:-$((RESTACT_TEST_PORT + 1))}"
 DPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_DELEG_PORT:-}" ] && DPORT_KNOB=RESTACT_SPIKE_DELEG_PORT
 test_host_kill_port "$DPORT"
 test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"
-# Temp files carry the port, so runs on different RESTACT_TEST_PORTs never share one (restact#596).
-LOG="${TMPDIR:-/tmp}/restact-spike-$RESTACT_TEST_PORT.log"
+# Every per-run file lives in one private directory, so concurrent runs never share one.
+run_dir_init spike; LOG="$RUN_DIR/host.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
 # /openapi.json alongside the live generated parts — exercised below.
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
@@ -152,7 +153,8 @@ HOST=$!
 # for the host to finish draining + writing its profraw, so an instrumented binary's
 # coverage counters are flushed before the report runs (a not-waited or SIGKILL'd host
 # leaves a 0-byte profraw).
-trap '[ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null' EXIT
+spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
+trap spike_cleanup EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
 # binding — sub-second locally but minutes cold on a debug host. The poll breaks
@@ -674,7 +676,7 @@ if [ -f "$RUNNER" ]; then
   check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
-  BIGJS="${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.js"
+  BIGJS="$RUN_DIR/big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
   check_code "js oversized source -> 422"            422 -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big&kind=function&lang=text/javascript"
   check_body "js oversized source -> invalid-source" "invalid-source" -X POST -H "$JS" --data-binary @"$BIGJS" "$M?verb=jb:big2&kind=function&lang=text/javascript"
@@ -761,7 +763,7 @@ if [ -f "$PYRUNNER" ]; then
   check_code_any "py deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/pr:rec?input=x"
   check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
-  BIGPY="${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.py"
+  BIGPY="$RUN_DIR/big-$RESTACT_TEST_PORT.py"
   python3 -c "print('def invoke(i): return i  #' + 'x'*270000)" > "$BIGPY"
   check_code "py oversized source -> 422"            422 -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big&kind=function&lang=text/x-python"
   check_body "py oversized source -> invalid-source" "invalid-source" -X POST -H "$PY" --data-binary @"$BIGPY" "$M?verb=pb:big2&kind=function&lang=text/x-python"
@@ -929,13 +931,13 @@ check_body "shared visible on other instance" "G" -gX POST --data-binary 'get gl
 # Review: data-plane GET applies per-property read ACL (greeting public, secret hidden).
 check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1"
 # Review H-sec3: per-object byte cap -> 413 (a >1 MiB value is rejected).
-python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json"
-check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
+python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "$RUN_DIR/big-$RESTACT_TEST_PORT.json"
+check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"$RUN_DIR/big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
 # Request content over a size cap is ONE refusal: 413 `payload-too-large` as a problem document, whether
 # the module cap (10 MiB, the host's own check) or the 12 MiB request-body ceiling (axum's) cut it.
 # The object cap above keeps its own code, `object-too-large`.
-check_body "oversized object keeps object-too-large" 'object-too-large' -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
-CAPMOD="${TMPDIR:-/tmp}/restact-capmod-$RESTACT_TEST_PORT.bin"; CAPBODY="${TMPDIR:-/tmp}/restact-capbody-$RESTACT_TEST_PORT.bin"
+check_body "oversized object keeps object-too-large" 'object-too-large' -gX PUT -H "$JA" --data-binary @"$RUN_DIR/big-$RESTACT_TEST_PORT.json" "$B/v1/things/big"
+CAPMOD="$RUN_DIR/capmod-$RESTACT_TEST_PORT.bin"; CAPBODY="$RUN_DIR/capbody-$RESTACT_TEST_PORT.bin"
 head -c $((10 * 1024 * 1024 + 1)) /dev/zero > "$CAPMOD"
 head -c $((12 * 1024 * 1024 + 1)) /dev/zero > "$CAPBODY"
 head -c $((10 * 1024 * 1024)) /dev/zero > "$CAPMOD.at"
@@ -1231,7 +1233,7 @@ else
     printf '%s.%s.%s' "$h" "$p" "$sig"
   }
   DA="$(d_mint alice)"; DBOB="$(d_mint bob)"
-  DLOG="${TMPDIR:-/tmp}/restact-spike-deleg-$DPORT.log"
+  DLOG="$RUN_DIR/deleg.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
   test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"   # re-checked: the port may have been taken since the start
   RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Python-tier parity with the JavaScript tier: the object capability methods and the
 # caller identity accessors a JavaScript verb has, a Python verb has too, with the same
 # semantics.
@@ -41,7 +42,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-py-parity.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init py-parity; LOG="$RUN_DIR/host.log"
 PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
 PY='Content-Type: text/x-python'
 CAP=1000   # MAX_VERB_QUERY_LIMIT (host/src/wasm_exec/data.rs), as in query-test.sh
@@ -55,7 +56,7 @@ nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g"
 exact() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -193,7 +194,7 @@ orderval_of() { sed -n 's/.*"order_value":"\([^"]*\)".*/\1/p'; }
 
 concurrent_posts() {
   local route="$1" n="$2" tag="$3" i pids="" pid out
-  out="${TMPDIR:-/tmp}/py-parity-conc.$$"
+  out="$RUN_DIR/py-parity-conc.$$"
   rm -f "$out".*
   for i in $(seq 1 "$n"); do
     curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
@@ -515,7 +516,7 @@ cas_matrix() {
   for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
   [ -z "$missing" ] && ok "[$p] all $n concurrent appends survived" || bad "[$p] lost appends:$missing"
   local s1 s2 sp1 sp2 sc1 sc2 spair
-  s1="${TMPDIR:-/tmp}/py-parity-sw1.$$"; s2="${TMPDIR:-/tmp}/py-parity-sw2.$$"
+  s1="$RUN_DIR/py-parity-sw1.$$"; s2="$RUN_DIR/py-parity-sw2.$$"
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
   curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
   wait "$sp1"; wait "$sp2"

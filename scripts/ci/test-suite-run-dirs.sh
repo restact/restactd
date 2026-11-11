@@ -8,7 +8,7 @@ good=scripts/ci/testdata/suite-run-dirs-good.sh
 fail=0
 out="$("$chk" "$bad" 2>&1)"; rc=$?
 [ "$rc" -eq 1 ] || { echo "FAIL: bad fixture exited $rc, want 1"; fail=1; }
-for ln in 3 4 5; do
+for ln in 3 4 5 6; do
   printf '%s\n' "$out" | grep -q "^$bad:$ln:" || { echo "FAIL: bad fixture line $ln not reported"; fail=1; }
 done
 out="$("$chk" "$good" 2>&1)"; rc=$?

@@ -74,9 +74,12 @@ ALICE=$(jwt alice); BOB=$(jwt bob)
 
 MARKER="PLANTED-SUITE-MARKER-0123456789a"
 
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+run_dir_init egress
+
 # ---- the loopback origin stub ----------------------------------------------
-ORIGIN_LOG=$(mktemp "${TMPDIR:-/tmp}/egress-test.XXXXXX"); ORIGIN_PORT=""
-cat > /tmp/egress-origin-$$.py <<'PYEOF'
+ORIGIN_LOG="$RUN_DIR/origin.log"; ORIGIN_PORT=""
+cat > "$RUN_DIR/origin.py" <<'PYEOF'
 import http.server, socketserver, sys, threading
 LOG = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
@@ -126,7 +129,7 @@ with Server((info[4][0], 0), H) as httpd:
     print(httpd.server_address[1], flush=True)
     httpd.serve_forever()
 PYEOF
-python3 /tmp/egress-origin-$$.py "$ORIGIN_LOG" > "$ORIGIN_LOG.port" 2>/dev/null &
+python3 "$RUN_DIR/origin.py" "$ORIGIN_LOG" > "$ORIGIN_LOG.port" 2>/dev/null &
 ORIGIN_PID=$!
 for _ in $(seq 1 40); do
   ORIGIN_PORT=$(head -1 "$ORIGIN_LOG.port" 2>/dev/null | tr -d '\n')
@@ -141,10 +144,10 @@ HOST_BIN="$ROOT/target/debug/restactd"
 
 DATA=""; SECRETS=""; HOST_PID=""; HOST_LOG=""
 start_host() { # $1 = extra env assignments (as a string), $2 = isolation
-  DATA=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX"); SECRETS=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX")/secrets.json
-  mkdir -p "$(dirname "$SECRETS")"; chmod 700 "$(dirname "$SECRETS")"
+  HDIR=$(mktemp -d "$RUN_DIR/host.XXXXXX"); DATA="$HDIR/data"; SECRETS="$HDIR/sec/secrets.json"
+  mkdir -p "$DATA" "$(dirname "$SECRETS")"; chmod 700 "$(dirname "$SECRETS")"
   printf '{}' > "$SECRETS"; chmod 600 "$SECRETS"
-  HOST_LOG=$(mktemp "${TMPDIR:-/tmp}/egress-test.XXXXXX")
+  HOST_LOG="$HDIR/host.log"
   env RESTACT_BIND="127.0.0.1:$PORT" RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
       RESTACT_DEMO_NATIVE=1 RESTACT_POLICY_INHERITANCE=1 \
       RESTACT_SECRETS_URL="file:$SECRETS" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
@@ -158,7 +161,7 @@ start_host() { # $1 = extra env assignments (as a string), $2 = isolation
   return 1
 }
 stop_host() { [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null; wait "$HOST_PID" 2>/dev/null; HOST_PID=""; }
-cleanup() { stop_host; kill "$ORIGIN_PID" 2>/dev/null; rm -f /tmp/egress-origin-$$.py; }
+cleanup() { local rc=$?; stop_host; kill "$ORIGIN_PID" 2>/dev/null; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 EGRESS_ENV="RESTACT_EGRESS_ALLOW=localhost:$ORIGIN_PORT RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors"
@@ -178,7 +181,7 @@ out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="examp
       RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' "$HOST_BIN" 2>&1); rc=$?
 chk "interlock: allowlist without a secrets mount refuses to boot" "$rc" "1"
 has "interlock: and names the mount" "$out" "RESTACT_SECRETS_MOUNT"
-SEC2=$(mktemp -d "${TMPDIR:-/tmp}/egress-test.XXXXXX")/s.json; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
+SEC2="$(mktemp -d "$RUN_DIR/sec2.XXXXXX")/s.json"; mkdir -p "$(dirname "$SEC2")"; chmod 700 "$(dirname "$SEC2")"
 printf '{}' > "$SEC2"; chmod 600 "$SEC2"
 out=$(timeout 10 env RESTACT_BIND="127.0.0.1:$IPORT" RESTACT_EGRESS_ALLOW="example.com:443" \
       RESTACT_SECRETS_URL="file:$SEC2" \
@@ -327,7 +330,7 @@ JSON
   has "$LABEL: an anonymous caller is denied" "$resp" "egress-denied"
   # The route's own 413 (a body over the connector's request bound, under the host's body ceiling)
   # keeps its JSON body: the host's text-413 rewrite must not reach an embedder route's answer.
-  big=$(mktemp "${TMPDIR:-/tmp}/egress-big.XXXXXX"); head -c 1300000 /dev/zero | tr '\0' x > "$big"
+  big="$RUN_DIR/big.txt"; head -c 1300000 /dev/zero | tr '\0' x > "$big"
   resp=$(curl -s -w ' HTTP:%{http_code} CT:%{content_type}' -X POST "http://$B/demo/egress?connector=ws%2F1%2Fconnectors%2Fapi&target=%2Fv1%2Fthings&method=POST" \
     -H "Authorization: Bearer $ALICE" --data-binary @"$big")
   rm -f "$big"

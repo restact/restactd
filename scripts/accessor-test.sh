@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object policy + property inheritance + accessor-verb dispatch (ADR-0031).
 #
 # Starts its own host over a durable store and asserts, on BOTH executor backends
@@ -26,7 +27,7 @@ WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-accessor.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init accessor; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -44,7 +45,7 @@ has_prop()   { local d="$1" w="$2"; shift 2; local g l; g="$(curl -gs "$@")"; ca
 lacks_prop() { local d="$1" w="$2"; shift 2; local g l; g="$(curl -gs "$@")"; case "$g" in *"props=["*) ;; *) bad "$d — no shape in '$g'"; return;; esac; l="$(prop_list "$g")"; case ",$l," in *",$w,"*) bad "$d — '$w' unexpectedly in props [$l]";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh durable data dir per start.

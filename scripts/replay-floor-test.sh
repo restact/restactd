@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Event replay stops at an authorization change (ADR-0158, restactd#1278).
 #
 # A reader who is revoked and re-granted must not replay what was published while they were out, and
@@ -41,7 +42,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-replay-floor.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init replay-floor; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 SECRET="replay-floor-test-secret-$$-padding-to-32-bytes"
 
@@ -71,7 +72,7 @@ on_disk() { grep -rlF -- "$1" "$DATA" >/dev/null 2>&1; }
 wait_gone() { for _ in $(seq 1 100); do on_disk "$1" || return 0; sleep 0.1; done; return 1; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [KEY=VAL...] - a fresh data dir; KEEP_DATA=1 reuses the current one (a restart).
