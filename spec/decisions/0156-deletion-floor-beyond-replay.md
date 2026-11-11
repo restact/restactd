@@ -103,9 +103,9 @@ that was running when the boundary was recorded.
   statement takes the floor as the larger of the topic's newest onDelete row still in the log and the
   prune mark's `del_seq`, and counts only rows and trimmed marks after `max(cursor, floor)`; a row or count at or below the floor, the onDelete included, is ignored. Migration
   `0015_event_prune_mark_deletion.sql` adds `event_prune_marks.del_seq` (default `0`), relaxes the mark's `CHECK (n > 0)` to `n >= 0`,
-  makes `restact_event_append`'s trim fold a trimmed onDelete into the mark (the mark's count restarts at
-  the rows of that batch after it, and `del_seq` rises), and adds a partial index on `event_log
-  (topic_key, seq) WHERE name = 'onDelete'`. `CREATE OR REPLACE` keeps the function's signature. When the
+  and adds a partial index on `event_log (topic_key, seq) WHERE name = 'onDelete'`. The trim in
+  `restact_event_append`, as `0016_event_log_pre_delete_read.sql` defines it, folds a trimmed onDelete
+  into the mark: the mark's count restarts at the rows of that batch after it, and `del_seq` rises. When the
   replay holds a boundary, no `gap` frame is sent, as before. A PostgreSQL replay read that fails keeps
   today's count-less `gap`.
 
@@ -219,8 +219,6 @@ exact, so the in-process executor delivers a post-delete event that process isol
   the same cost for deletes.
 - **Process isolation drops a worker's own post-delete onCreate** (D8). Events are best-effort
   (ADR-0050); the hooks the worker fired are unaffected. Accepted by the maintainer.
-- **Migration 0015 (`0015_event_prune_mark_deletion.sql`).** During a rolling upgrade, older nodes keep working (they read a mark's `n = 0` as
-  nothing trimmed) but report the old, larger counts until upgraded.
 - **Costs.** Each delivered event per stream or subscription costs one rings-mutex lookup; each PostgreSQL
   cursored subscribe one indexed subquery plus a `max(seq)` on the primary key; each isolated invocation
   that captured events on PostgreSQL one query (a subprocess spawn already dominates).

@@ -1803,7 +1803,7 @@ mod tests {
         assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
     }
 
-    // ---- restact#1020 / ADR-0156 D2: a gap's missed count stops at the topic's last deletion ----
+    // ---- ADR-0156 D5: a gap's missed count stops at the topic's last deletion ----
 
     /// `before` events, an `onDelete`, then `after` more on one topic, small enough that the 256-event ring
     /// evicts. Returns the delete's seq and the oldest seq the ring still holds.
@@ -1862,7 +1862,7 @@ mod tests {
         assert_eq!(missed, oldest - del - 1, "untracked pre-deletion evictions are not counted");
     }
 
-    // ---- restact#645 review round 2: the budget counts the topic and the delete snapshot ----
+    // ---- the ring budget counts the topic string, and not an onDelete's read set ----
 
     fn counted(e: &Event) -> usize {
         e.data.len() + e.name.len() + e.topic.len()
