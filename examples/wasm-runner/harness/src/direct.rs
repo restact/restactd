@@ -46,13 +46,6 @@ impl Direct {
         }
         let component = Component::new(&self.engine, wasm)
             .map_err(|e| Inv::new("invalid-component", &format!("{e:#}")))?;
-        // Extern names are validated before the allowlist quotes one.
-        let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all());
-        for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-            payload
-                .and_then(|p| validator.payload(&p).map(|_| ()))
-                .map_err(|e| Inv::new("invalid-component", &format!("{e:#}")))?;
-        }
         for (name, _) in component.component_type().imports(&self.engine) {
             let iface = name.split('@').next().unwrap_or(name);
             let allowed = ALLOWED_PREFIXES.iter().any(|p| iface.starts_with(p));

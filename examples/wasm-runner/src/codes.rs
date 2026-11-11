@@ -25,7 +25,6 @@ pub const INVALID_INPUT: &str = "invalid-input";
 pub const INVALID_COMPONENT: &str = "invalid-component";
 pub const DISALLOWED_IMPORT: &str = "disallowed-import";
 
-#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 /// restactd's `is_format_char`: invisible characters that can spoof or hide text.
 fn is_format_char(c: char) -> bool {
     matches!(c as u32,
@@ -35,37 +34,63 @@ fn is_format_char(c: char) -> bool {
         | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
-/// A character `invalid_with` would drop or replace.
-#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub fn is_unclean(c: char) -> bool {
-    is_format_char(c) || c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+/// A character restactd's cleaner drops: its format characters, the whole U+2060 block and the
+/// whole tag block, assigned or not.
+fn dropped(c: char) -> bool {
+    is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F)
 }
 
-/// The detail restactd's management lead and `context` leave room for (its `invalid_component`).
+/// A character restactd's cleaner turns into one space: control characters and line separators.
+fn spaced(c: char) -> bool {
+    c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// A character the cleaner would change, so a name holding one takes the early extern-name check.
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+pub fn is_unclean(c: char) -> bool {
+    dropped(c) || spaced(c)
+}
+
+/// restactd's cap on an `invalid-component` detail, its management lead included (its
+/// `invalid_component`). A `disallowed-import` text is held to the same cap.
 const DETAIL_CAP: usize = 512;
 const LEAD_CHARS: usize = "not a valid WebAssembly component: ".len();
+const FORBIDDEN_LEAD: &str = "module imports forbidden interface '";
 
-/// `invalid-component` with Wasmtime's text cleaned as restactd cleans it: format characters
-/// dropped, control and line separators as one space, runs of spaces collapsed, cut at 512
-/// characters with an ellipsis.
+/// restactd's cleaner: `dropped` characters removed, `spaced` ones and runs of spaces as one space,
+/// cut to `budget` characters with an ellipsis.
+fn clean(text: &str, budget: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if dropped(c) {
+            continue;
+        }
+        let c = if spaced(c) { ' ' } else { c };
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        out.push(c);
+    }
+    if out.chars().count() > budget {
+        out = out.chars().take(budget.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// `invalid-component` with Wasmtime's text cleaned as restactd cleans it, within restactd's
+/// 512-character detail.
 pub fn invalid_with(context: &str, e: impl std::fmt::Display) -> Failure {
-    let mut text = String::new();
-    for c in format!("{e:#}").chars() {
-        if is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
-            continue;
-        }
-        let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
-        if c == ' ' && text.ends_with(' ') {
-            continue;
-        }
-        text.push(c);
-    }
     let budget = DETAIL_CAP.saturating_sub(LEAD_CHARS + context.chars().count());
-    if text.chars().count() > budget {
-        text = text.chars().take(budget.saturating_sub(1)).collect();
-        text.push('\u{2026}');
-    }
-    err(INVALID_COMPONENT, format!("{context}{text}"))
+    err(INVALID_COMPONENT, format!("{context}{}", clean(&format!("{e:#}"), budget)))
+}
+
+/// restactd's refusal text for a disallowed import. A valid extern name (`url=<...>`) can carry
+/// control and bidi characters, so the name is cleaned and the text, its lead and closing quote
+/// included, kept within the cap; restactd quotes the name as declared.
+pub fn forbidden(name: &str) -> Failure {
+    let budget = DETAIL_CAP.saturating_sub(FORBIDDEN_LEAD.chars().count() + "'".len());
+    err(DISALLOWED_IMPORT, format!("{FORBIDDEN_LEAD}{}'", clean(name, budget)))
 }
 
 /// Wasmtime's text, cut so one hostile component cannot return a megabyte of error.

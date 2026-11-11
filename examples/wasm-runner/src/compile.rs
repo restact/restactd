@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 
-use crate::codes::{err, invalid_with, is_unclean, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
+use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, INVALID_COMPONENT};
 use crate::config;
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 use crate::policy;
@@ -31,9 +31,9 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
         return Err(err(INVALID_COMPONENT, format!("component is {} bytes; limit is {MAX_COMPONENT_BYTES}", bytes.len())));
     }
     let walk = policy::walk(bytes)?;
-    // restactd validates extern names (by compiling) before its allowlist quotes one. A name with a
-    // control or format character is never a valid extern name, so it is refused here and never
-    // quoted; the allowlist keeps its own verdict for every other name.
+    // restactd validates extern names (by compiling) before its allowlist quotes one. A name the
+    // cleaner would change is validated first, so an invalid one is refused in restactd's words and
+    // a valid one (`url=<...>`) reaches the allowlist; every other name keeps the allowlist's verdict.
     let unclean = |s: &str| s.chars().any(is_unclean);
     if walk.imports.iter().any(|i| unclean(&i.name) || i.implements.as_deref().is_some_and(unclean)) {
         policy::validate_names(bytes)?;
@@ -50,9 +50,7 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     // naming the instance, a component without the world's `invoke` is `invalid-component`, as in
     // restactd's `link_check`.
     let linker = stub_host::world_linker(&engine, &component).map_err(invalid)?;
-    let pre = linker.instantiate_pre(&component).map_err(|e| {
-        err(DISALLOWED_IMPORT, format!("module imports forbidden interface '{}'", unlinked_import(&format!("{e:#}"))))
-    })?;
+    let pre = linker.instantiate_pre(&component).map_err(|e| forbidden(&unlinked_import(&format!("{e:#}"))))?;
     crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| invalid_with("the component does not implement the verb world: ", e))?;
 
     let artifact = component.serialize().map_err(invalid)?;

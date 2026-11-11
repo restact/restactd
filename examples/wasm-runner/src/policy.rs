@@ -4,17 +4,17 @@
 //! holds this copy and restactd's to the same verdicts.
 use wasmparser::{Encoding, Parser, Payload};
 
-use crate::codes::{err, invalid_with, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
+use crate::codes::{err, forbidden, invalid_with, Failure, INVALID_COMPONENT};
+#[cfg(test)]
+use crate::codes::DISALLOWED_IMPORT;
 
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
     &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 
 pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
 
-/// restactd's refusal text for a disallowed import.
-fn forbidden(name: &str) -> Failure {
-    err(DISALLOWED_IMPORT, invalid_with("", format!("module imports forbidden interface '{name}'")).message)
-}
+/// The context Wasmtime gives its own parse and validation errors inside `Component::new`.
+const PARSE_FAILED: &str = "failed to parse WebAssembly module: ";
 
 /// One top-level import: the name as declared, and the interface it implements when it declares one.
 pub struct Import {
@@ -28,10 +28,11 @@ pub struct Walk {
     pub imports: Vec<Import>,
 }
 
-/// Walk every section of `bytes`, nested ones included. Unparsable bytes are `invalid-component`.
+/// Walk every section of `bytes`, nested ones included. Unparsable bytes are `invalid-component`,
+/// in the words Wasmtime's parser gives restactd.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
-    let bad = |e: wasmparser::BinaryReaderError| invalid_with("not a valid component: ", e);
+    let bad = |e: wasmparser::BinaryReaderError| invalid_with(PARSE_FAILED, e);
     let mut imports = Vec::new();
     let mut depth = 0usize;
     let mut first = true;
@@ -63,11 +64,12 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
     Ok(Walk { imports })
 }
 
-/// restactd compiles, and so validates extern names, before its allowlist quotes one. Function
-/// bodies are never handed to the validator, so no Cranelift or body validation runs here.
+/// restactd compiles, and so validates extern names, before its allowlist quotes one. Wasmtime runs
+/// this same wasmparser validator inside `Component::new`, under this context, so the text is
+/// restactd's. Function bodies are never handed to it, so no Cranelift or body validation runs here.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub fn validate_names(bytes: &[u8]) -> Result<(), Failure> {
-    let bad = |e: wasmparser::BinaryReaderError| invalid_with("not a valid component: ", e);
+    let bad = |e: wasmparser::BinaryReaderError| invalid_with(PARSE_FAILED, e);
     let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all());
     for payload in Parser::new(0).parse_all(bytes) {
         validator.payload(&payload.map_err(bad)?).map_err(bad)?;
@@ -187,3 +189,4 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?} in {:?}", e.message);
     }
 }
+
