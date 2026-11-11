@@ -200,8 +200,8 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
   it with the size cap (H6, H12).
 - restact-js plans 32 MiB on workerd and 512 MiB on Node, with 32 MiB as the default (H13).
 
-**D13 — The published calibration.** H6 and H12 depend on numbers, so each release of the pair
-publishes them in `docs/reference/wasm-runner.md`:
+**D13 — The published calibration.** H6 and H12 depend on numbers. `docs/reference/wasm-runner.md`
+publishes them, re-measured whenever the pair's sha256s change:
 
 - compile time and peak memory against component size, at enough sizes to fit a line, so a host can
   set its size cap from a memory budget
@@ -274,7 +274,7 @@ says so.
   link-time-optimized Wasmtime builds.
 - Every Wasmtime bump re-releases the pair, and consumers re-pin and recompile.
 - A consumer that pins the sha256 of `SHA256SUMS` re-pins when `wasm-runner.json` alone changes.
-- Each release of the pair carries a calibration (D13).
+- A change to the pair's sha256s means re-measuring the calibration (D13).
 - CI gains the wasm-runner's clippy, unit and harness tests, gated on changed paths and run nightly.
 - A new host interface in `HOST_INTERFACES` cannot land until the vector says whether the
   wasm-runner forwards it.
