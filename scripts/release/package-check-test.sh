@@ -32,7 +32,8 @@ good f; sed -i '/world.wit/d' "$D/restactd.list"; run; bad_case "restactd packag
 good g; sed -i '/migrations/d' "$D/restactd.list"; run; bad_case "restactd package without sqlx migrations" migrations
 good h; echo 'tests/big_fixture.rs' >> "$D/restactd.list"; run; bad_case "restactd package carries tests/" "tests/"
 good h2; echo 'src/tests/http_tests.rs' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "restactd unit-test sources under src/tests/: accepted" || bad "src/tests/ refused: $OUT"
-good h3; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; [ "$RC" -eq 0 ] && ok "src/tests/ subpaths: accepted" || bad "src/tests/ subpath refused: $OUT"
+good h3; echo 'src/tests/fixtures/x.json' >> "$D/restactd.list"; run; bad_case "a fixtures path under src/tests/" "tests/"
+good h4; echo 'src/tests/data.bin' >> "$D/restactd.list"; run; bad_case "a non-.rs file under src/tests/" "tests/"
 good i; rm "$D/restact.list"; run; bad_case "missing listing" restact
 good j; sed -i '/Cargo.toml/d' "$D/restact-conformance.list"; run; bad_case "no Cargo.toml in the package" restact-conformance
 

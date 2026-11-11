@@ -21,27 +21,54 @@ fn no_tests_file_sits_directly_under_src() {
     assert!(stray.is_empty(), "move these under src/tests/ and declare them in src/tests.rs: {stray:?}");
 }
 
-/// `Some(name)` when the trimmed line declares a module, with any `pub`/`pub(crate)` prefix.
+/// True for a `#[cfg(...)]` attribute whose predicate names `test` (`cfg(test)`, `cfg(all(test, feature = "x"))`).
+fn is_test_cfg(attr: &str) -> bool {
+    attr.starts_with("#[cfg(") && attr.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|t| t == "test")
+}
+
+/// `Some(name)` when the line declares a module, after any same-line attributes and a `pub`/`pub(crate)` prefix.
 fn mod_name(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("#[cfg(test)]").map_or(line, str::trim_start);
+    let mut rest = line;
+    while rest.starts_with("#[") {
+        rest = rest[rest.find(']')? + 1..].trim_start();
+    }
     let rest = rest.strip_prefix("pub(crate) ").or_else(|| rest.strip_prefix("pub ")).unwrap_or(rest);
     let name = rest.strip_prefix("mod ")?;
     Some(name.split([';', ' ', '{']).next().unwrap_or(""))
 }
 
+fn test_gated_mods(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some(name) = mod_name(line) else { continue };
+        // The test cfg is on this line or on an attribute, doc or plain comment line directly above it.
+        let same_line = line.split_inclusive(']').take_while(|p| p.trim_start().starts_with("#[")).any(|p| is_test_cfg(p.trim_start()));
+        let above = lines[..i].iter().rev().take_while(|p| p.starts_with("#[") || p.starts_with("//")).any(|p| is_test_cfg(p));
+        if same_line || above {
+            out.push(name);
+        }
+    }
+    out
+}
+
 #[test]
 fn lib_rs_declares_exactly_one_cfg_test_mod() {
     let text = std::fs::read_to_string(src().join("lib.rs")).expect("read src/lib.rs");
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let mut test_mods: Vec<&str> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let Some(name) = mod_name(line) else { continue };
-        // The `#[cfg(test)]` is on this line or on an attribute/doc line directly above it.
-        let gated = line.starts_with("#[cfg(test)]")
-            || lines[..i].iter().rev().take_while(|p| p.starts_with("#[") || p.starts_with("///")).any(|p| *p == "#[cfg(test)]");
-        if gated {
-            test_mods.push(name);
-        }
+    assert_eq!(test_gated_mods(&text), ["tests"], "lib.rs must declare only `#[cfg(test)] mod tests;`");
+}
+
+#[test]
+fn the_guard_sees_every_shape_of_test_gate() {
+    let shapes = [
+        "#[cfg(test)]\nmod a;",
+        "#[cfg(all(test, feature = \"postgres\"))] mod b;",
+        "#[cfg(test)]\n// why\nmod c;",
+        "#[cfg(all(test, feature = \"postgres\"))]\npub(crate) mod d {",
+    ];
+    for (shape, want) in shapes.iter().zip(["a", "b", "c", "d"]) {
+        assert_eq!(test_gated_mods(shape), [want], "not recognised as test-gated: {shape}");
     }
-    assert_eq!(test_mods, ["tests"], "lib.rs must declare only `#[cfg(test)] mod tests;`");
+    assert!(test_gated_mods("#[cfg(feature = \"testing\")]\nmod e;").is_empty());
+    assert!(test_gated_mods("mod f;").is_empty());
 }

@@ -223,7 +223,7 @@ pub(crate) use management::parse_kind;
 #[cfg(test)]
 pub(crate) use shared_state::OperationView;
 
-// Every moved item stays reachable as `crate::<name>`; the modules open with `use crate::*;`.
+// Every item in the modules below is reachable as `crate::<name>`; they open with `use crate::*;`.
 pub(crate) use boot::*;
 pub(crate) use custom_routes::*;
 pub(crate) use demo::*;
@@ -260,7 +260,7 @@ pub struct HostBuilder {
     rejected_routes: Vec<String>,
     // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
     // the correct default under the ruling. `with_builtin_site()` below flips it;
-    // `build_router_with` (below) merges the site block + `repo_doc` fallback only
+    // `build_router_with` (`server/router.rs`) merges the site block + `repo_doc` fallback only
     // when it's set, and `serve()` reads it via `builtin_site()` before building the
     // router.
     builtin_site: bool,

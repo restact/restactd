@@ -765,7 +765,7 @@ pub fn outbound_traceparent() -> Option<String> {
 /// ADR-0100 D7/D8 — a strictly-parsed W3C `traceparent` header value: exactly
 /// `00-<32 lowercase hex>-<16 lowercase hex>-<2 hex>`, neither id all-zero,
 /// no trailing data. Feature-independent (plain string grammar, no
-/// OpenTelemetry type touched) so every call site in `server/dispatch.rs` can validate a
+/// OpenTelemetry type touched) so every call site (`server/dispatch.rs`, `custom_routes.rs`) can validate a
 /// header without itself naming an OTel type (D1).
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]

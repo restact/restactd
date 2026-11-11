@@ -30,7 +30,7 @@
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
 #   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
 #   postgres also: host/src/shared_state.rs (the ADR-0050 cross-node seam).
-#   postgres also: host/src/server/*, custom_routes, demo, edge_auth and sse.rs (the lib.rs split put no `feature = "postgres"` text in them, so the content match no longer reaches them).
+#   postgres also: host/src/server/*, custom_routes, demo, edge_auth and sse.rs (they carry no `feature = "postgres"` text, so the content match does not reach them).
 #   plugins_e2e also: host/src/cli/token.rs (`restactd token mint`, which the suite mints its tokens with).
 #   mcp and plugins_e2e also: host/src/{openapi_doc,discovery,registrations,provenance}.rs (the
 #            discovery/OpenAPI/registration surface the bridge and plugin scripts read).
