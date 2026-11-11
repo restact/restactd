@@ -163,7 +163,6 @@ mod server;
 mod sse;
 mod worker;
 
-use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -439,8 +438,11 @@ pub fn run_default() -> Result<(), BootError> {
 ///         }),
 ///     );
 ///
-/// restactd::run(builder)?;
-/// # Ok::<(), restactd::BootError>(())
+/// // The host logs every failure once; the embedder only maps it to an exit status.
+/// let _status: std::process::ExitCode = match restactd::run(builder) {
+///     Ok(()) => std::process::ExitCode::SUCCESS,
+///     Err(e) => e.into(),
+/// };
 /// ```
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
@@ -479,9 +481,12 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.
     if std::env::var("RESTACT_WORKER").is_ok() {
-        let result = run_worker(&builder);
+        let result = run_worker(&builder).map_err(BootError::from);
+        if let Err(e) = &result {
+            e.log_if_runtime();
+        }
         drop(telemetry_guard);
-        return result.map_err(BootError::from);
+        return result;
     }
     // The build line: the first stdout line of a serving host (ADR-0100 D3 banner). After the
     // worker branch so a worker's stdout carries only its response.
@@ -494,8 +499,18 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // the directory must stay locked until then (ADR-0125 D1). The slot is declared BEFORE the
     // runtime so an unwind (a panic in `serve`) drops the runtime first, as the normal path does.
     let mut data_dir_lock = None;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            let e = BootError::from(e);
+            e.log_if_runtime();
+            return Err(e);
+        }
+    };
     let result = rt.block_on(serve(builder, &mut data_dir_lock));
+    if let Err(e) = &result {
+        e.log_if_runtime();
+    }
     drop(rt);
     drop(data_dir_lock);
     // Outside the runtime by choice, not necessity (see the guard comment above).

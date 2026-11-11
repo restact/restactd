@@ -1568,7 +1568,7 @@ pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
 /// a count, never guest/caller text.
 pub(crate) const TARGET_INVOKE: &str = "restact.invoke";
 /// ADR-0100 B.6 cluster 4: `egress.rs`'s boot-time diagnostics
-/// (`EgressBoot::Fatal`'s exit(1) line and `EgressBoot::On`'s loopback
+/// (`EgressBoot::Fatal`'s refusal line and `EgressBoot::On`'s loopback
 /// acknowledgement warning) — both built entirely from
 /// operator-configured `RESTACT_EGRESS_*` env values at boot, never
 /// guest/caller text.

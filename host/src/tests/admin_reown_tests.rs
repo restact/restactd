@@ -1395,7 +1395,7 @@ struct RecCoord {
 
 impl RecCoord {
     fn new(store: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner: InProcessCoordinator::new(store), notes: Default::default() })
+        Arc::new(Self { inner: InProcessCoordinator::new(store).expect("coordinator"), notes: Default::default() })
     }
     fn notes(&self) -> Vec<String> {
         self.notes.lock().unwrap().clone()
@@ -2036,7 +2036,7 @@ async fn reown_audit_event_carries_the_request_span() {
 /// Returns (the verb's owner 300 ms in, the call's status, whether the call had returned by then).
 async fn reown_with_anchor_held(binding: crate::policy::ObjectBinding) -> (String, StatusCode, bool, String) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let coord = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let coord = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let st = crate::tests::anchored_definitions_tests::shared_coordinator_state_on(store.clone(), coord, None, binding);
     let st = with_reown_policy(st, &["sub:op"]);
     let mut rec: crate::store::DeploymentRecord = serde_json::from_value(json!({

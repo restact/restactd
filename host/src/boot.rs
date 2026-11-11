@@ -176,7 +176,7 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> BootError
 /// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
 /// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
 /// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
-/// standing in `locks` exits through the coordinator's own fatal pair; any other failure to create
+/// standing in `locks` is refused through the coordinator's own fatal pair; any other failure to create
 /// it is the cannot-open pair. Parent-only: a worker
 /// never calls this and inherits the descriptor instead.
 fn lock_data_dir(dir: &str, cross_process: bool) -> Result<Option<Arc<datadir_lock::DataDirLock>>, BootError> {
@@ -254,6 +254,12 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> BootError {
 
 /// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
 /// remedy is the file's, not the isolation setting (ADR-0072).
+/// The OS random source failed while seeding the in-process lock stripes.
+fn fatal_random_source(e: BootError) -> BootError {
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+    e
+}
+
 fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
         target: telemetry::facade::TARGET_BOOT,
@@ -316,13 +322,16 @@ pub(crate) fn select_fs_coordinator(
                 Err(e) => Err(fatal_cross_process_locks(&e)),
             }
         }
-        _ => Ok(Arc::new(InProcessCoordinator::new(store))),
+        _ => match InProcessCoordinator::new(store) {
+            Ok(c) => Ok(Arc::new(c)),
+            Err(e) => Err(fatal_random_source(e)),
+        },
     }
 }
 
 /// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
 /// when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1` it logs the
-/// refusal and returns true; the caller exits.
+/// refusal and returns true; the caller refuses to start.
 pub(crate) fn governed_creation_refused() -> bool {
     if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
         return false;
@@ -608,12 +617,12 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone())?);
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
 }
 

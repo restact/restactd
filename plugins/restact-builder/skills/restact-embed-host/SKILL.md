@@ -36,7 +36,6 @@ substrate for *user-programmable products*.
 ```toml
 [dependencies]
 restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
-anyhow = "1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,

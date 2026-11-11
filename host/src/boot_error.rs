@@ -5,8 +5,10 @@ use std::process::ExitCode;
 
 /// Why [`run`](crate::run) or [`run_default`](crate::run_default) did not serve.
 ///
-/// A refusal at boot (a bad setting, an unusable store, an interlock) has already been logged
-/// through `tracing` when this is returned; its `Display` is that reason without the log prefix.
+/// Every failure has already been logged once through `tracing` when this is returned, so the caller
+/// prints nothing more; its `Display` is the reason without the log prefix. `run` may be called
+/// once per process: telemetry and the isolation label are process-global, so a second call after
+/// a failure does not re-initialise them.
 /// An embedder maps it to an exit status with `fn main() -> ExitCode`:
 ///
 /// ```no_run
@@ -32,7 +34,7 @@ pub struct BootError {
 enum Kind {
     /// A refusal the host logged before returning.
     Refused(String),
-    /// A failure after the checks (runtime start, listener, worker I/O); not logged here.
+    /// A failure after the checks (runtime start, listener, worker I/O); `run` logs it once.
     Runtime(anyhow::Error),
 }
 
@@ -48,9 +50,11 @@ impl BootError {
         Self { kind: Kind::Refused(text) }
     }
 
-    /// Whether the host already logged this error, so a caller prints nothing more for it.
-    pub(crate) fn is_logged(&self) -> bool {
-        matches!(self.kind, Kind::Refused(_))
+    /// Logs a failure that was not a refusal; a refusal was logged where it was raised.
+    pub(crate) fn log_if_runtime(&self) {
+        if let Kind::Runtime(e) = &self.kind {
+            tracing::error!(target: crate::telemetry::facade::TARGET_BOOT, "fatal: {e:#}");
+        }
     }
 
     /// The process exit status for this error: 1 for every refusal and failure.
@@ -63,7 +67,7 @@ impl fmt::Display for BootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::Refused(reason) => f.write_str(reason),
-            Kind::Runtime(e) => write!(f, "{e:#}"),
+            Kind::Runtime(e) => write!(f, "{e}"),
         }
     }
 }
@@ -79,7 +83,7 @@ impl std::error::Error for BootError {
 
 impl From<anyhow::Error> for BootError {
     fn from(e: anyhow::Error) -> Self {
-        // A refusal that travelled through an `anyhow` chain keeps its logged status.
+        // A refusal that travelled through an `anyhow` chain stays a refusal.
         match e.downcast::<BootError>() {
             Ok(b) => b,
             Err(e) => Self { kind: Kind::Runtime(e) },

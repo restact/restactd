@@ -191,12 +191,12 @@ pub(crate) async fn serve(
     // not a boolean switch refuses boot, like every other switch.
     if let Err(e) = env_switch("RESTACT_DISABLE_EVENTS") {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
+        return Err(BootError::refused(e));
     }
     // The event byte bounds: a zero or non-numeric value refuses boot.
     if let Err(e) = events::check_event_bounds_env() {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
+        return Err(BootError::refused(e));
     }
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
@@ -480,7 +480,7 @@ pub(crate) async fn serve(
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
+                return Err(BootError::refused(e));
             }
         }
     };
@@ -645,8 +645,13 @@ pub(crate) async fn serve(
     // rather than silently ignored or serving a stale/partial document.
     let openapi_base = match env_opt("RESTACT_OPENAPI_SPEC") {
         Some(path) => {
-            let doc = openapi_doc::load_openapi_base(&path)
-                .with_context(|| format!("fatal: cannot load RESTACT_OPENAPI_SPEC={path}"))?;
+            let doc = match openapi_doc::load_openapi_base(&path) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: cannot load RESTACT_OPENAPI_SPEC={path}: {e:#}");
+                    return Err(BootError::refused(format!("cannot load RESTACT_OPENAPI_SPEC={path}: {e:#}")));
+                }
+            };
             println!("openapi: merging operator base spec from {path}");
             Some(doc)
         }
@@ -658,7 +663,10 @@ pub(crate) async fn serve(
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     // restact#1026: junk in either per-principal cap refuses boot.
-    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| anyhow::anyhow!("fatal: {e}"))?;
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    })?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,

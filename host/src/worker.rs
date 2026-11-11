@@ -63,7 +63,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::anyhow!(m)
+            anyhow::Error::from(crate::BootError::refused(m))
         })?;
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
@@ -71,21 +71,21 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::anyhow!(m)
+            anyhow::Error::from(crate::BootError::refused(m))
         })?;
 
     // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
     let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::anyhow!(m)
+            anyhow::Error::from(crate::BootError::refused(m))
         })?;
 
     // The WASI and table caps come from the parent only, like the object cap: it always hands over all
     // six, so a worker without a usable value is a broken spawn.
     let wasi_limits = wasi_limits::WasiLimits::for_worker().map_err(|m| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-        anyhow::anyhow!(m)
+        anyhow::Error::from(crate::BootError::refused(m))
     })?;
 
     // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.

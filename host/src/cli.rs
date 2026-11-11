@@ -296,13 +296,7 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
         Ok(Cli { command: None, .. }) => Ok(match crate::run_default() {
             Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(e) => {
-                // A refusal was logged where it happened; only an unlogged failure is reported here.
-                if !e.is_logged() {
-                    eprintln!("Error: {e}");
-                }
-                std::process::ExitCode::from(1)
-            }
+            Err(e) => e.into(),
         }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {

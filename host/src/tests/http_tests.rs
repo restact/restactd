@@ -122,7 +122,7 @@ pub(crate) fn mk_state_bound(
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -581,7 +581,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -12862,7 +12862,7 @@ fn oidc_state() -> Arc<AppState> {
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -19679,7 +19679,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 /// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
 pub(crate) fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
     let rec = Arc::new(ClaimRecorder {
-        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
+        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator"),
         claims: Default::default(),
         batches: Default::default(),
         lose: Default::default(),
@@ -22572,7 +22572,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
 
 /// The production server boot: `with_backends(.., StoreRole::Server)` (`server/serve.rs`).
 fn r5_server_exec(store: Arc<dyn crate::store::Store>) -> anyhow::Result<WasmtimeExecutor> {
-    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let quotas = Arc::new(crate::quota::Quotas::from_env());
     WasmtimeExecutor::with_backends(store, coordinator, quotas, crate::wasm_exec::StoreRole::Server)
 }
@@ -27422,7 +27422,7 @@ async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Opti
     // The executor and the state share ONE coordinator, as the running host wires them, so a
     // verb-property write and a DELETE of its anchor contend on the same object lock.
     let coord: Arc<dyn crate::coordinator::Coordinator> =
-        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let exec = WasmtimeExecutor::with_backends(
         store,
         coord.clone(),
@@ -27852,7 +27852,7 @@ async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_e
     let AnchorFx { st, alice, url_route, .. } = fx;
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     let store = st.store.clone();
-    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store) });
+    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store).expect("coordinator") });
     let st = Arc::new(st);
     let (s, h, b) = send(
         &st,
@@ -30784,7 +30784,7 @@ mod issue_999_native_blob_read {
 fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::tests::fault_store_tests::FaultStore>, Arc<crate::tests::test_support::OrderProbe>) {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn crate::store::Store> = fs.clone();
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let exec = Arc::new(
         WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
             .expect("exec"),

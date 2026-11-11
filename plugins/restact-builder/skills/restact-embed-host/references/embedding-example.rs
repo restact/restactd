@@ -11,7 +11,6 @@
 //
 //   [dependencies]
 //   restactd = { path = "../restactd/host" }   # or a rev-pinned git dep; NOT on crates.io
-//   anyhow       = "1"
 //   serde_json   = "1"
 //
 // Run it exactly like the stock host — it inherits every RESTACT_* env var:

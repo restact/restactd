@@ -33,8 +33,8 @@ pub struct PgCoordinator {
 }
 
 impl PgCoordinator {
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, locks: LockStripes::new() }
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Result<Self, crate::BootError> {
+        Ok(Self { backend, locks: LockStripes::new()? })
     }
 }
 

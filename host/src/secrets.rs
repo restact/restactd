@@ -396,7 +396,7 @@ fn env_opt(key: &str) -> Option<String> {
 
 /// The pure D3 decision: given the two env values and whether the `openbao`
 /// Cargo feature is compiled in, what selection outcome is demanded? Factored out
-/// from the `process::exit` side effects (`open_secrets_backend_from_env`) so the
+/// from the refusal side effects (`open_secrets_backend_from_env`) so the
 /// fail/pass matrix is unit-testable in-process — a fatal boot check can't
 /// otherwise be exercised without spawning a subprocess, which this repo's
 /// existing boot interlocks (`open_backends`'s bad `RESTACT_DATABASE_URL`, the
@@ -413,7 +413,7 @@ enum Selection {
     /// `http(s)://` scheme, and the `openbao` Cargo feature IS compiled: the raw
     /// URL to open the OpenBao adapter against (tranche b). Whether the resulting
     /// open/ping actually succeeds is NOT decided here — `decide` stays pure and
-    /// process::exit-free (see the doc comment above); `open_secrets_backend_from_env`
+    /// free of side effects (see the doc comment above); `open_secrets_backend_from_env`
     /// performs the (fallible, fatal-on-error) construction.
     OpenBao(String),
     /// `http(s)://` scheme, but the `openbao` Cargo feature is NOT compiled.
@@ -452,7 +452,7 @@ fn decide(url: Option<&str>, mount: Option<&str>, openbao_compiled: bool) -> Sel
 /// stderr, conditional on `RESTACT_LOG` — ADR-0100 B.6 cluster 7a; this may run
 /// before the parent/worker split in a future tranche threads it through
 /// `ExecCtx`, but today it is called from `serve()` only — see `server/serve.rs`) and
-/// exits the process, matching the `open_backends` / governed-creation
+/// refuses to start with a `BootError`, matching the `open_backends` / governed-creation
 /// precedents' posture.
 pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
     let url = env_opt("RESTACT_SECRETS_URL");
@@ -624,35 +624,35 @@ fn open_openbao_backend(url: String) -> Result<Option<Arc<dyn SecretsBackend>>, 
         Ok(b) => b,
         Err(e) => {
             // ADR-0100 D10: `url` may carry a
-                // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
-                // own error (already redacted at its source) once that fix
-                // lands. Redact this line's own copy of `url` too.
-                //
-                // ADR-0100 D10: `redact_secrets_url`
-                // so a query string never rides along either.
-                //
-                // CORRECTION (hardening fix round 1, 2026-09-28):
-                // 48d94f0's commit message and an
-                // earlier version of this comment claimed userinfo "can no
-                // longer reach this closure at all post-A2" — false as of
-                // that commit: A2 ran only after `url::Url::parse`
-                // succeeded, and an out-of-range port
-                // (`http://user:pass@127.0.0.1:99999`) fails that parse,
-                // silently skipping A2 and reaching this closure with the
-                // userinfo still in `url`. This round's I-1 fix moved A2's
-                // userinfo (and a new query/fragment) check onto the RAW
-                // string, checked before ANY parse attempt, at the top of
-                // `open_openbao_backend` — so the claim is true now, and
-                // this `redact_secrets_url` call is genuinely defense in
-                // depth, not the mechanism, against any future caller of
-                // `open_openbao_backend` that doesn't route through that
-                // check.
-                let url = crate::telemetry::redact_secrets_url(&url);
-                tracing::error!(
-                    target: crate::telemetry::facade::TARGET_SECRETS,
-                    "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
-                );
-                return Err(BootError::refused(format!("cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}")));
+            // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
+            // own error (already redacted at its source) once that fix
+            // lands. Redact this line's own copy of `url` too.
+            //
+            // ADR-0100 D10: `redact_secrets_url`
+            // so a query string never rides along either.
+            //
+            // CORRECTION (hardening fix round 1, 2026-09-28):
+            // 48d94f0's commit message and an
+            // earlier version of this comment claimed userinfo "can no
+            // longer reach this closure at all post-A2" — false as of
+            // that commit: A2 ran only after `url::Url::parse`
+            // succeeded, and an out-of-range port
+            // (`http://user:pass@127.0.0.1:99999`) fails that parse,
+            // silently skipping A2 and reaching this closure with the
+            // userinfo still in `url`. This round's I-1 fix moved A2's
+            // userinfo (and a new query/fragment) check onto the RAW
+            // string, checked before ANY parse attempt, at the top of
+            // `open_openbao_backend` — so the claim is true now, and
+            // this `redact_secrets_url` call is genuinely defense in
+            // depth, not the mechanism, against any future caller of
+            // `open_openbao_backend` that doesn't route through that
+            // check.
+            let url = crate::telemetry::redact_secrets_url(&url);
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
+            );
+            return Err(BootError::refused(format!("cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}")));
         }
     };
     if let Err(e) = backend.ping() {

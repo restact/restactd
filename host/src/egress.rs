@@ -851,13 +851,13 @@ pub(crate) enum EgressBoot {
     /// is configured. No token, no warning, `mediated_call` → `None`.
     Absent,
     /// A misconfiguration that must not boot: the message is printed to
-    /// stderr as one `error:` line and the process exits — **at the default
+    /// stderr as one `error:` line and the host refuses to start — **at the default
     /// `RESTACT_LOG`.** Since ADR-0100 B.6 cluster 4's conversion to a
     /// `tracing::error!(target: TARGET_EGRESS, …)` event (m-1, review
     /// B6-c34.md — this doc previously stated the line unconditionally), an
     /// explicit `RESTACT_LOG` that disables `restact.egress` (e.g. `off`, or
     /// `info,restact.egress=off`) silences this line too, so the process
-    /// still exits 1 but with NO reason on stderr. See ADR-0100 D3 residual
+    /// still refuses to start (exit 1) but with NO reason on stderr. See ADR-0100 D3 residual
     /// (c) for the general operator-silencing posture this falls under.
     Fatal(String),
     /// The feature exists. `warnings` are printed to stderr as `warning:` lines

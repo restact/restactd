@@ -181,18 +181,15 @@ pub(crate) struct LockStripes {
 }
 
 impl LockStripes {
-    /// Stripes keyed by a random per-process seed (no data directory to persist one in).
-    pub(crate) fn new() -> Self {
+    /// Stripes keyed by a random per-process seed (no data directory to persist one in). A fixed
+    /// fallback would make the stripe mapping predictable, so a dead OS random source refuses
+    /// startup; the caller logs it.
+    pub(crate) fn new() -> Result<Self, crate::BootError> {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        // A fixed fallback would make the stripe mapping predictable, so a dead OS random source
-        // stops startup. A panic, not an exit: an embedder can catch it, and `new` has many callers.
         if getrandom::fill(&mut seed[..]).is_err() {
-            #[allow(clippy::panic)]
-            {
-                panic!("fatal: the OS random source failed; cannot seed the lock stripes");
-            }
+            return Err(crate::BootError::refused("the OS random source failed; cannot seed the lock stripes"));
         }
-        Self::with_seed(&seed)
+        Ok(Self::with_seed(&seed))
     }
 
     /// Stripes keyed by `seed` (the data directory's `locks/stripe.key`).
@@ -236,8 +233,8 @@ pub struct InProcessCoordinator {
 }
 
 impl InProcessCoordinator {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self { stripes: LockStripes::new(), store }
+    pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, crate::BootError> {
+        Ok(Self { stripes: LockStripes::new()?, store })
     }
 
     /// A coordinator whose stripe hash is keyed by `seed`.
@@ -667,7 +664,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_lock_array_is_bounded_however_many_keys_are_seen() {
-        let stripes = LockStripes::new();
+        let stripes = LockStripes::new().expect("stripes");
         let mut distinct: Vec<Arc<Mutex<()>>> = Vec::new();
         for n in 0..10_000 {
             let m = stripes.lock_for(&format!("bound/{n}"));
@@ -792,7 +789,7 @@ mod tests {
     }
 
     fn coord() -> InProcessCoordinator {
-        InProcessCoordinator::new(Arc::new(MemStore::new()))
+        InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")
     }
 
     /// Poll `f` until it is true or `ms` elapses; returns whether it became true.
@@ -883,7 +880,7 @@ mod tests {
     #[test]
     fn claim_schedule_single_node_always_wins_and_persists() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = InProcessCoordinator::new(store.clone());
+        let c = InProcessCoordinator::new(store.clone()).expect("coordinator");
         let rec = RegistrationRecord {
             id: "sch-1".into(),
             kind: "schedule".into(),

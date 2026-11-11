@@ -85,7 +85,7 @@ pub(crate) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option
 /// running host wires them (so a deploy and a data-plane DELETE contend on the same object lock),
 /// with an optional native default `(route, owner)` registered first.
 fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>) -> Arc<AppState> {
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     shared_coordinator_state_on(store, coord, native, ObjectBinding::Implicit)
 }
 
