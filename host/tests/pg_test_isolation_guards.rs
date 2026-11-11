@@ -43,7 +43,7 @@ const CONNECT_PATTERNS: &[&str] = &[
     "connect_lazy",
     "connect_sized(",
     "connect_inner(",
-    "connect_with_object_cap(",
+    "connect_with_caps(",
     "connect_worker(",
     "connect_audit(",
     "connect_reown(",
