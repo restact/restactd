@@ -108,7 +108,7 @@ fn a_definition_is_selected_by_its_anchor() {
 #[test]
 fn move_object_owner_moves_stamps_and_skips_a_changed_owner() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     put_obj(store.as_ref(), "a", Some("bob"));
     put_obj(store.as_ref(), "b", Some("carol"));
     put_obj(store.as_ref(), "c", None);
@@ -127,7 +127,7 @@ fn move_object_owner_reports_a_failed_write() {
     let inner: Arc<dyn Store> = Arc::new(MemStore::new());
     let fault = FaultStore::new(inner);
     let store: Arc<dyn Store> = fault.clone();
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     put_obj(store.as_ref(), "a", Some("bob"));
     fault.fail_put_attrs("a");
     assert!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::None).is_err());
@@ -183,7 +183,7 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
     for (p, o) in [("ws/a/y", Some("bob")), ("ws/a", Some("bob")), ("ws/a/s/k", Some("bob")), ("ws/a/x", Some("carol")), ("ws/ab", Some("bob"))] {
         put_obj(store.as_ref(), p, o);
     }
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     (store, co)
 }
 
@@ -244,7 +244,7 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     for p in ["ws/a/1", "ws/a/2", "ws/a/3"] {
         put_obj(store.as_ref(), p, Some("bob"));
     }
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     fault.fail_put_attrs("ws/a/2");
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
     let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors: false, mark: crate::replay_floor::MarkSource::None };
@@ -321,7 +321,7 @@ fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
 #[test]
 fn move_object_owner_moves_the_count_past_the_cap() {
     let store: Arc<dyn Store> = Arc::new(MemStore::with_object_cap(Some(1)));
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     put_obj(store.as_ref(), "a", Some("bob"));
     put_obj(store.as_ref(), "b", Some("alice"));
     assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::None), Ok(true));
@@ -342,7 +342,7 @@ fn run_while_anchor_held(lock_anchors: bool, until_done: bool) -> (String, Strin
     // Verb only: an object move takes its own write lock on `ws/a`, which would block the control too.
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     put_verb(store.as_ref(), "ws/a:z", "bob", false, false);
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
     let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op", lock_anchors, mark: crate::replay_floor::MarkSource::None };
     let (held_tx, held_rx) = channel::<()>();
@@ -395,7 +395,7 @@ fn move_object_owner_stops_when_the_durable_log_cannot_be_read() {
     let inner: Arc<dyn Store> = Arc::new(MemStore::new());
     let fault = FaultStore::new(inner);
     let store: Arc<dyn Store> = fault.clone();
-    let co = InProcessCoordinator::new(store.clone());
+    let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
     put_obj(store.as_ref(), "a", Some("bob"));
     let _log = crate::events::EventBus::with_store(store.clone());
     fault.fail_get_attrs("@events/log");

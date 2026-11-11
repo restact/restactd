@@ -5,6 +5,7 @@ name: >-
   egress
 sources:
   - path: host/src/lib.rs
+  - path: host/src/boot_error.rs
   - path: host/src/server
   - path: host/src/edge_auth.rs
   - path: host/src/sse.rs
@@ -30,7 +31,10 @@ sources:
 # HTTP surface
 
 `host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
-embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`).
+embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`). Both return
+`Result<(), BootError>` (`host/src/boot_error.rs`): every refusal or failure is logged once where it
+happens and the library never exits the process, so the caller maps the error to an exit status
+(`e.into()`, 1).
 `host/src/server/router.rs` holds `build_router` (the route table), `host/src/custom_routes.rs` the
 `custom_route_handler` (adapts embedder routes and resolves the request's principal ONCE, before the
 handler runs — ADR-0094 amendment A1), and `host/src/server/dispatch.rs` `handle_v1`, the

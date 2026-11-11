@@ -36,7 +36,6 @@ substrate for *user-programmable products*.
 ```toml
 [dependencies]
 restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
-anyhow = "1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,
@@ -60,14 +59,18 @@ route) and `references/hostbuilder.md` for the full distilled API.
 use std::sync::Arc;
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let builder = HostBuilder::new()
         .register_native_verb(
             "feed:candidates",
             NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
             Arc::new(|ctx: &mut NativeCtx| Ok(b"[]".to_vec())),
         );
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; mapping the error keeps the exit status and prints nothing more.
+        Err(e) => e.into(),
+    }
 }
 ```
 

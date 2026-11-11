@@ -10910,7 +10910,7 @@ mod tests {
 
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let (tx, rx) = mpsc::channel();
-        let coord = Arc::new(Tap { inner: InProcessCoordinator::new(store.clone()), tx: Mutex::new(tx) });
+        let coord = Arc::new(Tap { inner: InProcessCoordinator::new(store.clone()).expect("coordinator"), tx: Mutex::new(tx) });
         let exec = WasmtimeExecutor::with_backends(
             store,
             coord.clone(),

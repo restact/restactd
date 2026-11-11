@@ -74,7 +74,7 @@ fn node(store: &Arc<dyn Store>, coord: &Arc<dyn Coordinator>) -> Node {
 
 fn pair() -> (Node, Node) {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     (node(&store, &coord), node(&store, &coord))
 }
 
@@ -262,7 +262,7 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
 fn mn_exact_key_deleted_during_wait_is_503() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     let (a, b) = (node(&store, &coord), node(&store, &coord));
     deploy(&a, "mnw:go");
     b.exec.reload_route("mnw:go");
@@ -378,7 +378,7 @@ fn mn_props_concurrent_declarations_one_wins() {
 fn mn_props_conflict_store_error_is_503() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     let (a, b) = (node(&store, &coord), node(&store, &coord));
     two_verbs(&a, &b, "mpe");
     assert_eq!(put_props(&a, "mpe:a", COUNT).0, StatusCode::NO_CONTENT);
@@ -398,7 +398,7 @@ fn mn_props_conflict_store_error_is_503() {
 fn props_declarations_on_one_object_serialize_on_a_single_node() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let n = node(&store, &coord);
     deploy(&n, "mps:a");
     deploy(&n, "mps:b");
@@ -458,7 +458,7 @@ fn mn_instance_write_sees_peer_root_definition() {
 fn mn_instance_write_store_scan_error_is_503() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     let (a, b) = (node(&store, &coord), node(&store, &coord));
     generic_for_bob(&a, &b, "mnq");
     fs.fail_deployment_routes();
@@ -542,7 +542,7 @@ fn mn_unloadable_more_specific_candidate_still_fails_the_write() {
 fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     let (a, b) = (node(&store, &coord), node(&store, &coord));
     deploy(&a, "mnz:go");
     b.exec.reload_route("mnz:go");
@@ -561,7 +561,7 @@ fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
 fn mn_blob_read_fault_on_a_candidate_says_retry() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     let (a, b) = (node(&store, &coord), node(&store, &coord));
     generic_for_bob(&a, &b, "mnb");
     deploy(&a, "mnb/{id}/b/{id}:go");
@@ -577,7 +577,7 @@ fn mn_blob_read_fault_on_a_candidate_says_retry() {
 fn fault_pair() -> (Arc<crate::tests::fault_store_tests::FaultStore>, Node, Node) {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone())));
+    let coord: Arc<dyn Coordinator> = Arc::new(SpanningCoord(InProcessCoordinator::new(store.clone()).expect("coordinator")));
     let (a, b) = (node(&store, &coord), node(&store, &coord));
     (fs, a, b)
 }
@@ -669,7 +669,7 @@ fn mn_out_of_scope_delegation_never_scans() {
 fn props_store_read_error_is_503_not_404() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let n = node(&store, &coord);
     deploy(&n, "pe:go");
     fs.fail_deployment_read("pe:go");
@@ -968,7 +968,7 @@ fn stale_peer_process_isolation_node_syncs_too() {
 fn single_node_verb_write_adds_no_store_read() {
     let fs = FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
-    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let n = node(&store, &coord);
     deploy(&n, "sp10:go");
     let before = fs.deployment_reads();
