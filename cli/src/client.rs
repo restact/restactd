@@ -277,8 +277,7 @@ impl Client {
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)

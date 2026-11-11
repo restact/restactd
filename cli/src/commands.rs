@@ -625,7 +625,7 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         let mut doc = json!({ "status": r.status, "contentType": r.content_type });
         doc[key] = value;
         if let Some(l) = &r.location {
-            doc["location"] = json!(l);
+            doc["location"] = json!(sanitize_line(l));
         }
         print_json(&doc);
         return Ok(());

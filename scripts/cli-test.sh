@@ -325,7 +325,8 @@ def resp_spec():
         f = open(ctrl + ".resp").read().rstrip("\n").split("\t", 3)
     except OSError:
         return None
-    return (int(f[0]), f[1], f[2], f[3]) if len(f) == 4 else None
+    # The header goes out as raw UTF-8 bytes: send_header encodes latin-1, so map each byte to one char.
+    return (int(f[0]), f[1], f[2].encode("utf-8").decode("latin-1"), f[3]) if len(f) == 4 else None
 def read_body(h):
     if h.headers.get("Transfer-Encoding", "").lower() == "chunked":
         out = b""
@@ -2273,8 +2274,8 @@ own_error() { # own_error LABEL STATUS
   rc_is "$1: exit 1" 1
   err_has "$1: the verb answered $2" "the verb answered $2"
 }
-not_own_error() { # not_own_error LABEL STATUS
-  rc_is "$1: exit 1" 1
+not_own_error() { # not_own_error LABEL STATUS [EXIT]; a 401 is the host's authentication exit, 4
+  rc_is "$1: exit ${3:-1}" "${3:-1}"
   err_has "$1: HTTP $2" "HTTP $2"
   all_hasnt "$1: not presented as the verb's own error" "the verb answered"
 }
@@ -2385,10 +2386,23 @@ cli call hooks:recv --input x
 rc_is "a 303 to another origin" 0
 err_has "the cross-origin Location is printed" "http://127.0.0.1:$P2/landing"
 eq "...and not followed (the landing server got nothing)" "$n2" "$(hits "$P2")"
+# hyper refuses a response with a raw C0 byte in a header, so that fixture only has to fail cleanly.
 fresp 303 text/plain $'/x\x1b[31mred\x07\x7f/end' ""
 cli call hooks:recv --input x
-rc_is "a Location holding control bytes" 0
-clean_of "the Location is sanitized"
+[ "$RC" -ne 0 ] && ok "a Location holding raw C0 bytes is not a success (exit $RC)" || bad "a Location holding raw C0 bytes exited 0"
+case "$OUT$ERR" in *$'\x1b'*|*$'\x07'*|*$'\x7f'*) bad "raw C0 bytes reached stdout or stderr" ;; *) ok "no raw 0x1b, 0x07 or 0x7f on stdout or stderr" ;; esac
+# Bytes hyper passes through: U+009B (CSI) and U+202E (a bidi override) must not reach the terminal raw.
+loc_clean() { # loc_clean LABEL
+  has_ctl "$OUT$ERR" && bad "$1: a control character reached the output raw" || ok "$1: no raw control character"
+  case "$OUT$ERR" in *$'\xe2\x80\xae'*) bad "$1: a raw U+202E reached the output" ;; *) ok "$1: no raw U+202E" ;; esac
+}
+fresp 303 text/plain $'/x\xc2\x9b31m/a\xe2\x80\xaeb/end' ""
+cli call hooks:recv --input x
+rc_is "a Location holding U+009B and U+202E" 0
+loc_clean "Location (human)"
+cli --json call hooks:recv --input x
+rc_is "--json on a Location holding U+009B and U+202E" 0
+loc_clean "Location (--json)"
 fresp_clear
 
 say "HTTP verbs: call --header is checked against the declared list when discovery lists the verb"
@@ -2486,7 +2500,7 @@ not_own_error "a 500 in a declared type" 500
 for st in 401 412 429; do
   fresp "$st" text/plain "" "nope"
   cli call hooks:recv --input x
-  not_own_error "a $st in a declared type (the host's, not one of the verb's statuses)" "$st"
+  not_own_error "a $st in a declared type (the host's, not one of the verb's statuses)" "$st" "$([ "$st" = 401 ] && echo 4 || echo 1)"
 done
 fresp 409 text/html "" "<p>conflict</p>"
 cli call hooks:recv --input x
