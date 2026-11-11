@@ -189,4 +189,43 @@ mod tests {
         // The runtime build has no compiler, so only the compiler build can also compile with it.
         assert!(engine().is_ok());
     }
+
+    /// A core-module-only component: the proposal under test lives in `module_body`.
+    #[cfg(feature = "compiler")]
+    fn with_module(module_body: &str) -> Vec<u8> {
+        wat::parse_str(format!("(component (core module {module_body}))")).unwrap()
+    }
+
+    /// The engine the runner builds, not the constants, is what decides which proposals a verb may
+    /// use: a pinned-off proposal that Wasmtime leaves on by default must still be refused.
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn the_engine_refuses_every_pinned_off_proposal_a_module_can_express() {
+        let engine = engine().unwrap();
+        let control = with_module("(memory 1) (func (result i32) i32.const 0)");
+        // pulley32 code cannot be loaded on a 64-bit host, so the check cross-compiles only.
+        engine.precompile_component(&control).expect("the control compiles");
+        let cases = [
+            (
+                "function references",
+                "(type $t (func (result i32))) (func $f (type $t) i32.const 7) (elem declare func $f)
+                 (func (result i32) (call_ref $t (ref.func $f)))",
+            ),
+            (
+                "typed function reference table type",
+                "(type $t (func)) (func $f (type $t)) (table 1 (ref null $t)) (elem declare func $f)",
+            ),
+            ("exceptions", "(tag $e) (func (block $b (try_table (catch_all $b) (throw $e))))"),
+            ("wide arithmetic", "(func (result i32) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128 drop drop i32.const 0)"),
+            ("threads: shared memory", "(memory 1 1 shared)"),
+            ("threads: atomics", "(memory 1) (func (result i32) (i32.atomic.load (i32.const 0)))"),
+        ];
+        for (name, body) in cases {
+            let wasm = with_module(body);
+            assert!(
+                engine.precompile_component(&wasm).is_err(),
+                "the runner's engine compiled a component that uses {name}"
+            );
+        }
+    }
 }

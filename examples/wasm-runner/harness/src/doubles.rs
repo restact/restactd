@@ -24,6 +24,9 @@ impl Trace {
 
 type ComposeFn = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, Failure> + Send>;
 
+/// One object a `query` answers with: its path, its properties and its order value.
+pub type QueryObject = (String, Vec<(String, object::PropertyValue)>, object::PropertyValue);
+
 /// The answers the doubles give.
 pub struct Doubles {
     pub trace: Trace,
@@ -41,7 +44,7 @@ pub struct Doubles {
     pub blob: Option<(String, Vec<u8>)>,
     pub shape_at: (Vec<String>, Vec<String>, Vec<String>),
     /// Objects a `query` answers with; the cursor is the last one's order value and path.
-    pub query_objects: Vec<(String, Vec<(String, object::PropertyValue)>, object::PropertyValue)>,
+    pub query_objects: Vec<QueryObject>,
     pub completion_text: String,
     pub usd_micros: Option<u64>,
     /// When set, every call that can fail answers this error (after it is traced).

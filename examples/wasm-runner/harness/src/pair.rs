@@ -34,6 +34,7 @@ impl Pair {
         // The runners are wasm built for the host's own use, not untrusted uploads: fuel is off,
         // and a deep native stack is provided by the call thread.
         c.consume_fuel(false);
+        c.allocation_strategy(wasmtime::InstanceAllocationStrategy::OnDemand);
         c.async_stack_size(32 * 1024 * 1024);
         c.max_wasm_stack(16 * 1024 * 1024);
         let engine = engine::ticking(Engine::new(&c).map_err(|e| format!("outer engine: {e:#}"))?);

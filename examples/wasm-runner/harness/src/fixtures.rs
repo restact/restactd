@@ -167,7 +167,7 @@ pub fn oob_component() -> Vec<u8> {
 }
 
 /// A verb component around one core `invoke` body (a WAT func with two i32 params returning i32).
-fn core_verb(extra_fields: &str, body: &str) -> Vec<u8> {
+pub fn core_verb(extra_fields: &str, body: &str) -> Vec<u8> {
     wat(&format!(
         r#"(component
   (core module $m
@@ -236,3 +236,29 @@ pub fn compiled(wasm: &[u8]) -> Envelope {
 /// Fuel and memory generous enough for any fixture below the ceilings.
 pub const FUEL: u64 = 10_000_000_000;
 pub const MEMORY: u64 = 64 * 1024 * 1024;
+
+/// A verb component that also holds `modules` core instances of one module with `globals` i64
+/// globals each. A global costs 16 bytes of instance state, so the pool's 1 MiB limits are reached
+/// by count, not by bytes of component.
+pub fn globals_component(globals: usize, modules: usize) -> Vec<u8> {
+    let mut s = String::from("(component (core module $g ");
+    for _ in 0..globals {
+        s.push_str("(global i64 (i64.const 0))");
+    }
+    s.push(')');
+    for _ in 0..modules {
+        s.push_str("(core instance (instantiate $g))");
+    }
+    s.push_str(INVOKE_FIELDS);
+    s.push(')');
+    wat(&s)
+}
+
+/// A verb whose `invoke` has a very long name and recurses a few frames before `unreachable`.
+pub fn long_named_trap(name_len: usize) -> Vec<u8> {
+    let name = "N".repeat(name_len);
+    core_verb(
+        &format!("(func ${name} (param i32) (if (local.get 0) (then (call ${name} (i32.sub (local.get 0) (i32.const 1)))) (else unreachable)))"),
+        &format!("(call ${name} (i32.const 40)) i32.const 0"),
+    )
+}

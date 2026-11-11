@@ -5,15 +5,17 @@ use std::time::Duration;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use wasmtime::component::{HasSelf, Linker, ResourceTable};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, Trap};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::bindings::{rest_act::plugin, PluginObjectComposeEventLlmPre};
 use crate::doubles::{Doubles, Trace};
 
 /// restactd's engine shape (`wasm_exec/lifecycle.rs`): the component model, fuel and epoch
-/// metering, and the pinned proposal surface of ADR-0082. The pooling allocator is left out; it
-/// changes how memory is reserved, not what a verb can do.
+/// metering, the pinned proposal surface of ADR-0082 and the pooling allocator. The pool is part of
+/// what restactd accepts: it refuses at compile time a module with more than one memory or table
+/// and an instance that needs more than its per-instance size, so an oracle without it is looser than
+/// restactd.
 pub fn restactd_config() -> Config {
     let mut c = Config::new();
     c.wasm_component_model(true);
@@ -26,6 +28,14 @@ pub fn restactd_config() -> Config {
     c.wasm_component_model_async(false);
     c.wasm_threads(false);
     c.max_wasm_stack(1024 * 1024);
+    let mut pool = PoolingAllocationConfig::default();
+    pool.total_component_instances(1000);
+    pool.total_core_instances(1000);
+    pool.total_memories(256);
+    pool.total_tables(256);
+    pool.table_elements(100_000);
+    pool.max_memory_size(512 * 1024 * 1024);
+    c.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     c
 }
 
@@ -361,5 +371,10 @@ fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow)) {
         return Inv::new("memory-limit", "memory limit exceeded");
     }
-    Inv::new("trap", &format!("{e:#}"))
+    // restactd words a trap by its Wasmtime code alone, never the backtrace, which carries the
+    // verb's own function names.
+    match e.downcast_ref::<Trap>() {
+        Some(t) => Inv::new("trap", &format!("{t:?}")),
+        None => Inv::new("trap", &e.to_string()),
+    }
 }

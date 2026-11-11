@@ -193,13 +193,14 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_counts_memories_per_core_module_including_imports() {
+    fn the_walk_counts_defined_memories_per_core_module_as_the_pool_does() {
         let one = component(r#"(core module (memory 1))"#);
         assert_eq!(walk(&one).unwrap().most_memories_in_a_module, 1);
         let two = component(r#"(core module (memory 1) (memory 1))"#);
         assert_eq!(walk(&two).unwrap().most_memories_in_a_module, 2);
         let imported = component(r#"(core module (import "a" "m" (memory 1)) (memory 1))"#);
-        assert_eq!(walk(&imported).unwrap().most_memories_in_a_module, 2);
+        // The pool's limit counts defined memories only, so an imported one is not counted.
+        assert_eq!(walk(&imported).unwrap().most_memories_in_a_module, 1);
         // Two modules with one memory each are fine: the pool's limit is per module.
         let split = component(r#"(core module (memory 1)) (core module (memory 1))"#);
         assert_eq!(walk(&split).unwrap().most_memories_in_a_module, 1);

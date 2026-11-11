@@ -19,6 +19,12 @@ use crate::frame::{self, MAX_COMPONENT_BYTES};
 const ALLOWED_PREFIXES: &[&str] = &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
 
+/// The instance a linker failure names, as restactd's deploy reads it out of Wasmtime's text.
+fn unlinked_import(text: &str) -> String {
+    let quoted = |after: &str| text.find(after).and_then(|i| text[i + after.len()..].strip_prefix(" `")?.split('`').next()).map(str::to_string);
+    quoted("component imports instance").unwrap_or_else(|| text.to_string())
+}
+
 pub struct Direct {
     engine: Engine,
 }
@@ -47,6 +53,11 @@ impl Direct {
             if !allowed || undefined {
                 return Err(Inv::new("disallowed-import", &frame::disallowed_import_message(name)));
             }
+        }
+        // restactd's link check: an interface or member the host's linker lacks is refused by name.
+        let linked = engine::linker(&self.engine).and_then(|l| l.instantiate_pre(&component));
+        if let Err(e) = linked {
+            return Err(Inv::new("disallowed-import", &frame::disallowed_import_message(&unlinked_import(&format!("{e:#}")))));
         }
         Ok(component)
     }
