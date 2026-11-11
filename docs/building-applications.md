@@ -73,7 +73,7 @@ no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow:
 `Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
 setting, an unusable store, an interlock) or a runtime failure (a bind that fails) is logged once
 and comes back as the error, whose `exit_code()` is 1. Call `run` once per process: telemetry and the
-isolation label are process-global, so a second call after a failure keeps the first call's. Map it with `fn main() -> ExitCode`, as above. Returning the `Result` from `main`
+isolation label are process-global, so a second call after a failure keeps the first call's. Map the error with `fn main() -> ExitCode`, as above. Returning the `Result` from `main`
 would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).

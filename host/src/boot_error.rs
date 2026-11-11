@@ -76,7 +76,7 @@ impl std::error::Error for BootError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             Kind::Refused(_) => None,
-            Kind::Runtime(e) => Some(e.as_ref()),
+            Kind::Runtime(e) => e.source(),
         }
     }
 }
@@ -100,5 +100,22 @@ impl From<std::io::Error> for BootError {
 impl From<BootError> for ExitCode {
     fn from(e: BootError) -> Self {
         e.exit_code()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runtime_error_shows_its_top_message_once_down_the_chain() {
+        let e = BootError::from(anyhow::anyhow!("inner cause").context("top message"));
+        let mut chain = vec![e.to_string()];
+        let mut src = std::error::Error::source(&e);
+        while let Some(s) = src {
+            chain.push(s.to_string());
+            src = s.source();
+        }
+        assert_eq!(chain, ["top message", "inner cause"]);
     }
 }

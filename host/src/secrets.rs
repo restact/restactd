@@ -623,30 +623,8 @@ fn open_openbao_backend(url: String) -> Result<Option<Arc<dyn SecretsBackend>>, 
     let backend = match crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file) {
         Ok(b) => b,
         Err(e) => {
-            // ADR-0100 D10: `url` may carry a
-            // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
-            // own error (already redacted at its source) once that fix
-            // lands. Redact this line's own copy of `url` too.
-            //
-            // ADR-0100 D10: `redact_secrets_url`
-            // so a query string never rides along either.
-            //
-            // CORRECTION (hardening fix round 1, 2026-09-28):
-            // 48d94f0's commit message and an
-            // earlier version of this comment claimed userinfo "can no
-            // longer reach this closure at all post-A2" — false as of
-            // that commit: A2 ran only after `url::Url::parse`
-            // succeeded, and an out-of-range port
-            // (`http://user:pass@127.0.0.1:99999`) fails that parse,
-            // silently skipping A2 and reaching this closure with the
-            // userinfo still in `url`. This round's I-1 fix moved A2's
-            // userinfo (and a new query/fragment) check onto the RAW
-            // string, checked before ANY parse attempt, at the top of
-            // `open_openbao_backend` — so the claim is true now, and
-            // this `redact_secrets_url` call is genuinely defense in
-            // depth, not the mechanism, against any future caller of
-            // `open_openbao_backend` that doesn't route through that
-            // check.
+            // `url` may carry userinfo or a query if a caller skipped the raw-string check at the top
+            // of `open_openbao_backend`, so redact it before logging (ADR-0100 D10).
             let url = crate::telemetry::redact_secrets_url(&url);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,

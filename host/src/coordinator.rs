@@ -180,14 +180,32 @@ pub(crate) struct LockStripes {
     key: ring::hmac::Key,
 }
 
+/// The OS random source failed, so the lock stripes cannot be seeded unpredictably.
+#[derive(Debug)]
+pub(crate) struct RandomSourceError;
+
+impl std::fmt::Display for RandomSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the OS random source failed; cannot seed the lock stripes")
+    }
+}
+
+impl std::error::Error for RandomSourceError {}
+
+impl From<RandomSourceError> for std::io::Error {
+    fn from(e: RandomSourceError) -> Self {
+        std::io::Error::other(e)
+    }
+}
+
 impl LockStripes {
     /// Stripes keyed by a random per-process seed (no data directory to persist one in). A fixed
     /// fallback would make the stripe mapping predictable, so a dead OS random source refuses
     /// startup; the caller logs it.
-    pub(crate) fn new() -> Result<Self, crate::BootError> {
+    pub(crate) fn new() -> Result<Self, RandomSourceError> {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         if getrandom::fill(&mut seed[..]).is_err() {
-            return Err(crate::BootError::refused("the OS random source failed; cannot seed the lock stripes"));
+            return Err(RandomSourceError);
         }
         Ok(Self::with_seed(&seed))
     }
@@ -233,7 +251,7 @@ pub struct InProcessCoordinator {
 }
 
 impl InProcessCoordinator {
-    pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, crate::BootError> {
+    pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, RandomSourceError> {
         Ok(Self { stripes: LockStripes::new()?, store })
     }
 

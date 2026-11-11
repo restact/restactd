@@ -93,7 +93,7 @@ fn worker_refusal_without_the_ancestry_guard_prints_once_in_an_embedder() {
 
 #[test]
 fn unreadable_openapi_spec_is_one_fatal_line_in_an_embedder() {
-    let (code, err) = embedder(&[("RESTACT_BIND", "127.0.0.1:9791"), ("RESTACT_OPENAPI_SPEC", "/nonexistent.yaml")]);
+    let (code, err) = embedder(&[("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_OPENAPI_SPEC", "/nonexistent.yaml")]);
     assert_eq!(code, Some(1), "exit code; stderr: {err}");
     let fatal = err.lines().filter(|l| l.contains("fatal:") && l.contains("RESTACT_OPENAPI_SPEC")).count();
     assert_eq!(fatal, 1, "one fatal line naming the setting; stderr: {err}");
@@ -101,7 +101,7 @@ fn unreadable_openapi_spec_is_one_fatal_line_in_an_embedder() {
 
 #[test]
 fn unreadable_openapi_spec_adds_no_error_line_in_the_binary() {
-    let (code, err) = binary(&[("RESTACT_BIND", "127.0.0.1:9792"), ("RESTACT_OPENAPI_SPEC", "/nonexistent.yaml")]);
+    let (code, err) = binary(&[("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_OPENAPI_SPEC", "/nonexistent.yaml")]);
     assert_eq!(code, Some(1), "exit code; stderr: {err}");
     assert_eq!(count(&err, "RESTACT_OPENAPI_SPEC"), 1, "one line naming the setting; stderr: {err}");
     assert!(err.contains("fatal:"), "logged as fatal; stderr: {err}");
@@ -110,7 +110,7 @@ fn unreadable_openapi_spec_adds_no_error_line_in_the_binary() {
 
 #[test]
 fn junk_per_principal_cap_is_one_fatal_line_in_an_embedder() {
-    let (code, err) = embedder(&[("RESTACT_BIND", "127.0.0.1:9793"), ("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", "junk")]);
+    let (code, err) = embedder(&[("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", "junk")]);
     assert_eq!(code, Some(1), "exit code; stderr: {err}");
     let fatal = err.lines().filter(|l| l.contains("fatal:") && l.contains("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL")).count();
     assert_eq!(fatal, 1, "one fatal line naming the setting; stderr: {err}");
@@ -118,9 +118,20 @@ fn junk_per_principal_cap_is_one_fatal_line_in_an_embedder() {
 
 #[test]
 fn junk_per_principal_cap_adds_no_error_line_in_the_binary() {
-    let (code, err) = binary(&[("RESTACT_BIND", "127.0.0.1:9794"), ("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", "junk")]);
+    let (code, err) = binary(&[("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", "junk")]);
     assert_eq!(code, Some(1), "exit code; stderr: {err}");
     assert_eq!(count(&err, "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL"), 1, "one line naming the setting; stderr: {err}");
     assert!(err.contains("fatal:"), "logged as fatal; stderr: {err}");
+    no_error_line(&err);
+}
+
+#[test]
+fn binary_on_an_occupied_port_prints_one_fatal_line_and_no_error_line() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap().to_string();
+    let (code, err) = binary(&[("RESTACT_BIND", &bind)]);
+    assert_eq!(code, Some(1), "exit code; stderr: {err}");
+    let fatal = err.lines().filter(|l| l.contains("fatal:") && l.contains("in use")).count();
+    assert_eq!(fatal, 1, "exactly one fatal line; stderr: {err}");
     no_error_line(&err);
 }

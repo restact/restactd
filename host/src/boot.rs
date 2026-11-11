@@ -82,6 +82,10 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
                     data_dir_lock: None,
                 });
             }
+            // The database connected; the stripes' own seeding failed, which is not the URL's fault.
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<coordinator::RandomSourceError>()) => {
+                return Err(fatal_random_source(&e));
+            }
             Err(e) => {
                 tracing::error!(
                     target: telemetry::facade::TARGET_BOOT,
@@ -252,14 +256,14 @@ fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> BootError {
     BootError::refused(format!("cannot establish cross-process object-write locks: {e}"))
 }
 
-/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
-/// remedy is the file's, not the isolation setting (ADR-0072).
 /// The OS random source failed while seeding the in-process lock stripes.
-fn fatal_random_source(e: BootError) -> BootError {
+fn fatal_random_source(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-    e
+    BootError::refused(e)
 }
 
+/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// remedy is the file's, not the isolation setting (ADR-0072).
 fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> BootError {
     tracing::error!(
         target: telemetry::facade::TARGET_BOOT,
@@ -324,7 +328,7 @@ pub(crate) fn select_fs_coordinator(
         }
         _ => match InProcessCoordinator::new(store) {
             Ok(c) => Ok(Arc::new(c)),
-            Err(e) => Err(fatal_random_source(e)),
+            Err(e) => Err(fatal_random_source(&e)),
         },
     }
 }

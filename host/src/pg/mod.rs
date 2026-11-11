@@ -349,7 +349,7 @@ fn connect_inner(
     };
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
-        coordinator: Arc::new(PgCoordinator::new(backend.clone()).map_err(io::Error::other)?),
+        coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
         shared: Arc::new(PgSharedState::new(backend.clone())),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
@@ -440,7 +440,7 @@ pub fn connect_worker(url: &str, object_cap: Option<u64>, storage_cap: Option<u6
     let backend = PgBackend::connect_worker(url)?;
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
-        coordinator: Arc::new(PgCoordinator::new(backend).map_err(io::Error::other)?),
+        coordinator: Arc::new(PgCoordinator::new(backend)?),
     })
 }
 
@@ -503,7 +503,7 @@ pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
     }
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
-        coordinator: Arc::new(PgCoordinator::new(backend).map_err(io::Error::other)?),
+        coordinator: Arc::new(PgCoordinator::new(backend)?),
     })
 }
 
