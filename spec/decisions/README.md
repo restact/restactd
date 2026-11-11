@@ -20,7 +20,7 @@ summary: >-
 - `withdrawn`: was accepted, no longer applies, and nothing replaces it.
 - `superseded`: replaced by the ADRs in `superseded-by`; the body is a short stub.
 
-ADR-0104 is reserved (held by an open proposal) and has no file here.
+ADR-0104 is reserved (held by an open proposal) and has no file here. Its general `outbound` interface is not the chosen shape; [ADR-0095](0095-typed-connectors-llm.md) D1 (typed interfaces per kind, `webhook.post` first) is (Chris, 2026-11-10).
 
 The table below is generated from the frontmatter by `python3 scripts/adr-index.py --write`; do not
 edit it by hand. `make adr-check` (part of `make ci` and CI) lints every ADR and fails if the table
