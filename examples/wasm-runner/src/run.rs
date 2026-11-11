@@ -10,7 +10,7 @@ use crate::frame;
 use crate::inner::rest_act::plugin::{compose, host, types};
 use crate::inner::PluginObjectComposeEventLlm;
 use crate::limits::Limiter;
-use crate::stub_host::trap_interfaces;
+use crate::stub_host::{stub_wasi, trap_interfaces};
 use crate::rest_act::plugin::{compose as outer_compose, host as outer_host};
 
 /// Forwards the interfaces a verb is granted to the host's own imports. A runner code an import hands
@@ -63,32 +63,38 @@ fn classify(limiter: &Limiter, e: &wasmtime::Error) -> Failure {
         Some(Trap::OutOfFuel) => err(CPU_BUDGET, "CPU budget exhausted"),
         // The wasm stack is bounded guest memory, so unbounded recursion is a memory overrun.
         Some(Trap::StackOverflow) => err(MEMORY_LIMIT, "memory limit exceeded"),
-        _ => err(TRAP, format!("{e:#}")),
+        // A trap is named as restactd names it, without the backtrace and the verb's function names.
+        Some(trap) => err(TRAP, format!("{trap:?}")),
+        None => err(TRAP, codes::cut(format!("{e:#}"))),
     }
 }
 
-pub fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, Failure> {
-    let internal = |e: wasmtime::Error| err(INTERNAL, format!("{e:#}"));
-    let header = frame::parse_run_header(script)?;
+/// `frame` is the whole outer frame, `input` the part already split off it, so the input is never copied.
+pub fn run(frame: Vec<u8>, input: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let internal = |e: wasmtime::Error| err(INTERNAL, codes::cut(format!("{e:#}")));
+    let header = frame::parse_run_header(&frame[frame::OUTER_PREFIX..])?;
     let engine = config::engine()?;
     let component = artifact::load_artifact(&engine, &header.expected_sha256, header.artifact)?;
+    let (fuel, memory) = (header.fuel, header.memory);
+    // Wasmtime holds its own copy of the artifact now.
+    drop(frame);
 
-    let max_memory = usize::try_from(header.memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
+    let max_memory = usize::try_from(memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
     let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() } });
     store.limiter(|s| &mut s.limiter);
-    store.set_fuel(header.fuel).map_err(internal)?;
+    store.set_fuel(fuel).map_err(internal)?;
 
     let mut linker = Linker::<RunState>::new(&engine);
     PluginObjectComposeEventLlm::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, |s: &mut RunState| &mut s.host).map_err(internal)?;
-    // Inner WASI is not provided yet: whatever remains is linked as a trap.
-    linker.define_unknown_imports_as_traps(&component).map_err(internal)?;
+    // Inner WASI is not provided yet: its imports link as traps. `rest-act:` members are never stubbed.
+    stub_wasi(&mut linker, &engine, &component).map_err(internal)?;
 
     let verb = match PluginObjectComposeEventLlm::instantiate(&mut store, &component, &linker) {
         Ok(v) => v,
         Err(e) if store.data().limiter.denied() || e.downcast_ref::<Trap>().is_some() => return Err(classify(&store.data().limiter, &e)),
         Err(e) => return Err(internal(e)),
     };
-    match verb.call_invoke(&mut store, &input.to_vec()) {
+    match verb.call_invoke(&mut store, &input) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) => Err(codes::gate(&store.data().host.handed, e.code, e.message)),
         Err(e) => Err(classify(&store.data().limiter, &e)),

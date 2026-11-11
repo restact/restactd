@@ -6,7 +6,8 @@
 //!
 //! | restactd pool total                              | enforced by                       |
 //! |--------------------------------------------------|-----------------------------------|
-//! | `total_component_instances`, `total_core_instances` | `instances()`                  |
+//! | `total_core_instances`                           | `instances()`                     |
+//! | `total_component_instances`                      | none: a store holds one component |
 //! | `total_memories`                                 | `memories()`                      |
 //! | `total_tables`                                   | `tables()`                        |
 //! | `table_elements`                                 | `table_growing` (all tables)      |

@@ -9,7 +9,7 @@ use crate::inner::rest_act::plugin::{compose, host, types};
 pub struct StubHost;
 
 pub(crate) fn never<T>() -> wasmtime::Result<T> {
-    Err(wasmtime::Error::msg("the compiler build never runs a verb"))
+    Err(wasmtime::Error::msg("this runner does not provide that interface"))
 }
 
 /// Implements `object`, `event`, `identity` and `llm` for `$t` as traps. The runtime build uses it
@@ -140,12 +140,66 @@ impl compose::Host for StubHost {
     }
 }
 
-/// Define the six host interfaces on `linker` as stubs, and every other import the component
-/// declares (inner WASI) as a trap, so the world check sees a complete linker.
+/// The linker for the world check: the six host interfaces as typed stubs, and inner WASI as traps.
+/// `rest-act:` imports are never stubbed, so a member or version the host lacks fails to link.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub fn world_linker(engine: &wasmtime::Engine, component: &wasmtime::component::Component) -> wasmtime::Result<Linker<StubHost>> {
     let mut linker = Linker::<StubHost>::new(engine);
     crate::inner::PluginObjectComposeEventLlm::add_to_linker::<_, wasmtime::component::HasSelf<StubHost>>(&mut linker, |s| s)?;
-    linker.define_unknown_imports_as_traps(component)?;
+    stub_wasi(&mut linker, engine, component)?;
     Ok(linker)
+}
+
+/// Define every `wasi:` import the component declares as a function that traps, so the component
+/// links. Wasmtime's own `define_unknown_imports_as_traps` would also stub unknown `rest-act:`
+/// members, which restactd's linker refuses.
+pub fn stub_wasi<T: 'static>(
+    linker: &mut Linker<T>,
+    engine: &wasmtime::Engine,
+    component: &wasmtime::component::Component,
+) -> wasmtime::Result<()> {
+    use wasmtime::component::types::ComponentItem;
+    use wasmtime::component::{LinkerInstance, ResourceType};
+
+    fn item<T: 'static>(
+        at: &mut LinkerInstance<'_, T>,
+        seen: &mut Vec<ResourceType>,
+        engine: &wasmtime::Engine,
+        parent: &str,
+        name: &str,
+        it: ComponentItem,
+    ) -> wasmtime::Result<()> {
+        match it {
+            ComponentItem::ComponentFunc(_) => {
+                let full = format!("{parent}#{name}");
+                at.func_new(name, move |_, _, _, _| Err(wasmtime::Error::msg(format!("wasi import `{full}` is not provided"))))?;
+            }
+            ComponentItem::Resource(ty) => {
+                // The first definition of a resource fixes it; later aliases refer to that one.
+                if !seen.contains(&ty) {
+                    seen.push(ty);
+                    at.resource(name, ResourceType::host::<()>(), |_, _| Ok(()))?;
+                }
+            }
+            ComponentItem::ComponentInstance(inner) => {
+                let mut sub = at.instance(name)?;
+                for (n, i) in inner.exports(engine) {
+                    item(&mut sub, seen, engine, name, n, i.ty)?;
+                }
+            }
+            ComponentItem::Type(_) => {}
+            ComponentItem::CoreFunc(_) | ComponentItem::Module(_) | ComponentItem::Component(_) => {
+                return Err(wasmtime::Error::msg(format!("wasi import `{parent}#{name}` is not an instance, function or resource")));
+            }
+        }
+        Ok(())
+    }
+
+    let mut seen = Vec::new();
+    for (name, it) in component.component_type().imports(engine) {
+        if name.starts_with("wasi:") {
+            item(&mut linker.root(), &mut seen, engine, "", name, it.ty)?;
+        }
+    }
+    Ok(())
 }

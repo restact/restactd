@@ -12,26 +12,47 @@ pub fn err(code: &str, message: impl Into<String>) -> Failure {
     Failure { code: code.to_string(), message: message.into() }
 }
 
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const CPU_BUDGET: &str = "cpu-budget";
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MEMORY_LIMIT: &str = "memory-limit";
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const TRAP: &str = "trap";
 pub const INTERNAL: &str = "internal";
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const INVALID_INPUT: &str = "invalid-input";
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub const INVALID_COMPONENT: &str = "invalid-component";
 pub const DISALLOWED_IMPORT: &str = "disallowed-import";
 
+/// Wasmtime's text, cut so one hostile component cannot return a megabyte of error.
+pub fn cut(mut s: String) -> String {
+    const MAX_MESSAGE: usize = 1024;
+    if s.len() > MAX_MESSAGE {
+        let mut at = MAX_MESSAGE;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.truncate(at);
+    }
+    s
+}
+
 /// The codes only this runner may attest.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MINTED: [&str; 4] = [CPU_BUDGET, MEMORY_LIMIT, TRAP, INTERNAL];
 
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub fn is_minted(code: &str) -> bool {
     MINTED.contains(&code)
 }
 
 /// The runner codes a forwarded import handed the verb during this frame.
 #[derive(Default)]
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub struct Handed(BTreeSet<(String, String)>);
 
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 impl Handed {
     /// Record an import's error; only a runner code can license a verb to raise it.
     pub fn note(&mut self, code: &str, message: &str) {
@@ -47,6 +68,7 @@ impl Handed {
 
 /// A verb's own `Err(code, message)`. A runner code passes only when a forwarded import handed the
 /// verb that exact pair in this frame; otherwise it is a forgery and answers `invalid-input`.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub fn gate(handed: &Handed, code: String, message: String) -> Failure {
     if is_minted(&code) && !handed.holds(&code, &message) {
         return err(INVALID_INPUT, format!("the verb raised '{code}', a code only the host may raise: {message}"));

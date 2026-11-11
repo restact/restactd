@@ -2,7 +2,7 @@
 //! the settings and the Cargo feature set match, so the compiler and the runner call this function
 //! and nothing else. `wasm-runner.json` records every value below and a unit test holds the two
 //! together, so neither can change alone.
-use wasmtime::{Config, Engine};
+use wasmtime::{Config, Engine, WasmFeatures};
 
 use crate::codes::{err, Failure, INTERNAL};
 
@@ -37,16 +37,20 @@ pub const PROPOSALS: [(&str, bool); 7] = [
     ("wasm_threads", false),
 ];
 
-/// A proposal pinned off whose setter needs a Cargo feature this crate leaves out cannot be on, and
-/// has no setter to call; `wasm-runner.json` lists the features, and a unit test holds them.
+/// Every proposal goes through `wasm_features`, never a skipped call: Wasmtime's defaults leave
+/// typed function references on, and their own setter needs a Cargo feature this crate leaves out.
 fn set_proposal(config: &mut Config, name: &str, on: bool) -> Result<(), Failure> {
-    match name {
-        "wasm_component_model" => config.wasm_component_model(on),
-        "wasm_gc" => config.wasm_gc(on),
-        "wasm_wide_arithmetic" => config.wasm_wide_arithmetic(on),
-        "wasm_function_references" | "wasm_exceptions" | "wasm_component_model_async" | "wasm_threads" if !on => config,
-        other => return Err(err(INTERNAL, format!("cannot set proposal {other} to {on}"))),
+    let flag = match name {
+        "wasm_component_model" => WasmFeatures::COMPONENT_MODEL,
+        "wasm_gc" => WasmFeatures::GC,
+        "wasm_function_references" => WasmFeatures::FUNCTION_REFERENCES,
+        "wasm_exceptions" => WasmFeatures::EXCEPTIONS,
+        "wasm_wide_arithmetic" => WasmFeatures::WIDE_ARITHMETIC,
+        "wasm_component_model_async" => WasmFeatures::CM_ASYNC,
+        "wasm_threads" => WasmFeatures::THREADS,
+        other => return Err(err(INTERNAL, format!("unknown proposal {other}"))),
     };
+    config.wasm_features(flag, on);
     Ok(())
 }
 

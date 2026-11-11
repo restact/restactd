@@ -159,11 +159,7 @@ PY
   fi
 fi
 
-# The wasm-runner (ADR-0162): its own crate, so its own count. Exactly two allows (artifact.rs, the one
-# `deserialize`; platform.rs, the custom-platform C API and the component export glue), `unsafe` only
-# in those two files, the only `deserialize` call in artifact.rs and no other way to load precompiled
-# code, a SAFETY: comment in each, and unsafe_code = "deny" in the manifest. Lexical like the section
-# above (the lexer is the same); only src/ is read, because the harness beside it is its own crate.
+# The wasm-runner's two allows and its one `deserialize` (ADR-0162); lexical, src/ only.
 WR="${CHECK_UNSAFE_WASM_RUNNER_DIR:-examples/wasm-runner}"
 if [ ! -f "$WR/Cargo.toml" ] || [ ! -d "$WR/src" ]; then
   err "$WR is not the wasm-runner crate (Cargo.toml and src/ missing, ADR-0162)"

@@ -9,7 +9,9 @@
 // memory from the Rust allocator with the layout the matching free uses, never grows a mapping, and
 // keeps its only state (the TLS slot) in a `thread_local!`, so no `static mut` exists. `mprotect` is
 // a no-op, which is sound only because `config::engine_config` forces explicit bounds checks and a
-// test pins that an out-of-bounds access traps.
+// test pins that an out-of-bounds access traps. The `export!` glue is wit-bindgen's generated
+// `#[export_name]` shims, which call `Runner::invoke` through the canonical ABI and touch no state
+// of ours.
 #![allow(unsafe_code)]
 #![allow(clippy::missing_safety_doc)]
 

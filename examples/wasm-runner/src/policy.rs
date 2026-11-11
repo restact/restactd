@@ -2,7 +2,7 @@
 //! `check_imports`, `undefined_host_interface` in `host/src/wasm_exec/`), applied here to the
 //! component's own top-level import names before anything is compiled. `tests/import-policy.json`
 //! holds this copy and restactd's to the same verdicts.
-use wasmparser::{Encoding, Parser, Payload, TypeRef};
+use wasmparser::{Encoding, Parser, Payload};
 
 use crate::codes::{err, Failure, DISALLOWED_IMPORT, INVALID_COMPONENT};
 
@@ -27,6 +27,7 @@ pub struct Import {
 pub struct Walk {
     pub imports: Vec<Import>,
     /// The most memories (defined plus imported) any core module declares.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub most_memories_in_a_module: usize,
 }
 
@@ -59,18 +60,10 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
                     most = most.max(n);
                 }
             }
+            // Defined memories only, as the pool counts them; an imported one is not counted.
             Payload::MemorySection(r) => {
                 if let Some(Scope::Module(n)) = stack.last_mut() {
-                    *n += r.count() as usize;
-                }
-            }
-            Payload::ImportSection(r) => {
-                if let Some(Scope::Module(n)) = stack.last_mut() {
-                    for imp in r.into_imports() {
-                        if matches!(imp.map_err(bad)?.ty, TypeRef::Memory(_)) {
-                            *n += 1;
-                        }
-                    }
+                    *n = n.saturating_add(r.count() as usize);
                 }
             }
             Payload::ComponentImportSection(r) if stack.is_empty() => {

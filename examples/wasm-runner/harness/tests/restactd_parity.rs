@@ -144,3 +144,25 @@ fn a_trap_message_is_short_and_carries_no_function_name() {
     assert!(!p.message.contains("NNNN"), "the message carries the verb's function names");
     assert_eq!(p.message, d.message, "the text restactd gives the same trap");
 }
+
+/// Known gap: the runner sizes runtime data without copy-on-write images, one entry per active data
+/// segment where restactd has one per memory, so it refuses what restactd accepts. The runner is
+/// the stricter side, and this keeps it that way.
+#[test]
+fn many_active_data_segments_instantiated_often_are_refused_by_the_runner_only() {
+    let mut s = String::from("(component (core module $d (memory 1) ");
+    for _ in 0..30_000 {
+        s.push_str(r#"(data (i32.const 0) "x")"#);
+    }
+    s.push(')');
+    for _ in 0..8 {
+        s.push_str("(core instance (instantiate $d))");
+    }
+    s.push_str(INVOKE_FIELDS);
+    s.push(')');
+    let wasm = fixtures::wat(&s);
+    assert_eq!(restactd(&wasm), None, "restactd accepts it, so the case still shows the gap");
+    let r = runner(&wasm).expect("the runner refuses a component whose instance state is over 1 MiB");
+    assert_eq!(r.0, "invalid-component", "{}: {}", r.0, r.1);
+    assert!(r.1.len() <= 1024);
+}

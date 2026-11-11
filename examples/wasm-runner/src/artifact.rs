@@ -24,7 +24,15 @@ pub fn load_artifact(engine: &Engine, expected_sha256: &[u8; 32], bytes: &[u8]) 
     // something this call relies on.
     #[allow(unsafe_code)]
     let loaded = unsafe { Component::deserialize(engine, bytes) };
-    let component = loaded.map_err(|_| err(INTERNAL, "artifact incompatible with this runner"))?;
+    // Only Wasmtime's own compatibility refusal gets the "incompatible" text; running out of memory
+    // while loading is a different fault and says so.
+    let component = loaded.map_err(|e| {
+        if e.downcast_ref::<wasmtime::OutOfMemory>().is_some() {
+            err(INTERNAL, "out of memory while loading the artifact")
+        } else {
+            err(INTERNAL, "artifact incompatible with this runner")
+        }
+    })?;
     let declared: Vec<policy::Import> =
         component.component_type().imports(engine).map(|(name, _)| policy::Import { name: name.to_string(), implements: None }).collect();
     policy::check_imports(&declared).map_err(|_| err(INTERNAL, "artifact integrity check failed"))?;

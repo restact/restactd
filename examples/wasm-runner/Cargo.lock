@@ -982,6 +982,7 @@ dependencies = [
  "toml",
  "wasmparser 0.261.0",
  "wasmtime",
+ "wasmtime-environ",
  "wat",
  "wit-bindgen",
 ]

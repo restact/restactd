@@ -22,6 +22,6 @@ fail when the code and the file disagree, and the harness reads the same file.
 
 ## Where the unsafe is
 
-`unsafe_code` is denied crate-wide, with two file-level allows: `src/artifact.rs` (the one
-`Component::deserialize`, after the artifact's sha256 matches the frame's) and `src/platform.rs`
-(the custom-platform C API and the component export glue). `make check-unsafe` holds that count.
+`unsafe_code` is denied crate-wide, with two allows: one statement in `src/artifact.rs` (the one
+`Component::deserialize`, after the artifact's sha256 matches the frame's) and the whole of
+`src/platform.rs` (the custom-platform C API and the component export glue). `make check-unsafe` holds that count.

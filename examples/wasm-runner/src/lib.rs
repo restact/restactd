@@ -10,15 +10,13 @@
 //! Each build answers `internal` to the other's mode. The frame is the ADR-0024 outer frame; the
 //! script segments are in `frame.rs`.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-// The compiler build uses the validate half of the shared modules and none of the run half; the
-// runtime build is held to dead-code checks item by item.
-#![cfg_attr(feature = "compiler", allow(dead_code))]
 
 #[cfg(feature = "compiler")]
 mod compile;
 mod codes;
 mod config;
 mod frame;
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 mod limits;
 mod policy;
 #[cfg(not(feature = "compiler"))]
@@ -51,27 +49,35 @@ wit_bindgen::generate!({
 
 // After `generate!`: its `export!` macro is in textual scope only below it.
 mod platform;
+#[cfg(feature = "compiler")]
+mod pool_parity;
 
 struct Runner;
 
 impl Guest for Runner {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        dispatch(&payload).map_err(|f| InvocationError { code: f.code, message: f.message })
+        dispatch(payload).map_err(|f| InvocationError { code: f.code, message: f.message })
     }
 }
 
-fn dispatch(payload: &[u8]) -> Result<Vec<u8>, codes::Failure> {
-    let outer = frame::parse_outer(payload)?;
-    match outer.mode {
+// Each build uses one arm's bindings.
+#[allow(unused_mut, unused_variables)]
+fn dispatch(mut payload: Vec<u8>) -> Result<Vec<u8>, codes::Failure> {
+    let outer = frame::parse_outer(&payload)?;
+    let (mode, input_at, input_len) = (outer.mode, frame::OUTER_PREFIX + outer.script.len(), outer.input.len());
+    match mode {
         #[cfg(feature = "compiler")]
         frame::MODE_VALIDATE => {
-            if !outer.input.is_empty() {
+            if input_len != 0 {
                 return Err(codes::err(codes::INTERNAL, "VALIDATE takes no input"));
             }
-            compile::validate(outer.script)
+            compile::validate(&payload[frame::OUTER_PREFIX..])
         }
         #[cfg(not(feature = "compiler"))]
-        frame::MODE_RUN => run::run(outer.script, outer.input),
+        frame::MODE_RUN => {
+            let input = payload.split_off(input_at);
+            run::run(payload, input)
+        }
         _ => Err(frame::unsupported_mode()),
     }
 }

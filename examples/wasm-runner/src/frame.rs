@@ -4,24 +4,33 @@
 use crate::codes::{err, Failure, INTERNAL};
 
 pub const MAGIC: [u8; 2] = [0x52, 0x41];
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MODE_RUN: u8 = 0x01;
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub const MODE_VALIDATE: u8 = 0x02;
 
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_VERSION: u8 = 1;
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub const ENVELOPE_VERSION: u8 = 1;
 /// Version, three reserved bytes, expected sha256, fuel, memory.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const HEADER_LEN: usize = 1 + 3 + 32 + 8 + 8;
 
 /// restactd's `DEFAULT_MAX_VERB_FUEL`.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MAX_INNER_FUEL: u64 = 100_000_000_000;
 /// restactd's `DEFAULT_MAX_VERB_MEMORY_BYTES`.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MAX_INNER_MEMORY: u64 = 512 * 1024 * 1024;
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MIN_INNER_MEMORY: u64 = 64 * 1024;
 /// restactd's `MAX_MODULE_BYTES`.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub const MAX_COMPONENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Bytes before the script segment: magic, mode and the script length.
+pub const OUTER_PREFIX: usize = 7;
 
 pub struct Outer<'a> {
     pub mode: u8,
@@ -30,11 +39,11 @@ pub struct Outer<'a> {
 }
 
 pub fn parse_outer(payload: &[u8]) -> Result<Outer<'_>, Failure> {
-    if payload.len() < 7 || payload[0..2] != MAGIC {
+    if payload.len() < OUTER_PREFIX || payload[0..2] != MAGIC {
         return Err(err(INTERNAL, "missing or unrecognized script frame"));
     }
     let n = u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]) as usize;
-    let rest = &payload[7..];
+    let rest = &payload[OUTER_PREFIX..];
     if n > rest.len() {
         return Err(err(INTERNAL, "frame script length out of bounds"));
     }
@@ -46,6 +55,7 @@ pub fn unsupported_mode() -> Failure {
 }
 
 /// The RUN script segment: a fixed header, then the artifact.
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub struct RunHeader<'a> {
     pub expected_sha256: [u8; 32],
     pub fuel: u64,
@@ -53,6 +63,7 @@ pub struct RunHeader<'a> {
     pub artifact: &'a [u8],
 }
 
+#[cfg_attr(feature = "compiler", allow(dead_code))]
 pub fn parse_run_header(script: &[u8]) -> Result<RunHeader<'_>, Failure> {
     let bad = |why: &str| err(INTERNAL, format!("invalid run header: {why}"));
     if script.len() < HEADER_LEN {
@@ -84,18 +95,19 @@ pub fn parse_run_header(script: &[u8]) -> Result<RunHeader<'_>, Failure> {
 
 /// The VALIDATE answer: `0x01 | sha256 | u32 LE count | (u16 LE len | name)* | artifact`.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub fn envelope(sha256: &[u8; 32], imports: &[String], artifact: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut out = Vec::with_capacity(1 + 32 + 4 + artifact.len() + imports.iter().map(|n| n.len() + 2).sum::<usize>());
-    out.push(ENVELOPE_VERSION);
-    out.extend_from_slice(sha256);
-    out.extend_from_slice(&u32::try_from(imports.len()).map_err(|_| err(INTERNAL, "too many imports"))?.to_le_bytes());
+/// The artifact is taken by value and the head spliced in front, so the compile peak holds it once.
+pub fn envelope(sha256: &[u8; 32], imports: &[String], mut artifact: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let mut head = Vec::with_capacity(1 + 32 + 4 + imports.iter().map(|n| n.len() + 2).sum::<usize>());
+    head.push(ENVELOPE_VERSION);
+    head.extend_from_slice(sha256);
+    head.extend_from_slice(&u32::try_from(imports.len()).map_err(|_| err(INTERNAL, "too many imports"))?.to_le_bytes());
     for name in imports {
         let len = u16::try_from(name.len()).map_err(|_| err(INTERNAL, "an import name is too long"))?;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(&len.to_le_bytes());
+        head.extend_from_slice(name.as_bytes());
     }
-    out.extend_from_slice(artifact);
-    Ok(out)
+    artifact.splice(0..0, head);
+    Ok(artifact)
 }
 
 #[cfg(test)]
@@ -150,7 +162,7 @@ mod tests {
 
     #[test]
     fn the_envelope_keeps_declaration_order_and_the_artifact_last() {
-        let e = envelope(&[1u8; 32], &["b@1".into(), "a".into()], b"AR").unwrap();
+        let e = envelope(&[1u8; 32], &["b@1".into(), "a".into()], b"AR".to_vec()).unwrap();
         assert_eq!(e[0], ENVELOPE_VERSION);
         assert_eq!(&e[33..37], &2u32.to_le_bytes());
         assert_eq!(&e[37..], &[3, 0, b'b', b'@', b'1', 1, 0, b'a', b'A', b'R']);
