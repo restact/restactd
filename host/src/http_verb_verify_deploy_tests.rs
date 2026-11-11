@@ -1022,7 +1022,7 @@ async fn the_anonymous_storage_warning_needs_the_object_grant() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
-    for (param, bad) in [("object", "Deny"), ("compose", "false"), ("event", "1"), ("llm", "no")] {
+    for (param, bad) in [("object", "Deny"), ("compose", "false"), ("event", "1"), ("llm", "no"), ("object", ""), ("object", "deny%20")] {
         let r = route("strict");
         let resp = deploy(&st, "alice", &format!("verb={r}&kind=action&{param}={bad}")).await;
         assert_invalid(&resp, &format!("{param}={bad}"));

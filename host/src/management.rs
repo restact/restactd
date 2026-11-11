@@ -18,17 +18,17 @@ pub(crate) struct UploadParams {
     kind: Option<String>,
     /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
     exec: Option<String>,
-    /// Capability grant: `deny` withholds the compose capability even if the
-    /// component imports it (E-3 attenuation). Default: grant what's declared.
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the
+    /// compose capability even if the component imports it (E-3 attenuation). Default: grant what's declared.
     compose: Option<String>,
-    /// Capability grant: `deny` withholds the object-data capability even if the
-    /// component imports it (ADR-0023). Default: grant what's declared.
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the
+    /// object-data capability even if the component imports it (ADR-0023). Default: grant what's declared.
     object: Option<String>,
-    /// Capability grant: `deny` withholds the event-publish capability even if the
-    /// component imports it (ADR-0030). Default: grant what's declared.
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the
+    /// event-publish capability even if the component imports it (ADR-0030). Default: grant what's declared.
     event: Option<String>,
-    /// Capability grant: `deny` withholds the `llm` typed-connector capability
-    /// even if the component imports it (ADR-0095). Default: grant what's
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the
+    /// `llm` typed-connector capability even if the component imports it (ADR-0095). Default: grant what's
     /// declared — but D4's deploy-time purity check runs first, so a
     /// `function` that imports `llm` is refused regardless of this param.
     llm: Option<String>,
