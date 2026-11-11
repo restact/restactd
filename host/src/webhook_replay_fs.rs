@@ -15,6 +15,8 @@ const RECORD: usize = 32 + 16 + 8 + 1;
 const ACCEPTED: u8 = 1;
 /// A log shorter than this is never worth rewriting.
 const COMPACT_FLOOR: usize = 64;
+/// The longest retention: `github`'s 72 hours plus the execution slack.
+const MAX_RETENTION_SECS: u64 = 80 * 3600;
 
 pub(crate) struct ReplayLog {
     dir: PathBuf,
@@ -26,6 +28,11 @@ pub(crate) struct ReplayLog {
     records: usize,
     /// An append failed part-way; the next accept rewrites the file before trusting it again.
     dirty: bool,
+    /// The last rewrite failed, so the file may lack accepted identities; no new claim is admitted.
+    broken: bool,
+    /// Makes every write fail, for a test of the blocked state.
+    #[cfg(test)]
+    pub(crate) fault: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn encode(id: &ReplayId, owner: &OwnerTag, retain_until: u64) -> [u8; RECORD] {
@@ -58,7 +65,8 @@ impl ReplayLog {
                 continue;
             }
             let retain_until = u64::from_le_bytes(rec[48..56].try_into().map_err(|_| io::Error::other("record"))?);
-            if retain_until < now {
+            // No real identity is kept past the longest retention; a corrupt later value would hold a slot for good.
+            if retain_until < now || retain_until > now.saturating_add(MAX_RETENTION_SECS) {
                 continue;
             }
             let mut id = [0u8; 32];
@@ -69,10 +77,10 @@ impl ReplayLog {
         }
         let live = table.accepted_records(now);
         if bytes.is_empty() && live.is_empty() {
-            return Ok(Self { dir: root.to_path_buf(), path, tmp, file: None, records: 0, dirty: true });
+            return Ok(Self { dir: root.to_path_buf(), path, tmp, file: None, records: 0, dirty: true, broken: false, #[cfg(test)] fault: Default::default() });
         }
         let file = Some(rewrite(root, &path, &tmp, &live)?);
-        Ok(Self { dir: root.to_path_buf(), path, tmp, file, records: live.len(), dirty: false })
+        Ok(Self { dir: root.to_path_buf(), path, tmp, file, records: live.len(), dirty: false, broken: false, #[cfg(test)] fault: Default::default() })
     }
 
     /// Append the accepted identity and `fdatasync` before returning; compact when the file is twice its live size.
@@ -80,11 +88,16 @@ impl ReplayLog {
         let Some((owner, retain_until)) = table.accepted_record(id) else {
             return Ok(());
         };
+        #[cfg(test)]
+        let injected = self.fault.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let injected = false;
         if let (false, Some(file)) = (self.dirty, self.file.as_mut()) {
-            match file.write_all(&encode(id, &owner, retain_until)).and_then(|()| file.sync_data()) {
+            let wrote = if injected { Err(io::Error::other("injected write fault")) } else { file.write_all(&encode(id, &owner, retain_until)).and_then(|()| file.sync_data()) };
+            match wrote {
                 Ok(()) => self.records += 1,
                 Err(e) => {
-                    eprintln!("webhook replay guard: appending to {} failed: {e}", self.path.display());
+                    tracing::error!(target: crate::telemetry::facade::TARGET_STORE, "webhook replay guard: appending to {} failed: {e}", self.path.display());
                     self.dirty = true;
                 }
             }
@@ -96,17 +109,45 @@ impl ReplayLog {
         Ok(())
     }
 
+    /// Whether new claims may be admitted: a log whose last rewrite failed is rewritten first.
+    pub(crate) fn recover(&mut self, table: &mut ReplayTable, now: u64) -> bool {
+        if !self.broken {
+            return true;
+        }
+        match self.compact(table, now) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "webhook replay guard: {} still cannot be written: {e}; new deliveries are refused",
+                    self.path.display()
+                );
+                false
+            }
+        }
+    }
+
     fn compact(&mut self, table: &mut ReplayTable, now: u64) -> io::Result<()> {
         let live = table.accepted_records(now);
-        match rewrite(&self.dir, &self.path, &self.tmp, &live) {
+        #[cfg(test)]
+        let result = if self.fault.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(io::Error::other("injected write fault"))
+        } else {
+            rewrite(&self.dir, &self.path, &self.tmp, &live)
+        };
+        #[cfg(not(test))]
+        let result = rewrite(&self.dir, &self.path, &self.tmp, &live);
+        match result {
             Ok(f) => {
                 self.file = Some(f);
                 self.records = live.len();
                 self.dirty = false;
+                self.broken = false;
                 Ok(())
             }
             Err(e) => {
                 self.dirty = true;
+                self.broken = true;
                 Err(e)
             }
         }

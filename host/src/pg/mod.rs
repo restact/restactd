@@ -182,8 +182,7 @@ impl PgBackend {
         let opts = connect_options(url)?;
         let acquire = Duration::from_millis(env_u64("RESTACT_PG_ACQUIRE_TIMEOUT_MS", 10_000).max(1));
         let op_timeout = Duration::from_millis(
-            env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000) + 5_000)
-                .max(1),
+            crate::pg_op_timeout_ms_from_env().max(1),
         );
         // The eager connect retries a TRANSIENT failure (review 4B-H4: a slow/restarting/
         // failing-over DB would otherwise crash-loop the pod), so give run_blocking a

@@ -577,7 +577,7 @@ impl SharedState for PgSharedState {
                     self.bump_counts(owner, true);
                     if let Some(cap) = caps.per_owner {
                         let after = owner_n + 1;
-                        if after * 5 >= cap * 4 && owner_n * 5 < cap * 4 {
+                        if after.saturating_mul(5) >= cap.saturating_mul(4) && owner_n.saturating_mul(5) < cap.saturating_mul(4) {
                             crate::webhook_replay::audit_near_full(&NearFull { owner: *owner, count: after, cap });
                         }
                     }

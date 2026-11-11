@@ -1,7 +1,7 @@
 //! The webhook replay guard's types and pure rules (ADR-0161 D21). The guard itself is behind
 //! `SharedState`: `webhook_claim`, `webhook_start`, `webhook_accept`, `webhook_release`.
 
-// Nothing outside the guard's tests calls these until the pipeline is wired.
+// The guard has no caller outside its stores and tests yet.
 #![allow(dead_code)]
 
 /// The SHA-256 of the route, the reference path and the computed MAC.
@@ -78,11 +78,14 @@ impl ReplayCaps {
     pub(crate) fn parse(host: Option<&str>, per_owner: Option<&str>) -> Result<ReplayCaps, String> {
         const HOST_VAR: &str = HOST_CAP_VAR;
         const OWNER_VAR: &str = OWNER_CAP_VAR;
+        // Whitespace around a value is ignored, as for the other caps; a refusal echoes the value escaped.
         let whole = |v: &str, var: &str| -> Result<usize, String> {
+            let v = v.trim();
+            let shown = crate::egress::escape_field(v);
             if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("{var} must be a whole number, got {v:?}"));
+                return Err(format!("{var} must be a whole number, got '{shown}'"));
             }
-            v.parse::<usize>().map_err(|_| format!("{var} is out of range: {v:?}"))
+            v.parse::<usize>().map_err(|_| format!("{var} is out of range: '{shown}'"))
         };
         let host = match host {
             None => DEFAULT_HOST_CAP,
@@ -94,7 +97,7 @@ impl ReplayCaps {
         let per_owner = match per_owner {
             None => Some((host / 4).max(1)),
             // Off is the only spelling that disables the cap besides zero.
-            Some("off") => None,
+            Some(v) if v.trim() == "off" => None,
             Some(v) => match whole(v, OWNER_VAR)? {
                 0 => None,
                 n if n > host => return Err(format!("{OWNER_VAR} ({n}) must not exceed {HOST_VAR} ({host})")),
@@ -132,10 +135,7 @@ impl ReplayConfig {
                 }
             }
         }
-        let pg_op_ms = crate::env_u64(
-            "RESTACT_PG_OP_TIMEOUT_MS",
-            crate::env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000),
-        );
+        let pg_op_ms = crate::pg_op_timeout_ms_from_env();
         let lease_secs = lease_secs(
             crate::env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
             pg_op_ms,
@@ -230,7 +230,7 @@ impl ReplayTable {
     fn recheck(&mut self, owner: &OwnerTag) -> Option<NearFull> {
         let cap = self.caps.per_owner?;
         let count = self.per_owner.get(owner).copied().unwrap_or(0);
-        if count * 5 >= cap * 4 {
+        if count.saturating_mul(5) >= cap.saturating_mul(4) {
             self.near_full.insert(*owner).then_some(NearFull { owner: *owner, count, cap })
         } else {
             self.near_full.remove(owner);
@@ -238,7 +238,7 @@ impl ReplayTable {
         }
     }
 
-    pub(crate) fn prune(&mut self, now: u64) {
+    fn prune(&mut self, now: u64) {
         while let Some(&(at, id)) = self.expiry.first() {
             if at >= now {
                 break;
@@ -287,6 +287,15 @@ impl ReplayTable {
         *self.per_owner.entry(*owner).or_insert(0) += 1;
         let warn = self.recheck(owner);
         (WebhookClaim::Claimed(token), warn)
+    }
+
+    /// What a claim would answer for an identity already present, without claiming.
+    pub(crate) fn peek(&mut self, now: u64, id: &ReplayId) -> Option<WebhookClaim> {
+        self.prune(now);
+        self.entries.get(id).map(|e| match e.state {
+            EntryState::Pending(_) => WebhookClaim::InFlight,
+            EntryState::Accepted => WebhookClaim::Accepted,
+        })
     }
 
     pub(crate) fn accept(&mut self, id: &ReplayId, token: &HolderToken) -> bool {

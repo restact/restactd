@@ -341,7 +341,7 @@ pub(crate) fn audit_lines(layer: &crate::telemetry::test_capture::CaptureLayer, 
 }
 
 /// The fill gauge, and one warning each time an owner crosses 80% of its cap.
-fn fill_gauge_and_warning(rig: &dyn Rig) {
+pub(crate) fn fill_gauge_and_warning(rig: &dyn Rig) {
     let g = rig.open(cfg(100, Some(10)));
     let (layer, _guard) = capture();
     let mut held = Vec::new();
@@ -375,7 +375,7 @@ fn fill_gauge_and_warning(rig: &dyn Rig) {
 }
 
 /// Expired identities are not in the fill.
-fn fill_counts_unexpired_only(rig: &dyn Rig) {
+pub(crate) fn fill_counts_unexpired_only(rig: &dyn Rig) {
     let g = rig.open(cfg(100, Some(10)));
     let t = token_of(g.webhook_claim(&id(1), &owner(0), Retention::Until(rig.now() + 5)), "claim");
     assert!(g.webhook_accept(&id(1), &t));
@@ -657,4 +657,28 @@ fn fs_opening_the_store_leaves_the_log_and_a_tmp_alone() {
     drop(crate::store::FsStore::open_for_worker(&root, None).unwrap());
     assert_eq!(std::fs::read(&log).unwrap(), vec![0x11u8; 123], "the log is as it was");
     assert_eq!(std::fs::read(&tmp).unwrap(), vec![0x22u8; 45], "the tmp is as it was");
+}
+
+/// A log that cannot be written keeps the accepted identity in memory but admits no new one, and
+/// recovers once a rewrite works. An identity already present still answers.
+#[test]
+fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
+    let rig = FsRig::new();
+    let root = rig.fresh_root();
+    let state = InProcessSharedState::with_replay_fs(&root, cfg(100, None), rig.clock.clone()).unwrap();
+    let ret = Retention::Until(T0 + 600);
+    let t = token_of(state.webhook_claim(&id(1), &owner(0), ret), "claim");
+    let pending = token_of(state.webhook_claim(&id(2), &owner(0), ret), "a pending one");
+    let fault = state.replay_fault();
+    fault.store(true, Ordering::SeqCst);
+    assert!(state.webhook_accept(&id(1), &t), "the identity is accepted in memory");
+    assert_eq!(state.webhook_claim(&id(3), &owner(0), ret), WebhookClaim::Full(FullScope::Host), "a new identity is refused while the log is unwritable");
+    assert_eq!(state.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "the accepted identity still answers");
+    assert_eq!(state.webhook_claim(&id(2), &owner(0), ret), WebhookClaim::InFlight, "so does a pending one");
+    fault.store(false, Ordering::SeqCst);
+    token_of(state.webhook_claim(&id(3), &owner(0), ret), "claims resume once a rewrite succeeds");
+    assert!(state.webhook_release(&id(2), &pending));
+    drop(state);
+    let g = open_fs(&root, &rig.clock, cfg(100, None));
+    assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "the recovered log holds the identity accepted during the fault");
 }

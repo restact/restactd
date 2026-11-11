@@ -72,7 +72,6 @@ pub(crate) struct OperationView {
     pub(crate) error: Option<serde_json::Value>,
 }
 
-#[allow(dead_code)] // the replay-guard methods have no caller until the pipeline is wired
 /// Cross-node (or, by default, in-process) HTTP-layer shared state: idempotency
 /// single-flight + async operations. See ADR-0050.
 pub(crate) trait SharedState: Send + Sync {
@@ -121,14 +120,19 @@ pub(crate) trait SharedState: Send + Sync {
 
     /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
     /// already present (answered before either cap is tested), or `Full`.
+    #[allow(dead_code)]
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim;
     /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
+    #[allow(dead_code)]
     fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart;
     /// Accept for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    #[allow(dead_code)]
     fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool;
     /// Release for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
+    #[allow(dead_code)]
     fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool;
     /// Fill of the guard for `owner` and for the host (node-local on Mem and Fs).
+    #[allow(dead_code)]
     fn webhook_replay_fill(&self, owner: &OwnerTag) -> ReplayFill;
 }
 
@@ -203,6 +207,12 @@ impl InProcessSharedState {
             replay: Mutex::new(ReplayGuard { table: crate::webhook_replay::ReplayTable::new(cfg.caps), log: None }),
             replay_clock: clock,
         }
+    }
+
+    /// The switch that makes the Fs log's writes fail, for a test.
+    #[cfg(test)]
+    pub(crate) fn replay_fault(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.replay.lock_safe().log.as_ref().map(|l| l.fault.clone()).unwrap_or_default()
     }
 
     /// A state whose replay guard is the file `webhook-replay.log` under the store root `root`:
@@ -343,7 +353,19 @@ impl SharedState for InProcessSharedState {
 
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim {
         let now = self.replay_clock.now_secs();
-        let (claim, warn) = self.replay.lock_safe().table.claim(now, id, owner, retention);
+        let (claim, warn) = {
+            let mut guard = self.replay.lock_safe();
+            let g = &mut *guard;
+            // A log that cannot be written admits no new identity: a restart would forget it and run it again.
+            // An identity already present still answers, since that refuses the replay.
+            let writable = g.log.as_mut().is_none_or(|log| log.recover(&mut g.table, now));
+            if writable {
+                g.table.claim(now, id, owner, retention)
+            } else {
+                let c = g.table.peek(now, id).unwrap_or(WebhookClaim::Full(crate::webhook_replay::FullScope::Host));
+                (c, None)
+            }
+        };
         if let Some(w) = warn {
             crate::webhook_replay::audit_near_full(&w);
         }
@@ -362,9 +384,12 @@ impl SharedState for InProcessSharedState {
             let ok = g.table.accept(id, token);
             if ok {
                 if let Some(log) = g.log.as_mut() {
-                    // The identity stays accepted in memory if the disk refuses; only a restart would forget it.
+                    // The identity stays accepted in memory; the log then blocks new claims until it is writable again.
                     if let Err(e) = log.append_accepted(&mut g.table, self.replay_clock.now_secs(), id) {
-                        eprintln!("webhook replay guard: cannot persist an accepted identity: {e}");
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_STORE,
+                            "webhook replay guard: cannot persist an accepted identity: {e}; new deliveries are refused until the log can be written"
+                        );
                     }
                 }
             }

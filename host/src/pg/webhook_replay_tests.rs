@@ -9,7 +9,7 @@ use super::{test_support, PgBackend};
 use crate::pg::shared::PgSharedState;
 use crate::shared_state::SharedState;
 use crate::webhook_replay::*;
-use crate::webhook_replay_tests::{audit_lines, cfg, id, owner, run_shared_cases, Rig};
+use crate::webhook_replay_tests::{audit_lines, cfg, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
 
 fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
@@ -380,6 +380,18 @@ async fn pg_a_node_counts_its_own_claims_beside_a_cached_count() {
     .await;
 }
 
+/// The fill gauge and the 80% warning run on PostgreSQL too, from the shared cases.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_the_fill_gauge_and_the_eighty_percent_warning() {
+    with_scratch("pg_the_fill_gauge_and_the_eighty_percent_warning", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let rig = PgRig(b);
+        fill_gauge_and_warning(&rig);
+        fill_counts_unexpired_only(&rig);
+    })
+    .await;
+}
+
 /// The operator reset leaves the table alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_reset_keeps_the_guard() {
@@ -388,8 +400,11 @@ async fn pg_reset_keeps_the_guard() {
         let g = node(&b, 60, 0);
         let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
         assert!(g.webhook_accept(&id(1), &t));
+        assert!(matches!(g.idem_claim("ck"), crate::shared_state::IdemOutcome::Claimed));
+        g.idem_commit("ck", b"x".to_vec());
         g.reset();
         assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Accepted);
+        assert!(matches!(g.idem_claim("ck"), crate::shared_state::IdemOutcome::Claimed), "the idempotency cache was cleared");
     })
     .await;
 }
