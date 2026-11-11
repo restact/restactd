@@ -10,8 +10,8 @@ summary: >-
 # ADR-0161 — HTTP-shaped verbs and webhook verification in the reference host (restactd#975)
 
 **Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
-D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 (amended 2026-11-11,
-Chris Byrd): the frame reserves `S0` where it captured it. **Feature tokens:** `verb-http-handler`,
+D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
+Chris Byrd: the frame reserves `S0` rather than capturing it. **Feature tokens:** `verb-http-handler`,
 `webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -265,7 +265,7 @@ Several of the draft's rules meet the engine as it stands:
   - The checks on the event (size, name, the publisher stamp, the per-invocation charge) still run at
     the call, so a verb learns of a refused event at once.
   - Under isolation, the worker already returns its events in `WireResponse.events`. The parent
-    publishes them only when the re-validated status is below 400, and it captures `S0` before it
+    publishes them only when the re-validated status is below 400, and it reserves `S0` before it
     starts the worker, since the parent's bus is the one that publishes.
 - **D11 — Setters and the assembled response.** One pure module holds the response rules. They are
   checked at three points: each setter checks what its own argument decides; `invoke_http` checks
