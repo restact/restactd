@@ -1,10 +1,5 @@
 //! ADR-0158 D7/D8: one comparator and one combined verdict decide what a late delivery may do with a topic's
 //! events, for the republish of a worker's run and for the drain gate alike.
-//!
-//! This module is not declared in `tests.rs` yet: it names `replay_floor::withheld_by_floor`,
-//! `replay_floor::LateVerdict` and `WasmtimeExecutor::late_verdicts`, which do not exist, and a declared
-//! module that cannot compile would hide the red of every other test. The implementer adds
-//! `pub(crate) mod late_verdict_tests;` to `tests.rs` with the functions.
 
 use std::sync::Arc;
 

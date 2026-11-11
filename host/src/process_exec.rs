@@ -746,11 +746,8 @@ impl ProcessExecutor {
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
-        // One verdict per topic, decided before any publish: a deletion since the spawn drops the run's events
-        // with no gap (ADR-0156 D8), and a floor at or above the dispatch value, the run's own `pending`
-        // included, or one that cannot be read, drops them and tells the topic's readers (ADR-0158 D7). Each
-        // publish below re-checks this node's own deletion account under the rings' lock; with a transport it
-        // is check-then-publish, so a delete landing in that window is restactd#1259's residual.
+        // One verdict per topic before any publish (ADR-0156 D8, ADR-0158 D7). With a transport the per-publish
+        // deletion re-check is check-then-publish, a residual of restactd#1259.
         let verdicts = {
             let mut topics: Vec<String> = resp.events.iter().map(|e| e.0.clone()).collect();
             topics.sort();
@@ -772,7 +769,14 @@ impl ProcessExecutor {
                     }
                     continue;
                 }
-                _ => {}
+                Some(crate::replay_floor::LateVerdict::Deliver) => {}
+                // Every topic has a verdict; a missing one withholds rather than delivers.
+                None => {
+                    if gapped.insert(topic.as_str()) {
+                        bus.signal_topic_gap(topic);
+                    }
+                    continue;
+                }
             }
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
@@ -3914,12 +3918,15 @@ mod tests {
             ["wk/keep", "onChange", "{}", false]
         ]));
         let (pe, _dir, started, go) = gated_stub_worker(&reply);
+        let (_, mut rx_del) = pe.inner.event_bus().subscribe("wk/del", 0);
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
         tracing::callsite::rebuild_interest_cache();
         invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/del"));
         let del = replay_names(&pe, "wk/del");
         assert_eq!(del, vec!["onDelete"], "control: the boundary is there, and nothing of the worker's survived it: {del:?}");
+        let live: Vec<String> = drain_rx(&mut rx_del).into_iter().map(|e| e.1).collect();
+        assert_eq!(live, vec!["onDelete"], "a deleted topic's subscriber gets no gap and none of the run's events: {live:?}");
         assert_eq!(replay_names(&pe, "wk/keep"), vec!["note", "onChange"], "control: the topic nobody deleted keeps both events");
         let warned: Vec<String> = layer
             .events()

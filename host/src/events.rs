@@ -115,7 +115,8 @@ pub struct Event {
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
     /// ADR-0158 D7: set on an event drained from the shared log rather than published on this node. Its
     /// delivery gates hold it to the topic's authorization floor, computed once for all subscribers (`None`
-    /// inside the cell is a failed floor read, which refuses). Never serialized.
+    /// inside the cell is a failed floor read, which refuses). An empty cell on a seq-0 `gap` instead marks
+    /// a floor gap, as distinct from a trim gap (`late` is `None`). Never serialized.
     #[serde(skip, default)]
     pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
 }
