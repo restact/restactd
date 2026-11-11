@@ -786,11 +786,14 @@ mod key_cap {
         assert_refused(s, &b);
         let (s, b) = call_get(&st, "alice", "/operations").await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        assert!(!b.contains("callId"), "a refused async request created an operation: {b}");
+        assert!(!b.contains("operations/"), "a refused async request created an operation: {b}");
         assert_eq!(runs.load(Ordering::SeqCst), 0, "the action ran");
         // Positive control: the 255-byte key with the same Prefer starts an operation.
         let (s, b) = post_with(&st, Some("alice"), "k".repeat(LIMIT).as_bytes(), &pref).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        // The listing can see an operation: exactly one entry now.
+        let (_, b) = call_get(&st, "alice", "/operations").await;
+        assert_eq!(b.matches("operations/").count(), 1, "the control's operation must be listed: {b}");
     }
 
     #[tokio::test]

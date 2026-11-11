@@ -45,7 +45,7 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
   `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
   Retry with backoff.
 - Keys are honored **only for authenticated callers** (all anonymous callers
-  share one identity, so their keys are ignored).
+  share one identity, so their keys, within the cap, are ignored).
 - Combine with async: the replay of a 202-producing action returns the same
   operation.
 

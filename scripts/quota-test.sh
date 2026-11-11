@@ -534,8 +534,10 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep")"
   case "$g2" in *invalid-input*$'\n'400) ok "[$p] a 256-byte key with respond-async -> 400 invalid-input" ;; *) bad "[$p] 256-byte key with respond-async: '$g2'" ;; esac
   g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
-  case "$g2" in *callId*) bad "[$p] the refused async request created an operation: '$g2'" ;; *) ok "[$p] the refused async request created no operation" ;; esac
+  case "$g2" in *operations/*) bad "[$p] the refused async request created an operation: '$g2'" ;; *) ok "[$p] the refused async request created no operation" ;; esac
   code "[$p] a 255-byte key with respond-async -> 202" 202 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
+  case "$g2" in *operations/*) ok "[$p] the listing shows the control's operation (the probe can see one)" ;; *) bad "[$p] the control's operation is not listed: '$g2'" ;; esac
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$PI_DATA"
