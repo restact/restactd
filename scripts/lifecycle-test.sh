@@ -284,6 +284,67 @@ sse_replay_checks "sse-iso"
 start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
 gate_checks "gate-iso-verb" verb
 
+# restart_keep [KEY=VAL...]: a host over the SAME data dir (start_host wipes it), so the persisted event log survives.
+restart_keep() {
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to restart (see $LOG)"; return 1
+}
+
+# kill_switch_floor_checks <label> [extra env...]: with the durable log on, a delete made while
+# RESTACT_DISABLE_EVENTS is set must still record its boundary (restact#1020, ADR-0156 D3), so mallory's replay after
+# events return holds nothing of alice's. The control proves the stream is live and shows mallory's own onCreate.
+kill_switch_floor_checks() {
+  local p="$1" A M out; shift
+  A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 "$@" || return 1
+  code "[$p] alice creates rooms1020/x (events on)" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/x"
+  restart_keep RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 RESTACT_DISABLE_EVENTS=1 "$@" || return 1
+  code "[$p] alice deletes rooms1020/x (events disabled)" 204 -X DELETE -H "$A" "$B/v1/rooms1020/x"
+  code "[$p] mallory re-creates rooms1020/x (events disabled)" 201 -X PUT -H "$M" -H "$JA" -d '{"k":"mine"}' "$B/v1/rooms1020/x"
+  restart_keep RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_DURABLE_EVENTS=1 "$@" || return 1
+  code "[$p] mallory updates rooms1020/x (events on)" 204 -X PUT -H "$M" -H "$JA" -d '{"k":"mine2"}' "$B/v1/rooms1020/x"
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)"
+  case "$out" in *"event: onChange"*) ok "[$p] control: mallory's replay shows her own onChange";; *) bad "[$p] control: no onChange on the stream (got: $out)";; esac
+  case "$out" in *alice*) bad "[$p] alice's subject crossed a delete made under the kill switch (got: $out)";; *) ok "[$p] nothing of alice's reached mallory's replay";; esac
+  case "$out" in *"event: onDelete"*) bad "[$p] alice's onDelete reached mallory's replay";; *) ok "[$p] no onDelete in mallory's replay";; esac
+}
+
+say "A delete under RESTACT_DISABLE_EVENTS still records its boundary in the durable log (in-process)"
+kill_switch_floor_checks "kill-inproc"
+say "A delete under RESTACT_DISABLE_EVENTS still records its boundary in the durable log (process isolation)"
+kill_switch_floor_checks "kill-iso" RESTACT_ISOLATION=process
+
+# gap_floor_checks <label> [extra env...]: alice's events, her delete, mallory's binary re-create (its onCreate, ADR-0157) and
+# enough JSON writes to push the whole old incarnation out of a tiny ring. Resuming with alice's cursor, the gap
+# frame's missed count is mallory's own evicted events only (restact#1020, ADR-0156 D2): her onCreate plus N writes,
+# less the onChange frames still replayed.
+gap_floor_checks() {
+  local p="$1" A M out n=25 kept missed; shift
+  A="Authorization: Bearer $(mint alice)"; M="Authorization: Bearer $(mint mallory)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_EVENT_RING_MAX_BYTES=2048 "$@" || return 1
+  code "[$p] alice creates rooms1020/g" 201 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v\",\"\$policy\":$pol}" "$B/v1/rooms1020/g"
+  for i in 1 2 3; do code "[$p] alice re-PUTs rooms1020/g ($i)" 204 -X PUT -H "$A" -H "$JA" -d "{\"k\":\"v$i\",\"\$policy\":$pol}" "$B/v1/rooms1020/g"; done
+  code "[$p] alice deletes rooms1020/g" 204 -X DELETE -H "$A" "$B/v1/rooms1020/g"
+  code "[$p] mallory re-creates rooms1020/g with a binary body" 201 -X PUT -H "$M" -H 'Content-Type: application/octet-stream' --data-binary 'xyz' "$B/v1/rooms1020/g"
+  for i in $(seq 1 "$n"); do curl -gs -o /dev/null -X PUT -H "$M" -H "$JA" -d "{\"k\":\"m$i\"}" "$B/v1/rooms1020/g"; done
+  out="$(curl -gsN -m 3 -H "$M" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 1' "$B/v1/rooms1020/g" 2>/dev/null || true)"
+  kept="$(printf '%s\n' "$out" | grep -c '^event: onChange' || true)"
+  missed="$(printf '%s\n' "$out" | sed -n 's/.*"missed":\([0-9][0-9]*\).*/\1/p' | head -1)"
+  [ "${kept:-0}" -gt 0 ] && [ "${kept:-0}" -lt "$n" ] && ok "[$p] control: the ring kept $kept of mallory's $n writes, so it evicted" || bad "[$p] control: ring kept '$kept' of $n (got: $out)"
+  case "$out" in *alice*) bad "[$p] alice's subject crossed the deletion (got: $out)";; *) ok "[$p] nothing of alice's reached mallory's replay";; esac
+  [ "$missed" = "$((n + 1 - kept))" ] && ok "[$p] gap missed=$missed counts only mallory's evicted events" || bad "[$p] gap missed='$missed', want $((n + 1 - kept)) (mallory's evictions only; alice's must not count)"
+}
+
+say "The gap frame's missed count excludes the earlier incarnation (in-process)"
+gap_floor_checks "gap-inproc"
+say "The gap frame's missed count excludes the earlier incarnation (process isolation)"
+gap_floor_checks "gap-iso" RESTACT_ISOLATION=process
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

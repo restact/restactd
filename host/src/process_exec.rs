@@ -954,6 +954,9 @@ impl Executor for ProcessExecutor {
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         self.inner.object_fire_created(object_path, principal)
     }
+    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
+        self.inner.object_publish_created(object_path, principal)
+    }
     fn object_discard_created(&self, object_path: &str) {
         self.inner.object_discard_created(object_path)
     }

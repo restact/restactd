@@ -4690,9 +4690,10 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
-    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed, and
-    // the host's own floors (the deletion floor of ADR-0156 joins this call) are one `replay_start`. Read
-    // after the bus snapshot, so a change racing the subscribe can only withhold more.
+    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
+    // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
+    // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
+    // snapshot, so a change racing the subscribe can only withhold more.
     let floor = match state.exec.replay_floor(topic) {
         Ok(f) => f,
         Err(_) => return data_plane::store_fault_problem(topic),
@@ -5149,7 +5150,7 @@ async fn handle_v1_inner(
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
-                        // `on_object_write`/`on_object_delete`) is bypassed, so the HTTP
+                        // `publish_write_event`/`fire_write_hook`/`on_object_delete`) is bypassed, so the HTTP
                         // request itself fires no lifecycle hook (ADR-0039). Hooks DO
                         // fire on an accessor's own `object.set`/`set-at` writes; the
                         // hook→write→hook recursion is bounded by `MAX_HOOK_DEPTH`.

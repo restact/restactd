@@ -693,7 +693,7 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The verb critical section (ADR-0108 D11), the one entry point for every verb write. Takes the
+/// The verb critical section (ADR-0108 D11, ADR-0155), the one entry point for every verb write. Takes the
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
@@ -1493,7 +1493,13 @@ async fn upload_module_inner(
             }
         }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => Ok((info, created, req_actor)),
+            Ok(info) => {
+                // Recorded inside the section, once the deploy committed (ADR-0156).
+                if let Some(obj) = &created {
+                    crate::delegation::with_request_actor(req_actor.clone(), || exec.object_publish_created(obj, &who));
+                }
+                Ok((info, created, req_actor))
+            }
             Err(e) => {
                 if let Some(obj) = &created {
                     exec.object_discard_created(obj);
