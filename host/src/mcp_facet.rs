@@ -128,6 +128,18 @@ async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middlew
     use axum::http::header;
     let h = req.headers();
     let text = |n| h.get(n).and_then(|v| v.to_str().ok());
+    // A declared length over the cap is a 413 here: rmcp turns a body read error into a 500, which
+    // would hide a request-body budget refusal that arrives before the cap does.
+    if req.method() == axum::http::Method::POST
+        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_some_and(|l| l > MCP_MAX_BODY_BYTES)
+    {
+        return crate::http_util::problem(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            "request body too large".into(),
+            "mcp",
+        );
+    }
     let reaches_parse = req.method() == axum::http::Method::POST
         && text(header::ACCEPT).is_some_and(|a| a.contains("application/json") && a.contains("text/event-stream"))
         && text(header::CONTENT_TYPE).is_some_and(|c| c.starts_with("application/json"))

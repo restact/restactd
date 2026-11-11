@@ -660,16 +660,16 @@ pub(crate) async fn serve(
     // `egress` was computed earlier (moved up, see the comment there)
     // so it could be wired into `wexec` before the executor moved into the
     // `Executor` arc; used here unchanged for the `AppState` field below.
-    // 0 = unbounded — the reset quiesce skips permit acquisition.
-    let boot_u64 = |key: &str, default: u64| {
-        env_u64_strict(key, default).map_err(|e| {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            BootError::refused(e)
-        })
+    let boot_fatal = |e: String| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
     };
-    let wasm_permits = boot_u64("RESTACT_MAX_WASM_INFLIGHT", 256)? as usize;
+    let boot_u64 = |key: &str, default: u64| env_u64_strict(key, default).map_err(boot_fatal);
+    let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
+    // 0 = unbounded — the reset quiesce skips permit acquisition.
+    let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
     let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
-    let max_inflight = boot_u64("RESTACT_MAX_INFLIGHT", 256)? as usize;
+    let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
     let body_budget = body_budget::from_env().map_err(|e| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         BootError::refused(e)
@@ -755,7 +755,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone())),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,

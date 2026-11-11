@@ -4,6 +4,7 @@
 pub(crate) mod body_budget_http_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_tests;
+pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]

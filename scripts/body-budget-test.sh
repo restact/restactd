@@ -14,8 +14,8 @@
 #   C5 an async operation's 9 MB input stays charged until the operation ends;
 #   C6 MAX_INFLIGHT=0 and REQUEST_TIMEOUT_MS=0: still bounded, a boot warning, and a closed socket frees the bytes;
 #   C7/C8 `off` and `0` switch the budget off (the second 9 MB POST is admitted);
-#   C9 a malformed budget value refuses boot; C10 so does a malformed limit variable that
-#      used to fall back to its default;
+#   C9 a malformed budget value refuses boot; C10 so does a malformed limit variable;
+#   C11 a chunked body with no Content-Length is refused 503 part-way and returns its charge;
 # on both executor backends (C9 and C10 once: no request is served).
 set -u
 
@@ -136,6 +136,37 @@ elif mode == "post":
     print("CONTINUE", "yes" if cont else "no")
     report(buf)
 
+elif mode == "chunked":
+    # chunked PORT PATH SIZE : SIZE bytes as a chunked body with no Content-Length, stopped at the first reply.
+    path, size = sys.argv[3], int(sys.argv[4])
+    s = conn(port)
+    s.sendall(head("POST", path, port, "Content-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"))
+    chunk = b"x" * 65536
+    buf = b""; off = 0
+    while off < size and not buf:
+        n = min(len(chunk), size - off)
+        try:
+            s.sendall(b"%x\r\n" % n + chunk[:n] + b"\r\n")
+        except OSError:
+            break
+        off += n
+        if readable(s, 0):
+            buf += recv(s)
+    if not buf and off >= size:
+        try:
+            s.sendall(b"0\r\n\r\n")
+        except OSError:
+            pass
+    t0 = time.time()
+    while b"\r\n\r\n" not in buf and time.time() - t0 < 20:
+        if readable(s, 0.25):
+            d = recv(s)
+            if not d: break
+            buf += d
+    if b"\r\n\r\n" in buf and readable(s, 0.5):
+        buf += recv(s)
+    report(buf)
+
 elif mode == "sse":
     # sse PORT PATH : a bodyless subscribe; print the status line and stay open one second.
     s = conn(port)
@@ -215,6 +246,13 @@ matrix() {
   has "$out" '"restact_code": *"unavailable"' && ok "C1 restact_code unavailable" || bad "C1 lacks restact_code unavailable: $out"
   has "$out" '^RETRY-AFTER 1$' && ok "C1 Retry-After: 1" || bad "C1 lacks Retry-After: 1: $out"
 
+  say "[$label] a chunked body with no Content-Length is refused part-way"
+  out="$(py chunked /v1/bb-none:act "$BODY")"
+  [ "$(status_of "$out")" = 503 ] && ok "C11 a chunked 9 MB POST is refused 503 part-way" || bad "C11 wanted 503, got: $out"
+  has "$out" '"restact_code": *"unavailable"' && has "$out" '^RETRY-AFTER 1$' && ok "C11 unavailable with Retry-After: 1" || bad "C11 lacks unavailable or Retry-After: $out"
+  out="$(py post /v1/bb-none:act 1000 '')"
+  [ "$(status_of "$out")" = 404 ] && ok "C11 the refused request returned its charge: a small POST is admitted (404)" || bad "C11 wanted 404, got: $out"
+
   out="$(py post /v1/bb-none:act "$BODY" '' expect)"
   [ "$(status_of "$out")" = 503 ] && ok "C2 Expect: 100-continue is refused 503" || bad "C2 wanted 503, got: $out"
   has "$out" '^CONTINUE no$' && ok "C2 no 100 Continue was sent (the upload never started)" || bad "C2 the host invited the body: $out"
@@ -251,10 +289,12 @@ matrix() {
 
 say "boot refusals (a malformed value is fatal, never a silent default)"
 for v in "12MiB" "" "12582911" "-1"; do refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES "$v" "refusing to start"; done
-# #1390: these used to fall back to their default on a malformed value.
+# C10: a malformed limit variable refuses boot.
 for n in RESTACT_MAX_INFLIGHT RESTACT_REQUEST_TIMEOUT_MS RESTACT_MAX_WASM_INFLIGHT; do
-  for v in abc 12x -1; do refuse_boot "$n" "$v"; done
+  for v in abc 12x -1 ""; do refuse_boot "$n" "$v"; done
 done
+# a count above tokio's permit ceiling is a refusal naming the variable, not a panic
+for n in RESTACT_MAX_INFLIGHT RESTACT_MAX_WASM_INFLIGHT; do refuse_boot "$n" 9223372036854775807 "refusing to start"; done
 
 matrix inproc
 matrix isolation RESTACT_ISOLATION=process
