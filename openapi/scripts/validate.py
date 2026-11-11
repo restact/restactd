@@ -7,6 +7,8 @@ Checks:
      only the x-restact-* keywords; the rest of the OpenAPI doc passes through).
   3. Every operation `{ $ref: '#/components/x-restact-verbs/<name>' }` resolves
      to a definition that exists in components.x-restact-verbs.
+  4. asyncAccepted accepts the operation resource in its first state and
+     refuses a body that carries members outside it.
 
 Requires: PyYAML, jsonschema. Run: python3 openapi/scripts/validate.py
 """
