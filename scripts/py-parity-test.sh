@@ -594,6 +594,62 @@ identity_matrix() {
 
 [ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
 
+# set-at-if for a principal who may write a property and may not read it: `expected` is never compared, so
+# the stored value, a wrong value and none are all precondition-failed and the value stays. Controls: the
+# owner (who reads) swaps on a match and fails on a mismatch; at a path with no object none creates it.
+# Needs HS256 (a drop box is `read: [owner]`); runs on both executor backends.
+CAS_NR='import json
+def invoke(i):
+    p = json.loads(i)
+    try:
+        if "exp" in p:
+            obj.set_at_if(p["path"], p["k"], p["v"], p["exp"])
+        else:
+            obj.set_at_if(p["path"], p["k"], p["v"])
+        return "ok"
+    except Exception as e:
+        return "precondition-failed" if "precondition-failed" in str(e) else "other:" + str(e)'
+nr_leg() {
+  local p="$1"; shift
+  if ! command -v openssl >/dev/null 2>&1; then echo "skip: the writer-who-may-not-read leg needs openssl to mint JWTs"; return; fi
+  SECRET="py-nr-secret-$$-padding-to-32-bytes"
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  mint() { local sub="$1" exp h pl sig; exp=$(( $(date +%s) + 3600 ));
+    h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+    pl=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+    sig=$(printf '%s' "$h.$pl" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+    printf '%s.%s.%s' "$h" "$pl" "$sig"; }
+  start_host RESTACT_JWT_SECRET="$SECRET" "$@" || return
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)") J=(-H 'Content-Type: application/json')
+  AUTH=("${A[@]}")
+  say "[$p] set_at_if for a writer who may not read (Python tier)"
+  dep "[$p] alice deploys nr:cas" 'nr:cas' action "$CAS_NR" '&exec=public'
+  code "[$p] alice creates the drop box nr/1" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/nr/1"
+  code "[$p] control: bob cannot read it" 404 "${BOB[@]}" "$B/v1/nr/1"
+  exact "[$p] control: bob can run the verb (a free path create)" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"first"}' "$B/v1/nr:cas"
+  body "[$p] a second create-if-absent at that path fails" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrfree","k":"k","v":"second"}' "$B/v1/nr:cas"
+  body "[$p] drop box: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"x"}' "$B/v1/nr:cas"
+  body "[$p] drop box: a wrong value" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob","exp":"zzz"}' "$B/v1/nr:cas"
+  body "[$p] drop box: none (omitted)" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nr/1","k":"k","v":"bob"}' "$B/v1/nr:cas"
+  body  "[$p] the stored value never changed" '"k":"x"' "${A[@]}" "$B/v1/nr/1"
+  # Controls on their own object, so a host that wrongly lets bob's `none` overwrite nr/1 cannot break them.
+  code "[$p] alice creates nr/2" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}' "$B/v1/nr/2"
+  body "[$p] control: the owner's stale expected fails" 'precondition-failed' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"zzz"}' "$B/v1/nr:cas"
+  exact "[$p] control: the owner's matching swap lands" 'ok' "${A[@]}" -X POST --data '{"path":"nr/2","k":"k","v":"alice","exp":"x"}' "$B/v1/nr:cas"
+  body "[$p] control: and it was stored" '"k":"alice"' "${A[@]}" "$B/v1/nr/2"
+
+  dep "[$p] alice deploys nrm:decl (member acl write, no read)" 'nrm:decl' action 'def invoke(i):
+    return "d"' '&exec=public'
+  code "[$p] alice declares m" 204 "${A[@]}" -X PUT "${J[@]}" --data '[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]' "$B/v1/nrm:decl/props"
+  code "[$p] alice creates nrm" 201 "${A[@]}" -X PUT "${J[@]}" --data '{"m":"x","open":"o","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/nrm"
+  code "[$p] control: bob reads the object" 200 "${BOB[@]}" "$B/v1/nrm"
+  body "[$p] member: the stored value as expected" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob","exp":"x"}' "$B/v1/nr:cas"
+  body "[$p] member: none" 'precondition-failed' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"m","v":"bob"}' "$B/v1/nr:cas"
+  body  "[$p] the member never changed" '"m":"x"' "${A[@]}" "$B/v1/nrm"
+  exact "[$p] control: a member bob may read swaps on a match" 'ok' "${BOB[@]}" -X POST --data '{"path":"nrm","k":"open","v":"o2","exp":"o"}' "$B/v1/nr:cas"
+  AUTH=()
+}
+
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
@@ -674,6 +730,9 @@ typed_matrix "isolation"
 absent_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"
+
+nr_leg "inproc"
+nr_leg "isolation" RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

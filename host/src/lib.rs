@@ -124,6 +124,8 @@ mod typed_values_tests;
 #[cfg(test)]
 mod store_checkpoint_tests;
 #[cfg(test)]
+mod writer_no_read_tests;
+#[cfg(test)]
 mod store_probe_tests;
 mod oidc;
 mod openapi_doc;
