@@ -2640,6 +2640,127 @@ mod tests {
         .await;
     }
 
+    // ---- ADR-0158 D7: a mark that took no event after it must not leave the next runs' events dropped ----
+
+    /// A node whose isolated runs are answered by a stub worker reading whatever `reply` holds, over a
+    /// scratch database, with an HTTP front for the data plane and the operator's reown.
+    #[cfg(unix)]
+    struct IsoNode {
+        fx: crate::tests::replay_floor_tests::Fx,
+        pe: Arc<crate::process_exec::ProcessExecutor>,
+        reply: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    fn iso_node(pg: &crate::pg::PgBackends) -> IsoNode {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let reply = dir.path().join("reply.json");
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", reply.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inner = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+        let bus = inner.event_bus();
+        bus.set_transport(pg.event_transport.clone());
+        let mut pe = crate::process_exec::ProcessExecutor::new(inner, None).unwrap();
+        pe.set_exe(script);
+        let pe = Arc::new(pe);
+        let fx = crate::tests::replay_floor_tests::Fx::over(pg.store.clone(), pe.clone(), bus, false);
+        IsoNode { fx, pe, reply, _dir: dir }
+    }
+
+    /// One isolated run whose reply publishes `marker` as a verb on `topic` (and reports `pending` marks).
+    #[cfg(unix)]
+    async fn iso_run(n: &IsoNode, topic: &str, marker: &str, extra: serde_json::Value, pending: &[&str]) {
+        use crate::executors::Executor as _;
+        let mut events = vec![serde_json::json!([topic, "note", format!(r#"{{"m":"{marker}"}}"#), true])];
+        events.extend(extra.as_array().cloned().unwrap_or_default());
+        let body = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events, "pending_marks": pending });
+        std::fs::write(&n.reply, body.to_string()).unwrap();
+        let pe = n.pe.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = pe.invoke("any:thing", Some(crate::wasm_exec::VerbKind::Action), &crate::auth::Principal::anonymous(), Vec::new());
+        })
+        .await
+        .expect("the run");
+    }
+
+    /// The data of every event the shared log holds for `topic`.
+    #[cfg(unix)]
+    async fn logged(n: &IsoNode, topic: &str) -> String {
+        let (bus, t) = (n.fx.st.event_bus.clone(), topic.to_string());
+        tokio::task::spawn_blocking(move || bus.subscribe(&t, 0).0.into_iter().map(|e| e.data).collect::<Vec<_>>().join(" "))
+            .await
+            .expect("replay")
+    }
+
+    /// Three isolated runs in a row, each publishing its own marker: the markers the log does not hold.
+    #[cfg(unix)]
+    async fn undelivered(n: &IsoNode, topic: &str, markers: [&str; 3]) -> Vec<String> {
+        let mut missing = Vec::new();
+        for m in markers {
+            iso_run(n, topic, m, serde_json::json!([]), &[]).await;
+            if !logged(n, topic).await.contains(m) {
+                missing.push(m.to_string());
+            }
+        }
+        missing
+    }
+
+    /// An online reown stamps its mark and publishes nothing after it. The next isolated run on that object
+    /// is dispatched after the change, so its events are delivered, and so are the runs after it. At the
+    /// dispatch the cluster's last allocated seq equals that mark, which a floor test of `at or above` reads
+    /// as a change during the run: every later run on a quiet cluster loses its events too.
+    /// Kills: a dispatch mark that a mark stamped before it can equal (the runs' events are dropped, run
+    /// after run, until an unrelated publish moves the sequence).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_isolated_runs_after_an_online_reown_deliver_their_events() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let n = iso_node(&pg);
+            let topic = n.fx.p("ro");
+            n.fx.must_put(&n.fx.alice, &topic, &format!(r#"{{"k":"v",{}"#, &crate::tests::replay_floor_tests::policy(&["owner"], false)[1..])).await;
+            let body = serde_json::json!({"from": "alice", "to": "carol", "path": topic, "subtree": false, "dryRun": false}).to_string();
+            let r = n.fx.call("POST", "/admin/reown", &n.fx.op, Some("application/json"), body.as_bytes()).await;
+            assert_eq!(r.status, axum::http::StatusCode::OK, "setup: the reown ran: {}", r.text());
+            let mark = n.fx.mark(&topic).expect("setup: the reown stamped a mark").1;
+            assert_eq!(
+                crate::events::EventTransport::replay_mark(&*pg.event_transport).map(|m| m.1),
+                Some(mark),
+                "setup: no seq was allocated after the reown's mark"
+            );
+            let missing = undelivered(&n, &topic, ["P1", "P2", "P3"]).await;
+            assert!(missing.is_empty(), "isolated runs after an online reown lost their events: {missing:?}");
+        })
+        .await;
+    }
+
+    /// The parent dates a worker's `pending` mark after the run, and takes no event after it. A later
+    /// isolated run on the object is delivered, three in a row.
+    /// Kills: a dispatch mark equal to the mark the parent just stamped (the next runs are dropped, run after
+    /// run, until an unrelated publish moves the sequence).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_isolated_runs_after_a_parent_dates_a_pending_mark_deliver_their_events() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let n = iso_node(&pg);
+            let topic = n.fx.p("pend");
+            n.fx.must_put(&n.fx.alice, &topic, r#"{"k":"v"}"#).await;
+            let mut attrs = pg.store.get_attrs(&topic).expect("read");
+            attrs.insert(crate::replay_floor::ATTR.to_string(), crate::replay_floor::PENDING.into());
+            pg.store.put_attrs(&topic, &attrs).expect("store the worker's pending mark");
+            // The run that reported the mark: whether its own events are kept is the republish's own rule.
+            iso_run(&n, &topic, "RUN-WITH-THE-COMMIT", serde_json::json!([[topic, "onChange", "{}", false]]), &[&topic]).await;
+            let stored = n.fx.stored(&topic);
+            let v = stored.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            assert!(!v.is_empty() && !crate::replay_floor::is_pending(&v), "setup: the parent replaced the pending mark with a dated one: {v:?}");
+            let missing = undelivered(&n, &topic, ["Q1", "Q2", "Q3"]).await;
+            assert!(missing.is_empty(), "isolated runs after the parent dated a pending mark lost their events: {missing:?}");
+        })
+        .await;
+    }
+
     // ---- ADR-0159: an onDelete's pre-delete read set through the event log -----------------------------------
 
     fn rset(atoms: Vec<crate::policy::ReadAtom>) -> crate::policy::PreDeleteRead {

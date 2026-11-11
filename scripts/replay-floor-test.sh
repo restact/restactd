@@ -32,18 +32,27 @@
 #       pending mark replaced by the parent): replay from before is cut with a gap that has no `missed`, and a
 #       restated value or an unnamed property cuts nothing.
 #  (10) under isolation, a verb's events published while the topic's `$policy` changes are dropped by the
-#       parent's republish and replaced by one gap with no `missed`; a run with no change delivers them.
+#       parent's republish and replaced by one gap with no `missed`; a run with no change delivers them. A
+#       subscriber the change revoked is sent no gap at all.
+#
+# RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the same suite against the PostgreSQL
+# backend, with a `--features postgres` host and a fresh database for every host start. It runs the matrix,
+# the `prop:` cases and (10), in-process and under isolation; the cases about files in the data directory
+# (tombstone sweeps, durable restarts, the offline reown) are filesystem-store cases and run only without it.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-replay-floor.log"
+# One directory per run: concurrent suites on one machine must not share log or scratch files.
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/restact-replay-floor.XXXXXX") || exit 2
+PASS=0; FAIL=0; HOST=; DATA=; LOG="$RUN_DIR/host.log"
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 SECRET="replay-floor-test-secret-$$-padding-to-32-bytes"
 
@@ -72,20 +81,50 @@ on_disk() { grep -rlF -- "$1" "$DATA" >/dev/null 2>&1; }
 # wait_gone <text>: the text leaves the data directory within 10 s (a boot sweep runs after the listener is up).
 wait_gone() { for _ in $(seq 1 100); do on_disk "$1" || return 0; sleep 0.1; done; return 1; }
 
+# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
+pg_sql() { # one SQL statement against the admin database
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+# pg_fresh_db: drop the previous start's database, create an empty one, and set PG_URL to it.
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="rf$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   {
+  stop_host; test_host_kill_port
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  if [ "$FAIL" -gt 0 ]; then echo "logs kept in $RUN_DIR"; else rm -rf "$RUN_DIR"; fi
+}
 trap cleanup EXIT
 
 # start_host [KEY=VAL...] - a fresh data dir; KEEP_DATA=1 reuses the current one (a restart).
 start_host() {
   stop_host
-  if [ "${KEEP_DATA:-}" != 1 ]; then
-    [ -n "$DATA" ] && rm -rf "$DATA"
-    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-replay-floor.XXXXXX")"
+  local store
+  if [ -n "$PG_ADMIN_URL" ]; then
+    # The PostgreSQL backend keeps its state in the database, and the downgradeable TLS modes need the loopback opt-out.
+    [ "${KEEP_DATA:-}" = 1 ] || pg_fresh_db || { bad "could not create a database"; return 1; }
+    store=(RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1)
+  else
+    if [ "${KEEP_DATA:-}" != 1 ]; then
+      [ -n "$DATA" ] && rm -rf "$DATA"
+      DATA="$(mktemp -d "$RUN_DIR/data.XXXXXX")"
+    fi
+    store=(RESTACT_DATA_DIR="$DATA")
   fi
   # ADR-0113: an authenticated host defaults to strict binding; these fixtures use absent objects, so pin implicit.
   env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ADMIN_REOWN=sub:op \
-    RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >>"$LOG" 2>&1 &
+    "${store[@]}" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >>"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -523,7 +562,7 @@ late_cases() {
   code "[$p] alice deploys rfp/{id}:late" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
     --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); var s = Date.now(); while (Date.now() - s < a.s) {} return "ok"; }' \
     "$B/v1/modules?verb=rfp/%7Bid%7D:late&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
-  f="$(mktemp "${TMPDIR:-/tmp}/restact-late.XXXXXX")"
+  f="$(mktemp "$RUN_DIR/late.XXXXXX")"
   late_body() { printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}","s":%s}' "$1" "$2" "$3"; }
 
   # control: no policy change during the run, so the verb's event is delivered and no gap is sent
@@ -555,16 +594,55 @@ late_cases() {
   lacks "[$p] the subscriber is not given the verb's event" LV-hidden "$out"
   [ "$(gaps "$out")" = 1 ] && ok "[$p] ...it gets exactly one gap instead" || bad "[$p] wanted one gap frame, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
   gap_has_missed "$out" && bad "[$p] the gap names no count" || ok "[$p] the gap carries no missed"
-  rm -f "$f" "$f.code"
+
+  # a subscriber the change revokes is sent nothing for the dropped run, where a reader is sent the gap
+  t="$p/lv2"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  sp=$!
+  curl -gsN --max-time 14 -H "$AH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.owner" 2>/dev/null &
+  op=$!
+  sleep 1
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-revoked 6000)" "$B/v1/rfp/lc2:late" >"$f.code" &
+  vp=$!
+  sleep 1.5
+  code "[$p] alice revokes bob from $t while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  wait "$vp" 2>/dev/null; wait "$sp" 2>/dev/null; wait "$op" 2>/dev/null
+  out="$(cat "$f.owner")"
+  [ "$(gaps "$out")" = 1 ] && ok "[$p] the owner's stream gets the one gap (the run's events were dropped)" || bad "[$p] wanted one gap on the owner's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  out="$(cat "$f")"
+  lacks "[$p] the revoked subscriber is not given the verb's event" LV-revoked "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...nor a gap" || bad "[$p] a subscriber who cannot read the topic was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  rm -f "$f" "$f.code" "$f.owner"
 }
 
 say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v docker >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+else
+  cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+fi
 if [ ! -f "$JS_RUNNER" ]; then
   [ "${RESTACT_REQUIRE_JS:-}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is not built (scripts/build-js-runner.sh)"; exit 2; }
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
 fi
 : >"$LOG"
+
+if [ -n "$PG_ADMIN_URL" ]; then
+  say "In-process (PostgreSQL)"
+  start_host || exit 1
+  matrix pginproc
+  prop_cases pginproc
+  say "Under process isolation (PostgreSQL)"
+  start_host RESTACT_ISOLATION=process || exit 1
+  matrix pgisolation
+  prop_cases pgisolation
+  late_cases pgisolation
+  say "Results: $PASS passed, $FAIL failed"
+  [ "$FAIL" = 0 ] || exit 1
+  exit 0
+fi
 
 say "In-process"
 start_host || exit 1

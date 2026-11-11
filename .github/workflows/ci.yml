@@ -765,6 +765,13 @@ jobs:
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
         run: bash scripts/postgres-test.sh
+      # ADR-0158: the replay floor and late-delivery cases over the PostgreSQL backend, in-process and under
+      # isolation, each host start on a fresh database of the service container. The JS runner (built above) is required.
+      - name: replay floor against PostgreSQL (ADR-0158)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_REQUIRE_JS: "1"
+        run: bash scripts/replay-floor-test.sh
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true
