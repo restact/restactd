@@ -130,11 +130,11 @@ pub fn resolve_object_binding(
 pub struct Policy {
     /// The owning subject; `"anonymous"` for a verb uploaded without auth.
     pub owner: String,
-    /// Subjects allowed to read the object or verb.
+    /// Subjects allowed to read the verb (its code, policy, metadata and declared properties) and see it in discovery.
     pub read: Vec<Subject>,
     /// Subjects allowed to execute the verb.
     pub execute: Vec<Subject>,
-    /// Subjects allowed to write the object or verb.
+    /// Subjects allowed to change the verb: replace its code, policy or declared properties, roll it back, or remove it.
     pub write: Vec<Subject>,
 }
 
@@ -304,7 +304,7 @@ impl Subject {
     /// Verb-policy parse (ADR-0108 D7): [`Subject::parse`] plus the verb-only
     /// `readers:<path>` matcher. The prefix is case-sensitive and exact (no
     /// surrounding whitespace); the path must be a concrete object path
-    /// ([`crate::egress::valid_object_path`]) with no wildcard (`*`) or `{…}`
+    /// (`crate::egress::valid_object_path`) with no wildcard (`*`) or `{…}`
     /// segment. Anything malformed fails closed (`Never`).
     pub fn parse_verb(s: &str) -> Subject {
         match s.strip_prefix("readers:") {
@@ -507,12 +507,16 @@ pub enum PropScope {
 }
 
 impl PropScope {
+    /// The wire token (`instance` or `shared`) used in declared properties.
     pub fn as_str(self) -> &'static str {
         match self {
             PropScope::Instance => "instance",
             PropScope::Shared => "shared",
         }
     }
+    /// Parse a scope token; anything other than `shared` is `Instance`.
+    // Infallible, so not the fallible `std::str::FromStr` contract.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "shared" => PropScope::Shared,
@@ -525,7 +529,9 @@ impl PropScope {
 /// principal; an empty list denies (but the defaults below grant sensibly).
 #[derive(Clone, Debug)]
 pub struct PropAcl {
+    /// Subjects allowed to read the property.
     pub read: Vec<Subject>,
+    /// Subjects allowed to write the property.
     pub write: Vec<Subject>,
 }
 
@@ -553,6 +559,7 @@ impl PropAcl {
     ) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
+    /// Whether the write ACL admits `p`; `attrs` and `owner` resolve `prop:` and `owner` matchers as for reads.
     pub fn allows_write_ctx(
         &self,
         p: &Principal,

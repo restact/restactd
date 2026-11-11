@@ -18,26 +18,23 @@
 //! The curated public surface is the entry points, the builder, the custom-route types
 //! ([`RouteContext`], [`RouteResponse`], [`RouteHandler`], including the mediated outbound call
 //! [`RouteContext::mediated_call`]) and the re-exports below ([`NativeCtx`], [`NativeVerbSpec`],
-//! [`VerbKind`], [`Policy`], [`Principal`], ...). Everything else is crate-private and may change
+//! [`VerbKind`], [`Policy`], [`Principal`], ...), plus [`telemetry`] (install the subscriber
+//! yourself before `run` if you log first). Everything else is crate-private and may change
 //! between 0.x releases.
 //!
-//! Configuration is by `RESTACT_*` environment variables, listed in `docs/configuration.md`.
-//!
-//! # Internals
-//!
-//! The server wiring is in `server/` (route table, middleware, the `handle_v1` dispatcher),
-//! boot in `boot`, request authentication in `edge_auth`, and the execution backend behind the
-//! `Executor` seam, whose in-process implementation is `wasm_exec`.
+//! Configuration is by `RESTACT_*` environment variables, listed in
+//! <https://github.com/stackumi/restactd/blob/main/docs/configuration.md>.
 #![warn(missing_docs)]
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
 pub use boot_error::BootError;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use policy::{Policy, PropertyDef};
+pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use page_token::PageTokenError;
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
+// The struct itself: bindgen's world alias cannot carry a doc comment.
 pub use wasm_exec::rest_act::plugin::types::InvocationError;
 pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
@@ -284,7 +281,7 @@ impl HostBuilder {
         self
     }
 
-    /// Reserve a subject prefix (restact#325): a subject from OIDC or the trusted identity
+    /// Reserve a subject prefix: a subject from OIDC or the trusted identity
     /// header that starts with `prefix` is refused `401`. An HS256 bearer is exempt, which
     /// is how an embedder's own principals in that namespace authenticate. Chainable and
     /// consuming. The entry is validated in `serve()`, with the environment's: an empty

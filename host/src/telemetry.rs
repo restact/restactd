@@ -1,16 +1,16 @@
 //! ADR-0100 — the `tracing` foundation and the OTLP exporter. It installs
 //! the process's one `tracing` subscriber (an `EnvFilter` plus a
 //! hand-written stderr layer) and prints the one boot line. On a build with
-//! the `otel` Cargo feature (stage C, C.7a) it also builds the OTLP trace
+//! the `otel` Cargo feature it also builds the OTLP trace
 //! and meter providers and the trace layer — only when D2's presence check
 //! admits an exporter (an endpoint set, not `OTEL_SDK_DISABLED`, not a
 //! `RESTACT_WORKER` child); a build without `otel` never exports.
 //!
 //! This is, and will remain, **the ONE module that ever knows OpenTelemetry
 //! exists** (D1). No other file in this crate may spell an `OTEL_`-prefixed
-//! name (T6ii's structural pin), except `process_exec.rs`'s worker-spawn
+//! name (pinned by a structural test), except `process_exec.rs`'s worker-spawn
 //! `env_remove` block, which is defence in depth, not the mechanism — the
-//! mechanism is the `is_worker` field below, D9's single accessor.
+//! mechanism is `is_worker()` below, D9's single accessor.
 
 use std::sync::Mutex;
 
@@ -385,7 +385,7 @@ pub struct TelemetryConfig {
     /// `RESTACT_LOG`, default [`DEFAULT_LOG_FILTER`] — an `EnvFilter`
     /// directive string. An explicit `RESTACT_LOG` is taken verbatim; only
     /// the *unset* case falls back to the crate-scoped default (D3
-    /// amendment, B.6 step 0).
+    /// amendment).
     pub log_filter: String,
     /// `RESTACT_LOG_FORMAT`, default [`LogFormat::Text`].
     pub format: LogFormat,
@@ -451,8 +451,7 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// ADR-0100 D3 (2026-09-22 amendment, B.6 step 0; corrected in the same
-/// step's fix round): the DEFAULT `RESTACT_LOG` directive, used ONLY when
+/// ADR-0100 D3 (2026-09-22 amendment): the DEFAULT `RESTACT_LOG` directive, used ONLY when
 /// `RESTACT_LOG` is unset — an explicit value is always taken verbatim
 /// ([`TelemetryConfig::from_env`] below).
 ///
@@ -532,7 +531,7 @@ impl TelemetryConfig {
     }
 }
 
-/// Returned by [`init`]. Owns the OTLP trace, meter and (since C.7b) logger
+/// Returned by [`init`]. Owns the OTLP trace, meter and logger
 /// providers when (and only when) the call that returned it built them — the
 /// FIRST successful call in a process with an exporter admitted by D2; every
 /// other guard (an idempotent second call, a worker, a build without the
@@ -604,19 +603,18 @@ pub enum TelemetryError {
     /// to stop it, so "never read by this host" holds only by refusing to
     /// boot. Carries the variable's NAME — never its value.
     HeadersSet(&'static str),
-    /// ADR-0100 C.7a: an endpoint variable carries URL userinfo
+    /// ADR-0100: an endpoint variable carries URL userinfo
     /// (`user[:password]@`). Carries the variable's NAME — never its value.
     EndpointUserinfo(&'static str),
-    /// ADR-0100 C.7a (review M-2): an endpoint variable carries a query
+    /// ADR-0100: an endpoint variable carries a query
     /// string or fragment. Carries the variable's NAME — never its value.
     EndpointQuery(&'static str),
     /// ADR-0100 follow-up (2026-09-29, amended 2026-09-30): an endpoint
-    /// variable's scheme is neither `http` nor `https`. (`https://` used to
-    /// be refused too, while the exporter had no TLS; D12's 2026-09-30
-    /// amendment made it an accepted option.) Carries the variable's NAME —
+    /// variable's scheme is neither `http` nor `https`. (`https://` is accepted,
+    /// D12's 2026-09-30 amendment.) Carries the variable's NAME —
     /// never its value.
     EndpointScheme(&'static str),
-    /// ADR-0100 C.7a: the OTLP exporter for `signal` could not be built from
+    /// ADR-0100: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
     /// carried: it quotes the endpoint value back.
     Exporter {
@@ -714,7 +712,7 @@ impl std::fmt::Display for TelemetryError {
 
 impl std::error::Error for TelemetryError {}
 
-/// `false` until an install has actually SUCCEEDED (R-B4-2 / review I3).
+/// `false` until an install has actually SUCCEEDED.
 /// Held as a `Mutex`, not a `OnceLock<()>`, so the WHOLE install — filter
 /// parse through `try_init()` — runs under the lock: two concurrent first
 /// callers serialize on it, the loser blocks until the winner has either
@@ -736,7 +734,7 @@ static INIT_CLAIMED: Mutex<bool> = Mutex::new(false);
 /// which runs the same `main` — returns `Ok` with a guard that owns
 /// nothing. One subscriber, ever, per process.
 ///
-/// **Claims only on success** (R-B4-2 / review I3): a failed call — e.g. an
+/// **Claims only on success**: a failed call — e.g. an
 /// invalid `RESTACT_LOG` filter — never marks the latch, so the NEXT call
 /// (typically `run()`'s own) gets a real install attempt instead of a
 /// silent `Ok` with nothing installed. Two threads racing the first call

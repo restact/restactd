@@ -6,7 +6,7 @@ use crate::*;
 /// (ADR-0052 Phase 2). Deliberately a NARROW facade: it surfaces the principal-gated
 /// data-plane + query + verb-invocation methods, and **not** the `Executor`
 /// control-plane methods (`reset`/`remove`/`set_policy`/`replace_code`/…) the `/v1` HTTP
-/// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
+/// plane gates — so a custom route can't reach them by construction. Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
 /// for a public read). The in-flight slot is billed to the request's caller; the call and

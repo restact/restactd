@@ -300,7 +300,8 @@ pub struct NativeVerbSpec {
     pub policy: crate::policy::Policy,
     /// Whether the verb may compose other verbs.
     pub granted_compose: bool,
-    /// Whether the verb may read and write its bound object's data.
+    /// Whether the verb may read and write object data: its bound object, and other objects by
+    /// path under the caller's ACLs.
     pub granted_data: bool,
     /// Whether the verb may publish events.
     pub granted_event: bool,

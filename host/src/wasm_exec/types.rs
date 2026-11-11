@@ -156,8 +156,8 @@ impl VerbKind {
     // fallible `std::str::FromStr` contract, and `VerbKind` is now part of the public
     // embedding surface (re-exported from the lib crate), so the lint wakes. Keeping
     // the inherent name avoids churning every call site for a method that can't fail.
-    #[allow(clippy::should_implement_trait)]
     /// Parse a verb kind token; anything other than `"function"` is an action.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         Self::from(s)
     }

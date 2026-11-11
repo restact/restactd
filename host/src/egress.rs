@@ -190,7 +190,9 @@ pub struct MediatedRequest {
 }
 
 impl MediatedRequest {
-    /// A request to `connector` with no headers and an empty body; add them through the public fields. The path is resolved against the connector's configured base, never a caller-chosen origin.
+    /// A request to `connector` with no headers and an empty body; add them with
+    /// [`with_header`](Self::with_header) and [`with_body`](Self::with_body). The connector's
+    /// configured destination is the origin; the caller supplies only the path.
     pub fn new(
         connector: impl Into<String>,
         method: impl Into<String>,
@@ -1256,9 +1258,8 @@ impl crate::RouteContext {
     /// could spend any principal's credential. Neither may this method consult
     /// [`crate::RouteContext::headers`]: that field is `pub` and the context is
     /// owned by the handler, so a handler could append a trusted-identity header
-    /// or swap the bearer and be judged as whoever it named (found by execution
-    /// in fix round 1 — an anonymous request reached the send seam as the
-    /// connector's owner). An anonymous caller is refused `egress-denied`, rule `anonymous`; a
+    /// or swap the bearer and be judged as whoever it named (an anonymous request
+    /// would otherwise reach the send seam as the connector's owner). An anonymous caller is refused `egress-denied`, rule `anonymous`; a
     /// path-scoped sub-token (ADR-0092) is refused, rule `sub-token`.
     ///
     /// ```compile_fail
