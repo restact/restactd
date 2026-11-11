@@ -51,6 +51,8 @@
 #   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
 #   cli/**/*.md         cli/src/mcp/guide.rs include_str!s its guide
 # and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
+# The wasm-runner legs of lint-test run on every heavy run, so a change to examples/wasm-runner/**, wit/**, the
+# host's Wasmtime (host/Cargo.toml, Cargo.lock) or scripts/check-unsafe* needs no rule here: each is a nested path and stays heavy.
 set -eu
 
 skippable() {

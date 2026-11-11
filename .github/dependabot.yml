@@ -37,7 +37,12 @@ updates:
   # Where jsonwebtoken/ureq/wasmtime/axum etc. live. Full version + security
   # updates; minor/patch grouped into a single PR to cut noise.
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      # The wasm-runner pair pins the host's Wasmtime in lockstep (a test turns a split bump red),
+      # so its crate and harness move in the same grouped PR.
+      - "/examples/wasm-runner"
+      - "/examples/wasm-runner/harness"
     schedule:
       interval: "weekly"
       day: "monday"
