@@ -146,4 +146,17 @@ mod tests {
         let f = gate(&Handed::default(), "cpu-budget".into(), "m".into());
         assert_eq!(f.message, "the verb raised 'cpu-budget', a code only the host may raise: m");
     }
+
+    /// The early extern-name validation runs exactly for the characters the cleaner changes, so no
+    /// character is cleaned out of a quoted name without the verdict following restactd's.
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn the_early_validation_predicate_is_true_exactly_where_the_cleaner_changes_a_character() {
+        let wrong: Vec<String> = (0..=0x10FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| is_unclean(c) != (invalid_with("", c).message != c.to_string()))
+            .map(|c| format!("U+{:04X}", c as u32))
+            .collect();
+        assert!(wrong.is_empty(), "{} code points: {:?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+    }
 }

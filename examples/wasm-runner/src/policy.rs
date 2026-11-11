@@ -175,4 +175,15 @@ mod tests {
             assert_eq!(walk(b).err().map(|e| e.code), Some(INVALID_COMPONENT.to_string()), "{b:02x?}");
         }
     }
+
+    /// A valid extern name (`url=<...>`) can carry control and bidi characters; the refusal that
+    /// quotes it never carries them.
+    #[test]
+    fn a_valid_extern_name_with_control_characters_is_quoted_clean() {
+        let e = check_imports(&[imp("url=<\u{1b}[31m\u{202e}EVIL\n>")]).unwrap_err();
+        assert_eq!(e.code, DISALLOWED_IMPORT);
+        assert!(e.message.contains("EVIL"), "{:?}", e.message);
+        let bad: Vec<char> = e.message.chars().filter(|c| c.is_control() || *c == '\u{202e}').collect();
+        assert!(bad.is_empty(), "{bad:?} in {:?}", e.message);
+    }
 }

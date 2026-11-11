@@ -367,3 +367,63 @@ fn an_import_name_with_control_or_format_characters_is_invalid_component_and_cle
         assert!(bad_chars.is_empty(), "{label}: the message carries {bad_chars:?}: {message:?}");
     }
 }
+
+/// restactd's cleaner (`DeployError::invalid_component`, host/src/wasm_exec/types.rs) over a whole
+/// text: format characters dropped, control and line separators one space, runs of spaces
+/// collapsed, cut at 512 characters less its 35-character lead.
+fn restactd_cleaned(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if dropped_by_restactd(c) && !c.is_control() && c != '\u{2028}' && c != '\u{2029}' {
+            continue;
+        }
+        let c = if dropped_by_restactd(c) { ' ' } else { c };
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        out.push(c);
+    }
+    let budget = 512 - "not a valid WebAssembly component: ".chars().count();
+    if out.chars().count() > budget {
+        out = out.chars().take(budget - 1).collect();
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// Characters the cleaner drops that the rest of the runner's rules could miss: U+2065 and the tag
+/// block below U+E0020. In a kebab-invalid name, restactd refuses at compile, so both answer
+/// `invalid-component`.
+#[test]
+fn an_import_name_with_an_unassigned_format_code_point_is_invalid_component_on_both_sides() {
+    for c in ['\u{2065}', '\u{e0000}', '\u{e0002}', '\u{e001f}'] {
+        let wasm = fixtures::wat(&format!(r#"(component (import "x\u{{{:x}}}y" (instance)) {INVOKE_FIELDS})"#, c as u32));
+        both_refuse(&format!("U+{:04X} in an import name", c as u32), &wasm, "invalid-component");
+    }
+}
+
+/// `url=<...>` is a valid extern name, so both sides reach the allowlist and refuse it; the
+/// runner's text then quotes it without the control and bidi characters. Only the runner's text is
+/// asserted: the oracle quotes the name as it is.
+#[test]
+fn a_valid_extern_name_with_control_characters_is_a_disallowed_import_with_clean_text() {
+    let wasm = fixtures::wat(&format!(r#"(component (import "url=<\1b[31m\u{{202e}}EVIL\0a>" (instance)) {INVOKE_FIELDS})"#));
+    let theirs = restactd(&wasm).expect("restactd refuses the import");
+    assert_eq!(theirs.0, "disallowed-import", "{}", theirs.1);
+    let (code, message) = runner(&wasm).expect("the runner refuses the import");
+    assert_eq!(code, "disallowed-import", "{message:?}");
+    assert!(message.contains("EVIL"), "{message:?}");
+    let bad: Vec<char> = message.chars().filter(|c| dropped_by_restactd(*c)).collect();
+    assert!(bad.is_empty(), "the message carries {bad:?}: {message:?}");
+}
+
+/// The early refusal reads as restactd's own: the same text its compile gives, cleaned.
+#[test]
+fn the_text_for_an_invalid_import_name_is_restactds_cleaned() {
+    let wasm = fixtures::wat(&format!(r#"(component (import "\1b[31m\u{{202e}}EVIL\0a" (instance)) {INVOKE_FIELDS})"#));
+    let theirs = restactd(&wasm).expect("restactd refuses the name");
+    assert_eq!(theirs.0, "invalid-component");
+    let (code, message) = runner(&wasm).expect("the runner refuses the name");
+    assert_eq!(code, "invalid-component");
+    assert_eq!(message, restactd_cleaned(&theirs.1));
+}
