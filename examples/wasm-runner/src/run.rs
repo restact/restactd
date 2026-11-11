@@ -7,51 +7,16 @@ use crate::artifact;
 use crate::codes::{self, err, Failure, Handed, CPU_BUDGET, INTERNAL, MEMORY_LIMIT, TRAP};
 use crate::config;
 use crate::frame;
-use crate::inner::rest_act::plugin::{compose, host, types};
+use crate::forward::ForwardHost;
 use crate::inner::PluginObjectComposeEventLlm;
 use crate::limits::Limiter;
-use crate::stub_host::{stub_wasi, trap_interfaces};
-use crate::rest_act::plugin::{compose as outer_compose, host as outer_host};
-
-/// Forwards the interfaces a verb is granted to the host's own imports. A runner code an import hands
-/// back is remembered for the minted-code gate.
-pub struct ForwardHost {
-    handed: Handed,
-}
+use crate::wasi::{self, InertWasi, MAX_HANDLES};
 
 pub struct RunState {
     limiter: Limiter,
     host: ForwardHost,
+    wasi: InertWasi,
 }
-
-impl types::Host for ForwardHost {}
-
-impl host::Host for ForwardHost {
-    fn log(&mut self, level: types::LogLevel, message: String) -> wasmtime::Result<()> {
-        use crate::rest_act::plugin::types::LogLevel as L;
-        let level = match level {
-            types::LogLevel::Trace => L::Trace,
-            types::LogLevel::Debug => L::Debug,
-            types::LogLevel::Info => L::Info,
-            types::LogLevel::Warn => L::Warn,
-            types::LogLevel::Error => L::Error,
-        };
-        outer_host::log(level, &message);
-        Ok(())
-    }
-}
-
-impl compose::Host for ForwardHost {
-    fn invoke(&mut self, verb: String, input: Vec<u8>) -> wasmtime::Result<Result<Vec<u8>, types::InvocationError>> {
-        Ok(outer_compose::invoke(&verb, &input).map_err(|e| {
-            self.handed.note(&e.code, &e.message);
-            types::InvocationError { code: e.code, message: e.message }
-        }))
-    }
-}
-
-// The remaining four interfaces trap until they are forwarded.
-trap_interfaces!(ForwardHost);
 
 fn classify(limiter: &Limiter, e: &wasmtime::Error) -> Failure {
     // A refused growth outranks fuel: a verb that grows past its cap and then loops ran out of
@@ -82,14 +47,15 @@ pub fn run(mut frame: Vec<u8>, input_at: usize) -> Result<Vec<u8>, Failure> {
     let input = frame;
 
     let max_memory = usize::try_from(memory).map_err(|_| err(INTERNAL, "memory cap does not fit this platform"))?;
-    let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() } });
+    let mut store = Store::new(&engine, RunState { limiter: Limiter::new(max_memory), host: ForwardHost { handed: Handed::default() }, wasi: InertWasi::new() });
     store.limiter(|s| &mut s.limiter);
+    // One live handle is the store's own, so the cap leaves the guest MAX_HANDLES - 1.
+    store.set_max_component_handles(MAX_HANDLES - 1);
     store.set_fuel(fuel).map_err(internal)?;
 
     let mut linker = Linker::<RunState>::new(&engine);
     PluginObjectComposeEventLlm::add_to_linker::<_, HasSelf<ForwardHost>>(&mut linker, |s: &mut RunState| &mut s.host).map_err(internal)?;
-    // Inner WASI imports link as functions that trap. `rest-act:` members are never stubbed.
-    stub_wasi(&mut linker, &engine, &component).map_err(internal)?;
+    wasi::add_to_linker(&mut linker, |s: &mut RunState| &mut s.wasi).map_err(internal)?;
 
     let verb = match PluginObjectComposeEventLlm::instantiate(&mut store, &component, &linker) {
         Ok(v) => v,

@@ -440,7 +440,9 @@ fn no_character_the_cleaner_removes_survives_in_a_quoted_import_name() {
         let wasm = fixtures::wat(&format!(r#"(component (import "url=<a\u{{{:x}}}b>" (instance)) {INVOKE_FIELDS})"#, c as u32));
         match runner(&wasm) {
             Some((code, message)) if code == "disallowed-import" => {
-                if message.chars().any(dropped_by_restactd) || !message.contains('a') || !message.contains('b') {
+                // The fixed text around the name already holds both letters, so only the quoted name is read.
+                let quoted = message.split_once('\'').and_then(|(_, rest)| rest.rsplit_once('\'')).map_or("", |(name, _)| name);
+                if message.chars().any(dropped_by_restactd) || !quoted.contains('a') || !quoted.contains('b') {
                     wrong.push(format!("U+{:04X}: {message:?}", c as u32));
                 }
             }

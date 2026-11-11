@@ -49,7 +49,7 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     // The linker the runtime build uses: a member or version the host lacks is `disallowed-import`
     // naming the instance, a component without the world's `invoke` is `invalid-component`, as in
     // restactd's `link_check`.
-    let linker = stub_host::world_linker(&engine, &component).map_err(invalid)?;
+    let linker = stub_host::world_linker(&engine).map_err(invalid)?;
     let pre = linker.instantiate_pre(&component).map_err(|e| forbidden(&unlinked_import(&format!("{e:#}"))))?;
     crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| invalid_with("the component does not implement the verb world: ", e))?;
 

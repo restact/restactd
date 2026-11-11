@@ -25,7 +25,11 @@ mod pool_shapes;
 mod artifact;
 #[cfg(not(feature = "compiler"))]
 mod run;
+#[cfg(feature = "compiler")]
 mod stub_host;
+mod wasi;
+#[cfg(not(feature = "compiler"))]
+mod forward;
 
 /// The inner side: Wasmtime's bindings over the superset world, with every import fallible so a
 /// stub or a forwarder can trap.

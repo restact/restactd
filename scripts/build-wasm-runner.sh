@@ -18,7 +18,10 @@ mkdir -p "$OUT"
 
 cargo build --locked --release --target wasm32-wasip2
 cp "$BUILT" "$OUT/wasm_compiler.wasm"
-cargo build --locked --release --target wasm32-wasip2 --no-default-features
+# The runner holds the inner verb's linear memory inside its own, so its memory must reach
+# MAX_INNER_MEMORY (512 MiB) plus its own use (about 2.3x the artifact, 1x the input, a few MiB of
+# state: 64 MiB covers a 10 MiB artifact with a 12 MiB input and output). 576 MiB, a page multiple.
+cargo rustc --locked --release --target wasm32-wasip2 --no-default-features -- -C link-arg=--max-memory=603979776
 cp "$BUILT" "$OUT/wasm_runner.wasm"
 
 for f in wasm_compiler.wasm wasm_runner.wasm; do
