@@ -20,6 +20,12 @@ check() {
 }
 t() { PATHS="${*:2}"; check "$@"; }
 F="false false false false"; T="true true true true"
+# wasm_runner is its own key (the gate for the wasm-runner test step): want true|false, then the paths.
+tw() {
+  local want="$1"; shift; PATHS="$*"
+  local got; got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+  if [ "$got" = "$want" ]; then echo "ok   wasm_runner=$want <- $PATHS"; else echo "FAIL wasm_runner want '$want' got '$got' <- $PATHS"; fail=1; fi
+}
 [ -x scripts/ci/classify-jobs.sh ] || { echo "FAIL scripts/ci/classify-jobs.sh missing or not executable"; fail=1; }
 
 # Nothing gated: docs, and host code with no feature text.
@@ -71,6 +77,13 @@ for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tes
 t "false true false false" host/src/shared_state.rs
 for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
 t "false true true true" host/src/provenance.rs host/src/registrations.rs
+# wasm_runner: only its own paths, not the rest of the common set.
+for p in examples/wasm-runner/src/run.rs examples/wasm-runner/harness/tests/codes.rs wit/world.wit host/Cargo.toml Cargo.lock Makefile \
+         scripts/check-unsafe.sh scripts/build-wasm-runner.sh scripts/release/package.sh .github/workflows/ci.yml; do tw true "$p"; done
+for p in .github/workflows/release.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Cargo.toml rust-toolchain.toml mise.toml \
+         host/src/http_util.rs examples/js-runner/src/lib.rs docs/x/a.md; do tw false "$p"; done
+tw true            # empty stdin
+tw true ''         # a blank line
 # Common set: everything runs.
 for p in .github/workflows/ci.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Makefile Cargo.toml Cargo.lock \
          host/Cargo.toml rust-toolchain.toml mise.toml .config/nextest.toml wit/world.wit wit/object.wit; do t "$T" "$p"; done
@@ -85,7 +98,7 @@ t "false true false false" host/src/pg/does_not_exist_anywhere.rs
 
 # A file named `-` must not make grep read the path list (review C1): run in a scratch dir where it exists.
 D0="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-jobs.XXXXXX")"; echo x >"$D0/-"
-got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | tr '\n' ' ')"
+got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | grep -v '^wasm_runner=' | tr '\n' ' ')"
 if [ "$got" = "otel=true postgres=true plugins_e2e=true mcp=true " ]; then echo "ok   file named '-' then Cargo.lock"; else echo "FAIL file named '-': got '$got'"; fail=1; fi
 rm -rf "$D0"
 
@@ -150,4 +163,9 @@ ev "$HT" push "$base" "$docs" "" refs/heads/feature     # any other ref stays he
 ev "$HT" push "$base" "$docs" "" ""
 ev "$HT" workflow_dispatch "$base" "$docs" "" "$M"      # manual run stays heavy
 ev "$HF" pull_request "$base" "$docs" "" "$M"           # PR path unchanged (ref ignored)
+# classify-event.sh carries wasm_runner on every path (all true, all false for a draft, false on a light push).
+wev() { local want="$1"; shift; local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null | sed -n 's/^wasm_runner=//p')"
+  if [ "$got" = "$want" ]; then echo "ok   event wasm_runner=$want <- $*"; else echo "FAIL event wasm_runner want '$want' got '$got' <- $*"; fail=1; fi; }
+wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_request "$base" "$docs"; wev false pull_request "$base" "$lock" true
+wev true pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
 exit "$fail"

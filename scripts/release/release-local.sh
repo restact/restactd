@@ -15,7 +15,7 @@
 #                  name them as on macOS: RUNNERS_TARBALL or RUNNERS_DIR, and FIXTURES_DIR.
 #   macOS:         binaries are built natively (`cargo build --profile dist`), no Docker. Fixtures build natively
 #                  too when cargo-component is installed. Runners are built on Linux only, so name them: RUNNERS_TARBALL=<restactd-runners-v*.tar.gz> (or RUNNERS_DIR=<dir
-#                  with js_runner.wasm py_runner.wasm SHA256SUMS>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
+#                  with js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
 #                  netizen.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
 # A *-dev VERSION builds without RESTACT_RELEASE_VERSION (the version token is `dev`). Any other VERSION must equal
 # the crate version in Cargo.toml, as the build requires. Env: RESTACT_TEST_PORT (smoke port), SKIP_SMOKE=1, IMAGES=1 (then build the slim and -full images from the tarballs, scripts/release/images-local.sh;
@@ -49,7 +49,6 @@ elif [ -z "${RUNNERS_DIR:-}" ]; then
   step "runners (Docker)"; bash scripts/release/build-runners.sh "$OUT/runners"; RUNNERS_DIR="$OUT/runners"
 fi
 for f in js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || { echo "release-local: $RUNNERS_DIR/$f missing" >&2; exit 1; }; done
-[ -d "$RUNNERS_DIR/wasm-runner" ] || { echo "release-local: $RUNNERS_DIR/wasm-runner (the WebAssembly runner pair) missing" >&2; exit 1; }
 # ---- fixtures ------------------------------------------------------------------------------------
 if [ -z "${FIXTURES_DIR:-}" ] && [ "$os" = Linux ] && [ "$arch" != x86_64 ]; then
   echo "release-local: on Linux $arch set FIXTURES_DIR (fixtures are built on Linux x86_64; unpack a conformance tarball's share/restact-conformance/fixtures)" >&2; exit 2

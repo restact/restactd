@@ -39,8 +39,8 @@ updates:
   - package-ecosystem: "cargo"
     directories:
       - "/"
-      # The wasm-runner pair pins the host's Wasmtime in lockstep (a test turns a split bump red),
-      # so its crate and harness move in the same grouped PR.
+      # The wasm-runner pair pins the host's Wasmtime in lockstep; group-by gives one PR per
+      # dependency across these directories.
       - "/examples/wasm-runner"
       - "/examples/wasm-runner/harness"
     schedule:
@@ -56,6 +56,10 @@ updates:
       semver-minor-days: 5
       semver-major-days: 7
     groups:
+      wasmtime:
+        patterns: ["wasmtime", "wasmtime-*"]
+        update-types: ["major", "minor", "patch"]
+        group-by: dependency-name
       cargo-minor-patch:
         update-types: ["minor", "patch"]
 

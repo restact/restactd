@@ -3,7 +3,7 @@
 #
 # stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
 #         Run from the repo root of the checked-out tree (the PR merge ref in CI): a changed file's CONTENT is checked.
-# stdout: otel=, postgres=, plugins_e2e=, mcp= (each true|false; CI appends them to $GITHUB_OUTPUT).
+# stdout: otel=, postgres=, plugins_e2e=, mcp=, wasm_runner= (each true|false; CI appends them to $GITHUB_OUTPUT).
 #
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
@@ -35,21 +35,29 @@
 #   mcp and plugins_e2e also: host/src/{openapi_doc,discovery,registrations,provenance}.rs (the
 #            discovery/OpenAPI/registration surface the bridge and plugin scripts read).
 #   mcp      cli/**, examples/js-runner/** (scripts/lib/** is already in the common set).
+#   wasm_runner  the lint-test step that tests the wasm-runner pair: examples/wasm-runner/**, wit/**, host/Cargo.toml,
+#            Cargo.lock (the host's Wasmtime pin), scripts/check-unsafe*, scripts/build-wasm-runner.sh, scripts/release/**,
+#            Makefile and .github/workflows/ci.yml. Unlike the four above, the rest of the common set does not trigger it.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
 # ~30 core host files use the facade, so that would trigger otel on nearly every host PR):
 #   - facade callers that only otel-only pins assert on (e.g. a metric label added in llm.rs);
 #   - invoke.rs's use of shared_state (postgres).
 set -u
 
-otel=false; postgres=false; plugins=false; mcp=false
-all() { otel=true; postgres=true; plugins=true; mcp=true; }
+otel=false; postgres=false; plugins=false; mcp=false; wasm=false
+core() { otel=true; postgres=true; plugins=true; mcp=true; }
+all() { core; wasm=true; }
 
 seen=0
 while IFS= read -r p || [ -n "$p" ]; do
   seen=1
   case "$p" in
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
-    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*) all; continue ;;
+    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*)
+      core
+      case "$p" in Makefile|Cargo.lock|host/Cargo.toml|wit/*|.github/workflows/ci.yml) wasm=true ;; esac
+      continue ;;
+    examples/wasm-runner/*|scripts/check-unsafe*|scripts/build-wasm-runner.sh|scripts/release/*) wasm=true ;;
     host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
     host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
     host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;
@@ -69,5 +77,5 @@ while IFS= read -r p || [ -n "$p" ]; do
   fi
 done
 [ "$seen" -eq 1 ] || all
-echo "otel=$otel"; echo "postgres=$postgres"; echo "plugins_e2e=$plugins"; echo "mcp=$mcp"
+echo "otel=$otel"; echo "postgres=$postgres"; echo "plugins_e2e=$plugins"; echo "mcp=$mcp"; echo "wasm_runner=$wasm"
 exit 0

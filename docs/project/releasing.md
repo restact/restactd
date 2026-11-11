@@ -71,7 +71,7 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 
 ## The wasm-runner calibration
 
-The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run.
+The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. If a Wasmtime bump arrives split, consolidate it by hand across the three manifests and three locks, since the lockstep check fails a split bump.
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 

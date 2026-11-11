@@ -61,7 +61,8 @@ build-wasm-runner: ## Build the wasm-runner pair (compiler + runtime components,
 	./scripts/build-wasm-runner.sh
 
 .PHONY: test-wasm-runner
-test-wasm-runner: build-wasm-runner build-examples ## wasm-runner: native unit tests under both feature sets, then the harness against the built pair
+test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both feature sets, then the harness against the built pair
+	EXAMPLES="demo word-count netizen" ./scripts/build-examples.sh
 	cargo test --locked --manifest-path $(WR_MANIFEST)
 	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
 	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)

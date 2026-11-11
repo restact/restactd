@@ -143,12 +143,17 @@ def lock_version(path, name):
     return vs[0] if len(vs) == 1 else "ambiguous:" + ",".join(vs)
 host = load(r + "/host/Cargo.toml")["dependencies"]
 crate = load(r + "/examples/wasm-runner/Cargo.toml")
+harness = load(r + "/examples/wasm-runner/harness/Cargo.toml")["dependencies"]
 meta = json.load(open(r + "/examples/wasm-runner/wasm-runner.json"))
 def req(d):
     return (d if isinstance(d, str) else d["version"]).lstrip("=^~ ")
 vals = {
     "host/Cargo.toml wasmtime": req(host["wasmtime"]),
     "examples/wasm-runner/Cargo.toml wasmtime": req(crate["dependencies"]["wasmtime"]),
+    "examples/wasm-runner/Cargo.toml wasmtime-environ": req(crate["dependencies"]["wasmtime-environ"]),
+    "examples/wasm-runner/harness/Cargo.toml wasmtime": req(harness["wasmtime"]),
+    "examples/wasm-runner/harness/Cargo.toml wasmtime-wasi": req(harness["wasmtime-wasi"]),
+    "examples/wasm-runner/harness/Cargo.lock wasmtime": lock_version(r + "/examples/wasm-runner/harness/Cargo.lock", "wasmtime"),
     "Cargo.lock wasmtime": lock_version(r + "/Cargo.lock", "wasmtime"),
     "examples/wasm-runner/Cargo.lock wasmtime": lock_version(r + "/examples/wasm-runner/Cargo.lock", "wasmtime"),
     "wasm-runner.json wasmtime": meta["wasmtime"],
@@ -165,7 +170,7 @@ PY
 if lockout="$(py_lock 2>&1)"; then
   vers="$(printf '%s\n' "$lockout" | sed -n 1p)"; feats="$(printf '%s\n' "$lockout" | sed -n 2p)"
   n_distinct="$(python3 -I -c 'import json,sys; print(len(set(json.loads(sys.argv[1]).values())))' "$vers")"
-  [ "$n_distinct" = 1 ] && ok "Wasmtime is one version in both manifests, both Cargo.lock files and wasm-runner.json" || bad "Wasmtime versions differ: $vers"
+  [ "$n_distinct" = 1 ] && ok "Wasmtime is one version in the host, crate and harness manifests, the three Cargo.lock files and wasm-runner.json" || bad "Wasmtime versions differ: $vers"
   python3 -I -c '
 import json, sys
 f = json.loads(sys.argv[1])
@@ -181,6 +186,6 @@ fi
 # ---- release-local.sh and the notes call ------------------------------------------------------------------
 RL="$R/scripts/release/release-local.sh"
 chk "release-local.sh passes --wasm-runner-sums to notes.sh" grep -q -- '--wasm-runner-sums' "$RL"
-chk "release-local.sh checks for the wasm-runner directory before it packs the runners tarball" grep -q 'wasm-runner' "$RL"
+chk "release-local.sh checks for the wasm-runner directory before it packs the runners tarball" grep -q 'wasm-runner/SHA256SUMS' "$RL"
 
 [ "$fail" = 0 ] && echo "wasm-runner-test: PASS" || { echo "wasm-runner-test: FAIL"; exit 1; }

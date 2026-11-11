@@ -90,7 +90,7 @@ rest-act:plugin/host@0.1.0       rest-act:plugin/compose@0.1.0    rest-act:plugi
 rest-act:plugin/event@0.1.0      rest-act:plugin/llm@0.1.0        rest-act:plugin/identity@0.1.0
 ```
 
-Its other imports are `rest-act:plugin/types@0.1.0` and the `wasi:` interfaces at version `0.2.12` that the Rust standard library needs: `io/poll`, `io/error`, `io/streams`, `clocks/monotonic-clock`, `clocks/wall-clock`, `random/random`, `random/insecure`, `random/insecure-seed`, `cli/environment`, `cli/exit`, `cli/stdin`, `cli/stdout`, `cli/stderr`, the `cli/terminal-*` interfaces, `filesystem/types` and `filesystem/preopens`. Only the clock, random and poll interfaces do any work. The runner answers the rest itself, with no authority behind them. `wasm_compiler.wasm` imports only `types` and `wasi:` interfaces. The authoritative list for a given build is `wasm-tools component wit <file>`.
+Its other imports are `rest-act:plugin/types@0.1.0` and the `wasi:` interfaces at version `0.2.12` that the Rust standard library needs: `io/poll`, `io/error`, `io/streams`, `clocks/monotonic-clock`, `clocks/wall-clock`, `random/random`, `random/insecure`, `random/insecure-seed`, `cli/environment`, `cli/exit`, `cli/stdin`, `cli/stdout`, `cli/stderr`, the `cli/terminal-*` interfaces, `filesystem/types` and `filesystem/preopens`. A host must provide every one of them when it instantiates the runtime build: the Rust standard library links them all, though the runner calls only the clock, random and poll interfaces. `wasm_compiler.wasm` imports only `types` and `wasi:` interfaces. The authoritative list for a given build is `wasm-tools component wit <file>`.
 
 The verb inside the runner sees an inert WASI. It has no environment, no arguments and no preopened directories. Standard input is at end-of-file, and standard output and error are discarded under write caps. Clocks are floored to 1 ms. Random bytes are forwarded to the host and capped at 64 KiB per call. Clock waits go to the host's poll. A call to `exit` traps.
 
@@ -109,11 +109,11 @@ A test vector of import names, `examples/wasm-runner/tests/import-policy.json`, 
 
 ## RUN in order
 
-1. The runner parses the header and hashes the artifact bytes it was given.
+1. The runner parses the header, builds its engine and hashes the artifact bytes it was given.
 2. If the hash differs from the header's expected hash, it answers `internal` "artifact integrity check failed". It deserializes the artifact only when the hashes match.
 3. If Wasmtime refuses the artifact for an incompatible version, feature set or setting, it answers `internal` "artifact incompatible with this runner". Running out of memory while loading answers `internal` "out of memory while loading the artifact".
-4. It re-checks the loaded component's imports against the allowlist.
-5. It builds a fresh engine and store, sets fuel and the memory cap from the header, and instantiates the verb against the forwarding linker.
+4. It re-checks the loaded component's imports against the allowlist. A refused import answers `internal` "artifact integrity check failed".
+5. It builds a fresh store, sets fuel and the memory cap from the header, and instantiates the verb against the forwarding linker.
 6. It calls `invoke` with the input and classifies the outcome.
 
 Every RUN hashes the artifact, next to the deserialize, on the runner's own copy of the bytes. The hash runs outside inner fuel, so it costs wall-clock time that fuel does not count. The host's CPU deadline covers it. There is no cache of a verified result and no flag to skip the hash, so a header can never reach the deserialize unverified.
