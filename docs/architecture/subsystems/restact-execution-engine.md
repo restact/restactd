@@ -20,6 +20,7 @@ sources:
   - path: wit/identity.wit
   - path: wit/event.wit
   - path: wit/llm.wit
+  - path: wit/http.wit
   - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
@@ -28,11 +29,11 @@ sources:
 # Execution engine: one wasip2 component path for every verb
 
 Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE superset WIT world
-with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
+with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm-http-handler`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
 only links the imports a component actually declares, so deny-by-default falls out of the linker
 for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the `rest-act:plugin@0.1.0` package, which is not frozen until outside adoption (changes need a
 maintainer's approval; ADR-0116): `wit/world.wit` the two worlds, `wit/types.wit`, `wit/host.wit` and `wit/compose.wit` their interfaces, and each
-later capability additively in its own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
+later capability additively in its own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`).
 
 The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
 which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,

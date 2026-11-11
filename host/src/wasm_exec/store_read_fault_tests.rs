@@ -94,7 +94,7 @@ impl ShapeOut for wasmtime::Result<ObjectShape> {
 }
 
 /// A frame holding the `object` grant for `who`, bound to nothing (the `*-at` imports).
-fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
+pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
     HostState {
         wall: WallGuard::default(),
         tree_deadline: Arc::new(TreeDeadline::new(std::time::Duration::from_secs(60))),
@@ -121,6 +121,7 @@ fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         data: None,
         request: None,
         script_heap: None,
+        setter_refusal: None,
     }
 }
 
