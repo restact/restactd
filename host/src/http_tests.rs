@@ -26334,6 +26334,12 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
 async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
     struct Failing;
     impl crate::events::EventTransport for Failing {
+        fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
+            false
+        }
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
@@ -31510,4 +31516,288 @@ mod route_executor_quota {
         };
     }
     on_both_backends!(blob_put_over_the_storage_cap_is_refused_and_stores_nothing, blob_put_is_charged_so_a_second_write_crossing_the_cap_is_refused, blob_storage_is_charged_to_the_passed_principal_only, blob_storage_follows_the_passed_principal_not_the_requester, blob_put_past_the_call_cap_is_refused_and_counts_per_principal, json_put_past_the_call_cap_is_refused_and_stores_nothing, json_put_follows_the_passed_principal_not_the_requester, refused_writes_are_not_charged);
+}
+
+/// The deletion floor in live delivery (ADR-0156 D6, D7). Every refusal has a control on the same path: an
+/// event above the floor arrives, so a path that drops everything cannot pass. An event below the floor is
+/// injected with a seq the bus did not allocate, the shape a late cross-node delivery or an out-of-order
+/// fan-out has.
+mod live_floor_tests {
+    use super::*;
+
+    /// alice creates and deletes `topic`, then re-creates it. Returns the topic's deletion floor.
+    async fn delete_and_recreate(st: &Arc<AppState>, topic: &str, who: &str) -> u64 {
+        assert_eq!(put_json_as(st, &format!("/v1/{topic}"), who, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        assert_eq!(delete_as(st, &format!("/v1/{topic}"), who).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(st, &format!("/v1/{topic}"), who, br#"{"k":"again"}"#).await, StatusCode::CREATED);
+        let floor = st.event_bus.deletion_floor(topic);
+        assert!(floor > 1, "setup: the delete recorded a boundary above the first events (floor {floor})");
+        floor
+    }
+
+    fn late(topic: &str, name: &str, seq: u64) -> crate::events::Event {
+        crate::events::Event {
+            seq,
+            topic: topic.into(),
+            name: name.into(),
+            data: "{\"msg\":\"earlier-incarnation-payload\"}".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A live exact stream drops an event below the topic's floor and still delivers one above it.
+    #[tokio::test]
+    async fn a_live_exact_stream_drops_an_event_below_the_deletion_floor() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let floor = delete_and_recreate(&st, "rooms/lf1", &alice).await;
+        let (status, mut stream) = open_sse(&st, "rooms/lf1", &alice, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let replayed = read_until(&mut stream, "event: onCreate").await;
+        assert!(replayed.contains("event: onCreate"), "setup: the stream is open and replayed the new onCreate: {replayed:?}");
+        st.event_bus.publish_local(late("rooms/lf1", "late-note", floor - 1));
+        st.event_bus.publish("rooms/lf1", "mine-note", "{\"msg\":\"own\"}");
+        let text = read_until(&mut stream, "mine-note").await;
+        assert!(text.contains("event: mine-note"), "control: an event above the floor arrives on the same stream: {text:?}");
+        let text = text + &sse_drain(&mut stream, 200).await;
+        assert!(
+            !text.contains("late-note") && !text.contains("earlier-incarnation-payload"),
+            "an event below the deletion floor reached a live exact stream: {text:?}"
+        );
+    }
+
+    /// The same for a `?scope=subtree` stream anchored above the object, whose merged arm is live-only.
+    #[tokio::test]
+    async fn a_live_subtree_stream_drops_an_event_below_the_deletion_floor() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rsub1", &alice, br#"{"k":"anchor"}"#).await, StatusCode::CREATED);
+        let floor = delete_and_recreate(&st, "rsub1/c1", &alice).await;
+        let (status, mut stream) = open_sse(&st, "rsub1", &alice, true).await;
+        assert_eq!(status, StatusCode::OK);
+        st.event_bus.publish_local(late("rsub1/c1", "late-note", floor - 1));
+        st.event_bus.publish("rsub1/c1", "mine-note", "{\"msg\":\"own\"}");
+        let text = read_until(&mut stream, "mine-note").await;
+        assert!(text.contains("event: mine-note"), "control: an event above the floor reaches the subtree stream: {text:?}");
+        let text = text + &sse_drain(&mut stream, 200).await;
+        assert!(
+            !text.contains("late-note") && !text.contains("earlier-incarnation-payload"),
+            "an event below the deletion floor reached a live subtree stream: {text:?}"
+        );
+    }
+
+    /// The boundary is the floor, not below it: the onDelete a subscriber of the old incarnation still holds is
+    /// delivered live (ADR-0156 D1, D6).
+    #[tokio::test]
+    async fn a_live_stream_still_delivers_the_ondelete_at_the_floor() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rooms/lf3", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rooms/lf3", &alice, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = read_until(&mut stream, "event: onCreate").await;
+        assert_eq!(delete_as(&st, "/v1/rooms/lf3", &alice).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onDelete").await;
+        assert!(text.contains("event: onDelete"), "a subscriber that stayed connected gets the boundary: {text:?}");
+    }
+
+    /// A stream that had not read its pre-delete events when the delete reached its node loses them and gets
+    /// the `onDelete` (ADR-0156 D6). The path stays deleted, so the read gate would drop them too; the floor
+    /// is what holds once a reader re-creates it (tests below).
+    #[tokio::test]
+    async fn a_connected_exact_stream_gets_only_the_ondelete_of_a_deleted_object() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rooms/lf5", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rooms/lf5", &alice, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = read_until(&mut stream, "event: onCreate").await;
+        st.event_bus.publish("rooms/lf5", "last-note", "{\"m\":\"buffered\"}");
+        assert_eq!(delete_as(&st, "/v1/rooms/lf5", &alice).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onDelete").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
+        assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connected_subtree_stream_gets_only_the_ondelete_of_a_deleted_child() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/rsub2", &alice, br#"{"k":"anchor"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/rsub2/c1", &alice, br#"{"k":"v"}"#).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rsub2", &alice, true).await;
+        assert_eq!(status, StatusCode::OK);
+        st.event_bus.publish("rsub2/c1", "last-note", "{\"m\":\"buffered\"}");
+        assert_eq!(delete_as(&st, "/v1/rsub2/c1", &alice).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onDelete").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
+        assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
+    }
+
+    /// A reader whose access ended, then who re-creates the path, gets nothing of the earlier incarnation, and
+    /// the new object's own later events still arrive.
+    #[tokio::test]
+    async fn a_revoked_reader_who_recreates_the_path_gets_nothing_of_the_earlier_incarnation() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let open = br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &alice, open).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "rooms/c1a", &bob, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = read_until(&mut stream, "event: onCreate").await;
+        // Bob stops reading; alice revokes him, publishes, and deletes.
+        let closed = br#"{"k":"v2","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &alice, closed).await, StatusCode::NO_CONTENT);
+        st.event_bus.publish("rooms/c1a", "secret", "{\"m\":\"after-revoke\"}");
+        assert_eq!(delete_as(&st, "/v1/rooms/c1a", &alice).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &bob, br#"{"k":"bobs"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/rooms/c1a", &bob, br#"{"k":"bobs2"}"#).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onChange").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(!text.contains("secret") && !text.contains("after-revoke"), "the earlier incarnation's event reached bob: {text:?}");
+        assert!(text.contains("event: onChange"), "control: an event of the new object reaches bob: {text:?}");
+    }
+
+    /// A subtree reader who re-creates a private child gets none of that child's earlier events.
+    #[tokio::test]
+    async fn a_subtree_reader_who_recreates_a_private_child_gets_none_of_its_earlier_events() {
+        let st = auth_state_shared_bus();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        assert_eq!(put_json_as(&st, "/v1/ws9", &alice, br#"{"title":"root"}"#).await, StatusCode::CREATED);
+        let private = br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+        assert_eq!(put_json_as(&st, "/v1/ws9/priv", &alice, private).await, StatusCode::CREATED);
+        let (status, mut stream) = open_sse(&st, "ws9", &bob, true).await;
+        assert_eq!(status, StatusCode::OK);
+        st.event_bus.publish("ws9/priv", "secret", "{\"m\":\"private-payload\"}");
+        assert_eq!(delete_as(&st, "/v1/ws9/priv", &alice).await, StatusCode::NO_CONTENT);
+        assert_eq!(put_json_as(&st, "/v1/ws9/priv", &bob, br#"{"k":"bobs"}"#).await, StatusCode::CREATED);
+        assert_eq!(put_json_as(&st, "/v1/ws9/priv", &bob, br#"{"k":"bobs2"}"#).await, StatusCode::NO_CONTENT);
+        let text = read_until(&mut stream, "event: onChange").await;
+        let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(!text.contains("secret") && !text.contains("private-payload"), "the private child's earlier event reached bob: {text:?}");
+        assert!(text.contains("event: onChange"), "control: an event of the new child reaches bob: {text:?}");
+    }
+
+    const SUB_EVENT: &str = "onChange";
+
+    /// bob subscribes to alice's readable `alice/shared`; alice deletes and re-creates it. Returns the floor.
+    async fn subscribed_then_recreated(st: &Arc<AppState>, alice: &str, bob: &str) -> (String, u64) {
+        rg_put(st, "alice/shared", alice, "1", Some(RG_OWNER_BOB)).await;
+        rg_upload_mark(st, "bobw:mark", "", bob).await;
+        let (s, b) = rg_subscribe(st, bob, "alice/shared", "bobw:mark", Some(SUB_EVENT)).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(delete_as(st, "/v1/alice/shared", alice).await, StatusCode::NO_CONTENT);
+        rg_put(st, "alice/shared", alice, "2", Some(RG_OWNER_BOB)).await;
+        assert!(st.regs.live.read().unwrap().contains_key(&id), "setup: the subscription outlives the object's deletion");
+        let floor = st.event_bus.deletion_floor("alice/shared");
+        assert!(floor > 1, "setup: the delete recorded a boundary (floor {floor})");
+        (id, floor)
+    }
+
+    /// An event below the floor is a final skip with reason `pre-delete`, even though the registrant can read the
+    /// re-created object: the claim is taken (a peer cannot deliver it later), nothing runs, nothing is
+    /// recorded on the registration, and one `warn` line names the reason. An event above the floor fires.
+    #[tokio::test]
+    async fn a_subscription_event_below_the_deletion_floor_is_skipped_as_pre_delete() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let Some(st) = rg_state(false) else { return };
+        let (st, rec) = with_claim_recorder(st);
+        let (alice, bob, _, _) = rg_tokens();
+        let (id, floor) = subscribed_then_recreated(&st, &alice, &bob).await;
+        let (s, before) = get_as(&st, &format!("/v1/subscriptions/{id}"), &bob).await;
+        assert_eq!(s, StatusCode::OK, "{before}");
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        tracing::callsite::rebuild_interest_cache();
+
+        let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", SUB_EVENT, floor - 1)).await;
+        st.regs.firings_idle().await;
+        assert_eq!(fired, 0, "an event below the deletion floor is not delivered");
+        assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
+        assert_eq!(*rec.claims.lock().unwrap(), vec![(id.clone(), floor - 1)], "the skip takes the per-event claim");
+        let lines: Vec<String> = layer
+            .events()
+            .iter()
+            .filter_map(|e| e.fields.get("message").cloned())
+            .filter(|m| m.contains("delivery skipped by the read gate"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one skip line: {lines:?}");
+        assert!(lines[0].contains("reason=pre-delete"), "the reason is pre-delete, not a read-gate refusal: {lines:?}");
+        let (s, after) = get_as(&st, &format!("/v1/subscriptions/{id}"), &bob).await;
+        assert_eq!(s, StatusCode::OK, "{after}");
+        assert_eq!(after, before, "the skip leaves no trace on the registration the registrant can read");
+
+        let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", SUB_EVENT, floor + 1)).await;
+        st.regs.firings_idle().await;
+        assert_eq!(fired, 1, "control: an event above the floor is delivered");
+        assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "control: and runs the target");
+    }
+
+    /// The pre-delete check runs before the read gate: a registrant who cannot read the re-created object
+    /// still gets `pre-delete`, not `not-readable`, for an event of the earlier incarnation.
+    #[tokio::test]
+    async fn the_pre_delete_check_runs_before_the_read_gate() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let Some(st) = rg_state(false) else { return };
+        let (alice, bob, _, _) = rg_tokens();
+        let (_id, floor) = subscribed_then_recreated(&st, &alice, &bob).await;
+        rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_ONLY)).await;
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        for seq in [floor - 1, floor + 1] {
+            crate::registrations::deliver_event(&st, &rg_event("alice/shared", SUB_EVENT, seq)).await;
+        }
+        st.regs.firings_idle().await;
+        let lines: Vec<String> = layer
+            .events()
+            .iter()
+            .filter_map(|e| e.fields.get("message").cloned())
+            .filter(|m| m.contains("delivery skipped by the read gate"))
+            .collect();
+        assert_eq!(lines.len(), 2, "both events are skipped: {lines:?}");
+        assert!(lines.iter().any(|m| m.contains("reason=pre-delete") && m.contains(&format!("seq={}", floor - 1))), "{lines:?}");
+        assert!(lines.iter().any(|m| m.contains("reason=not-readable") && m.contains(&format!("seq={}", floor + 1))), "control: an event above the floor still meets the read gate: {lines:?}");
+    }
+
+    /// The subscription loop itself, fed by the bus tap: an earlier incarnation's event queued behind a delete and a
+    /// re-create does not fire, and the next real event does.
+    #[tokio::test]
+    async fn the_subscription_loop_drops_a_backlogged_event_from_before_the_delete() {
+        let Some(st) = rg_state(false) else { return };
+        let (alice, bob, _, _) = rg_tokens();
+        let (_id, floor) = subscribed_then_recreated(&st, &alice, &bob).await;
+        crate::registrations::spawn_subscription_loop(st.clone());
+        st.event_bus.publish_local(rg_event("alice/shared", SUB_EVENT, floor - 1));
+        st.event_bus.publish("alice/shared", SUB_EVENT, r#"{"object":"alice/shared","subject":"alice"}"#);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while rg_n(&st, "bobw", &bob).await < 1 {
+            assert!(tokio::time::Instant::now() < deadline, "control: the event above the floor never fired (the loop is not live)");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        st.regs.firings_idle().await;
+        assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the loop fired the below-floor event too");
+    }
+
+    /// The boundary itself is not skipped: a subscriber to `onDelete` still gets the event at the floor.
+    #[tokio::test]
+    async fn a_subscription_still_receives_the_ondelete_at_the_floor() {
+        let Some(st) = rg_state(false) else { return };
+        let (alice, bob, _, _) = rg_tokens();
+        rg_put(&st, "alice/gone", &alice, "1", Some(RG_OWNER_BOB)).await;
+        rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+        let (s, b) = rg_subscribe(&st, &bob, "alice/gone", "bobw:mark", Some("onDelete")).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let ev = rg_delete_and_tap(&st, &alice, false).await;
+        assert_eq!(ev.seq, st.event_bus.deletion_floor("alice/gone"), "setup: the onDelete sits at the floor");
+        let fired = crate::registrations::deliver_event(&st, &ev).await;
+        st.regs.firings_idle().await;
+        assert_eq!(fired, 1, "the onDelete at the floor is delivered");
+        assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
+    }
 }

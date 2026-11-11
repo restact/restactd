@@ -528,6 +528,9 @@ impl ProcessExecutor {
                 }
             }
         };
+        // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
+        // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
+        let spawn_mark = self.inner.event_bus().deletion_mark();
         let mut cmd = self.worker_command();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -742,7 +745,22 @@ impl ProcessExecutor {
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
+        // The batched check carries the PostgreSQL log's answer. Each publish below re-checks this node's own
+        // account under the rings' lock in-process; with a transport it is check-then-publish, so a delete
+        // (a peer's, or a same-node delete and re-create) landing in that window is restactd#1259's residual.
+        let overlapped = {
+            let mut topics: Vec<String> = resp.events.iter().map(|e| e.0.clone()).collect();
+            topics.sort();
+            topics.dedup();
+            bus.topics_deleted_since(&topics, spawn_mark)
+        };
+        let mut dropped_deleted = 0usize;
         for (topic, name, data, by_verb) in &resp.events {
+            // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
+            if overlapped.contains(topic) {
+                dropped_deleted += 1;
+                continue;
+            }
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
                 tracing::warn!(
@@ -771,7 +789,9 @@ impl ProcessExecutor {
                     );
                     continue;
                 }
-                bus.publish(topic, name, data);
+                if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+                    dropped_deleted += 1;
+                }
                 continue;
             }
             // A verb cannot publish the server's own names; the worker refuses them, the parent re-checks.
@@ -810,7 +830,15 @@ impl ProcessExecutor {
                 );
                 continue;
             }
-            bus.publish(topic, name, data);
+            if !bus.publish_unless_deleted_since(topic, name, data, spawn_mark) {
+                dropped_deleted += 1;
+            }
+        }
+        if dropped_deleted > 0 {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: dropped {dropped_deleted} worker events on topics deleted while the worker ran"
+            );
         }
         // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
         // it cannot read this bus's counter. Date exactly the objects it reports, after the run's events are
@@ -3803,6 +3831,228 @@ mod tests {
         let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
         assert!(replay_names(&pe, &long).is_empty());
         assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
+    }
+
+    // ---- ADR-0156 D8: the republish drops topics deleted while the worker ran ----
+
+    /// A stub worker that prints a canned reply only after the test releases it, so the test can act on the
+    /// parent's bus while the "worker" is running. `started` appears once the worker is up.
+    #[cfg(unix)]
+    fn gated_stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = format!(
+            "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'",
+            started.display(),
+            go.display(),
+            body.display()
+        );
+        let (pe, dir) = stub_worker_sh(dir, &script);
+        (pe, dir, started, go)
+    }
+
+    #[cfg(unix)]
+    fn events_reply(events: serde_json::Value) -> String {
+        serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string()
+    }
+
+    #[cfg(unix)]
+    fn delete_on(bus: &crate::events::EventBus, topic: &str) {
+        let set = Arc::new(crate::policy::PreDeleteRead::from_atoms(vec![]));
+        bus.publish_delete(topic, "onDelete", "{}", set);
+    }
+
+    /// Runs one invocation of the stub on this thread (so a log capture installed by the test sees the
+    /// republish); a helper thread calls `during` once the worker is up, then releases it.
+    #[cfg(unix)]
+    fn invoke_with(
+        pe: &ProcessExecutor,
+        started: std::path::PathBuf,
+        go: std::path::PathBuf,
+        during: impl FnOnce(&crate::events::EventBus) + Send + 'static,
+    ) {
+        let bus = pe.inner.event_bus();
+        let helper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !started.exists() {
+                assert!(std::time::Instant::now() < deadline, "the stub worker never started (the intercept did not fire)");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            during(&bus);
+            std::fs::write(go, "").unwrap();
+        });
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        helper.join().expect("helper thread");
+    }
+
+    /// A topic deleted while the worker ran loses the worker's events on it, lifecycle and verb alike; a topic
+    /// that was not deleted keeps its events, and one warn line gives the count.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reply = events_reply(serde_json::json!([
+            ["wk/del", "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+            ["wk/del", "onChange", "{\"m\":\"EARLIER-INCARNATION\"}", false],
+            ["wk/keep", "note", "{}", true],
+            ["wk/keep", "onChange", "{}", false]
+        ]));
+        let (pe, _dir, started, go) = gated_stub_worker(&reply);
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/del"));
+        let del = replay_names(&pe, "wk/del");
+        assert_eq!(del, vec!["onDelete"], "control: the boundary is there, and nothing of the worker's survived it: {del:?}");
+        assert_eq!(replay_names(&pe, "wk/keep"), vec!["note", "onChange"], "control: the topic nobody deleted keeps both events");
+        let warned: Vec<String> = layer
+            .events()
+            .into_iter()
+            .filter(|e| e.level == "WARN")
+            .filter_map(|e| e.fields.get("message").cloned())
+            .filter(|m| m.contains('2') && m.to_ascii_lowercase().contains("delet"))
+            .collect();
+        assert_eq!(warned.len(), 1, "one warn line gives the number of events dropped (2) for the deleted topic: {warned:?}");
+        assert!(!warned[0].contains("EARLIER-INCARNATION"), "the line carries no event data: {warned:?}");
+    }
+
+    /// The mark is taken when the worker spawns: a topic deleted before then is an earlier incarnation the
+    /// worker already saw, so its events are kept. The same events on a topic deleted during the run are not.
+    #[test]
+    #[cfg(unix)]
+    fn the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned() {
+        let reply = events_reply(serde_json::json!([
+            ["wk/old", "note", "{}", true],
+            ["wk/mid", "note", "{}", true]
+        ]));
+        let (pe, _dir, started, go) = gated_stub_worker(&reply);
+        delete_on(&pe.inner.event_bus(), "wk/old");
+        invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/mid"));
+        assert_eq!(replay_names(&pe, "wk/old"), vec!["onDelete", "note"], "a delete before the spawn does not drop the worker's events");
+        assert_eq!(replay_names(&pe, "wk/mid"), vec!["onDelete"], "control: a delete during the run does");
+    }
+
+    /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the
+    /// republish asks the database: the worker's events on that topic are dropped, a topic nobody deleted keeps
+    /// its events.
+    /// Kills: a republish that trusts only the local bus (the peer's delete is invisible to it).
+    #[test]
+    #[cfg(all(unix, feature = "postgres"))]
+    fn pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let _shared = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::pg::test_support::scope_for(2, 0);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (del, keep) = (format!("wkpg{n}/del"), format!("wkpg{n}/keep"));
+        let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
+        let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
+        let dir = tempfile::tempdir().unwrap();
+        let reply = events_reply(serde_json::json!([
+            [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+            [del, "onChange", "{}", false],
+            [keep, "note", "{}", true]
+        ]));
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                started.display(),
+                go.display(),
+                body.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+        inner.event_bus().set_transport(pg.event_transport.clone());
+        let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_exe(script);
+
+        let peer_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let slot = peer_seq.clone();
+        let peer_del = del.clone();
+        invoke_with(&pe, started, go, move |_bus| {
+            let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
+            slot.store(crate::events::EventTransport::publish(&*peer.event_transport, &peer_del, "onDelete", "{}", Some(&set)), std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(peer_seq.load(std::sync::atomic::Ordering::SeqCst) > 0, "setup: the peer committed its delete during the run (the intercept fired)");
+        let del_names = replay_names(&pe, &del);
+        assert!(
+            del_names.iter().all(|n| n == "onDelete"),
+            "the worker's events on a topic a peer deleted during the run were republished: {del_names:?}"
+        );
+        assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
+    }
+
+    /// A delete a peer committed BEFORE the worker spawned is an earlier incarnation: the mark is the node's
+    /// head, so the database check does not count it and the worker's events are kept.
+    /// Kills: a mark that is 0 on a node whose listener has not drained (every old delete reads as new).
+    #[test]
+    #[cfg(all(unix, feature = "postgres"))]
+    fn pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let _shared = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::pg::test_support::scope_for(2, 0);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (del, keep) = (format!("wkpgb{n}/del"), format!("wkpgb{n}/keep"));
+        let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
+        let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
+        let dir = tempfile::tempdir().unwrap();
+        let reply = events_reply(serde_json::json!([
+            [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+            [del, "onChange", "{}", false],
+            [keep, "note", "{}", true]
+        ]));
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                started.display(),
+                go.display(),
+                body.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+        inner.event_bus().set_transport(pg.event_transport.clone());
+        let mut pe = ProcessExecutor::new(inner, None).unwrap();
+        pe.set_exe(script);
+
+        let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
+        let peer_seq = crate::events::EventTransport::publish(&*peer.event_transport, &del, "onDelete", "{}", Some(&set));
+        assert!(peer_seq > 0, "setup: the peer committed its delete before the spawn");
+        pe.inner.event_bus().note_head(crate::events::EventTransport::head(&*pg.event_transport));
+        invoke_with(&pe, started, go, |_bus| {});
+        let del_names = replay_names(&pe, &del);
+        assert!(del_names.iter().any(|n| n == "note"), "a delete before the spawn dropped the worker's events: {del_names:?}");
+        assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
     }
 
     /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
