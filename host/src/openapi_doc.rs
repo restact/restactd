@@ -427,7 +427,7 @@ pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: He
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_tests::fresh_state;
+    use crate::tests::http_tests::fresh_state;
 
     #[test]
     fn method_maps_function_to_get_and_action_to_post() {

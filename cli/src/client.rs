@@ -1,7 +1,7 @@
 //! The CLI's HTTP layer: one client that never follows a redirect, caps every body while it is
 //! being read, and maps every failure to a [`CliError`] with the documented exit code.
 //!
-//! This is separate from `restact::host::HostClient`, which reads whole bodies and follows
+//! This is separate from `restact::host::HostClient`, which reads bodies to a per-call cap and follows
 //! redirects only on a discovery request that carries no bearer. Redirects stay off here so a
 //! bearer can never reach a second origin (cli.md 3.3).
 
@@ -354,5 +354,49 @@ impl Client {
             msg.push_str("; no server is named, so the default was used. Name one with --url, or run `restact context add NAME --url URL --use`");
         }
         CliError::transport(msg)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod prefixed_base_tests {
+    use super::*;
+    use restact::testing::mock_router;
+
+    fn client(base: &str) -> Client {
+        Client::new(base, None, Duration::from_secs(10), 1 << 20, false).unwrap()
+    }
+
+    // A base URL may carry a path prefix: paths are joined to it as text, and a URI reference
+    // the server returns (a `statusUrl` in the 202 body) is handed on as received, for the
+    // caller to resolve against the URL of the request that returned it.
+
+    #[test]
+    fn the_base_keeps_its_path_and_loses_only_trailing_slashes() {
+        assert_eq!(client("http://h/restact/").base(), "http://h/restact");
+        assert_eq!(client("http://h/restact").base(), "http://h/restact");
+        assert_eq!(client("http://h/").base(), "http://h");
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_to_the_prefixed_path_exactly_once() {
+        let host = mock_router(|_| (200, String::new(), b"{}".to_vec())).await;
+        let c = client(&format!("{}/restact/", host.url));
+        c.get("/v1/a").await.unwrap();
+        c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        let seen: Vec<String> = host.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(seen, vec!["/restact/v1/a", "/restact/v1/a:act"]);
+    }
+
+    #[tokio::test]
+    async fn a_202_body_with_a_prefixed_status_url_is_printed_as_received() {
+        let body = br#"{"callId":"1","statusUrl":"/restact/operations/1"}"#.to_vec();
+        let host = mock_router(move |_| (202, "content-type: application/json\r\n".into(), body.clone())).await;
+        let c = client(&format!("{}/restact", host.url));
+        let reply = c.request("POST", "/v1/a:act", Opts::default()).await.unwrap();
+        assert_eq!(reply.status, 202);
+        let v: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(v["statusUrl"], "/restact/operations/1");
+        assert_eq!(host.requests().len(), 1, "the client must not follow the status URL itself");
     }
 }

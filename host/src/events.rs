@@ -131,6 +131,9 @@ struct Topic {
     evicted: VecDeque<u64>,
     /// Evicted events no longer in `evicted`.
     evicted_untracked: u64,
+    /// Seq of the topic's last `onDelete`, kept after the ring evicts it: nothing at or below it belongs to the
+    /// current incarnation, so neither the gap count nor the replay includes it (ADR-0156).
+    deleted_at: u64,
     /// ADR-0083 half 2: a SEPARATE broadcast channel fed only by descendant
     /// writes/deletes under this topic (the ancestor-walk mechanism), consumed
     /// only by connections that opted into `?scope=subtree`. Kept apart from `tx`
@@ -157,6 +160,7 @@ impl Topic {
             ring_bytes: 0,
             evicted: VecDeque::new(),
             evicted_untracked: 0,
+            deleted_at: 0,
             subtree_tx: None,
             evicted_max: 0,
             floor,
@@ -186,6 +190,7 @@ impl Topic {
     /// the (bytes, events) evicted. The newest event always stays here, so one event larger than the
     /// budget is still retained alone (the global budget may still take it).
     fn push(&mut self, ev: Event, arrival: u64, count_cap: usize, byte_cap: usize) -> (usize, usize) {
+        let deleted_at = (ev.name == "onDelete").then_some(ev.seq);
         self.ring_bytes += event_bytes(&ev);
         self.ring.push_back(ev);
         self.arrivals.push_back(arrival);
@@ -194,6 +199,14 @@ impl Topic {
             let Some(b) = self.evict_front() else { break };
             bytes += b;
             n += 1;
+        }
+        if let Some(at) = deleted_at {
+            if at > self.deleted_at {
+                self.deleted_at = at;
+                // Free the tracked window for the new incarnation (ADR-0156).
+                self.evicted.retain(|s| *s > at);
+                self.evicted_untracked = 0;
+            }
         }
         (bytes, n)
     }
@@ -205,6 +218,10 @@ impl Topic {
         self.evicted_max = self.evicted_max.max(old.seq);
         let b = event_bytes(&old);
         self.ring_bytes -= b;
+        // The earlier incarnation's leftovers are never counted, so they never reach the gap (ADR-0156).
+        if old.seq <= self.deleted_at {
+            return Some(b);
+        }
         if self.evicted.len() >= EVICTED_TRACKED {
             self.evicted.pop_front();
             self.evicted_untracked += 1;
@@ -221,6 +238,7 @@ impl Topic {
         if after == 0 {
             return 0;
         }
+        let after = after.max(self.deleted_at);
         let tracked = self.evicted.iter().filter(|s| **s > after).count() as u64;
         let counted = match self.evicted.front() {
             Some(first) if *first > after => tracked + self.evicted_untracked,
@@ -486,6 +504,14 @@ impl Rings {
         }
     }
 
+    /// Whether `topic` was deleted after `mark`, or may have lost history after it.
+    fn deleted_since(&self, topic: &str, mark: u64) -> bool {
+        match self.map.get(topic) {
+            Some(t) => t.deleted_at > mark || t.floor > mark,
+            None => self.dropped_watermark > mark,
+        }
+    }
+
     /// Take an empty, unwatched topic out of the map, remembering how far back it lost events.
     fn remove_topic(&mut self, name: &str, chan_cap: usize) {
         if let Some(t) = self.map.remove(name) {
@@ -552,6 +578,24 @@ pub trait EventTransport: Send + Sync {
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
     /// cut to stay in those bounds (zero without a cursor).
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64);
+    /// [`Self::replay`] plus the newest committed seq in the same snapshot (`0` when the transport cannot
+    /// say): every row at or below it was visible to the replay, which delivered, cut or counted it, so a
+    /// live event at or below it is one the stream already has (ADR-0156 D6).
+    fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
+        let (events, missed) = self.replay(topic, after, max_events, max_bytes);
+        (events, missed, 0)
+    }
+    /// The newest committed seq now (`0` when unknown): what a stream that replays nothing takes at subscribe.
+    fn head(&self) -> u64 {
+        0
+    }
+    /// Which of `topics` had an `onDelete` committed with a seq above `mark`, or may have lost history past it
+    /// (a prune mark above it, or the marks floor above it, which answers every topic). `None` when the log
+    /// cannot be read, which callers treat as deleted.
+    fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>>;
+    /// Whether an `onDelete` of `topic` was committed with a seq above `seq`, deletions only: an eviction or a
+    /// trim is not one. `true` when the log cannot be read (ADR-0156 D7's claim check).
+    fn deleted_after(&self, topic: &str, seq: u64) -> bool;
     /// The sequence space's `(epoch, high-water)` for an authorization mark (ADR-0158 D2): an upper bound on every
     /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
     /// the caller treats as a refusal.
@@ -593,6 +637,8 @@ pub struct EventBus {
     /// When `Some`, publishes are RECORDED here instead of fanned out (the
     /// process-isolation worker path); the parent drains + republishes them.
     capture: Mutex<Option<Vec<CapturedEvent>>>,
+    /// A worker's record of what it stamped `pending` and the parent epoch that qualifies it (ADR-0158 D11).
+    pending: Mutex<PendingMarks>,
     /// Durable global log (opt-in): the bounded recent events + the backing store.
     /// `None` when durability is off (the default).
     durable: Option<DurableLog>,
@@ -600,6 +646,28 @@ pub struct EventBus {
     /// the subscription-delivery loop observes all topics through one receiver.
     /// Worker-captured publishes reach it when the parent republishes them.
     tap: broadcast::Sender<Event>,
+    /// The highest seq fanned out locally or noted at start: the PostgreSQL bus's `seq` counter is unused,
+    /// so [`Self::deletion_mark`] reads this too.
+    head: AtomicU64,
+}
+
+/// What [`EventBus::subscribe_live`] hands a stream: the replay, the live receiver, the evicted count, and the
+/// newest seq the replay's snapshot already covered (`0` in-process).
+pub struct LiveSubscription {
+    pub replay: Vec<Event>,
+    pub rx: broadcast::Receiver<Event>,
+    pub missed: u64,
+    pub head: u64,
+}
+
+/// The most objects one worker run reports as stamped `pending`; a run past it leaves the rest for the
+/// epoch-qualified mark to bound.
+pub const MAX_PENDING_MARKS: usize = 1024;
+
+#[derive(Default)]
+struct PendingMarks {
+    epoch: Option<String>,
+    paths: Vec<String>,
 }
 
 /// A captured publish: `(topic, name, data, by_verb)`.
@@ -641,8 +709,10 @@ impl EventBus {
             total_max_bytes,
             chan_cap: 256,
             capture: Mutex::new(None),
+            pending: Mutex::new(PendingMarks::default()),
             durable: None,
             tap: broadcast::channel(256).0,
+            head: AtomicU64::new(0),
         }
     }
 
@@ -707,6 +777,33 @@ impl EventBus {
     /// are recorded for the parent to republish, not fanned out.
     pub fn start_capture(&self) {
         *self.capture.lock_safe() = Some(Vec::new());
+    }
+
+    /// Name the parent's epoch, which a worker's `pending` marks carry (ADR-0158 D11).
+    pub fn set_parent_epoch(&self, epoch: Option<String>) {
+        self.pending.lock_safe().epoch = epoch;
+    }
+
+    /// The stored form of a worker's `pending` mark: qualified by the parent's epoch when it sent one, so a
+    /// mark no parent replaced is bounded to one boot on the default bus (ADR-0158 D11).
+    pub fn pending_mark(&self) -> String {
+        match &self.pending.lock_safe().epoch {
+            Some(e) => format!("{}{e}", crate::replay_floor::PENDING_PREFIX),
+            None => crate::replay_floor::PENDING.to_string(),
+        }
+    }
+
+    /// Record that this worker stamped `pending` on `path`, for the response to report.
+    pub fn note_pending(&self, path: &str) {
+        let mut p = self.pending.lock_safe();
+        if p.paths.len() < MAX_PENDING_MARKS && !p.paths.iter().any(|x| x == path) {
+            p.paths.push(path.to_string());
+        }
+    }
+
+    /// The paths this worker stamped `pending`, for the parent to replace.
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut self.pending.lock_safe().paths)
     }
 
     /// Whether this bus records publishes for a parent instead of fanning them out (the isolation worker).
@@ -791,13 +888,13 @@ impl EventBus {
     /// append to the ring, fan out to live subscribers, and (when durable) persist.
     /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, false)
+        self.publish_inner(topic, name, data, None, false, false).0
     }
 
     /// [`Self::publish`] for an event a verb published (`event.publish`): a worker records it as the
     /// verb's, which is what the parent holds to the per-invocation total and caps.
     pub fn publish_by_verb(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None, true)
+        self.publish_inner(topic, name, data, None, true, false).0
     }
 
     /// Publish an `onDelete` event carrying the object's pre-delete read set (ADR-0159), otherwise
@@ -811,13 +908,14 @@ impl EventBus {
         data: &str,
         pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Event {
-        self.publish_inner(topic, name, data, Some(pre_delete_read), false)
+        self.publish_inner(topic, name, data, Some(pre_delete_read), false, false).0
     }
 
     /// A deletion-boundary publish carrying the pre-delete read set, for a boundary that must be recorded before the delete proceeds
     /// (restact#983): `Err` when a cross-node transport reports the publish failed (seq 0, which the
-    /// PostgreSQL transport returns after logging a failed append). The in-process bus cannot fail, and
-    /// capture mode (a worker) defers to the parent's republish, so neither is an error.
+    /// PostgreSQL transport returns after logging a failed append) or the Fs durable log could not
+    /// persist it (ADR-0156). A plain in-memory bus cannot fail, and capture mode (a worker) defers to
+    /// the parent's republish, so neither is an error.
     pub fn publish_delete_checked(
         &self,
         topic: &str,
@@ -826,11 +924,17 @@ impl EventBus {
         pre_delete_read: std::sync::Arc<crate::policy::PreDeleteRead>,
     ) -> Result<Event, ()> {
         let capturing = self.capture.lock_safe().is_some();
-        let ev = self.publish_inner(topic, name, data, Some(pre_delete_read), false);
-        if !capturing && ev.seq == 0 && self.transport.get().is_some() {
+        let (ev, persisted) = self.publish_inner(topic, name, data, Some(pre_delete_read), false, true);
+        if !capturing && (!persisted || (ev.seq == 0 && self.transport.get().is_some())) {
             return Err(());
         }
         Ok(ev)
+    }
+
+    /// Whether this bus keeps history past the process (the durable log or a cross-node transport); the
+    /// deletion boundary is then recorded even with events disabled (ADR-0156).
+    pub fn persists_history(&self) -> bool {
+        self.durable.is_some() || self.transport.get().is_some()
     }
 
     fn publish_inner(
@@ -840,7 +944,8 @@ impl EventBus {
         data: &str,
         pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
         by_verb: bool,
-    ) -> Event {
+        checked: bool,
+    ) -> (Event, bool) {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
         // (the parent persists on republish). NOTE: the read set does NOT
@@ -851,13 +956,13 @@ impl EventBus {
         // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
-            return Event {
+            return (Event {
                 seq: 0,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
-            };
+            }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
         // bigserial), which also NOTIFYs. Fan-out then happens on EVERY node — incl.
@@ -865,45 +970,65 @@ impl EventBus {
         // (uniform delivery, no self-vs-peer double-send).
         if let Some(t) = self.transport.get() {
             let seq = t.publish(topic, name, data, pre_delete_read.as_deref());
-            return Event {
+            return (Event {
                 seq,
                 topic: topic.to_string(),
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
-            };
+            }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
         let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read };
-        self.fan_out_with(ev, true)
+        self.fan_out_with(ev, true, checked)
     }
 
     /// Fan out an event that ALREADY carries its (cluster-assigned) seq onto the LOCAL
     /// bus — the LISTEN loop calls this for every event NOTIFYed cluster-wide. Never
-    /// re-enters the transport (so there is no INSERT/NOTIFY echo loop). PostgreSQL-only
-    /// (the only caller is the LISTEN loop).
-    #[cfg(feature = "postgres")]
+    /// re-enters the transport (so there is no INSERT/NOTIFY echo loop). PostgreSQL and tests
+    /// (the LISTEN loop is the only production caller).
+    #[cfg(any(test, feature = "postgres"))]
     pub fn publish_local(&self, ev: Event) {
-        self.fan_out(ev);
+        let _ = self.fan_out(ev, false);
     }
 
     /// Append to the topic ring, fan out to live SSE subscribers + the global tap,
     /// (when durable) persist, and — ADR-0083 half 2 — walk `ev.topic`'s ancestors
     /// so any `?scope=subtree` connection anchored at one of them also sees this
     /// write. The shared tail of `publish`/`publish_local`.
+    /// Returns false when the durable log could not persist `ev` (ADR-0156).
     #[cfg(any(test, feature = "postgres"))]
-    fn fan_out(&self, ev: Event) {
-        self.fan_out_with(ev, false);
+    fn fan_out(&self, ev: Event, checked: bool) -> bool {
+        self.fan_out_with(ev, false, checked).1
     }
 
     /// [`Self::fan_out`] that can allocate the seq inside the rings' lock (so it is in a ring before any
-    /// reader of the rings can see the counter move); returns the event.
-    fn fan_out_with(&self, mut ev: Event, allocate: bool) -> Event {
+    /// reader of the rings can see the counter move); returns the event and whether the durable log took it.
+    /// A `checked` deletion boundary is persisted FIRST, under the same lock, and if that fails goes nowhere
+    /// (no ring, receiver, tap or retained-log entry; its seq is skipped, never reused): the delete is
+    /// refused, so the object's history must stay intact and no phantom `onDelete` may surface later.
+    fn fan_out_with(&self, ev: Event, allocate: bool, checked: bool) -> (Event, bool) {
+        self.fan_out_inner(ev, allocate, checked, None)
+    }
+
+    /// An allocating fan-out that refuses (seq left 0) when the topic was deleted after `mark`.
+    fn fan_out_guarded(&self, ev: Event, mark: Option<u64>) -> (Event, bool) {
+        self.fan_out_inner(ev, true, false, mark)
+    }
+
+    fn fan_out_inner(&self, mut ev: Event, allocate: bool, checked: bool, unless_deleted_since: Option<u64>) -> (Event, bool) {
         {
             let mut rings = self.topics.lock_safe();
+            if unless_deleted_since.is_some_and(|m| rings.deleted_since(&ev.topic, m)) {
+                return (ev, false);
+            }
             if allocate {
                 ev.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            self.head.fetch_max(ev.seq, Ordering::SeqCst);
+            if checked && self.durable.as_ref().is_some_and(|d| !d.append(&ev, true)) {
+                return (ev, false);
             }
             rings.push(&ev, self.limits());
             if let Some(tx) = rings.map.get(&ev.topic).and_then(|t| t.tx.as_ref()) {
@@ -917,19 +1042,17 @@ impl EventBus {
         // subscribe/unsubscribe on a topic that stays quiet. The gauge is
         // instead kept current at subscribe/unsubscribe time —
         // `telemetry::facade::note_subscriber_connect`/`SubscriberGuard`,
-        // called from `lib.rs`'s `sse_subscribe`.
+        // called from `sse.rs`'s `sse_subscribe`.
         crate::telemetry::facade::record_events_published(crate::telemetry::facade::topic_class(&ev.topic));
         // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
         // lagging/absent receiver is fine (send just returns Err).
         let _ = self.tap.send(ev.clone());
-        if let Some(d) = &self.durable {
-            d.append(&ev);
-        }
+        let persisted = checked || self.durable.as_ref().is_none_or(|d| d.append(&ev, false));
         // ADR-0083 half 2, the ancestor-walk (the recommended mechanism over riding
         // the lossy tap: no silent-loss mode, bounded cost, zero cost while nothing
         // has opted in). `ev` keeps its OWN seq/topic — the descendant's — so a
         // subtree subscriber tells "T itself" from "a descendant of T" via the
-        // (already-normative) payload `object` field; the render layer (`lib.rs`)
+        // (already-normative) payload `object` field; the render layer (`sse.rs`)
         // is what omits `id:` on these frames, never this layer. Only walk ancestors
         // that ALREADY have a `Topic` entry (someone has subscribed there, exact or
         // subtree) — a write under a path nobody has ever touched costs one HashMap
@@ -944,7 +1067,7 @@ impl EventBus {
                 }
             }
         }
-        ev
+        (ev, persisted)
     }
 
     /// A receiver over EVERY published event (all topics), for the
@@ -993,28 +1116,130 @@ impl EventBus {
     /// the live receiver is the local broadcast, fed by the LISTEN loop.
     #[cfg(test)]
     pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>) {
-        let (replay, rx, _missed) = self.subscribe_with_gap(topic, after);
+        // Unfloored: tests use this to inspect the whole ring, including what precedes a deletion.
+        let (replay, rx, _missed, _head) = self.subscribe_snapshot(topic, after, false);
         (replay, rx)
     }
 
     /// [`Self::subscribe`] plus how many events after the cursor were evicted from the topic's
     /// ring before the replay begins (zero without a cursor, and on a cross-node transport, whose
-    /// replay comes from the shared log).
+    /// replay comes from the shared log). The replay starts at the topic's last deletion.
+    #[cfg(test)]
     pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>, u64) {
+        let s = self.subscribe_live(topic, after);
+        (s.replay, s.rx, s.missed)
+    }
+
+    /// [`Self::subscribe_with_gap`] for a live stream, which also needs the snapshot head.
+    pub fn subscribe_live(&self, topic: &str, after: u64) -> LiveSubscription {
+        let (replay, rx, missed, head) = self.subscribe_snapshot(topic, after, true);
+        LiveSubscription { replay, rx, missed, head }
+    }
+
+    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool) -> (Vec<Event>, broadcast::Receiver<Event>, u64, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
         let chan_cap = self.chan_cap;
-        let (ring_replay, rx, ring_missed) = self.with_topic(topic, |t| {
-            let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after).cloned().collect();
-            (replay, t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe(), t.missed_after(after))
+        // The deletion floor is read under this same lock, so a delete cannot land between the snapshot and
+        // the receiver and leave the replay filtered to nothing without a gap (ADR-0156). The `onDelete`
+        // itself stays (seq == floor) so a caller still sees the boundary.
+        let (ring_replay, rx, ring_missed, floor) = self.with_topic(topic, |t| {
+            let floor = if floored { t.deleted_at } else { 0 };
+            let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after && e.seq >= floor).cloned().collect();
+            (replay, t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe(), t.missed_after(after), floor)
         });
         match self.transport.get() {
             Some(t) => {
-                let (replay, missed) = t.replay(topic, after, self.ring_cap, self.ring_max_bytes);
-                (replay, rx, missed)
+                let (mut replay, missed, head) = t.replay_head(topic, after, self.ring_cap, self.ring_max_bytes);
+                replay.retain(|e| e.seq >= floor);
+                (replay, rx, missed, head)
             }
-            None => (ring_replay, rx, ring_missed),
+            None => (ring_replay, rx, ring_missed, 0),
         }
+    }
+
+    /// The shared live-delivery floor (ADR-0156 D6): why `ev` must not reach a subscriber, or `None`. Every
+    /// delivery path asks it, so a later floor lands in one place. `snapshot_head` is the newest seq the
+    /// subscriber's own replay already covered (`0` for none). A stream still unread at a delete loses its
+    /// earlier events: the read gate judges them against the current object, which a re-creator may own. A
+    /// seq-0 event (the bus's own `gap`) is never refused. The floor is exclusive: the `onDelete` at it is
+    /// delivered.
+    pub fn live_floor_refusal(&self, ev: &Event, snapshot_head: u64) -> Option<&'static str> {
+        if ev.seq == 0 {
+            return None;
+        }
+        if ev.seq <= snapshot_head {
+            return Some("already-delivered");
+        }
+        let floor = self.deletion_floor(&ev.topic);
+        (ev.seq < floor).then_some("pre-delete")
+    }
+
+    /// The D7 variant of the floor for the subscription claim: whether the shared log holds an `onDelete` of
+    /// `topic` above `seq` that this node's own floor has not seen. Deletions only; history loss is D8's.
+    pub fn deleted_after_in_log(&self, topic: &str, seq: u64) -> bool {
+        self.transport.get().is_some_and(|t| t.deleted_after(topic, seq))
+    }
+
+    /// The live receiver of a `?scope=subtree` stream and its snapshot head. The head is read before the
+    /// receiver exists, so every row at or below it predates the stream.
+    pub fn subscribe_subtree_live(&self, topic: &str) -> (broadcast::Receiver<Event>, u64) {
+        let head = self.transport.get().map_or(0, |t| t.head());
+        (self.subscribe_subtree(topic), head)
+    }
+
+    /// The seq a worker's events are measured against: everything this node has seen so far.
+    pub fn deletion_mark(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst).max(self.head.load(Ordering::SeqCst))
+    }
+
+    /// Raise the locally known head, so a node that starts on a long log does not read its history as new.
+    #[cfg(feature = "postgres")]
+    pub fn note_head(&self, seq: u64) {
+        self.head.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// Whether `topic` was deleted after `mark`, or may have lost history after it (so it fails closed): its
+    /// last `onDelete` or its ring floor is past the mark, or, for a topic the bus no longer holds, the
+    /// bus's drop watermark is.
+    pub fn deleted_since(&self, topic: &str, mark: u64) -> bool {
+        self.topics.lock_safe().deleted_since(topic, mark)
+    }
+
+    /// Republish one event a worker captured, unless its topic was deleted after `mark` (ADR-0156 D8). In-process
+    /// the check and the seq allocation share the rings' lock, so a delete cannot land between them. With a
+    /// transport the check is this node's account only, and a delete and re-create that both commit between
+    /// the caller's database check and the append escape it (restactd#1259). `false` when the event was dropped.
+    pub fn publish_unless_deleted_since(&self, topic: &str, name: &str, data: &str, mark: u64) -> bool {
+        if self.transport.get().is_some() || self.is_capturing() {
+            if self.deleted_since(topic, mark) {
+                return false;
+            }
+            self.publish(topic, name, data);
+            return true;
+        }
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None };
+        self.fan_out_guarded(ev, Some(mark)).0.seq != 0
+    }
+
+    /// Of `topics`, those deleted after `mark` by this bus's own account or by the transport's log.
+    pub fn topics_deleted_since(&self, topics: &[String], mark: u64) -> std::collections::HashSet<String> {
+        let mut gone: std::collections::HashSet<String> = topics.iter().filter(|t| self.deleted_since(t, mark)).cloned().collect();
+        if let Some(t) = self.transport.get() {
+            let rest: Vec<String> = topics.iter().filter(|t| !gone.contains(*t)).cloned().collect();
+            if !rest.is_empty() {
+                match t.deleted_since(&rest, mark) {
+                    Some(found) => gone.extend(found),
+                    None => gone.extend(rest),
+                }
+            }
+        }
+        gone
+    }
+
+    /// Seq of the topic's last `onDelete` seen by this bus's ring (0 if none): the replay drops anything below it.
+    pub fn deletion_floor(&self, topic: &str) -> u64 {
+        self.topics.lock_safe().map.get(topic).map_or(0, |t| t.deleted_at)
     }
 
     #[cfg(test)]
@@ -1091,14 +1316,31 @@ impl DurableLog {
     }
 
     /// Append `ev` to the bounded global log and write it back. A persist failure
-    /// is logged (stderr; worker-stdout is sacred) and swallowed — durability is
-    /// best-effort, never blocking the live publish.
-    fn append(&self, ev: &Event) {
+    /// is logged (stderr; worker-stdout is sacred) and returned as `false`: an
+    /// ordinary publish ignores it (best-effort), a delete boundary fails closed
+    /// on it (ADR-0156).
+    /// With `rollback`, a failure leaves the retained list as it was.
+    fn append(&self, ev: &Event, rollback: bool) -> bool {
         let mut guard = self.recent.lock_safe();
-        Self::push_bounded(&mut guard, ev.clone(), self.cap, self.max_bytes);
+        let before = rollback.then(|| guard.clone());
+        let ok = self.append_locked(&mut guard, ev);
+        if let (false, Some(b)) = (ok, before) {
+            *guard = b;
+        }
+        ok
+    }
+
+    fn append_locked(&self, guard: &mut (VecDeque<Event>, usize), ev: &Event) -> bool {
+        Self::push_bounded(guard, ev.clone(), self.cap, self.max_bytes);
         let json = match serde_json::to_string(&guard.0.iter().collect::<Vec<_>>()) {
             Ok(j) => j,
-            Err(_) => return,
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: durable event log encode failed: {e}"
+                );
+                return false;
+            }
         };
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("log".to_string(), json.into());
@@ -1108,7 +1350,9 @@ impl DurableLog {
                 target: crate::telemetry::facade::TARGET_EVENTS,
                 "warning: durable event log persist failed: {e}"
             );
+            return false;
         }
+        true
     }
 }
 
@@ -1340,7 +1584,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "postgres")]
     fn publish_local_fans_out_with_the_provided_seq() {
         // The cross-node fan-out entry (ADR-0050): the LISTEN loop injects an event
         // that ALREADY carries its cluster-assigned seq, and `publish_local` fans it
@@ -1637,6 +1880,61 @@ mod tests {
         assert_eq!(replay[0].seq, 145);
     }
 
+    /// restact#1020 / ADR-0156 D4: a durable bus whose persist fails cannot record a deletion boundary, so
+    /// the checked publish is an error; an ordinary publish stays best-effort and still returns its event.
+    #[test]
+    fn publish_delete_checked_fails_when_the_durable_log_cannot_persist() {
+        let fault = crate::tests::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+        let bus = EventBus::with_store(fault.clone());
+        fault.fail_put_attrs(DURABLE_KEY);
+        let r = bus.publish_delete_checked("rooms/r1", "onDelete", "{}", read_set(vec![]));
+        assert!(fault.injected() >= 1, "the persist fault must have fired");
+        assert!(r.is_err(), "a boundary that did not reach the durable log must refuse the delete");
+        let ev = bus.publish("rooms/r1", "note", "{}");
+        assert!(ev.seq > 0, "an ordinary publish stays best-effort");
+    }
+
+    /// restact#1020 / ADR-0156: the snapshot `subscribe_with_gap` returns is already floored under the same
+    /// lock as the receiver and the gap count, so a delete cannot land between them. A late entry below the
+    /// deletion is dropped; the `onDelete` itself stays so callers still see the boundary. The race window
+    /// itself cannot be made deterministic from outside the lock, so the locked-snapshot contract is tested.
+    #[test]
+    fn subscribe_with_gap_returns_a_snapshot_already_floored_at_the_deletion() {
+        let bus = EventBus::new();
+        bus.publish("rooms/f", "n", "{}");
+        let d = bus.publish_delete("rooms/f", "onDelete", "{}", read_set(vec![])).seq;
+        bus.publish_local(Event { seq: d - 1, topic: "rooms/f".into(), name: "late".into(), data: "{}".into(), ..Default::default() });
+        bus.publish("rooms/f", "mine", "{}");
+        let (replay, _rx, _missed) = bus.subscribe_with_gap("rooms/f", 0);
+        let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["onDelete", "mine"], "nothing below the deletion survives the snapshot");
+    }
+
+    /// restact#1020 / ADR-0156 D4: a refused checked delete leaves no trace. The boundary is persisted before it
+    /// goes anywhere, so a failed persist reaches no live receiver or tap, leaves the topic's floor and history
+    /// alone, and cannot be persisted later by the next ordinary publish.
+    #[test]
+    fn a_failed_checked_delete_leaves_no_trace_on_the_bus() {
+        let fault = crate::tests::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+        let bus = EventBus::with_store(fault.clone());
+        let kept = bus.publish("rooms/r2", "note", "{}").seq;
+        let (_replay, mut rx) = bus.subscribe("rooms/r2", 0);
+        let mut tap = bus.tap_subscribe();
+        fault.fail_put_attrs(DURABLE_KEY);
+        let r = bus.publish_delete_checked("rooms/r2", "onDelete", "{}", read_set(vec![]));
+        assert!(r.is_err());
+        assert!(rx.try_recv().is_err(), "no live receiver saw the refused boundary");
+        assert!(tap.try_recv().is_err(), "the tap did not see it either");
+        assert_eq!(bus.deletion_floor("rooms/r2"), 0, "the floor does not hide the object's surviving history");
+        let (replay, _rx) = bus.subscribe("rooms/r2", 0);
+        assert_eq!(seqs(&replay), vec![kept], "the object's own history still replays, with no onDelete");
+        fault.heal();
+        bus.publish("rooms/r2", "later", "{}");
+        let stored = fault.get_attrs(DURABLE_KEY).unwrap().str_of("log").unwrap_or_default().to_string();
+        assert!(!stored.contains("onDelete"), "the next publish persisted a phantom onDelete: {stored}");
+        assert!(stored.contains("later"), "the ordinary publish itself persisted");
+    }
+
     #[test]
     fn the_durable_log_is_bounded_in_bytes_too() {
         let dir = tempfile::tempdir().unwrap();
@@ -1681,6 +1979,65 @@ mod tests {
         assert_eq!(bus.subscribe_with_gap("evb/g", 0).2, 0, "no cursor, no gap");
         // A cursor exactly at the last evicted event missed nothing either.
         assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
+    }
+
+    // ---- ADR-0156 D5: a gap's missed count stops at the topic's last deletion ----
+
+    /// `before` events, an `onDelete`, then `after` more on one topic, small enough that the 256-event ring
+    /// evicts. Returns the delete's seq and the oldest seq the ring still holds.
+    fn fill_around_a_delete(bus: &EventBus, topic: &str, before: usize, after: usize) -> (u64, u64) {
+        for _ in 0..before {
+            bus.publish(topic, "n", "{}");
+        }
+        let del = bus.publish_delete(topic, "onDelete", "{}", read_set(vec![])).seq;
+        for _ in 0..after {
+            bus.publish(topic, "n", "{}");
+        }
+        let (held, _rx) = bus.subscribe(topic, 0);
+        (del, held[0].seq)
+    }
+
+    #[test]
+    fn a_resume_across_an_evicted_deletion_counts_only_the_later_evictions() {
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/df", 10, 300);
+        assert!(oldest > del, "premise: the ring evicted the onDelete itself");
+        let later = oldest - del - 1;
+        assert!(later > 0, "premise: events published after the deletion were evicted too");
+        // A cursor before the deletion (alice's) and one inside the old incarnation both see only what the
+        // new incarnation lost.
+        assert_eq!(bus.subscribe_with_gap("evb/df", 1).2, later, "the earlier incarnation's evictions are not counted");
+        assert_eq!(bus.subscribe_with_gap("evb/df", del - 1).2, later);
+    }
+
+    #[test]
+    fn a_resume_after_the_deletion_counts_its_own_evictions_as_before() {
+        // Guard: the floor only cuts what is at or below the deletion.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/dg", 10, 300);
+        let cursor = del + 5;
+        assert_eq!(bus.subscribe_with_gap("evb/dg", cursor).2, oldest - 1 - cursor);
+        assert_eq!(bus.subscribe_with_gap("evb/dg", del).2, oldest - del - 1);
+    }
+
+    #[test]
+    fn post_deletion_evictions_past_the_tracked_window_do_not_count_the_old_incarnation() {
+        // The old events still in the ring at the deletion are evicted after it; once later evictions
+        // overflow the tracked window they spill into the untracked count, which must not re-add them.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/ds", 10, 256 + EVICTED_TRACKED + 200);
+        let (_held, _rx, missed) = bus.subscribe_with_gap("evb/ds", 1);
+        assert_eq!(missed, oldest - del - 1, "only evictions after the deletion count");
+    }
+
+    #[test]
+    fn the_untracked_eviction_count_resets_at_a_deletion() {
+        // More evictions than the tracked window hold before the deletion, so the old incarnation sits in
+        // the untracked overflow; none of it may reach a resume's count.
+        let bus = EventBus::new();
+        let (del, oldest) = fill_around_a_delete(&bus, "evb/du", 256 + EVICTED_TRACKED + 200, 300);
+        let (_held, _rx, missed) = bus.subscribe_with_gap("evb/du", 1);
+        assert_eq!(missed, oldest - del - 1, "untracked pre-deletion evictions are not counted");
     }
 
     // ---- the ring budget counts the topic string, and not an onDelete's read set ----
@@ -1832,7 +2189,7 @@ mod tests {
         let bus = EventBus::new();
         // Descending seqs on one hot topic: arrival order and seq order disagree.
         for i in 0..5_000u64 {
-            bus.fan_out(Event { seq: 10_000 - i, topic: "evb/ooo".into(), name: "n".into(), data: "{}".into(), ..Default::default() });
+            bus.fan_out(Event { seq: 10_000 - i, topic: "evb/ooo".into(), name: "n".into(), data: "{}".into(), ..Default::default() }, false);
         }
         assert!(bus.fifo_covers_every_live_event(), "an event in a ring has no entry in the eviction queue");
     }
@@ -1928,7 +2285,7 @@ mod tests {
 
     #[test]
     fn the_durable_mark_fails_closed() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use crate::store::MemStore;
         let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
         assert_eq!(durable_mark(&*inner), Ok(None), "no log, nothing retained to mark");
@@ -1950,7 +2307,7 @@ mod tests {
     /// A boot whose read of the log record fails writes nothing, so a transient fault cannot wipe the log.
     #[test]
     fn a_failed_read_at_boot_does_not_overwrite_the_log() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use crate::store::MemStore;
         let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
         let first = EventBus::with_store(inner.clone());
@@ -1968,7 +2325,7 @@ mod tests {
     /// nothing loaded, and the old log is left as it was, so a mark made this boot is foreign next boot.
     #[test]
     fn a_fault_on_the_only_read_of_the_log_adopts_nothing() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         use crate::store::MemStore;
         let inner: std::sync::Arc<dyn Store> = std::sync::Arc::new(MemStore::new());
         let first = EventBus::with_store(inner.clone());
@@ -2004,6 +2361,12 @@ mod tests {
             }
             fn replay_mark(&self) -> Option<(String, u64)> {
                 Some(("const".to_string(), 7))
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
             }
         }
         let bus = EventBus::new();
@@ -2074,5 +2437,76 @@ mod tests {
         bad.insert("log".to_string(), serde_json::json!("not json"));
         store.put_attrs(DURABLE_KEY, &bad).expect("seed");
         assert!(stored_log(&*store).is_err(), "an unparsable record is an error, which keeps every tombstone");
+    }
+
+    /// ADR-0156 D8: the republish's check and its seq allocation share the rings' lock, so a delete that lands
+    /// after the mark is seen whenever it lands, on a durable (Fs) bus too; a topic nobody deleted keeps its event.
+    #[test]
+    fn publish_unless_deleted_since_refuses_a_topic_deleted_after_the_mark() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store);
+        bus.publish_delete("rp/old", "onDelete", "{}", read_set(vec![]));
+        let mark = bus.deletion_mark();
+        assert!(bus.publish_unless_deleted_since("rp/old", "note", "{}", mark), "a delete before the mark is kept");
+        bus.publish_delete("rp/mid", "onDelete", "{}", read_set(vec![]));
+        assert!(!bus.publish_unless_deleted_since("rp/mid", "note", "{}", mark), "a delete after the mark is refused");
+        assert!(bus.publish_unless_deleted_since("rp/none", "note", "{}", mark), "control: an undeleted topic keeps its event");
+        let names = |t: &str| bus.subscribe(t, 0).0.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names("rp/mid"), vec!["onDelete"]);
+        assert_eq!(names("rp/none"), vec!["note"]);
+    }
+
+    /// ADR-0156 D7: a topic the bus evicted and forgot was never deleted, so no floor refuses its event; the
+    /// claim's log check goes to the transport (the PostgreSQL test pins its SQL).
+    #[test]
+    fn an_evicted_never_deleted_topic_is_delivered_and_the_log_is_asked() {
+        let bus = EventBus::with_budgets(64 * 1024, 64 * 1024);
+        let first = bus.publish("rv/a", "note", "{}");
+        for i in 0..64 {
+            bus.publish(&format!("rv/other{i}"), "note", &"x".repeat(4 * 1024));
+        }
+        assert_eq!(bus.deletion_floor("rv/a"), 0, "setup: nothing deleted it");
+        assert!(bus.live_floor_refusal(&first, 0).is_none());
+        struct T;
+        impl EventTransport for T {
+            fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                0
+            }
+            fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, u64) {
+                (Vec::new(), 0)
+            }
+            fn replay_mark(&self) -> Option<(String, u64)> {
+                None
+            }
+            fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                Some(Vec::new())
+            }
+            fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                false
+            }
+        }
+        bus.set_transport(std::sync::Arc::new(T));
+        assert!(!bus.deleted_after_in_log("rv/a", first.seq), "a log with no delete of the topic says not deleted");
+    }
+
+    /// The same floor on a durable (store-backed) bus.
+    #[test]
+    fn a_durable_bus_refuses_an_event_below_the_floor_too() {
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
+        let bus = EventBus::with_store(store);
+        let before = bus.publish("fl/d", "note", "{}");
+        let del = bus.publish_delete("fl/d", "onDelete", "{}", read_set(vec![]));
+        assert_eq!(bus.live_floor_refusal(&before, 0), Some("pre-delete"));
+        assert!(bus.live_floor_refusal(&del, 0).is_none());
+    }
+
+    /// ADR-0156 D6: an event below the floor is refused whatever the stream's age; the `onDelete` at it is not.
+    #[test]
+    fn the_floor_refuses_an_event_below_it_and_delivers_the_ondelete() {
+        let bus = EventBus::new();
+        let before = bus.publish("fl/t", "note", "{}");
+        let del = bus.publish_delete("fl/t", "onDelete", "{}", read_set(vec![]));
+        assert_eq!(bus.live_floor_refusal(&before, 0), Some("pre-delete"));
+        assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
     }
 }

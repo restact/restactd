@@ -110,7 +110,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
-./scripts/replay-floor-test.sh # event replay stops at an authorization change (ADR-0158): a policy narrow-and-restore, an ancestor policy created/changed/removed or deleted (tombstone), online and offline reown, durable restart; a cursor resume gets one gap without missed, a fresh subscribe none, both backends
+./scripts/replay-floor-test.sh # event replay stops at an authorization change (ADR-0158): a policy narrow-and-restore, a change to a property a `prop:` read matcher names (data plane, verb commits, isolation `pending`), an ancestor policy created/changed/removed or deleted (tombstone), online and offline reown, durable restart; a cursor resume gets one gap without missed, a fresh subscribe none, both backends
 ./scripts/remove-test.sh        # property removal: a null PUT member (feature put-null-removes) and the verb tier's remove/remove-at (feature object-remove) in Wasm, JS and Python: authority, final, $policy, restart, both backends (ADR-0127)
 ./scripts/path-cap-test.sh   # object path cap: a path over 1024 bytes (the event-topic bound, counted in bytes) is 400 invalid-input naming the cap on every data-plane method, `:verb` routes and the verb tier's writes, while exactly 1024 bytes lives a full life incl. events, in-process and under isolation
 ./scripts/attested-codes-test.sh # only the host attests host codes: a verb that returns (Wasm) or forges (JS, Python) a reserved error code (unauthorized, quota, cpu-budget, ...) gets no host status or header and answers 422 invalid-input naming it; the host's own 401/429 and a runner-minted cpu-budget keep theirs, both backends (ADR-0147)
@@ -124,7 +124,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
-make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's sixteen milestone black-box suites (cli/scripts/mcp/m0..m13); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both

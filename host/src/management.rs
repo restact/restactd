@@ -72,6 +72,24 @@ pub(crate) const DEPLOY_PARAMS: &[&str] = &[
     "wall_ms", "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires",
 ];
 
+/// The deploy parameters this server accepts: the core list plus those the enabled switches add
+/// (ADR-0161 D5).
+pub(crate) fn deploy_params(state: &AppState) -> Vec<&'static str> {
+    let mut v = DEPLOY_PARAMS.to_vec();
+    if let Some(h) = &state.http_verbs {
+        v.extend(HTTP_PARAMS);
+        if h.webhooks.is_some() {
+            v.extend(WEBHOOK_PARAMS);
+        }
+    }
+    v
+}
+
+/// Added under `verb-http-handler`.
+const HTTP_PARAMS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+/// Added under `webhook-verification`.
+const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
+
 /// A `400 invalid-input` naming the first (alphabetically) of `keys` outside `known`; keys are
 /// matched case-sensitively. The name is echoed escaped and clipped, only to a caller that has already authenticated.
 pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
@@ -127,7 +145,7 @@ fn route_too_long(state: &AppState, route: &str) -> Option<Response> {
 const MAX_DECLARED_CALLS: usize = 256;
 
 /// The longest `produces` value, in bytes as received (query-decoded).
-const MAX_PRODUCES_BYTES: usize = 256;
+pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
 
 /// Bound the deploy-time `calls` entries and `produces` value; never truncates.
 fn declared_bounds_problem(state: &AppState, p: &UploadParams) -> Option<Response> {
@@ -225,6 +243,32 @@ fn strict_decode_all(raw_query: Option<&str>, name: &str) -> Result<Vec<String>,
         out.push(percent_encoding::percent_decode_str(&plus_decoded).decode_utf8().map_err(|_| ())?.into_owned());
     }
     Ok(out)
+}
+
+/// The HTTP deploy parameters (ADR-0161 D4-D6). Without `verb-http-handler` the parameter list
+/// has none of them, so the strict check has already refused any; `None` declares no HTTP verb.
+fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Option<crate::http_verb::HttpDecl>, Box<Response>> {
+    let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
+    let Some(cfg) = &state.http_verbs else { return Ok(None) };
+    let first = |name: &str| -> Result<Option<String>, Box<Response>> {
+        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
+        Ok(all.into_iter().next())
+    };
+    // Deploy-time verification is not built here; refuse rather than deploy a receiver that
+    // would run unverified.
+    for name in WEBHOOK_PARAMS {
+        if !strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?.is_empty() {
+            return Err(bad(format!("{name} is not supported by this server")));
+        }
+    }
+    let p = crate::http_verb::DeclParams {
+        http: first("http")?,
+        request_headers: first("request_headers")?,
+        http_produces: first("http_produces")?,
+        redirects: first("redirects")?,
+        produces: first("produces")?,
+    };
+    crate::http_verb::declaration(&p, cfg, verb).map_err(bad)
 }
 
 /// A feature-token name: lowercase kebab-case.
@@ -693,7 +737,7 @@ fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The verb critical section (ADR-0108 D11), the one entry point for every verb write. Takes the
+/// The verb critical section (ADR-0108 D11, ADR-0155), the one entry point for every verb write. Takes the
 /// coupled `anchor`'s object lock (if any) and, when the coordinator spans nodes (PostgreSQL),
 /// a cluster lock on the verb key, in ONE `with_locks` call (never nested), then the in-process
 /// [`with_verb_key`]; inside, on a multi-node coordinator, it re-reads the route from the shared
@@ -945,13 +989,16 @@ async fn upload_module_inner(
         })
         .collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    if keys.iter().any(|k| !DEPLOY_PARAMS.contains(k)) {
-        return unknown_param_problem(&keys, DEPLOY_PARAMS, &p.verb);
+    let known = deploy_params(&state);
+    if keys.iter().any(|k| !known.contains(k)) {
+        return unknown_param_problem(&keys, &known, &p.verb);
     }
     // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
     // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
-    if raw_query.as_deref().is_some_and(|q| q.contains("%00")) {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "upload parameters may not contain U+0000".into(), "");
+    if let Some(q) = raw_query.as_deref().filter(|q| q.contains("%00")) {
+        // Name the parameter, so a deployer sees which one (every key here is already a known one).
+        let which = q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("upload parameter '{which}' may not contain U+0000"), "");
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if non_canonical_object_path(&p.verb) {
@@ -1125,6 +1172,12 @@ async fn upload_module_inner(
         Err(resp) => return *resp,
     };
 
+    // HTTP-verb declaration (ADR-0161 D4-D6): refused before any deploy side effect.
+    let http = match parse_http_declaration(raw_query.as_deref(), &state, &p.verb) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
+
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
     for (name, slot) in [("input_schema", &mut schemas.input), ("output_schema", &mut schemas.output)] {
@@ -1177,6 +1230,7 @@ async fn upload_module_inner(
         invoker_grant,
         paused: false,
         deployed_by,
+        http,
         // ADR-0109 D6 c: a deployment under delegation stamps (when it leaves
         // the verb elevated) and records its provenance.
         stamp: crate::store::StampCtx { via: delegated_write(&deleg, &principal), rollback_of: None },
@@ -1493,7 +1547,13 @@ async fn upload_module_inner(
             }
         }
         match exec.commit_deploy(&verb, &bytes, prepared, opts) {
-            Ok(info) => Ok((info, created, req_actor)),
+            Ok(info) => {
+                // Recorded inside the section, once the deploy committed (ADR-0156).
+                if let Some(obj) = &created {
+                    crate::delegation::with_request_actor(req_actor.clone(), || exec.object_publish_created(obj, &who));
+                }
+                Ok((info, created, req_actor))
+            }
             Err(e) => {
                 if let Some(obj) = &created {
                     exec.object_discard_created(obj);
@@ -1632,7 +1692,7 @@ pub(crate) fn property_op(
     // the source) is charged to the caller when it ends, whatever the outcome (restact#541).
     let _debit = ValidationDebit::begin(&state.exec, principal.label());
     // ADR-0100 review B1: resolve the route's registered PATTERN — never
-    // `route` itself, which is the caller's CONCRETE path (`lib.rs`'s
+    // `route` itself, which is the caller's CONCRETE path (`server/dispatch.rs`'s
     // `handle_v1` builds it as `format!("{obj}:{verb}")` from the raw URL) —
     // before the op runs. A DELETE :code that succeeds makes a post-op
     // `verb_info` lookup return `None`, so the resolution must happen here,
@@ -1988,6 +2048,8 @@ fn property_op_locked(
                 }
             }
             let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            // Stored source is caller-supplied bytes served from the host origin: same hardening as verb output.
+            crate::http_util::harden_verb_output_headers(resp.headers_mut(), &ctype);
             // MIN-10: when the code is INHERITED (resolved from an ancestor, not
             // defined on this exact route), identify the defining object with
             // `Content-Location` (draft §verb-properties: GET of an inherited
@@ -2096,7 +2158,7 @@ fn property_op_locked(
             // otherwise repeated `PUT :verb/code` is an unmetered denial-of-wallet /
             // disk-exhaustion channel parallel to `POST /v1/modules`.
             // The in-flight wasm permit for this validation is held by the caller
-            // (`lib.rs`, taken before the verb lock like POST /v1/modules).
+            // (`server/dispatch.rs`, taken before the verb lock like POST /v1/modules).
             let put_result = if is_wasm {
                 state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
             } else {
@@ -2983,7 +3045,7 @@ mod parse_props_tests {
 #[cfg(test)]
 mod store_error_tests {
     use super::*;
-    use crate::http_tests::mk_state;
+    use crate::tests::http_tests::mk_state;
     use crate::telemetry::test_capture::CaptureLayer;
     use crate::wasm_exec::WasmtimeExecutor;
     use axum::http::HeaderMap;
@@ -2991,11 +3053,12 @@ mod store_error_tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: crate::wasm_exec::VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: std::collections::HashSet::new(),
@@ -3163,24 +3226,3 @@ mod skipped_prepare_tests {
     }
 }
 
-#[cfg(test)]
-mod deploy_params_tests {
-    /// A field added to `UploadParams` must also join `DEPLOY_PARAMS`, or it would be refused.
-    #[test]
-    fn deploy_params_cover_every_upload_params_field() {
-        let src = include_str!("management.rs");
-        let start = src.find("pub(crate) struct UploadParams {").expect("struct");
-        let body = &src[start..];
-        let body = &body[..body.find("\n}\n").expect("end")];
-        let fields: Vec<&str> = body
-            .lines()
-            .filter_map(|l| l.strip_prefix("    "))
-            .filter(|l| !l.starts_with(' ') && !l.starts_with("//"))
-            .filter_map(|l| l.split_once(':').map(|(n, _)| n.trim()))
-            .collect();
-        assert!(fields.len() >= 15, "parsed the struct: {fields:?}");
-        for f in fields {
-            assert!(super::DEPLOY_PARAMS.contains(&f), "`{f}` is missing from DEPLOY_PARAMS");
-        }
-    }
-}

@@ -84,6 +84,8 @@ object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property com
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix: (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
+object::set_bytes("image/png", &data)  -> Result<(), Error>  // write this' binary value (compiled verbs only; script tiers read, never write); needs host feature `object-binary-write`; capped by the blob limit and quota
+object::set_bytes_at("users/a/avatar", "image/png", &data) -> Result<(), Error>
 ```
 
 `object` feature — the run-as-caller identity (ambient; reveals no new authority):

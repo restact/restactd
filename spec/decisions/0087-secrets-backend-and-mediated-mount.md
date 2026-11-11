@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0087 — External secrets backend and the natively mediated secrets mount (feature `secrets-management`)
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): webhook verification is a second caller of `SecretsBackend::resolve`, behind a 30-second key cache.
+
 - Env flags: `RESTACT_SECRETS_URL` + `RESTACT_SECRETS_MOUNT` (both-or-neither; unset by
   default — unset means the feature does not exist); `RESTACT_SECRETS_TOKEN_FILE` (OpenBao
   adapter only)
@@ -367,7 +369,7 @@ a stated capability difference between backends (the one D2b exception).
   Objects draft §Object collection listing, Events draft §Publishing events; draft §Errors, §Conformance / §Discovery / §IANA;
   `spec/registries/feature-tokens.md`.
 - Shipped structure mirrored: `trait Store` (`host/src/store.rs`), `trait EventTransport`
-  (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/lib.rs`; ADR-0050), the
+  (`host/src/events.rs`), env-selected fail-fast backend boot (`host/src/boot.rs`; ADR-0050), the
   native-verb kind (ADR-0052), accessor dispatch (ADR-0031, ADR-0012).
 - Interacting decisions: ADR-0085 (governed-creation gate; D6), ADR-0062/ADR-0064
   (manage-tightening; D6), ADR-0031 (default-public baseline R4 removes at birth), ADR-0051

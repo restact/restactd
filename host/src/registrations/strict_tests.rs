@@ -50,9 +50,9 @@ impl Fx {
                 Ok(Vec::new())
             }),
         );
-        let st = crate::http_tests::mk_state(exec, None, Default::default());
+        let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
         let regs = Arc::new(RegState::new(Arc::new(MemStore::new()), true, 1, max_schedules, 1000, 0));
-        Self { st: crate::http_tests::with_regs(st, regs), inputs }
+        Self { st: crate::tests::http_tests::with_regs(st, regs), inputs }
     }
 
     async fn http(&self, method: Method, uri: &str, body: Option<&str>) -> (StatusCode, axum::http::HeaderMap, Value) {

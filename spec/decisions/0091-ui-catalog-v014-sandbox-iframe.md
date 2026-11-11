@@ -178,5 +178,20 @@ The open direction is a payload-delivery mechanism that carries **its own** resp
   viz (D3/WebGL run in the browser); a server-rendered chart is `chartView`'s territory. A
   different problem.
 
+## Amendment (2026-11-11): the v0.21 handoff carries the base URL
+
+D3's credential handoff now posts two members, not one: the sub-token and `baseUrl`, the
+server's base URL as an absolute URL with no trailing `/` (for example `https://shop.example/restact`, or
+`https://shop.example` for a server with the empty prefix). The embedder posts the base URL it is itself
+configured with for that server, never one taken from the view document, the payload or the frame. It is not
+a secret and grants nothing; the frame already learns the origin from the message. The frame forms its data
+URLs by joining an object path to `baseUrl` as text, as the core draft's Base URL section directs, because
+stored bytes read the same wherever the server is mounted and a payload cannot embed the base URL. A payload
+written before v0.21 ignores `baseUrl` and keeps working on a server with the empty prefix. A v0.14 to v0.20
+client posts `{token}` alone, so a payload that needs `baseUrl` works there only on a server with the empty
+prefix. The optional Content Security Policy for the frame names the origin or base URL that `baseUrl`
+carries. The standard text is `registries/ui-catalog-nodes.md` (the `sandboxIframe` entry) in stackumi/restact.
+The node's sandbox token set, the opaque origin and the facetless posture are unchanged.
+
 [ADR-0090]: 0090-ui-catalog-v013-chart-view.md
 [ADR-0092]: 0092-path-scoped-sub-tokens.md

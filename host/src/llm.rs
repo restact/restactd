@@ -1381,12 +1381,12 @@ mod tests {
     /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
     /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct Listener {
-        server: crate::test_support::LoopbackServer,
+        server: crate::tests::test_support::LoopbackServer,
         seen: Arc<Mutex<Vec<String>>>,
     }
 
     impl std::ops::Deref for Listener {
-        type Target = crate::test_support::LoopbackServer;
+        type Target = crate::tests::test_support::LoopbackServer;
         fn deref(&self) -> &Self::Target {
             &self.server
         }
@@ -1401,7 +1401,7 @@ mod tests {
             // `127.0.0.1` comes first under concurrent load, and the call then dials the family
             // nothing listens on. Every test here calls `complete` on its own thread, after its
             // latest `Listener::start`.
-            let server = crate::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
+            let server = crate::tests::test_support::LoopbackServer::start("127.0.0.1:0", move |incoming| {
                 let Some(mut sock) = incoming.next() else {
                     return;
                 };
@@ -1684,7 +1684,7 @@ mod tests {
     /// never an unowned-connector answer and never a retired code.
     #[test]
     fn a_store_fault_reading_the_connector_owner_is_503_unavailable() {
-        use crate::fault_store_tests::FaultStore;
+        use crate::tests::fault_store_tests::FaultStore;
         let listener = Listener::start(ok_reply(r#"{}"#));
         let store = FaultStore::new(Arc::new(MemStore::new()));
         let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);

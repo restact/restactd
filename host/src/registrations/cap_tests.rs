@@ -32,10 +32,10 @@ fn state(store: Arc<dyn Store>) -> Arc<AppState> {
         ),
         Arc::new(|_ctx| Ok(Vec::new())),
     );
-    let st = crate::http_tests::mk_state(exec, None, Default::default());
+    let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
     // One schedule and one subscription allowed, no subscription min gap.
     let regs = Arc::new(RegState::new(store, true, 1, 1, 1, 0));
-    crate::http_tests::with_regs(st, regs)
+    crate::tests::http_tests::with_regs(st, regs)
 }
 
 async fn post(st: &Arc<AppState>, noun: &str, body: &Value) -> (StatusCode, axum::http::HeaderMap, Value) {

@@ -8,6 +8,8 @@ document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MC
 operator routes under `/admin` when their variables are set, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
 curated in-repo documentation.
 
+> **Base URL.** Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty). Append a path to the base as text, and resolve `Location` (the one on a `202` too) and `service.openapi` against the URL of the request that returned them.
+
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
 > `-g` (globoff) or URL-encode them as `%7Bid%7D`, or curl mangles the path.
 
@@ -222,8 +224,9 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 - Bytes are deleted once no object references them (see [Binary values and reclamation](operate/storage.md#binary-values-and-reclamation)). A binary write whose bytes were
   reclaimed before it committed, which needs a pin that expired or a node racing the reclaim, answers
   `503` (`unavailable`, "the object store could not be written: the binary value was reclaimed before it committed; retry") and commits nothing.
-- The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
-  metered (bytes-written) against the per-tenant quota.
+- The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and the bytes a blob `PUT`
+  stores are held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` (an overwrite or a delete frees
+  them), and a `PUT` that would take the owner past it is refused `429` `quota`.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
   the script heap) — the read-time media-transform pattern.
@@ -237,13 +240,12 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   - The media type must be a single type with no control character, else `invalid-input`; an empty one
     stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
     `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
-  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take that
-    principal past the storage quota is refused `quota`.
+  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the
+    row's `$owner` (not the principal the verb runs as) past `RESTACT_QUOTA_STORAGE_BYTES` is refused `quota`.
   - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
   - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
     the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
-  - A `function` verb that calls either gets `forbidden-side-effect`. Under process isolation with
-    `RESTACT_QUOTA_STORAGE_BYTES` set, the write is refused `unavailable` rather than written unmetered.
+  - A `function` verb that calls either gets `forbidden-side-effect`.
 
 ### Object collection (`GET /v1`) and queries
 
@@ -301,19 +303,26 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
-  last deleted. A subscriber that falls behind receives a `gap` event
+  last deleted, and neither does a live stream: an event published before the deletion that the stream has
+  not read when the delete reaches its node is dropped, whether or not the path was re-created, and the
+  stream receives the deletion's `onDelete`. On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
   whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
-  `missed` counting the evicted events after the cursor (an upper bound when many have been evicted or when
+  `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
   the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a clean reset also gives a stale cursor a `gap`. A `gap` frame carries
+  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of
   its object is never replayed, even to a subscriber who can read the object now. That change is any edit of
   the object's `$policy` (set, changed, removed, or present at creation), a reown of the object, or either of
-  those on an ancestor whose policy governs it under inheritance. The host cannot tell a narrowing from a
+  those on an ancestor whose policy governs it under inheritance. So is a committed write that changes a
+  property the object's own `$policy.read` names with a `prop:` matcher: a new value, a removal with a `null`
+  member, or creating the property again. A write that restates the value, a property no matcher names, a
+  matcher only in `write` or `delete`, and the same-named property of a descendant record nothing (a matcher
+  reads the members of the object whose policy it is, so the change to an ancestor anchor's property is what
+  cuts its descendants). The host cannot tell a narrowing from a
   widening, so a harmless edit cuts replay too. A cursor resume the floor cut starts with a `gap` frame
   without `missed` (the count would include events the subscriber never had), then the events after the
   change; a fresh subscribe starts after the change and gets no `gap`. The floor is kept with the object as
@@ -332,7 +341,9 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
-  request falls through to the normal data-plane representation (the complete kill-switch).
+  request falls through to the normal data-plane representation (the complete kill-switch). A delete still
+  records its `onDelete` boundary when history persists (`RESTACT_DURABLE_EVENTS` or PostgreSQL) and is
+  refused `503` if it cannot, so the object's earlier events never replay after re-enabling.
 
 A verb publishes to its object's stream via the gated `event` capability (`event.publish`); the host
 also auto-publishes data-plane changes. An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F);
@@ -383,6 +394,14 @@ every path that runs a deployed verb for a caller allowed to execute it: a direc
 (including one with an `Idempotency-Key`), accessor dispatch, a call composed from another verb, a
 lifecycle hook, and a schedule or subscription firing. An asynchronous start is accepted, and its
 operation ends with the same error.
+
+The server adds to `requires` the tokens a verb's declared shape implies, and a deployer cannot
+remove them. The host enforces the merged list on every invocation. The `requires` list a registered
+verb answers with (`:verb/meta`, discovery and `/openapi.json`) shows it, as does a verb deployed or
+rewritten by this host; a record stored by an earlier host is merged when it loads.
+A verb whose required token this host does not advertise is also left out of discovery,
+`/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
+again.
 
 `calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
@@ -514,7 +533,7 @@ methods. The conventional (RECOMMENDED, not required) names are below.
 
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
-| `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
+| `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413`; a `GET` carries `X-Content-Type-Options: nosniff` and the strict Content-Security-Policy that verb output gets |
 | `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | `{route, verb}`: the verb descriptor (kind, binding, limits, declared capabilities, call graph); the owner is in `…/policy` | — | — | read-only |
 | `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` or `@` is reserved → `400`; each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance` or `shared`, each `acl.read`/`acl.write` list at most 64 matchers of at most 512 bytes, and a `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`, never truncated; a declaration member other than `name`, `scope`, `final`, `type`, `default`, `inherit` and `acl`, an `acl` member other than `read` and `write`, or a wrapper member other than `dataProperties` is the same `400`, never ignored) | — | the data-property profile |
@@ -798,19 +817,26 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 
 ### Idempotency
 
-For retry-safe actions, send an `Idempotency-Key` header. A repeat by the same authenticated caller on
+For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes (a multibyte value counts by its
+encoded length); a longer one is `400` `invalid-input` naming the header, for every caller (an anonymous one
+included) and with `Prefer: respond-async` too, and nothing is claimed, started or run. A repeat by the same authenticated caller on
 the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
-runs normally. Anonymous callers share one identity, so their key is ignored and the action just runs.
+runs normally. Anonymous callers share one identity, so their key (within the cap) is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
 `quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
+Once the table is full, a new key evicts the oldest stored result of the caller holding the most of
+them. Each caller keeps about an even share of the stored results among the callers holding them, so a
+caller with many identities counts as many callers. Stored results are best-effort: once one is evicted, a
+retry with its key runs the action again.
 
 ### Async operations
 
 An action `POST` that carries `Prefer: respond-async` returns `202 Accepted` with
-`Location: /operations/{id}`. Poll the operation resource; `DELETE` cancels it:
+`Location: /operations/{id}` and the operation resource in its first state as the body,
+`{"name":"operations/{id}","done":false}`. Poll the operation resource; `DELETE` cancels it:
 
 ```sh
 GET    /operations           # the caller's own operations, oldest first
@@ -819,7 +845,7 @@ DELETE /operations/{id}      # cancel
 ```
 
 Both routes are owner-scoped: another tenant's operations are invisible (404 on the item route,
-absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts the oldest settled operations past a bound of 1024, never an in-flight one (an evicted id is `404`): in memory the bound covers the whole host, which keeps at most 1024 operations; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. The listing can also answer `503` `unavailable` while the retention prune holds an at-cap caller's old settled rows, until that prune commits (or, if it fails, until the caller's next accepted create or the next prune tick); retry. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
+absent from the listing). The listing is unpaginated by design, so a response is the complete list (feature token `operations-listing`). Creating an operation evicts a settled operation past a bound of 1024, never an in-flight one (once evicted, its poll answers `404`): in memory the bound covers the whole host, which keeps at most 1024 operations, and the evicted one is the oldest settled operation of the caller holding the most, so each caller keeps about an even share among the callers holding them; on PostgreSQL it covers each caller's settled operations, so a caller keeps at most 1024 in flight and 2048 in all. On PostgreSQL a store failure is `503` `unavailable`. The listing can also answer `503` `unavailable` while the retention prune holds an at-cap caller's old settled rows, until that prune commits (or, if it fails, until the caller's next accepted create or the next prune tick); retry. A U+0000 in a recorded error's code or detail is shown as U+FFFD.
 A cancelled operation is `done`, and its `error` is a problem document with `restact_code` `cancelled` and
 `status` `200` ([Errors](reference/errors.md)).
 
@@ -900,6 +926,8 @@ the caller can read but the subscription's subject-only registrant cannot (reada
 role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-checked against the
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
+An event published before the topic's last deletion is skipped the same way with `reason=pre-delete`, checked
+before the read gate and on every node, even when the registrant can read the re-created object.
 An `onDelete` is checked against the read policy the object had when it was deleted, which the event carries
 with it on every store, PostgreSQL included. An `onDelete` that carries none is skipped. Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.

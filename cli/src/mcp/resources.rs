@@ -308,4 +308,21 @@ mod tests {
             other => panic!("expected blob contents, got {other:?}"),
         }
     }
+
+    // A bridge pointed at a base URL with a path prefix: the resource URI is the object's real
+    // URL, so it carries the prefix; the object path parsed back never does.
+    #[test]
+    fn a_prefixed_base_round_trips_and_the_path_never_carries_the_prefix() {
+        let hosts = hosts(&["http://h:8080/restact/"]);
+        let uri = build_uri(hosts[0].base_url(), "docs/a");
+        assert_eq!(uri, "http://h:8080/restact/v1/docs/a");
+        assert_eq!(parse_uri(&hosts, &uri), Some((0, "docs/a".to_string())));
+    }
+
+    #[test]
+    fn a_prefixed_base_refuses_a_uri_outside_its_prefix() {
+        let hosts = hosts(&["http://h:8080/restact"]);
+        assert!(parse_uri(&hosts, "http://h:8080/v1/docs/a").is_none());
+        assert!(parse_uri(&hosts, "http://h:8080/other/v1/docs/a").is_none());
+    }
 }

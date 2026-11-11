@@ -10,6 +10,7 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): D2's reference closure now rests on the reclaim hold a live Fs checkpoint keeps, not on blobs being write-once.
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the filesystem replay guard's file is a store artifact that checkpoints and restores carry.
 
 Proposed 2026-10-21, from the command-line design of 2026-10-20. Accepted 2026-10-27.
 The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
@@ -105,7 +106,7 @@ because it lives in `open_backends`.
 
 `restactd checkpoint [--out DIR] [--token-stdin] [--timeout D] [--json]` acts on the filesystem
 store only. It reads the server's variables through the server's functions: the store decision in
-`open_backends` and the checkpoint-directory default (factored out of `lib.rs` for it).
+`open_backends` and the checkpoint-directory default (in `boot.rs`).
 
 The store decision, shared with `restore`, comes before anything else:
 

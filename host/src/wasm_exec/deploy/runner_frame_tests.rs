@@ -41,9 +41,9 @@ fn malformed_payloads() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-fn check_tier(tier: &str, media: &str, wasm: PathBuf, artifact: crate::require_artifact::Artifact) {
+fn check_tier(tier: &str, media: &str, wasm: PathBuf, artifact: crate::tests::require_artifact::Artifact) {
     if !wasm.exists() {
-        crate::require_artifact::missing(artifact, &format!("{tier} runner"));
+        crate::tests::require_artifact::missing(artifact, &format!("{tier} runner"));
         return;
     }
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
@@ -67,7 +67,7 @@ fn js_runner_answers_internal_for_a_malformed_frame() {
         "js",
         "text/javascript",
         runner("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
-        crate::require_artifact::Artifact::Js,
+        crate::tests::require_artifact::Artifact::Js,
     );
 }
 
@@ -77,6 +77,6 @@ fn py_runner_answers_internal_for_a_malformed_frame() {
         "py",
         "text/x-python",
         runner("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
-        crate::require_artifact::Artifact::Py,
+        crate::tests::require_artifact::Artifact::Py,
     );
 }

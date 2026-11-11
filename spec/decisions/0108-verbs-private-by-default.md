@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0108 — Verbs are born private; the `readers:<path>` matcher; conditional requests on verb management
 
+D11's section spans PostgreSQL nodes; the decision is recorded in [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
+
 ## Context
 
 - **Before this ADR a verb was born public.** `POST /v1/modules` builds a fresh verb's policy with `Policy::default_for(uploader)`, which is `read: public`, `execute: public`, `write: owner`. The only narrowing is `exec=owner`, which sets `execute` to `owner` and leaves `read` public. Any other `exec` value, `exec=Owner` or `exec=private` included, was silently treated as public. `exec` is not in the draft's list of reference-profile parameters at all (§Verb declaration). A born-public verb is readable and runnable by every principal before anyone has chosen its audience.
@@ -458,4 +460,4 @@ back to the simple profile.
 
 ## Tests
 
-Pinned by the born-private, `exec`, owner-replacement, `readers:`, validator, `If-Match`, create-only, `verb-reference-deployment` and partial-policy cases in `host/src/http_tests.rs`, the born-private and conditional cells in `conformance/` (gated on each token, run on both backends), and `scripts/spike-smoke.sh`.
+Pinned by the born-private, `exec`, owner-replacement, `readers:`, validator, `If-Match`, create-only, `verb-reference-deployment` and partial-policy cases in `host/src/tests/http_tests.rs`, the born-private and conditional cells in `conformance/` (gated on each token, run on both backends), and `scripts/spike-smoke.sh`.

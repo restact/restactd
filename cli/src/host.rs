@@ -200,6 +200,24 @@ pub const PROBLEM_BODY_CAP: usize = 64 * 1024;
 /// the demo verbs, the site and both runners served when measured.
 pub const DISCOVERY_BODY_CAP: usize = 8 * 1024 * 1024;
 
+/// The most bytes `HostClient::execute` buffers from a 2xx body unless the caller sets its own
+/// bound with `HostCall::with_max_body`; the bridge's data paths pass `RESTACT_MCP_MAX_BLOB_BYTES`.
+pub const DEFAULT_SUCCESS_BODY_CAP: usize = 25 * 1024 * 1024;
+
+/// A 2xx body longer than the cap the caller set; the body was not buffered past it.
+#[derive(Debug)]
+pub struct BodyTooLarge {
+    pub cap: usize,
+}
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the response body is larger than {} bytes", self.cap)
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
 /// Read a response body, stopping once `cap` bytes are held; the rest of the stream is never
 /// read, so a host that streams forever (or never closes) cannot make the client buffer or
 /// wait without bound. Returns at most `cap` bytes (exactly `cap` when the body is longer);
@@ -284,7 +302,7 @@ pub enum Invocation {
         status: u16,
         body: Value,
         // True iff the raw response bytes actually parsed as JSON; false when `body`
-        // is the synthesized `$raw` fallback below. Callers of `invoke` can ignore this
+        // is the synthesized `$raw` fallback below (or `null` for a non-UTF-8 body). Callers of `invoke` can ignore this
         // via `..`; it exists for callers of `read_object`, which need to know whether
         // the object read genuinely produced JSON before deciding how to present it.
         is_json: bool,
@@ -293,7 +311,7 @@ pub enum Invocation {
         etag: Option<String>,
         /// The `Restact-Warning` members this client knows.
         warnings: Vec<crate::warning::AccessorReadBoundary>,
-        /// The response body exactly as received; `body`'s `$raw` fallback is lossy for non-UTF-8.
+        /// The response body exactly as received; `body` is `null` for a non-JSON, non-UTF-8 body.
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
@@ -809,6 +827,7 @@ impl HostClient {
             host: self,
             bearer: bearer.or(self.bearer.as_deref()),
             options: RequestOptions::default(),
+            max_body: DEFAULT_SUCCESS_BODY_CAP,
         }
     }
 
@@ -871,9 +890,19 @@ impl HostClient {
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        // A problem body is read bounded; a success body (verb output) is buffered whole.
+        // Both reads are bounded: a success body at the caller's cap (one byte more proves it
+        // is over), a problem body at PROBLEM_BODY_CAP.
         let bytes = if status.is_success() {
-            Vec::from(response.bytes().await.map_err(|err| self.classify(err))?)
+            if response.content_length().is_some_and(|len| len > ctx.max_body as u64) {
+                return Err(anyhow::Error::new(BodyTooLarge { cap: ctx.max_body }));
+            }
+            let bytes = read_capped(&mut response, ctx.max_body.saturating_add(1))
+                .await
+                .map_err(|err| self.classify(err))?;
+            if bytes.len() > ctx.max_body {
+                return Err(anyhow::Error::new(BodyTooLarge { cap: ctx.max_body }));
+            }
+            bytes
         } else {
             read_capped(&mut response, PROBLEM_BODY_CAP)
                 .await
@@ -886,10 +915,14 @@ impl HostClient {
             // any media type). Wrap it under `$raw` rather than failing so the caller
             // still gets *something* structured back; `$raw` is namespaced with `$`
             // because REST:ACT reserves that prefix for system fields (ADR-0020), so it
-            // can never collide with a real verb output field.
+            // can never collide with a real verb output field. Only UTF-8 text is copied
+            // into it: a binary body is read from `bytes`, never from a lossy string.
             let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
             let is_json = parsed.is_ok();
-            let body = parsed.unwrap_or_else(|_| json!({"$raw": String::from_utf8_lossy(&bytes)}));
+            let body = parsed.unwrap_or_else(|_| match std::str::from_utf8(&bytes) {
+                Ok(text) => json!({"$raw": text}),
+                Err(_) => Value::Null,
+            });
             Ok(Invocation::Ok {
                 status: status.as_u16(),
                 body,
@@ -990,6 +1023,7 @@ pub struct HostCall<'a> {
     host: &'a HostClient,
     bearer: Option<&'a str>,
     options: RequestOptions,
+    max_body: usize,
 }
 
 /// What a private `HostClient` method needs per request: the resolved bearer plus the
@@ -997,12 +1031,20 @@ pub struct HostCall<'a> {
 struct CallCtx<'a> {
     bearer: Option<&'a str>,
     options: &'a RequestOptions,
+    /// The most bytes of a 2xx body to buffer.
+    max_body: usize,
 }
 
 impl<'a> HostCall<'a> {
     /// Attach request options to every request this view sends (except discovery).
     pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
         self.options = options;
+        self
+    }
+
+    /// Bound the 2xx body this view buffers; a longer one fails with `BodyTooLarge`.
+    pub fn with_max_body(mut self, max_body: usize) -> HostCall<'a> {
+        self.max_body = max_body;
         self
     }
 
@@ -1020,6 +1062,7 @@ impl<'a> HostCall<'a> {
         CallCtx {
             bearer: self.bearer,
             options: &self.options,
+            max_body: self.max_body,
         }
     }
 }
@@ -1138,6 +1181,7 @@ impl HostCall<'_> {
         let ctx = CallCtx {
             bearer: self.bearer,
             options: &options,
+            max_body: self.max_body,
         };
         self.host
             .post_module_params(params, language, source, &ctx)
@@ -1184,6 +1228,37 @@ impl HostCall<'_> {
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
         self.host.delete_object(path, &self.ctx()).await
+    }
+
+    /// Follow the operation a 202 started: `location` (a URI reference, resolved against
+    /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    pub async fn follow_operation(
+        &self,
+        request_url: &str,
+        location: Option<&str>,
+        started: &Value,
+    ) -> anyhow::Result<Invocation> {
+        let url = match location {
+            Some(loc) => reqwest::Url::parse(request_url)?.join(loc)?,
+            None => {
+                let name = started
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| n.starts_with("operations/") && !n.contains(['?', '#', '\\']))
+                    .filter(|n| n.split('/').all(|s| s != ".." && s != "."))
+                    .ok_or_else(|| anyhow::anyhow!("the reply names no operation (no Location, no `name`)"))?;
+                let url = reqwest::Url::parse(&format!("{}/{name}", self.host.base_url))?;
+                // The parser folds `%2e%2e` and tab-split dots into dot segments; the result must still sit under the base.
+                let prefix = format!("{}/operations/", reqwest::Url::parse(&self.host.base_url)?.path().trim_end_matches('/'));
+                anyhow::ensure!(url.path().starts_with(&prefix), "operation name {name:?} leaves {prefix}");
+                url
+            }
+        };
+        let home = reqwest::Url::parse(&self.host.base_url)?;
+        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
+        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body };
+        self.host.execute(self.host.client.get(url), &ctx).await
     }
 
     /// A request to a registrations/operations path; see
@@ -1447,11 +1522,13 @@ mod tests {
             .unwrap();
         match result {
             Invocation::Ok {
+                body: parsed,
                 bytes,
                 content_type,
                 is_json,
                 ..
             } => {
+                assert!(parsed.is_null());
                 assert_eq!(bytes, body);
                 assert_eq!(content_type.as_deref(), Some("image/png"));
                 assert!(!is_json);
@@ -2328,6 +2405,55 @@ mod tests {
             }
             BlobFetch::Ok(_) => panic!("a 403 must be a problem"),
         }
+    }
+
+    /// `with_max_body(cap)` against a chunked body (no `Content-Length`) of `len` bytes that
+    /// ends cleanly, so the boundary is decided by the byte count alone.
+    async fn invoke_with_cap(len: usize, cap: usize) -> anyhow::Result<Invocation> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for piece in vec![7u8; len].chunks(300) {
+                let _ = sock.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await;
+                let _ = sock.write_all(piece).await;
+                let _ = sock.write_all(b"\r\n").await;
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let host = HostClient::with_timeout(&url, None, CLIENT_TIMEOUT).unwrap();
+        let outcome = tokio::time::timeout(
+            PROMPT,
+            host.with_bearer(None)
+                .with_max_body(cap)
+                .invoke("docs:thumbnail", VerbKind::Function, None),
+        )
+        .await;
+        server.abort();
+        outcome.expect("a success body was read past the cap")
+    }
+
+    #[tokio::test]
+    async fn a_success_body_of_exactly_the_cap_is_returned_whole() {
+        match invoke_with_cap(1000, 1000).await.unwrap() {
+            Invocation::Ok { bytes, .. } => assert_eq!(bytes.len(), 1000),
+            Invocation::Problem(_) => panic!("expected Invocation::Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_body_one_byte_over_the_cap_is_refused() {
+        let err = match invoke_with_cap(1001, 1000).await {
+            Err(err) => err,
+            Ok(_) => panic!("an over-cap body must be refused"),
+        };
+        assert_eq!(err.downcast_ref::<BodyTooLarge>().map(|e| e.cap), Some(1000));
     }
 
     #[tokio::test]

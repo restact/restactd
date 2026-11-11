@@ -296,9 +296,21 @@ if [ "$r1" = "$r2" ] && printf '%s' "$c" | grep -q '"1"'; then
   ok "Idempotency-Key claimed on A replays on B; side effect ran once ($r1 == $r2, count=$c)"
 else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 
+# 3b. An over-long Idempotency-Key (the cap is 255 bytes) is refused 400 before the shared claim
+# table is touched, on either node; the 255-byte key is the positive control.
+ik255=$(printf 'k%.0s' $(seq 1 255)); ik256="${ik255}k"
+for n in "$A" "$B"; do
+  ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik256" "$n/v1/counters/idem:increment")
+  [ "$ic" = "400" ] && ok "256-byte Idempotency-Key refused 400 on $n" || bad "256-byte Idempotency-Key on $n: HTTP $ic (want 400)"
+done
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idem")
+printf '%s' "$c" | grep -q '"1"' && ok "the refused keys ran no verb (count still 1)" || bad "refused keys changed the counter: $c"
+ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: $ik255" "$A/v1/counters/idem:increment")
+[ "$ic" = "200" ] && ok "255-byte Idempotency-Key accepted" || bad "255-byte Idempotency-Key: HTTP $ic (want 200)"
+
 # 4. Async op cross-node: start on A, poll on B (owner-scoped).
 acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/v1/counters/async:increment")
-opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)
+opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=$POLL_GOT
 pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
@@ -1196,6 +1208,33 @@ for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
 done
 
 # ============================================================================
+# Phase K2 (restact#1020, ADR-0156): the gap frame's `missed` count starts after the topic's last onDelete,
+# even once the log trimmed the onDelete row itself. Alice's events, her delete, then mallory's re-create and
+# more writes than the cap, so alice's events, the onDelete and mallory's first events are all trimmed.
+say "Phase K2: missed counts only the re-creator's trimmed events, not the earlier incarnation's (ADR-0156)"
+truncate_all
+start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
+KD="k2del$$/1"
+KJ() { curl -sf -m 10 -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/v1/$KD" -o /dev/null; }
+KJ "$ALICE" '{"a":"1"}'
+PF="${TMPDIR:-/tmp}/restact-pg-k2-sse.txt"
+sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/$KD" >/dev/null
+sse_k2 "$KD"
+AID=$(sed -n 's/^id: *//p' "$PF" | head -1)
+KJ "$ALICE" '{"a":"2"}'; KJ "$ALICE" '{"a":"3"}'
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/$KD"); [ "$c" = 204 ] || bad "K2: alice's delete returned HTTP $c"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"m":"0"}' "$A/v1/$KD"); [ "$c" = 201 ] || bad "K2: mallory's re-create returned HTTP $c"
+for i in 1 2 3 4 5 6 7 8; do KJ "$MALLORY" "{\"m\":\"$i\"}"; done
+if [ -z "$AID" ]; then bad "K2: no event id captured for alice's first event (the intercept did not fire; stream: $(head -c 200 "$PF" | tr '\n' ' '))"; else
+  sse_k2 "$KD" "$AID"
+  g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
+  # 9 mallory events (onCreate + 8 onChange) against a cap of 6: exactly her first 3 were trimmed.
+  { [ "$g" = 1 ] && [ "$m" = 3 ]; } && ok "K2: alice's cursor resumed by mallory gets a gap counting only mallory's 3 trimmed events" \
+    || bad "K2: $g gap frame(s), missed='$m' (want 1, 3: alice's trimmed events must not count)"
+fi
+
+# ============================================================================
 say "Phase L: ordered/predicate/keyset query over PG (PgStore::query SQL override; ADR-0053)"
 # `GET /v1` only drives the prefix+path-ordered scan; the ordered-by-property, DESC,
 # equality-predicate, and keyset-cursor SQL is reached via the native `sys:query`
@@ -1681,6 +1720,33 @@ done
 stop_hosts
 
 # ============================================================================
+# Phase R2 (restact#183, ADR-0152): the storage residency cap is cluster-wide. One owner fills the cap on
+# node A, node B refuses a further object, a delete on B frees the bytes, and node A admits again.
+say "Phase R2: storage residency cap across nodes (RESTACT_QUOTA_STORAGE_BYTES=100; restact#183)"
+R2TAG="r2$$x$(date +%s)"
+R2O="Content-Type: application/octet-stream"
+R2F="$(mktemp "${TMPDIR:-/tmp}/postgres-test.XXXXXX")"
+head -c 60 /dev/zero | tr '\0' 'a' > "$R2F"
+r2put() { # r2put <node> <subject> <path> -> status
+  code_of -X PUT -H "Authorization: Bearer $(mint "$2")" -H "$R2O" --data-binary @"$R2F" "$1/v1/$3"
+}
+start_two RESTACT_QUOTA_STORAGE_BYTES=100 || exit 2
+R2U="sq$R2TAG"
+c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 201 ] && ok "R2: node A stores 60 bytes (HTTP $c)" || bad "R2: node A store: HTTP $c"
+c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 204 ] && ok "R2: overwriting the held object on A fits (HTTP $c)" || bad "R2: overwrite on A: HTTP $c"
+r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$R2U")" -H "$R2O" --data-binary @"$R2F" "$B/v1/$R2TAG/b" | tr -d '\r')
+case "$r" in HTTP/*" 429"*) ok "R2: a second object on node B is 429 (the holdings are cluster-wide)";; *) bad "R2: second object on B: $(printf '%s' "$r" | head -1)";; esac
+case "$r" in *'"restact_code":"quota"'*) ok "R2: ... with code quota";; *) bad "R2: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
+case "$r" in *storage*) ok "R2: ... naming storage";; *) bad "R2: ... detail does not name storage";; esac
+printf '%s' "$r" | grep -qi '^retry-after:' && bad "R2: ... a Retry-After" || ok "R2: ... no Retry-After"
+c=$(code_of -H "Authorization: Bearer $(mint "$R2U")" "$A/v1/$R2TAG/b"); [ "$c" = 404 ] && ok "R2: the refused object stored nothing" || bad "R2: the refused object exists (HTTP $c)"
+c=$(code_of -X DELETE -H "Authorization: Bearer $(mint "$R2U")" "$B/v1/$R2TAG/a"); [ "$c" = 204 ] && ok "R2: a delete on node B (HTTP $c)" || bad "R2: delete on B: HTTP $c"
+c=$(r2put "$A" "$R2U" "$R2TAG/b"); [ "$c" = 201 ] && ok "R2: node A admits the freed bytes (HTTP $c)" || bad "R2: store on A after the delete: HTTP $c"
+c=$(r2put "$B" "$R2U" "$R2TAG/c"); [ "$c" = 429 ] && ok "R2: ... and node B now sees them held (HTTP $c)" || bad "R2: store on B at the cap: HTTP $c"
+rm -f "$R2F"
+stop_hosts
+
+# ============================================================================
 # Phase S (restactd#863): U+0000 parity. PostgreSQL's text/jsonb cannot hold U+0000, so the host refuses
 # it on every write surface, before any side effect, as 400 invalid-input (422 through a verb). Before the
 # fix: a data-plane value or a %00 path was a 5xx, a verb's `set` answered 200 and the write was silently
@@ -1903,6 +1969,30 @@ c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: applicati
 stop_hosts
 
 # ============================================================================
+# Phase U: restact#1020 (ADR-0156 D3) -- a delete made by a node running with RESTACT_DISABLE_EVENTS still
+# records its boundary in the shared event_log, so a re-creator's replay (on a node with events on) holds
+# nothing of the earlier owner.
+say "Phase U: a delete on an events-disabled node still records its boundary (restact#1020)"
+truncate_all
+MALLORY=$(mint mallory)
+UPOL='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d "{\"k\":\"v\",\"\$policy\":$UPOL}" "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: alice creates rooms1020/x with events on ($c)" || bad "U: create: HTTP $c (want 201)"
+start_one RESTACT_DISABLE_EVENTS=1 || exit 2
+c=$(code_of -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: alice deletes on the events-disabled node ($c)" || bad "U: delete: HTTP $c (want 204)"
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine"}' "$A/v1/rooms1020/x")
+[ "$c" = 201 ] && ok "U: mallory re-creates on the events-disabled node ($c)" || bad "U: re-create: HTTP $c (want 201)"
+start_two || exit 2
+c=$(code_of -X PUT -H "Authorization: Bearer $MALLORY" -H 'content-type: application/json' -d '{"k":"mine2"}' "$B/v1/rooms1020/x")
+[ "$c" = 204 ] && ok "U: mallory updates on an events-enabled node ($c)" || bad "U: update: HTTP $c (want 204)"
+o1020=$(curl -gsN -m 3 -H "Authorization: Bearer $MALLORY" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' "$B/v1/rooms1020/x" 2>/dev/null || true)
+case "$o1020" in *"event: onChange"*) ok "U: control: mallory's replay shows her own onChange";; *) bad "U: control: no onChange on mallory's stream (got: $o1020)";; esac
+case "$o1020" in *alice*|*"event: onDelete"*) bad "U: alice's incarnation crossed a delete made under the kill switch (got: $o1020)";; *) ok "U: nothing of alice's incarnation in mallory's replay";; esac
+stop_hosts
+
+# ============================================================================
 # Phase V (restactd#722): a blob nothing references is deleted, on every path that drops the last
 # reference, observed in the shared `blobs` table. Cross-node: written on A, dropped on B.
 say "Phase V: orphaned blobs are reclaimed on PostgreSQL (restactd#722)"
@@ -2066,6 +2156,76 @@ c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$A/v1/$wh")
 n=$(pg_sql "SELECT count(*) FROM object_attrs WHERE object_path IN ('$wl','$wh')")
 [ "$n" = 0 ] && ok "W: no row was stored for an over-cap path" || bad "W: object_attrs holds '$n' row(s) for an over-cap path"
 stop_hosts
+
+# ============================================================================
+# Phase X: a verb management write is decided against the STORED registration, not the node's cached
+# one (restact#204; the create-only race is Phase D). The resync backstop is parked at an hour, so only the
+# code under test can bring a node up to date. A change that reaches the store without a
+# notification (as in the restact#580 Phase P) leaves B stale; the write that follows must still see the store.
+say "Phase X: verb management writes on a stale node read the store (restact#204)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase X: JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase X"; fi
+else
+  truncate_all
+  start_two RESTACT_PG_RESYNC_INTERVAL_SECS=3600 || exit 2
+  x_deploy() { # NODE TOKEN ROUTE BODY [curl args...] -> HTTP status
+    local node="$1" tok="$2" route="$3" body="$4"; shift 4
+    code_of -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: text/javascript' --data-binary "$body" "$@" \
+      "$node/v1/modules?verb=$route&kind=function&lang=text/javascript&$WALL"
+  }
+  x_policy_code() { code_of -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  x_policy_body() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  x_policy_lists_bob() { x_policy_body "$1" "$2" | grep -q 'sub:bob' && echo yes || echo no; }
+
+  # X/hijack: bob's write grant is revoked in the store with no notification; B still lists it.
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "own:"+i;}' "$A/v1/modules?verb=t204own:echo&kind=function&lang=text/javascript&$WALL"
+  setup_ok "X/hijack setup: deploy t204own:echo on A" || true
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    --data-binary '{"write":["owner","sub:bob"]}' "$A/v1/t204own:echo/policy"
+  setup_ok "X/hijack setup: grant bob write on A" || true
+  if poll_eq yes x_policy_lists_bob "$B" t204own:echo; then
+    ok "X/hijack: B serves the write grant for bob"
+    before=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
+    n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record,'{write}','[\"owner\"]') WHERE route = 't204own:echo'")
+    [ "$n" = "UPDATE 1" ] && ok "X/hijack: bob's grant revoked in the store ($n)" || bad "X/hijack: store edit did not hit one row: '$n'"
+    # No notification was sent, so B has not applied it (this fails loudly if the edit starts to
+    # notify, which would turn the case into a vacuous pass).
+    sleep 1
+    [ "$(x_policy_lists_bob "$B" t204own:echo)" = yes ] && ok "X/hijack: B still lists bob's grant" \
+      || bad "X/hijack: B applied the unnotified revoke; the case proves nothing"
+    c=$(x_deploy "$B" "$BOB" t204own:echo 'function invoke(i){return "bob";}')
+    [ "$c" = 403 ] && ok "X/hijack: bob's deploy on stale B is refused ($c)" || bad "X/hijack: bob's deploy on B: HTTP $c (want 403)"
+    after=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
+    [ "$after" = "$before" ] && ok "X/hijack: the stored owner, code and source are unchanged ($after)" \
+      || bad "X/hijack: the stored row changed: '$before' -> '$after'"
+  else
+    bad "X/hijack setup: B never served bob's grant (got '$POLL_GOT')"
+  fi
+
+  # X/resurrect: the row is deleted in the store with no notification; B still serves the verb.
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "gone:"+i;}' "$A/v1/modules?verb=t204gone:echo&kind=function&lang=text/javascript&$WALL"
+  setup_ok "X/resurrect setup: deploy t204gone:echo on A" || true
+  if poll_eq 200 x_policy_code "$B" t204gone:echo; then
+    ok "X/resurrect: B serves t204gone:echo"
+    n=$(pg_sql "DELETE FROM deployments WHERE route = 't204gone:echo'")
+    [ "$n" = "DELETE 1" ] && ok "X/resurrect: the row deleted in the store ($n)" || bad "X/resurrect: store delete did not hit one row: '$n'"
+    sleep 1
+    c=$(x_policy_code "$B" t204gone:echo)
+    [ "$c" = 200 ] && ok "X/resurrect: B still serves the deleted verb ($c)" \
+      || bad "X/resurrect: B applied the unnotified delete ($c); the case proves nothing"
+    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary '{"execute":"public"}' "$B/v1/t204gone:echo/policy")
+    [ "$c" = 404 ] && ok "X/resurrect: PUT policy on stale B is 404" || bad "X/resurrect: PUT policy on B: HTTP $c (want 404)"
+    cnt=$(pg_sql "SELECT count(*) FROM deployments WHERE route = 't204gone:echo'")
+    [ "$cnt" = 0 ] && ok "X/resurrect: the deleted verb stays deleted" || bad "X/resurrect: $cnt rows for t204gone:echo (want 0)"
+  else
+    bad "X/resurrect setup: B never served t204gone:echo (got '$POLL_GOT')"
+  fi
+  stop_hosts
+fi
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"

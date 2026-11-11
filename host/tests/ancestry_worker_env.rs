@@ -24,6 +24,7 @@ fn worker(guard: Option<&str>) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .envs(WASI_CAP_ENV)
         .env("RESTACT_DATA_DIR", &dir)
         .env_remove("RESTACT_DATABASE_URL")

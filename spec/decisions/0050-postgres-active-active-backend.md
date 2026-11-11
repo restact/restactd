@@ -6,9 +6,14 @@ summary: >-
 ---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
+Amended by [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md): verb management writes take a cluster-wide lock and re-read the committed row (the control-plane bullet below still describes convergence).
+
 Amended by [ADR-0143](0143-sse-replay-stops-at-deletion.md): a delete whose onDelete boundary cannot be recorded is refused, not best-effort.
 Amended by [ADR-0151](0151-blob-reference-counting-and-reclamation.md): the first database triggers, `blob_refs` and `blob_pins`, and their lock order.
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `event_log` carries an `onDelete`'s pre-delete read set, cleared after `RESTACT_PG_RETENTION_SECS` (migration 0016).
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): the webhook replay guard joins the shared state.
+
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a prune mark's count restarts at a trimmed onDelete (migration `0015_event_prune_mark_deletion.sql`), so a resume's `missed` counts only events after the topic's last deletion.
 
 
 ## Context
@@ -73,7 +78,7 @@ then runs the whole write set in **one transaction**.
 
 Idempotency single-flight, async operations, and quota tallies. Default impl = today's `BoundedMap`s
 + `Quotas` HashMap; PG impl = rows. Kept separate from `Coordinator` for clarity; the two always
-co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `lib.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
+co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `boot.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
 
 The `EventBus` is **extended, not replaced**: a `with_transport(Arc<dyn Coordinator>)` hook and a
 `publish_local(ev)` entry point. SSE rings, broadcast, tap, and capture mode are untouched — the PG

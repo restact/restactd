@@ -10,7 +10,7 @@ exists, so every feature and bugfix starts from a failing test.
 
 ## Scope
 
-- Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules and `*_tests.rs`) and
+- Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules, and the `*_tests.rs` files under `host/src/tests/`) and
   integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_*` for the bridge.
 - Black-box suites: `scripts/spike-smoke.sh` (the fast security spine), the per-feature
   `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`.

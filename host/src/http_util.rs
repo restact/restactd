@@ -55,11 +55,12 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // all (lifetime caps, the storage dimension) — ADR-0057.
     let quota_retry = match &e {
         InvokeError::Quota(hit) => Some(hit.retry_after_secs),
-        // The object-count refusal as a verb frame carries it (a guest that let the call's
+        // The object-count or storage refusal as a verb frame carries it (a guest that let the call's
         // `quota` error through, or a worker's relayed answer): it keeps its meaning, so it
         // keeps the absence of a retry time too.
         InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
-            if code == "quota" && *text == crate::quota::QuotaHit::objects().detail() =>
+            if code == "quota"
+                && (*text == crate::quota::QuotaHit::objects().detail() || *text == crate::quota::QuotaHit::storage().detail()) =>
         {
             Some(None)
         }
@@ -157,6 +158,8 @@ const REGISTERED_CODES: &[&str] = &[
     "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
     "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
     "secret-too-short", "secret-unresolvable", "secret-not-utf8",
+    // The HTTP-verbs draft's codes.
+    "invalid-verb-response", "signature-invalid",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
@@ -254,6 +257,8 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("route-error", 422, false),
+    ("invalid-verb-response", 500, false),
+    ("signature-invalid", 403, false),
     ("method-not-allowed", 405, false),
 ];
 
@@ -423,7 +428,7 @@ pub(crate) fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
-/// The strict Content-Security-Policy on every served verb output and stored blob: no script,
+/// The strict Content-Security-Policy on every served verb output, stored blob and stored verb source: no script,
 /// no plugins, no frames loaded, no form submission, inline style and remote images only.
 /// `frame-ancestors` does not fall back to `default-src`, so it is spelled out: only a page on
 /// the host's own origin may frame the response (the built-in site's docs page frames
@@ -451,7 +456,7 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
     ) || base.ends_with("+xml")
 }
 
-/// The one place a verb output's response headers are hardened, given its FINAL Content-Type:
+/// The one place a verb output's (and a stored verb source's) response headers are hardened, given its FINAL Content-Type:
 /// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
 /// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
 /// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
@@ -530,6 +535,18 @@ mod tests {
             ("http_util.rs", include_str!("http_util.rs")),
             ("wasm_exec.rs", include_str!("wasm_exec.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("boot.rs", include_str!("boot.rs")),
+            ("custom_routes.rs", include_str!("custom_routes.rs")),
+            ("demo.rs", include_str!("demo.rs")),
+            ("edge_auth.rs", include_str!("edge_auth.rs")),
+            ("sse.rs", include_str!("sse.rs")),
+            ("worker.rs", include_str!("worker.rs")),
+            ("server.rs", include_str!("server.rs")),
+            ("server/access_log.rs", include_str!("server/access_log.rs")),
+            ("server/dispatch.rs", include_str!("server/dispatch.rs")),
+            ("server/middleware.rs", include_str!("server/middleware.rs")),
+            ("server/router.rs", include_str!("server/router.rs")),
+            ("server/serve.rs", include_str!("server/serve.rs")),
             ("invoke.rs", include_str!("invoke.rs")),
             ("management.rs", include_str!("management.rs")),
             ("data_plane.rs", include_str!("data_plane.rs")),
@@ -814,7 +831,7 @@ mod tests {
         for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
         }
-        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
+        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation", "invalid-verb-response", "signature-invalid"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
         }
         assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
