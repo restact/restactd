@@ -32,14 +32,15 @@ fn same(wasm: &[u8], what: &str) -> (String, String) {
 
 // C1: a mistyped filesystem member is refused where restactd refuses it.
 
-fn both_refuse_naming(wasm: &[u8], instance: &str, what: &str) {
+fn both_refuse_naming(wasm: &[u8], import: &str, what: &str) {
     let want = Direct::get().precheck(wasm).err().unwrap_or_else(|| panic!("{what}: restactd accepts it; the cell would prove nothing"));
     assert_eq!(want.code, "disallowed-import", "{what}: {}", want.message);
-    assert!(want.message.contains(&disallowed_import_message(instance)), "{what}: restactd's message: {}", want.message);
+    let named = disallowed_import_message(import);
+    assert!(want.message.contains(&named), "{what}: restactd's message: {}", want.message);
     match Pair::get().validate(wasm) {
         Err(e) => {
             assert_eq!(e.code, "disallowed-import", "{what}: {}", e.message);
-            assert!(e.message.contains(&disallowed_import_message(instance)), "{what}: {}", e.message);
+            assert_eq!(e.message, want.message, "{what}: the runner and restactd word the refusal differently");
         }
         Ok(_) => panic!("{what}: VALIDATE accepted a component restactd refuses"),
     }
@@ -52,20 +53,20 @@ fn importing_member(instance: &str, members: &str) -> Vec<u8> {
 #[test]
 fn a_zero_result_get_directories_is_refused_naming_the_instance() {
     let n = "wasi:filesystem/preopens@0.2.0";
-    both_refuse_naming(&importing_member(n, r#"(export "get-directories" (func))"#), n, "get-directories: func()");
+    both_refuse_naming(&importing_member(n, r#"(export "get-directories" (func))"#), &format!("{n} (function 'get-directories')"), "get-directories: func()");
 }
 
 #[test]
 fn a_wrong_typed_get_directories_is_refused_naming_the_instance() {
     let n = "wasi:filesystem/preopens@0.2.0";
     let m = r#"(export "get-directories" (func (param "x" u32) (result u32)))"#;
-    both_refuse_naming(&importing_member(n, m), n, "get-directories: func(u32) -> u32");
+    both_refuse_naming(&importing_member(n, m), &format!("{n} (function 'get-directories')"), "get-directories: func(u32) -> u32");
 }
 
 #[test]
 fn a_zero_result_filesystem_error_code_is_refused_naming_the_instance() {
     let n = "wasi:filesystem/types@0.2.0";
-    both_refuse_naming(&importing_member(n, r#"(export "filesystem-error-code" (func))"#), n, "filesystem-error-code: func()");
+    both_refuse_naming(&importing_member(n, r#"(export "filesystem-error-code" (func))"#), &format!("{n} (function 'filesystem-error-code')"), "filesystem-error-code: func()");
 }
 
 #[test]
@@ -73,7 +74,7 @@ fn a_mistyped_descriptor_method_is_refused_naming_the_instance() {
     let n = "wasi:filesystem/types@0.2.0";
     let m = r#"(export "descriptor" (type $d (sub resource)))
         (export "[method]descriptor.read-via-stream" (func (param "self" (borrow $d)) (result u32)))"#;
-    both_refuse_naming(&importing_member(n, m), n, "[method]descriptor.read-via-stream: func(self) -> u32");
+    both_refuse_naming(&importing_member(n, m), &format!("{n} (function '[method]descriptor.read-via-stream')"), "[method]descriptor.read-via-stream: func(self) -> u32");
 }
 
 // I1: a failure in the start function answers as it does in restactd, which classifies every

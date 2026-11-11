@@ -20,10 +20,17 @@ use crate::frame::{self, MAX_COMPONENT_BYTES};
 const ALLOWED_PREFIXES: &[&str] = &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
 const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
 
-/// The instance a linker failure names, as restactd's deploy reads it out of Wasmtime's text.
+/// Mirrors `unlinked_import` in `host/src/wasm_exec/deploy.rs`: the backticked instance after
+/// "component imports instance", plus the member after "instance export" when the linker names one.
 fn unlinked_import(text: &str) -> String {
     let quoted = |after: &str| text.find(after).and_then(|i| text[i + after.len()..].strip_prefix(" `")?.split('`').next()).map(str::to_string);
-    quoted("component imports instance").unwrap_or_else(|| text.to_string())
+    match quoted("component imports instance") {
+        Some(iface) => match quoted("instance export") {
+            Some(f) => format!("{iface} (function '{f}')"),
+            None => iface,
+        },
+        None => text.to_string(),
+    }
 }
 
 pub struct Direct {
