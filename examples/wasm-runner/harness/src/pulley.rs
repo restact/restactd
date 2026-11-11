@@ -10,6 +10,8 @@ pub enum Variant {
     Gc,
     /// A different memory guard size.
     GuardSize,
+    /// Address maps on, which Wasmtime's compatibility check does not notice.
+    AddressMap,
 }
 
 pub fn config(v: Variant) -> Config {
@@ -35,6 +37,9 @@ pub fn config(v: Variant) -> Config {
         Variant::Gc => {
             c.wasm_function_references(true);
             c.wasm_gc(true);
+        }
+        Variant::AddressMap => {
+            c.generate_address_map(true);
         }
         Variant::GuardSize => {
             c.memory_guard_size(64 * 1024);

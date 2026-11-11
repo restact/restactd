@@ -116,3 +116,12 @@ fn hashing_and_loading_a_large_artifact_is_not_charged_to_inner_fuel() {
     assert_eq!(f, DIRECT_FUEL, "the pair needs {f} fuel for a verb that direct mode runs in {DIRECT_FUEL}");
     assert!(ok(&large, f), "the large artifact needs more than the small one's {f} fuel: the hash or the load is charged to inner fuel");
 }
+
+#[test]
+fn a_validate_artifact_carries_no_address_map() {
+    for (name, wasm) in [("demo", fixtures::demo()), ("probe", fixtures::probe())] {
+        let env = fixtures::compiled(&wasm);
+        let marker = b".wasmtime.addrmap";
+        assert!(!env.artifact.windows(marker.len()).any(|w| w == marker), "{name}: the artifact has an address map section");
+    }
+}

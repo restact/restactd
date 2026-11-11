@@ -1,5 +1,5 @@
 //! `wasm-runner.json` is the contract for the runner's engine settings, limits and Cargo features.
-//! This file holds the JSON to plan 2.5 and to restactd's own `lifecycle.rs` pins; tying the runner's
+//! This file holds the JSON to plan 2.5 and to restactd's sources; tying the runner's
 //! `Config` calls to the JSON is the runner crate's own job.
 use std::collections::BTreeMap;
 
@@ -7,7 +7,9 @@ use wasm_runner_harness::fixtures::repo_root;
 use wasm_runner_harness::frame;
 
 fn json() -> serde_json::Value {
-    let path = repo_root().join("examples/wasm-runner/wasm-runner.json");
+    let path = std::env::var_os("WASM_RUNNER_JSON")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("examples/wasm-runner/wasm-runner.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
     serde_json::from_str(&text).expect("wasm-runner.json is JSON")
 }
@@ -85,12 +87,24 @@ fn restactd_pool(name: &str) -> u64 {
     rest[..rest.find(')').expect("a closing paren")].trim().parse().unwrap_or_else(|_| panic!("pool.{name} is not a literal"))
 }
 
+/// `table_elements: N,` in the `Default` impl of restactd's `WasiLimits`.
+fn restactd_default_table_elements() -> u64 {
+    let path = std::env::var_os("WASM_RUNNER_WASI_LIMITS_RS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("host/src/wasi_limits.rs"));
+    let src = std::fs::read_to_string(&path).expect("wasi_limits.rs");
+    let at = src.find("impl Default for WasiLimits").expect("WasiLimits has a Default impl");
+    let rest = &src[at..];
+    let from = rest.find("table_elements:").expect("the Default impl sets table_elements") + "table_elements:".len();
+    let lit = rest[from..].split(',').next().expect("a value").trim().replace('_', "");
+    lit.parse().unwrap_or_else(|_| panic!("table_elements default '{lit}' is not a literal"))
+}
+
 #[test]
 fn the_store_limits_mirror_restactds() {
     let j = json();
     let s = &j["limits"]["store"];
-    // restactd's default for `wasi_limits.table_elements`.
-    assert_eq!(s["table_elements"], 100_000);
+    assert_eq!(s["table_elements"], restactd_default_table_elements());
     for (key, pool) in [
         ("total_component_instances", "total_component_instances"),
         ("total_core_instances", "total_core_instances"),

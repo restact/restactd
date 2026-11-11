@@ -191,3 +191,14 @@ fn direct_mode_fuel_needed_for_the_trivial_verb_is_the_same_with_a_large_artifac
     assert_eq!(small, large);
     assert_eq!(small, 4, "tests/integrity.rs holds the pair to this number");
 }
+
+#[test]
+fn only_an_address_map_artifact_carries_the_addrmap_section_name() {
+    use wasm_runner_harness::pulley::{artifact, Variant};
+    let has = |b: &[u8]| b.windows(ADDRMAP.len()).any(|w| w == ADDRMAP);
+    let demo = fixtures::demo();
+    assert!(!has(&artifact(&demo, Variant::Baseline)));
+    assert!(has(&artifact(&demo, Variant::AddressMap)), "the marker no longer shows an address map");
+}
+
+const ADDRMAP: &[u8] = b".wasmtime.addrmap";
