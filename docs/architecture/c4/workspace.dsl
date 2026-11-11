@@ -378,6 +378,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses" "" "Minor"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
+        r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
@@ -543,6 +544,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_site_app_state
             exclude r_wasm_exec_app_state
             exclude r_wasm_exec_management
+            exclude r_wasm_exec_replay_floor
             autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {
