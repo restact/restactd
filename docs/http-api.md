@@ -301,13 +301,15 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   store, and is withheld from anyone that policy did not admit.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. Replay never includes events from before the object was
-  last deleted. A subscriber that falls behind receives a `gap` event
+  last deleted, and neither does a live stream: an event published before the deletion that the stream has
+  not read when the delete reaches its node is dropped, whether or not the path was re-created, and the
+  stream receives the deletion's `onDelete`. On PostgreSQL a live stream also drops events its own replay already covered. A subscriber that falls behind receives a `gap` event
   whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
   per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
   `missed` counting the evicted events after the cursor and after the topic's last deletion (an upper bound when many have been evicted or when
   the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
-  failed and the count is unknown, and a clean reset also gives a stale cursor a `gap`. A `gap` frame carries
+  failed and the count is unknown, and a live stream that falls behind before it has passed the events its replay covered gets a `gap` without `missed` too. A clean reset also gives a stale cursor a `gap`. A `gap` frame carries
   no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Authorization floor:** an event published before the latest change to the authority that governs reads of
@@ -390,6 +392,14 @@ every path that runs a deployed verb for a caller allowed to execute it: a direc
 (including one with an `Idempotency-Key`), accessor dispatch, a call composed from another verb, a
 lifecycle hook, and a schedule or subscription firing. An asynchronous start is accepted, and its
 operation ends with the same error.
+
+The server adds to `requires` the tokens a verb's declared shape implies, and a deployer cannot
+remove them. The host enforces the merged list on every invocation. The `requires` list a registered
+verb answers with (`:verb/meta`, discovery and `/openapi.json`) shows it, as does a verb deployed or
+rewritten by this host; a record stored by an earlier host is merged when it loads.
+A verb whose required token this host does not advertise is also left out of discovery,
+`/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
+again.
 
 `calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
@@ -914,6 +924,8 @@ the caller can read but the subscription's subject-only registrant cannot (reada
 role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-checked against the
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
+An event published before the topic's last deletion is skipped the same way with `reason=pre-delete`, checked
+before the read gate and on every node, even when the registrant can read the re-created object.
 An `onDelete` is checked against the read policy the object had when it was deleted, which the event carries
 with it on every store, PostgreSQL included. An `onDelete` that carries none is skipped. Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.

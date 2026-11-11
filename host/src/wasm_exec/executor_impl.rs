@@ -108,6 +108,9 @@ impl Executor for WasmtimeExecutor {
     fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
         WasmtimeExecutor::set_advertised_features(self, features)
     }
+    fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        WasmtimeExecutor::advertised_features(self)
+    }
     fn verb_paused(&self, route: &str) -> bool {
         WasmtimeExecutor::verb_paused(self, route)
     }

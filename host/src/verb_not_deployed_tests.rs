@@ -195,6 +195,7 @@ async fn direct(w: &W) {
             &format!(":{vv}"),
             br#"function invoke(i){ return "root"; }"#,
             crate::wasm_exec::DeployOptions {
+                http: None,
                 kind: crate::wasm_exec::VerbKind::Action,
                 limits: crate::wasm_exec::Limits::default(),
                 allowed_calls: Default::default(),

@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0110 — Verb subscriptions are read-gated, at registration and at every delivery
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): D3 will gain a third skip reason (`pre-delete`; ADR-0156 D7, pending) for an event below its topic's deletion floor; on PostgreSQL the claim also decides such an event without delivery.
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): D3 gains a third skip reason (`pre-delete`; ADR-0156 D7) for an event below its topic's deletion floor; on PostgreSQL the claim also decides such an event without delivery.
 
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): a late PostgreSQL delivery behind the authorization floor is skipped as `not-readable`.
 Amended by [ADR-0159](0159-ondelete-carries-its-pre-delete-read-set.md): `onDelete` deliveries are gated on PostgreSQL too, and an exact-topic `onDelete` takes the same gate (residuals 1 and 3).
@@ -185,6 +185,7 @@ If it refuses, the delivery is a skip (below), and the skip itself takes the per
 | `name == "onDelete"` carrying `delete_pre_attrs` | `object_readable_from_snapshot(topic, snapshot, registrant)` | `not-readable` |
 | `name == "onDelete"` with **no** snapshot | never (fail closed) | `no-pre-delete-snapshot` |
 | any other event | `object_directly_readable(topic, registrant)` | `not-readable` |
+| any event below its topic's deletion floor (checked first) | never ([ADR-0156](0156-deletion-floor-beyond-replay.md) D7) | `pre-delete` |
 
 Keying the deletion rule on the event name with a required snapshot is deliberately the same rule the
 subtree SSE gate already applies (`lib.rs` `sse_subscribe`). It fails closed. Any event named
@@ -234,7 +235,7 @@ gate existed. The fields are:
 
 - the subscription id, which is host-generated;
 - the registrant, escaped exactly as on the over-quota line;
-- the reason, from the closed set `not-readable` | `no-pre-delete-snapshot`;
+- the reason, from the closed set `not-readable` | `no-pre-delete-snapshot` | `pre-delete`;
 - the event's sequence number.
 
 The line **never** carries the event's `data`, its `name`, the publishing `subject`, or the topic

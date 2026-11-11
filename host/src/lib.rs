@@ -81,6 +81,7 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod http_verb;
 mod install_layout;
 mod invoke;
 mod runner_pin;
@@ -308,6 +309,14 @@ mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 mod strict_deploy_params_1153_tests;
+
+// The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
+#[cfg(test)]
+mod http_verb_deploy_tests;
+
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+mod http_verb_off_switch_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
@@ -1907,6 +1916,16 @@ async fn serve(
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
+    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
+        Ok(c) => c,
+        Err(e) => {
+            // The release gate's refusal is already a whole `fatal:` line.
+            let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            std::process::exit(1);
+        }
+    };
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -2320,6 +2339,7 @@ async fn serve(
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
         egress,
+        http_verbs,
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before
@@ -4710,7 +4730,7 @@ fn sse_subscribe(
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
-    let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
+    let crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head } = state.event_bus.subscribe_live(topic, after);
     // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
     // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
     // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
@@ -4768,8 +4788,16 @@ fn sse_subscribe(
     // events. Host topics have no backing object and were decided at open. A topic's own
     // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
     // that carries none is withheld.
+    let live_bus = state.event_bus.clone();
+    // Whether an event past the snapshot head has arrived: before that, a lag count can include rows the
+    // replay already delivered, cut or counted, so it cannot be told as a number (ADR-0156 D6).
+    let mut past_head = false;
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
+            if live_bus.live_floor_refusal(&ev, snapshot_head).is_some() {
+                return None;
+            }
+            past_head |= ev.seq > snapshot_head;
             if !sse_admits(&ev) {
                 return None;
             }
@@ -4780,9 +4808,10 @@ fn sse_subscribe(
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
             telemetry::facade::record_events_dropped(n);
+            let count = if snapshot_head > 0 && !past_head { u64::MAX } else { n };
             Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
-                .data(gap_data(n))))
+                .data(gap_data(count))))
         }
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -4793,13 +4822,19 @@ fn sse_subscribe(
     type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
     let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
         if subtree_scope && !crate::wasm_exec::is_host_topic(topic) {
-            let subtree_rx = state.event_bus.subscribe_subtree(topic);
+            let (subtree_rx, subtree_head) = state.event_bus.subscribe_subtree_live(topic);
+            let subtree_bus = state.event_bus.clone();
+            let mut subtree_past_head = false;
             let exec = state.exec.clone();
             let subscriber = principal.clone();
             Box::pin(
                 tokio_stream::wrappers::BroadcastStream::new(subtree_rx).filter_map(
                     move |r| match r {
                         Ok(ev) => {
+                            if subtree_bus.live_floor_refusal(&ev, subtree_head).is_some() {
+                                return None;
+                            }
+                            subtree_past_head |= ev.seq > subtree_head;
                             // Per-delivery read-gate (ADR-0083's SUPPRESSED disclosure
                             // rule): checked against the WRITTEN descendant path
                             // (`ev.topic`), never against the subscribed anchor —
@@ -4819,9 +4854,10 @@ fn sse_subscribe(
                         }
                         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
                             telemetry::facade::record_events_dropped(n);
+                            let count = if subtree_head > 0 && !subtree_past_head { u64::MAX } else { n };
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
-                                .data(gap_data(n))))
+                                .data(gap_data(count))))
                         }
                     },
                 ),

@@ -68,6 +68,16 @@ expect_ok "a candidate dispatch rehearsal is marked prerelease" "$R" --dispatch-
 # preflight only reads: the fixture tree is exactly as committed afterwards.
 if [ -z "$(cd "$R" && git status --porcelain)" ]; then ok "preflight leaves the tree untouched"; else bad "preflight edited the tree" "$(cd "$R" && git status --porcelain)"; fi
 
+# ---- the release gate on the tag path ---------------------------------------------------------------
+# A tree holding wit/http.wit with the readiness constant false is not taggable; a rehearsal does not check it.
+R="$(fx_repo "$TMP" gate 0.1.0 final)"
+mkdir -p "$R/wit" "$R/host/src/http_verb"
+printf 'interface request {}\n' > "$R/wit/http.wit"
+printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\n' > "$R/host/src/http_verb/mod.rs"
+( cd "$R" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "wit" && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "a tag on a tree with wit/http.wit and an unfinished constant is refused" "$R" 'wit/http.wit' --tag v0.1.0
+expect_ok "a dispatch rehearsal on that tree is not refused" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
+
 # ---- refused: tag shape ---------------------------------------------------------------------------
 R="$(fx_repo "$TMP" shape 0.1.0 final)"
 expect_refused "a tag without the v prefix is refused" "$R" 'tag|v' --tag 0.1.0

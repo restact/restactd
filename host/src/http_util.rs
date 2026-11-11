@@ -158,6 +158,8 @@ const REGISTERED_CODES: &[&str] = &[
     "splice-slot-conflict", "splice-body-not-json", "placeholder-in-caller-data",
     "secret-not-declared", "secret-not-bound", "secret-not-mount", "secret-denied",
     "secret-too-short", "secret-unresolvable", "secret-not-utf8",
+    // The HTTP-verbs draft's codes.
+    "invalid-verb-response", "signature-invalid",
 ];
 
 /// Host-side failure codes that are not registered: a registration records them as `internal`.
@@ -255,6 +257,8 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("payload-too-large", 413, false),
     ("unsupported-language", 422, false),
     ("route-error", 422, false),
+    ("invalid-verb-response", 500, false),
+    ("signature-invalid", 403, false),
     ("method-not-allowed", 405, false),
 ];
 
@@ -815,7 +819,7 @@ mod tests {
         for code in ["quota-exceeded", "store-error", "host-error", "too-large", "egress-busy", "egress-method-refused"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), "application-error", "{code}");
         }
-        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation"] {
+        for code in ["unavailable", "egress-denied", "secret-denied", "splice-slot-conflict", "cancelled", "llm-upstream-error", "budget-exhausted", "connector-kind-mismatch", "typed-call-unavailable-under-isolation", "invalid-verb-response", "signature-invalid"] {
             assert_eq!(registration_error_code(InvokeError::Guest { code: code.into(), message: "m".into() }), code, "{code} is registered");
         }
         assert_eq!(registration_error_code(InvokeError::Unavailable("u".into())), "unavailable");
