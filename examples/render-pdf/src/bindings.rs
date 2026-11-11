@@ -884,9 +884,9 @@ pub mod rest_act {
             /// size caps — so it never writes what the caller could not. Rejects the reserved
             /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
             /// Authority is decided before the comparison, so a caller who may read the target
-            /// but not write it never learns whether the stored value matched. A caller who may
-            /// not read an existing target gets the answer the same call gets when nothing is
-            /// stored at the target, including the outcome of its comparison.
+            /// but not write it never learns whether the stored value matched. A principal who
+            /// may write but not read the property gets `precondition-failed`, and `expected` is
+            /// never compared.
             ///
             /// REFUSED under the `atomic-invocation` consistency level: while an
             /// invocation executes at that level, this call fails with

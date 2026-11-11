@@ -5843,7 +5843,7 @@ async fn prop_matcher_per_instance_acl() {
 async fn object_policy_read_back_gated_by_manage_authority() {
     // `$policy` is write-only in the representation; the `?meta=policy` channel
     // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
-    // authority (the object's `write` policy) — owner + delegated managers may read
+    // authority (the owner alone, as for setting `$policy`) — only the owner may read
     // it; everyone else, and a missing object, get 404 (no oracle). The plain
     // representation never carries `$policy`.
     let st = auth_state();
@@ -5873,9 +5873,9 @@ async fn object_policy_read_back_gated_by_manage_authority() {
         "effective delete: {body}"
     );
 
-    // Delegated manager (in the write set) may also read it.
+    // A delegated writer is not the owner, so cannot read it back.
     let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
     assert_eq!(
@@ -6524,10 +6524,8 @@ async fn adr64_manage_gates_the_anchors_own_policy_rewrite() {
     );
 }
 
-/// ADR-0064 compatibility pin: with the feature flag OFF, a write-admitted
-/// editor's rewrite of an (inert, never-live) marked record behaves exactly as
-/// at the pre-ADR-0064 rev — allowed, because the manage-tightening gate never
-/// fires when `RESTACT_POLICY_INHERITANCE` is off.
+/// With the feature flag OFF, a write-admitted editor's rewrite of an (inert,
+/// never-live) marked record is refused like any non-owner's `$policy` write.
 #[tokio::test]
 async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
     let st = auth_state(); // inheritance OFF
@@ -6551,8 +6549,8 @@ async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
             br#"{"$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#
         )
         .await,
-        StatusCode::NO_CONTENT,
-        "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record"
+        StatusCode::FORBIDDEN,
+        "only the owner sets $policy, even a marked record with the feature off"
     );
 }
 
@@ -26153,10 +26151,8 @@ async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
     }
 }
 
-/// `If-Match: *` means "a current representation exists", the test `If-None-Match: *`
-/// uses. A caller who may write but not read an existing object passes it (2xx), and
-/// learns nothing more than `If-None-Match: *` already tells them. A caller with no
-/// write authority is still refused 403.
+/// A caller who may write but not read an existing object holds no tag, so `If-Match: *`
+/// is 412 for them. A caller with no write authority is still refused 403.
 #[tokio::test]
 async fn if_match_star_works_for_a_write_only_caller() {
     let st = auth_state();
@@ -26168,7 +26164,7 @@ async fn if_match_star_works_for_a_write_only_caller() {
     let inm = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")])).await;
     assert_eq!(status_of(&inm), StatusCode::PRECONDITION_FAILED, "{}", body_str(&inm));
     let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
-    assert!(r.0.is_success(), "write-only caller with If-Match: * on an existing object: {} {}", r.0, body_str(&r));
+    assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "write-only caller with If-Match: *: {}", body_str(&r));
     // Negative: no write authority, no pass.
     assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::CREATED);
     let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;

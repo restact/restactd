@@ -486,8 +486,8 @@ impl WasmtimeExecutor {
             .str_of("$owner")
             .unwrap_or("anonymous")
             .to_string();
-        // Gate on the EFFECTIVE write policy (manage authority) regardless of the
-        // view requested — "if you can change it, you can read it" (ADR-0031). Under
+        // Gate on the owner (who may set `$policy`) regardless of the
+        // view requested. Under
         // inheritance (ADR-0062) the effective policy may come from a governing
         // anchor, so a workspace owner can read the policy of a governed child.
         let eff = self
@@ -503,7 +503,16 @@ impl WasmtimeExecutor {
         // change it, you can read it") — previously ungated by any span.
         let policy_span = crate::telemetry::facade::policy_span();
         let _policy_entered = policy_span.enter();
-        let manage_allowed = eff.allows_write(principal);
+        // Whoever may set `$policy` (the governing anchor's owner under inheritance, else the
+        // object's own owner) may read it back; no `write` grant is involved.
+        let governing_owner = match &eff.source {
+            PolicySource::Inherited(anchor) => {
+                let a = self.ctx.store.get_attrs(anchor).map_err(|e| store_fault(anchor, "read", &e))?;
+                acl_owner_of(&a, None)
+            }
+            _ => acl_owner_of(&attrs, None),
+        };
+        let manage_allowed = crate::policy::Subject::Owner.matches_ctx(principal, &governing_owner, Some(&attrs));
         if manage_allowed {
             crate::telemetry::facade::record_policy_allow(&policy_span);
         } else {
@@ -1907,7 +1916,17 @@ impl ExecCtx {
             &effective,
             WriteFlags { policy_write_authorized, pending_create: false },
         )
-        .map_err(hide)?;
+        .map_err(|e| match (e, precondition) {
+            // A set-at-if on a final property would tell a non-reader the member is already set.
+            (InvokeError::PropertyFinal(_), Some(WritePrecondition::Cas { name, .. }))
+                if !fresh.is_empty() && !self.may_read_property(object_path, name, principal, &fresh).unwrap_or(false) =>
+            {
+                InvokeError::PreconditionFailed(format!(
+                    "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                ))
+            }
+            (e, _) => hide(e),
+        })?;
         drop(effective);
         // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
         // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
@@ -3457,6 +3476,13 @@ impl ExecCtx {
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
+                // A principal who may not read the property is told only that the swap did not
+                // apply, whatever `expected` is: a comparison would otherwise leak the value.
+                if !current.is_empty() && !self.may_read_property(object_path, name, principal, current)? {
+                    return Err(InvokeError::PreconditionFailed(format!(
+                        "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
+                    )));
+                }
                 let observed = self.object_get_at_in(object_path, name, principal, current, false)?;
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
@@ -3466,6 +3492,27 @@ impl ExecCtx {
                 Ok(())
             }
         }
+    }
+
+    /// May `principal` read member `name` of the stored object `attrs`: the object-level read
+    /// grant and, for a declared member, its ACL, as `get-at` applies them.
+    pub(crate) fn may_read_property(
+        &self,
+        object_path: &str,
+        name: &str,
+        principal: &Principal,
+        attrs: &crate::store::Attrs,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !self.object_read_allowed_checked(object_path, attrs, principal)? {
+            return Ok(false);
+        }
+        Ok(match self.registry.resolve_property(object_path, name) {
+            Some((p, decl_owner, _)) => {
+                let owner = if p.scope == PropScope::Shared { decl_owner } else { acl_owner_of(attrs, None) };
+                p.acl.allows_read_ctx(principal, &owner, Some(attrs)) || (p.inherit && !attrs.contains_key(name))
+            }
+            None => true,
+        })
     }
 
     /// A write's whole precondition (the atomic compare and the data-plane `If-Match` /
@@ -3569,14 +3616,12 @@ impl ExecCtx {
         }
         let etag = self.current_etag(object_path, principal, current)?;
         if let Some(want) = &pre.if_match {
-            // `*` asks only whether a current representation exists, the same
-            // test `If-None-Match: *` uses, so a caller who may write an object
-            // but not read it can pass it and learns nothing new. A tag list
-            // needs a representation the caller can compare.
-            let satisfied = match want {
-                crate::EntityTags::Star => !current.is_empty(),
-                tags => etag.as_deref().is_some_and(|t| tags.admits_strong(t)),
-            };
+            // A caller who may not read the object holds no tag, so `If-Match` (`*`
+            // included) never holds for them: a pass would tell them the object exists.
+            let satisfied = etag.as_deref().is_some_and(|t| match want {
+                crate::EntityTags::Star => true,
+                tags => tags.admits_strong(t),
+            });
             if !satisfied {
                 return Err(InvokeError::PreconditionFailed(format!(
                     "If-Match did not match the current state of /v1/{object_path}"
@@ -4835,9 +4880,17 @@ pub(crate) fn check_object_write(
                     // the object's own write-policy self-gate below.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if current.contains_key("$owner")
-                        || (name == "$policy" && !current.is_empty())
-                    {
+                    } else if name == "$policy" && !current.is_empty() {
+                        // Only the owner (an ownerless object is owned by `anonymous`) sets the
+                        // policy of an existing object, and needs no `write` grant to do it;
+                        // a refusal is answered as absent to a caller who may not read.
+                        let owner = acl_owner_of(current, None);
+                        if !crate::policy::Subject::Owner.matches_ctx(principal, &owner, Some(current)) {
+                            return Err(InvokeError::Forbidden(format!(
+                                "writing '$policy' on '{object_path}' requires its owner"
+                            )));
+                        }
+                    } else if current.contains_key("$owner") {
                         // ADR-0111: an EXISTING ownerless object is owned by the
                         // anonymous identity, so a `$policy` write on it runs the same
                         // owner-gated check (`effective` resolves a missing owner to
@@ -7482,10 +7535,10 @@ mod tests {
         assert_eq!(exec.object_owner("ws2").unwrap().as_deref(), Some("bob"));
     }
 
-    /// (e) An UNMARKED stored `$policy` is unaffected by this ADR — a write-
-    /// admitted member may still rewrite it (today's ADR-0031 behavior, unchanged).
+    /// (e) An UNMARKED stored `$policy` is rewritten by its owner only: a write-admitted
+    /// member may write the data members but not the policy.
     #[test]
-    fn adr64_unmarked_record_rewrite_by_write_admitted_member_still_allowed() {
+    fn adr64_unmarked_record_rewrite_is_the_owners_alone() {
         let exec = exec_inherit();
         seed(
             &exec,
@@ -7497,15 +7550,17 @@ mod tests {
         rewrite.insert(
             "$policy".to_string(),
             serde_json::Value::from(policy_json(false, &["public"], &["owner", "sub:bob"], &["owner"])),);
-        exec.object_put("plain", &bob(), rewrite, None)
-            .expect("an unmarked stored $policy stays plain write-gated (ADR-0031), unchanged by ADR-0064");
+        assert!(matches!(
+            exec.object_put("plain", &bob(), rewrite.clone(), None),
+            Err(InvokeError::Forbidden(_))
+        ));
+        exec.object_put("plain", &alice(), rewrite, None).expect("the owner rewrites its own unmarked policy");
     }
 
-    /// (f) Flag OFF: an editor's rewrite of an (inert, un-live) marked record
-    /// behaves exactly as at the pre-ADR-0064 rev — allowed. Pins the
-    /// compatibility claim: the whole tightening is opt-in with the feature.
+    /// (f) Flag OFF: an editor's rewrite of an (inert, un-live) marked record is
+    /// refused like any non-owner's policy write; the owner's is allowed.
     #[test]
-    fn adr64_flag_off_editor_rewrite_of_marked_record_unaffected() {
+    fn adr64_flag_off_editor_rewrite_of_marked_record_is_the_owners_alone() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
         seed(
@@ -7518,9 +7573,8 @@ mod tests {
         rewrite.insert(
             "$policy".to_string(),
             serde_json::Value::from(policy_json(true, &["sub:bob"], &["sub:bob"], &["sub:bob"])),);
-        exec.object_put("ws", &bob(), rewrite, None).expect(
-            "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record",
-        );
+        assert!(matches!(exec.object_put("ws", &bob(), rewrite.clone(), None), Err(InvokeError::Forbidden(_))));
+        exec.object_put("ws", &alice(), rewrite, None).expect("the owner may rewrite its record");
     }
 
     #[test]
