@@ -252,8 +252,11 @@ impl RouteContext {
 /// so the 0.x embedding surface can grow additively.
 #[non_exhaustive]
 pub struct RouteResponse {
+    /// The HTTP status code.
     pub status: u16,
+    /// The `Content-Type` value.
     pub content_type: String,
+    /// The response body bytes.
     pub body: Vec<u8>,
     /// Extra response headers beyond `Content-Type`.
     pub headers: Vec<(String, String)>,
@@ -302,11 +305,14 @@ impl RouteResponse {
 /// `application/problem+json` body instead of hand-building each error response.
 #[non_exhaustive]
 pub struct RouteError {
+    /// The HTTP status code of the problem response.
     pub status: u16,
+    /// The human-readable problem detail.
     pub detail: String,
 }
 
 impl RouteError {
+    /// A refusal with `status` and `detail`.
     pub fn new(status: u16, detail: impl Into<String>) -> Self {
         Self { status, detail: detail.into() }
     }

@@ -10,7 +10,7 @@
 //! exists** (D1). No other file in this crate may spell an `OTEL_`-prefixed
 //! name (T6ii's structural pin), except `process_exec.rs`'s worker-spawn
 //! `env_remove` block, which is defence in depth, not the mechanism — the
-//! mechanism is [`is_worker`] below, D9's single accessor.
+//! mechanism is the `is_worker` field below, D9's single accessor.
 
 use std::sync::Mutex;
 
@@ -477,7 +477,7 @@ fn env_nonempty(key: &str) -> Option<String> {
 /// event's `target` — no separator boundary check
 /// (`tracing_subscriber::filter::directive::StaticDirective::cares_about`,
 /// `Directive::cares_about_target`, both just `to_check.starts_with(target)`)
-/// — so this default mirrors [`export_filter`]'s own two admission shapes
+/// — so this default mirrors `export_filter`'s own two admission shapes
 /// rather than a single bare `restact` prefix (which would ALSO admit any
 /// future `restact`-*named* third-party dependency, e.g. a hypothetical
 /// `restactor`/`restact_x` crate, with no boundary check at all):
@@ -620,7 +620,9 @@ pub enum TelemetryError {
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
     /// carried: it quotes the endpoint value back.
     Exporter {
+        /// Which OTLP signal failed (traces, metrics or logs).
         signal: &'static str,
+        /// The environment variable that supplied the endpoint.
         var: &'static str,
     },
     /// The exporter for an `https://` endpoint could not be built: in
@@ -628,7 +630,9 @@ pub enum TelemetryError {
     /// without `ca-certificates`, or an empty/unreadable `SSL_CERT_FILE`).
     /// Carries no endpoint value.
     TrustStore {
+        /// Which OTLP signal failed (traces, metrics or logs).
         signal: &'static str,
+        /// The environment variable that supplied the endpoint.
         var: &'static str,
     },
     /// One of the OTLP client-TLS variables is set. The exporter never reads
@@ -736,7 +740,7 @@ static INIT_CLAIMED: Mutex<bool> = Mutex::new(false);
 /// invalid `RESTACT_LOG` filter — never marks the latch, so the NEXT call
 /// (typically `run()`'s own) gets a real install attempt instead of a
 /// silent `Ok` with nothing installed. Two threads racing the first call
-/// are fully serialized (see [`INIT_CLAIMED`]), so the loser can never
+/// are fully serialized (see `INIT_CLAIMED`), so the loser can never
 /// return `Ok` before the winner's install has completed.
 ///
 /// No `unwrap`/`expect`: a failure is returned, never panicked, matching
@@ -3757,10 +3761,10 @@ mod otlp {
 /// crate (D1). It never touches the global provider and nothing in the host
 /// constructs it.
 ///
-/// A pin mints an instrument by NAME through [`MetricsProbe::record`] — views
+/// A pin mints an instrument by NAME through `MetricsProbe::record` — views
 /// match by instrument name, so this is exactly what a view sees from a
 /// facade-minted instrument of the same name and kind — and reads back every
-/// exported data point's attribute set through [`MetricsProbe::collect`].
+/// exported data point's attribute set through `MetricsProbe::collect`.
 #[cfg(feature = "otel")]
 #[doc(hidden)]
 pub mod metrics_probe {

@@ -124,14 +124,17 @@ pub fn resolve_object_binding(
 }
 
 /// A verb's authorization policy: each action is an OR-list of canonical subject
-/// matchers ([`Subject`]). `public`/`owner` remain the common case (and the
+/// matchers (`Subject`). `public`/`owner` remain the common case (and the
 /// default), now generalized to the full matcher vocabulary (ADR-0007).
 #[derive(Clone, Debug)]
 pub struct Policy {
     /// The owning subject; `"anonymous"` for a verb uploaded without auth.
     pub owner: String,
+    /// Subjects allowed to read the object or verb.
     pub read: Vec<Subject>,
+    /// Subjects allowed to execute the verb.
     pub execute: Vec<Subject>,
+    /// Subjects allowed to write the object or verb.
     pub write: Vec<Subject>,
 }
 
@@ -563,7 +566,9 @@ impl PropAcl {
 /// A declared data property on an object (data-properties profile, ADR-0020).
 #[derive(Clone, Debug)]
 pub struct PropertyDef {
+    /// The property's name, unique within the object.
     pub name: String,
+    /// Whether the value is held per object instance or once for the declaring object.
     pub scope: PropScope,
     /// Write-once: a write to an already-set value MUST fail.
     pub final_: bool,
@@ -578,6 +583,7 @@ pub struct PropertyDef {
     /// default) the property never inherits a value — exactly today's behavior,
     /// so plain REST is unaffected. Only meaningful for `instance` scope.
     pub inherit: bool,
+    /// Who may read and write this property, checked on top of the object's own policy.
     pub acl: PropAcl,
 }
 

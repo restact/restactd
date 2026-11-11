@@ -190,6 +190,7 @@ pub struct MediatedRequest {
 }
 
 impl MediatedRequest {
+    /// A request to `connector` with no headers and an empty body; add them through the public fields. The path is resolved against the connector's configured base, never a caller-chosen origin.
     pub fn new(
         connector: impl Into<String>,
         method: impl Into<String>,
@@ -233,6 +234,7 @@ pub struct EgressMetering {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MediatedResponse {
+    /// The origin's HTTP status code.
     pub status: u16,
     /// The D6 allowlisted subset, never `set-cookie` and never auth echoes.
     pub headers: Vec<(String, String)>,
@@ -241,6 +243,7 @@ pub struct MediatedResponse {
     /// True when the body was cut at the response ceiling — never silently
     /// complete.
     pub truncated: bool,
+    /// What the call cost in time and bytes.
     pub metering: EgressMetering,
 }
 
@@ -250,7 +253,9 @@ pub struct MediatedResponse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EgressError {
+    /// A stable `restact_code` naming the rule that refused.
     pub code: &'static str,
+    /// Which rule refused and the connector path; never a resolved secret value.
     pub detail: String,
     /// What the refused call actually COST (D6). A refusal that reached the
     /// network spent time and bytes, and reporting zeros for it made the two
