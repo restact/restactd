@@ -1260,7 +1260,8 @@ impl crate::RouteContext {
     /// owned by the handler, so a handler could append a trusted-identity header
     /// or swap the bearer and be judged as whoever it named (an anonymous request
     /// would otherwise reach the send seam as the connector's owner). An anonymous caller is
-    /// refused `egress-denied`, rule `anonymous`; a path-scoped sub-token (ADR-0092) is refused, rule `sub-token`.
+    /// refused `egress-denied`, rule `anonymous`; a path-scoped sub-token (ADR-0092) is
+    /// refused, rule `sub-token`.
     ///
     /// ```compile_fail
     /// // A1, pinned at COMPILE time: no downstream crate can build a

@@ -213,8 +213,9 @@ impl Policy {
 pub enum Subject {
     /// Anyone (including anonymous).
     Public,
-    /// The resource owner: the verb's `owner` in a [`Policy`], the object's `$owner` in a
-    /// [`PropAcl`] or an object `$policy`.
+    /// The resource owner: the verb's `owner` in a [`Policy`]; in a [`PropAcl`] or an object
+    /// `$policy`, the object's `$owner` (the writer, on a creating write), except that a
+    /// `shared` property's ACL takes the declaring verb's owner (ADR-0112 D5).
     Owner,
     /// A specific token subject (`sub:` claim).
     Sub(String),
@@ -502,7 +503,8 @@ pub(crate) fn parse_reown_matchers(raw: Option<&str>, auth_configured: bool) -> 
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {
-    /// Stored on the concrete object the verb is invoked on (the default). Each entity instance has independent state.
+    /// Stored on the concrete object the verb is invoked on (the default). Each entity
+    /// instance has independent state.
     Instance,
     /// Stored on the object the property is DECLARED on (the definition
     /// pattern/ancestor) — one value shared across all instances.
@@ -591,7 +593,8 @@ pub struct PropertyDef {
     /// Value inheritance (ADR-0031). When true, reading a concrete object that
     /// lacks this property falls back to the nearest ANCESTOR object's stored
     /// value (walking the path hierarchy), then to `default`. When false (the
-    /// default) the property never inherits a value, so plain REST is unaffected. Only meaningful for `instance` scope.
+    /// default) the property never inherits a value, so plain REST is unaffected.
+    /// Only meaningful for `instance` scope.
     pub inherit: bool,
     /// Who may read and write this property, checked on top of the object's own policy.
     pub acl: PropAcl,

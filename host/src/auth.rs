@@ -43,8 +43,7 @@ pub struct Principal {
     /// this credential is CONFINED: authorization is additionally gated on the
     /// object path being within `prefix`, and only read is ever permitted (D4) —
     /// enforced by `crate::sub_tokens`, not by this module. `None` for every
-    /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer) —
-    /// purely additive, so every existing path is unaffected.
+    /// ordinary principal (trusted-header, OIDC, or ordinary HS256 bearer).
     pub sub_scope: Option<SubScope>,
 }
 

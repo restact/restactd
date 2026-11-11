@@ -362,7 +362,7 @@ use tracing_subscriber::Layer;
 pub enum LogFormat {
     /// The default: exactly the event's `message` field, plus `\n`. Nothing
     /// else — no span-context prefix, no target, no level, no other fields,
-    /// even inside an entered span carrying its own fields (D3, RA6).
+    /// even inside an entered span carrying its own fields (ADR-0100 D3).
     Text,
     /// `RESTACT_LOG_FORMAT=json`: one JSON object per line carrying `ts`,
     /// `level`, `target`, `trace_id`, `span_id` (`trace_id` is the current
@@ -377,9 +377,7 @@ pub enum LogFormat {
 /// *inside this module* — this struct — never re-read elsewhere in
 /// `telemetry.rs` (D1's structural pin). `is_worker` is the one field whose
 /// underlying `RESTACT_WORKER` variable IS re-read outside this module, at
-/// the four pre-existing call sites D1's pin names as unchanged
-/// (`lib.rs` ×1, `boot.rs` ×1, `wasm_exec.rs` ×1, `egress.rs` ×1) — those predate this
-/// struct and are untouched by it.
+/// four call sites (`lib.rs`, `boot.rs`, `wasm_exec.rs`, `egress.rs`; ADR-0100 D1).
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
     /// `RESTACT_LOG`, default [`DEFAULT_LOG_FILTER`] — an `EnvFilter`
@@ -456,10 +454,10 @@ fn env_nonempty(key: &str) -> Option<String> {
 /// ([`TelemetryConfig::from_env`] below).
 ///
 /// A bare `"info"` default would admit EVERY target at INFO, including third-party
-/// crates' own instrumentation — e.g. `rmcp` (3.1.4, `service.rs:1342`)
-/// unconditionally logs `tracing::info!(?peer_info, "Service initialized as
-/// server")` on target `rmcp::service` whenever a Streamable HTTP session is
-/// created, which would break D3's byte-identical output. This default instead admits
+/// crates' own instrumentation — e.g. `rmcp`
+/// logs `tracing::info!(?peer_info, "Service initialized as server")` on target
+/// `rmcp::service` whenever a Streamable HTTP session is created, which would
+/// break D3's byte-identical output. This default instead admits
 /// this crate's own targets at `info` and every other target at `warn` —
 /// **but stays byte-identical only for third-party INFO/DEBUG/TRACE events.
 /// Third-party `tracing` WARN and ERROR events are STILL VISIBLE on the
@@ -541,7 +539,8 @@ impl TelemetryConfig {
 /// waits on a 2 s `recv_timeout`, and every export already runs on the
 /// SDK's own threads (no tokio feature of the otlp/sdk crates is compiled
 /// in), so nothing it does needs the host's runtime — dropping it inside
-/// `rt.block_on(..)` would be equivalent (so no runtime deadlock is possible). [`crate::run`] drops its guard after
+/// `rt.block_on(..)` would be equivalent (so no runtime deadlock is possible).
+/// [`crate::run`] drops its guard after
 /// `block_on` returns anyway, and after `run_worker` returns on the worker
 /// branch — so a worker that ever built an exporter would flush it, which
 /// is what lets D2's worker pin catch a regression. An embedder that calls
@@ -743,7 +742,7 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
 
 /// ADR-0100 D7/D9: the graft-aware W3C `traceparent` an
 /// embedder may put on its OWN trusted hop — in a server, the current
-/// request's context AFTER the R2 graft decision (the inbound trace id for an
+/// request's context AFTER the graft decision (ADR-0100 D8) (the inbound trace id for an
 /// adopted parent, else the local one); in a `RESTACT_WORKER` child, the
 /// strictly-parsed `TRACEPARENT` it inherited. `None` when there is no
 /// context.
