@@ -601,7 +601,7 @@ pub fn max_verb_memory_bytes() -> usize {
 }
 
 impl Limits {
-    /// Clamp each field down to `ceiling` (M1): an uploader-requested limit may
+    /// Clamp each field down to `ceiling`: an uploader-requested limit may
     /// never exceed the server's per-verb ceiling, so a malicious upload can't
     /// self-grant unbounded fuel/memory/wall.
     pub fn clamped_to(self, ceiling: &Limits) -> Limits {

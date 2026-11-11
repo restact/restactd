@@ -384,8 +384,8 @@ pub enum LogFormat {
 pub struct TelemetryConfig {
     /// `RESTACT_LOG`, default [`DEFAULT_LOG_FILTER`] — an `EnvFilter`
     /// directive string. An explicit `RESTACT_LOG` is taken verbatim; only
-    /// the *unset* case falls back to the crate-scoped default (D3
-    /// amendment).
+    /// the *unset* case falls back to the crate-scoped default
+    /// (ADR-0100 D3).
     pub log_filter: String,
     /// `RESTACT_LOG_FORMAT`, default [`LogFormat::Text`].
     pub format: LogFormat,
@@ -451,23 +451,20 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// ADR-0100 D3 (2026-09-22 amendment): the DEFAULT `RESTACT_LOG` directive, used ONLY when
+/// ADR-0100 D3: the DEFAULT `RESTACT_LOG` directive, used ONLY when
 /// `RESTACT_LOG` is unset — an explicit value is always taken verbatim
 /// ([`TelemetryConfig::from_env`] below).
 ///
-/// Since B.4 installed the process's one `tracing` subscriber, a bare
-/// `"info"` default admitted EVERY target at INFO, including third-party
+/// A bare `"info"` default would admit EVERY target at INFO, including third-party
 /// crates' own instrumentation — e.g. `rmcp` (3.1.4, `service.rs:1342`)
 /// unconditionally logs `tracing::info!(?peer_info, "Service initialized as
 /// server")` on target `rmcp::service` whenever a Streamable HTTP session is
-/// created. Before B.4, with no subscriber installed at all, that line went
-/// nowhere — so the bare `"info"` default was itself a D3 byte-identical
-/// regression the moment the subscriber existed. This default instead admits
+/// created, which would break D3's byte-identical output. This default instead admits
 /// this crate's own targets at `info` and every other target at `warn` —
 /// **but stays byte-identical only for third-party INFO/DEBUG/TRACE events.
 /// Third-party `tracing` WARN and ERROR events are STILL VISIBLE on the
 /// default**, deliberately (`warn`, not `off`, so an operator keeps seeing a
-/// dependency's own warnings) — see the ADR-0100 D3 amendment for the
+/// dependency's own warnings) — see ADR-0100 D3 for the
 /// residual this leaves. `log`-crate records never reach this subscriber at
 /// all: `tracing-subscriber` is built without `tracing-log` (the log-bridge
 /// credential-leak fix recorded in ADR-0100), so no `LogTracer` is installed.
@@ -544,8 +541,7 @@ impl TelemetryConfig {
 /// waits on a 2 s `recv_timeout`, and every export already runs on the
 /// SDK's own threads (no tokio feature of the otlp/sdk crates is compiled
 /// in), so nothing it does needs the host's runtime — dropping it inside
-/// `rt.block_on(..)` would be equivalent (plan F6's deadlock is unreachable
-/// by construction; review-C7a §1). [`crate::run`] drops its guard after
+/// `rt.block_on(..)` would be equivalent (so no runtime deadlock is possible). [`crate::run`] drops its guard after
 /// `block_on` returns anyway, and after `run_worker` returns on the worker
 /// branch — so a worker that ever built an exporter would flush it, which
 /// is what lets D2's worker pin catch a regression. An embedder that calls
@@ -585,7 +581,7 @@ impl Drop for TelemetryGuard {
     }
 }
 
-/// Why [`init`] refused to install the subscriber. Both variants are
+/// Why [`init`] refused to install the subscriber. Every variant is
 /// boot-fatal to the caller (the `secrets.rs` precedent: print a `fatal:`
 /// line to stderr and refuse to start rather than run un-instrumented and
 /// un-warned).
@@ -609,10 +605,8 @@ pub enum TelemetryError {
     /// ADR-0100: an endpoint variable carries a query
     /// string or fragment. Carries the variable's NAME — never its value.
     EndpointQuery(&'static str),
-    /// ADR-0100 follow-up (2026-09-29, amended 2026-09-30): an endpoint
-    /// variable's scheme is neither `http` nor `https`. (`https://` is accepted,
-    /// D12's 2026-09-30 amendment.) Carries the variable's NAME —
-    /// never its value.
+    /// ADR-0100 D2: an endpoint variable's scheme is neither `http` nor `https`.
+    /// Carries the variable's NAME — never its value.
     EndpointScheme(&'static str),
     /// ADR-0100: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
@@ -748,7 +742,7 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
 }
 
 /// ADR-0100 D7/D9: the graft-aware W3C `traceparent` an
-/// embedder may put on its OWN trusted hop (D.11) — in a server, the current
+/// embedder may put on its OWN trusted hop — in a server, the current
 /// request's context AFTER the R2 graft decision (the inbound trace id for an
 /// adopted parent, else the local one); in a `RESTACT_WORKER` child, the
 /// strictly-parsed `TRACEPARENT` it inherited. `None` when there is no

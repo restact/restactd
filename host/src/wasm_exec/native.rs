@@ -301,14 +301,14 @@ pub struct NativeVerbSpec {
     /// Whether the verb may compose other verbs.
     pub granted_compose: bool,
     /// Whether the verb may read and write object data: its bound object, and other objects by
-    /// path under the caller's ACLs.
+    /// path under the ACLs of the principal it runs as.
     pub granted_data: bool,
     /// Whether the verb may publish events.
     pub granted_event: bool,
     /// Whether this native verb is granted the `llm` typed-connector
     /// capability (ADR-0095). Default false — a native verb is host Rust code,
     /// never a wasm import declaration, so this exists only for embedding-API
-    /// symmetry with the other grant flags; nothing in this task sets it true.
+    /// symmetry with the other grant flags.
     pub granted_llm: bool,
     /// Media type the verb's response carries, advertised in discovery.
     pub produces: Option<String>,
