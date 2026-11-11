@@ -596,9 +596,9 @@ fn sections_that_moved_follow_their_new_document() {
     for (id, doc, section) in [
         ("CORE/DISC-01", Doc::Core, "Discovery"),
         ("CORE/ADDR-01", Doc::Core, "Addressing"),
-        ("CORE/ADDR-03", Doc::Core, "Addressing"),
-        ("CORE/ADDR-04", Doc::Core, "Addressing"),
-        ("CORE/ADDR-05", Doc::Core, "Addressing"),
+        ("CORE/ADDR-03", Doc::Core, "Grammar"),
+        ("CORE/ADDR-04", Doc::Core, "Grammar"),
+        ("CORE/ADDR-05", Doc::Core, "Grammar"),
         ("CORE/CONS-01", Doc::Core, "Consistency"),
         ("CORE/ERR-01", Doc::Core, "Errors"),
         ("OPT/OBJLIST-01", Doc::Objects, "Object collection listing"),

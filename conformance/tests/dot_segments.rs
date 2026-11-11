@@ -16,7 +16,6 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 use stub::{dummy_fixture, percent_decode, run_conformance_args, serve, Reply, Req};
 
-const CLEAN: &str = "/v1/dotseg/ok:probe";
 const FLAG: &str = "RESTACT_CONFORMANCE_NORMALIZED_PATHS";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -32,6 +31,15 @@ enum Server {
     LiteralOnly,
     /// Refuses nothing and serves the path as sent.
     Lax,
+    /// Keeps whole `.`/`..` segments as ordinary names (no removal) and refuses only a dot name
+    /// before a colon.
+    KeepsNames,
+    /// Removes literal dot segments only and refuses a remaining encoded dot with 400.
+    PartialNormalizer,
+    /// Normalizes, then checks the remainder undecoded, so `%2E%2E:noise` reaches a name.
+    UndecodedRemainder,
+    /// Normalizing, but no fixture verb is ever stored: the clean probe is 404.
+    NothingDeployed,
 }
 
 fn problem(status: u16, code: &str) -> Reply {
@@ -63,17 +71,36 @@ fn removed(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
-fn answer(path: &str) -> Reply {
-    if path == CLEAN {
+/// Routes the runner deployed through `POST /v1/modules?verb=...`, as a stored fixture would be.
+type Deployed = Arc<Mutex<Vec<String>>>;
+
+fn answer(path: &str, deployed: &Deployed) -> Reply {
+    if deployed.lock().unwrap().iter().any(|r| format!("/v1/{r}") == path) {
         Reply::json(200, json!({"ok": true}))
     } else {
         problem(404, "not-found")
     }
 }
 
+/// A literal dot segment removed, an encoded one kept.
+fn removed_literal(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/').skip(1) {
+        match seg {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
 fn server(kind: Server) -> (stub::Stub, Arc<Mutex<Vec<String>>>) {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let log = seen.clone();
+    let deployed: Deployed = Arc::default();
     let srv = serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             return Reply::json(
@@ -82,28 +109,55 @@ fn server(kind: Server) -> (stub::Stub, Arc<Mutex<Vec<String>>>) {
             );
         }
         log.lock().unwrap().push(req.path().to_string());
+        if req.method == "POST" && req.path() == "/v1/modules" {
+            if kind != Server::NothingDeployed {
+                let route = req.query("verb").unwrap_or_default();
+                deployed.lock().unwrap().push(route.split('&').next().unwrap_or("").to_string());
+            }
+            return Reply::empty(201);
+        }
         let segs: Vec<&str> = req.path().split('/').skip(1).collect();
         match kind {
             Server::Strict => {
                 if segs.iter().any(|s| name_is_dot(s, true)) {
                     return problem(400, "invalid-input");
                 }
-                answer(req.path())
+                answer(req.path(), &deployed)
             }
             Server::LiteralOnly => {
                 if segs.iter().any(|s| name_is_dot(s, false)) {
                     return problem(400, "invalid-input");
                 }
-                answer(req.path())
+                answer(req.path(), &deployed)
             }
-            Server::Lax => answer(req.path()),
-            Server::Normalizing | Server::NormalizesAndServesRemainder => {
-                let path = removed(req.path());
-                let rest: Vec<&str> = path.split('/').skip(1).collect();
-                if kind == Server::Normalizing && rest.iter().any(|s| name_is_dot(s, true)) {
+            Server::KeepsNames => {
+                if segs.iter().any(|s| name_is_dot(s, true) && s.contains(':')) {
                     return problem(400, "invalid-input");
                 }
-                answer(&path)
+                answer(req.path(), &deployed)
+            }
+            Server::PartialNormalizer => {
+                let path = removed_literal(req.path());
+                if path.split('/').skip(1).any(|s| name_is_dot(s, true)) {
+                    return problem(400, "invalid-input");
+                }
+                answer(&path, &deployed)
+            }
+            Server::UndecodedRemainder => {
+                let path = removed(req.path());
+                if path.split('/').skip(1).any(|s| name_is_dot(s, false)) {
+                    return problem(400, "invalid-input");
+                }
+                answer(&path, &deployed)
+            }
+            Server::Lax => answer(req.path(), &deployed),
+            Server::Normalizing | Server::NormalizesAndServesRemainder | Server::NothingDeployed => {
+                let path = removed(req.path());
+                let rest: Vec<&str> = path.split('/').skip(1).collect();
+                if kind != Server::NormalizesAndServesRemainder && rest.iter().any(|s| name_is_dot(s, true)) {
+                    return problem(400, "invalid-input");
+                }
+                answer(&path, &deployed)
             }
         }
     });
@@ -117,10 +171,12 @@ fn run(kind: Server, normalized: bool, args: &[&str]) -> (stub::Report, Vec<Stri
         ("RESTACT_FIX_DEMO", dummy_fixture(dir.path(), "demo.wasm")),
         ("RESTACT_FIX_WC", dummy_fixture(dir.path(), "wc.wasm")),
         ("RESTACT_FIX_NET", dummy_fixture(dir.path(), "net.wasm")),
-        ("RESTACT_CONFORMANCE_NO_SETUP", "1".to_string()),
     ];
+    // Flag mode probes a verb the runner deployed, so setup runs; default mode needs none.
     if normalized {
         env.push((FLAG, "1".to_string()));
+    } else {
+        env.push(("RESTACT_CONFORMANCE_NO_SETUP", "1".to_string()));
     }
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let rep = run_conformance_args(&srv.base, &env, args);
@@ -145,7 +201,7 @@ fn a_strict_server_passes_all_three() {
 #[test]
 fn the_checks_put_dot_segments_on_the_wire_unnormalized() {
     let (_, seen) = run(Server::Strict, false, &[]);
-    for want in ["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe", "/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"] {
+    for want in ["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe", "/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe", "/v1/dotseg/%2E%2E:noise", "/v1/dotseg/%2e:noise"] {
         assert!(seen.iter().any(|t| t == want), "the runner never sent {want}; saw {seen:?}");
     }
 }
@@ -165,7 +221,7 @@ fn a_server_that_normalizes_fails_the_default_rule() {
 
 #[test]
 fn a_server_that_refuses_only_literal_segments_fails_the_encoded_check() {
-    assert_tags(Server::LiteralOnly, false, ["PASS", "FAIL", "PASS"]);
+    assert_tags(Server::LiteralOnly, false, ["PASS", "FAIL", "FAIL"]);
 }
 
 #[test]
@@ -181,7 +237,7 @@ fn a_refusal_must_be_invalid_input_not_any_400() {
         if req.path().contains("..") || req.path().contains("/./") || req.path().to_ascii_lowercase().contains("%2e") {
             return Reply::json(400, json!({"title": "bad request"}));
         }
-        answer(req.path())
+        answer(req.path(), &Deployed::default())
     });
     let dir = tempfile::tempdir().unwrap();
     let env = [("RESTACT_FIX_DEMO", dummy_fixture(dir.path(), "demo.wasm")), ("RESTACT_FIX_WC", dummy_fixture(dir.path(), "wc.wasm")), ("RESTACT_FIX_NET", dummy_fixture(dir.path(), "net.wasm"))];
@@ -220,4 +276,49 @@ fn a_remaining_dot_name_is_refused_in_both_modes() {
 fn the_checks_are_core_profile_checks() {
     let (rep, _) = run(Server::Strict, false, &["--profile", "core"]);
     assert_eq!(tags(&rep), ["PASS", "PASS", "PASS"].map(String::from), "{}", rep.dump());
+}
+
+#[test]
+fn the_encoded_remainder_is_sent_and_refused_in_both_modes() {
+    for normalized in [false, true] {
+        let (rep, seen) = run(Server::Strict, normalized, &[]);
+        assert_eq!(rep.tag("CORE/ADDR-05"), "PASS", "normalized={normalized}: {}", rep.dump());
+        for want in ["/v1/dotseg/%2E%2E:noise", "/v1/dotseg/%2e:noise"] {
+            assert!(seen.iter().any(|t| t == want), "the runner never sent {want}; saw {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn default_mode_needs_no_fixture() {
+    let srv = server(Server::Strict).0;
+    let rep = run_conformance_args(&srv.base, &[], &[]);
+    assert_eq!(tags(&rep), ["PASS", "PASS", "PASS"].map(String::from), "{}", rep.dump());
+}
+
+#[test]
+fn flag_mode_fails_a_server_that_keeps_dot_segments_as_names() {
+    // The clean fixture answers 200 and the dotted path 404: the server never removed the segment.
+    let (rep, _) = run(Server::KeepsNames, true, &[]);
+    assert_eq!(rep.tag("CORE/ADDR-03"), "FAIL", "{}", rep.dump());
+    assert_eq!(rep.tag("CORE/ADDR-04"), "FAIL", "{}", rep.dump());
+}
+
+#[test]
+fn flag_mode_does_not_pass_when_the_clean_probe_is_not_2xx() {
+    let (rep, _) = run(Server::NothingDeployed, true, &[]);
+    for id in ["CORE/ADDR-03", "CORE/ADDR-04"] {
+        assert_ne!(rep.tag(id), "PASS", "404 = 404 proves nothing: {}", rep.dump());
+    }
+}
+
+#[test]
+fn flag_mode_accepts_a_partial_normalizer_that_refuses_the_encoded_remainder() {
+    assert_tags(Server::PartialNormalizer, true, ["PASS", "PASS", "PASS"]);
+}
+
+#[test]
+fn flag_mode_fails_a_normalizer_that_checks_the_remainder_undecoded() {
+    let (rep, _) = run(Server::UndecodedRemainder, true, &[]);
+    assert_eq!(rep.tag("CORE/ADDR-05"), "FAIL", "{}", rep.dump());
 }
