@@ -5,6 +5,7 @@
 //! Fuel is only the test's safety net, so a runner that never reads the clock fails by running
 //! out of it instead of hanging. Skipped when the runner is not built; a panic under
 //! `RESTACT_REQUIRE_JS=1`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,8 +21,9 @@ const LOOPS: [(&str, &str); 2] = [
 /// Test fuel: far below what the runner's tick cap would burn, far above what a clock read every
 /// few ticks needs to stop the script.
 const FUEL: u64 = 1_000_000_000;
-/// A clock read must stop the script within this much fuel of the read. One interrupt tick costs
-/// about 0.5M fuel in an empty loop, so this is on the order of 64 handler calls.
+/// A clock read must stop the script within this much fuel of the read. Measured with a read every
+/// 4 interrupt polls: 2.0M fuel (empty loop, 0.5M per poll) and 31.3M (arithmetic loop, 7.8M per
+/// poll). The bound is the arithmetic gap plus 28%, so a read every 8 polls or a dropped read fails.
 const MAX_GAP_FUEL: u64 = 40_000_000;
 
 struct St {

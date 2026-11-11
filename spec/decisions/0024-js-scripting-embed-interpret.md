@@ -109,7 +109,7 @@ script** — never compiling user source on the host.
    builtins (the Promise constructor, thenable lookup, `using` disposal) catch the abort without
    honouring its uncatchable flag and let the script resume. The handler therefore carries a
    backstop: once it has been called a handful of times after the trip, it traps the instance, and
-   restactd answers that trap with `500`. The bound covers script loops, not every builtin: one
+   restactd answers that trap with `500`. Every fourth handler call also reads the monotonic clock and discards the value, so a host with no fuel or epochs can end a runaway script by trapping in its clock import at a deadline (#1308). The bound covers script loops, not every builtin: one
    that loops natively without polling (`copyWithin`, `reverse` or `splice` over a huge array-like)
    never reaches the handler. A host that meters no fuel (for example a jco host) therefore keeps
    its own wall-clock bound; this one stops ordinary runaway loops cleanly before that. The
