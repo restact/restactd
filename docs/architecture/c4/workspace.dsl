@@ -342,6 +342,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
         r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
+        r_wasm_exec_app_state = restactd.host.wasm_exec -> restactd.host.app_state "uses" "" "Minor"
         r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses" "" "Minor"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
@@ -501,6 +502,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_llm_wasm_exec
             exclude r_registrations_http_util
             exclude r_registrations_invoke
+            exclude r_wasm_exec_app_state
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
@@ -530,6 +532,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_site_http_util
             exclude r_telemetry_auth
             exclude r_telemetry_wasm_exec
+            exclude r_wasm_exec_app_state
             exclude r_wasm_exec_auth
             exclude r_wasm_exec_management
             autoLayout tb

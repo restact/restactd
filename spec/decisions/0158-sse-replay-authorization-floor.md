@@ -132,7 +132,7 @@ Marks are recorded whether or not events are enabled. A durable log written befo
 ### D3. Where the mark lives
 
 The mark is a reserved attribute, `$replay-floor`, holding the string `"<epoch>:<seq>"`. It sits on
-the object whose `$policy` or `$owner` changed and is written by the same `put_attrs` as the change.
+the object whose `$policy`, `$owner` or `prop:`-read property changed (D11) and is written by the same `put_attrs` as the change.
 That makes it atomic with the change on every store, the same way `$provenance` is (ADR-0109 D10):
 one map rewrite on Mem and Fs, one row on PostgreSQL.
 
@@ -143,16 +143,16 @@ Like every `$` name, it never appears in:
 
 A client write that names it is refused `400`, and a verb's `set`, `set-at` or `remove` refuses it.
 It is outside the ETag basis, which names only `$owner`, `$policy` and the blob reference (ADR-0148 D1),
-and a mark only changes alongside one of those.
+and a mark only changes alongside one of those or a `prop:` property.
 
-Two code paths write it:
+Three code paths write it:
 
 - the data-plane `PUT` or `PATCH` that changes `$policy` (a `null` removal included);
 - `move_object_owner` (`host/src/reown.rs`), the one owner write, for both the online and offline
-  reown.
+  reown;
+- any commit that changes a `prop:`-read property (D11): the data plane, the verb commits and the secrets mount.
 
-Both run in the server process that owns the bus. A verb cannot write a `$` name, so an isolation
-worker never records a mark.
+A verb cannot write a `$` name; a worker's `prop:` commit stores `pending:<parent epoch>`, not a mark (D11).
 
 **Offline reown** has no running bus, so it takes the mark from the store:
 
@@ -280,7 +280,7 @@ PostgreSQL behave alike. Only where the high-water mark is read differs (D2).
 
 The in-process and isolation backends also behave alike:
 
-- every mark writer runs in the parent;
+- every mark writer runs in the parent, except a worker's `pending` stamp, which the parent replaces (D11);
 - the floor is computed in the parent;
 - the republish check runs in the parent.
 
@@ -292,10 +292,12 @@ A `prop:` matcher in the object's own `$policy.read` makes a property's value pa
 committed write that changes such a property is an authorization change under D1 and records a mark.
 
 - **In-process:** the write records the mark in the same `put_attrs`, like a `$policy` write.
-- **Isolation:** a worker cannot read the parent's counter, so its commit stores the mark as `pending`.
-  The floor treats `pending` as above every retained event, and the parent replaces it with the real
-  mark after the run.
-- **Order:** this is built as its own task after D1-D6, and stackumi/restact#112 names it.
+- **Isolation:** a worker cannot read the parent's counter, so its commit stores `pending:<epoch>`, the
+  parent's epoch (sent with the request), and reports the paths it stamped. A mark that does not parse is
+  above every event, as `pending` of the current epoch is; of another epoch it withholds the boot's history
+  (D2). On the default bus a crash costs one boot; under a durable or PostgreSQL epoch a stale one holds until
+  the next real mark. After the run and its republished events, the parent replaces exactly the reported
+  paths by compare-and-set under the object's lock, never over a newer real mark, with events disabled too.
 
 ## Threat model
 
