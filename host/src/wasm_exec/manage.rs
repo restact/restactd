@@ -701,11 +701,6 @@ impl WasmtimeExecutor {
         self.ctx.quotas.debit(principal, fuel);
     }
 
-    /// Would storing `additional` blob bytes exceed `principal`'s storage quota?
-    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
-    }
-
     /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
     /// about to run?
     pub fn quota_egress_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
@@ -739,7 +734,7 @@ mod remove_tests {
     /// use) — valid enough to deploy, needs no build step, and avoids the
     /// unbuilt `demo.wasm`/`word_count.wasm` fixtures entirely.
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> DeployOptions {
@@ -840,7 +835,7 @@ mod ownership_fixed_tests {
     use std::collections::HashSet;
 
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> DeployOptions {

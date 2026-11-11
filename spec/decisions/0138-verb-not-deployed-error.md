@@ -352,7 +352,7 @@ public surfaces (the router, `Executor::invoke`), so they compile today and fail
   and `invoke_error_to_ie`, with `not-found` kept for objects; the D3 rewrite of `Guest`, `Remote`
   and `Refused`, other codes untouched; the telemetry outcome `VerbError`; A3 at the bare-path
   mapping.
-- **HTTP, in-process** (`host/src/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
+- **HTTP, in-process** (`host/src/tests/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
   `GET`, `HEAD` and `POST`, bound and unbound (B1), with the B2 and B3 controls running; H1 (`..`)
   and H3 (`@`, the edge's `400 invalid-input`); H2 (a sub-token and a read-only grant get the same `403` on an
   absent and a present route); H5; H7 (bob `403`, anonymous `401`, born-private `403`); H9 (an
@@ -428,6 +428,6 @@ restactd#737, #803, #750, #627; stackumi/restact#30; ADR-0012, ADR-0023
 (#583 amendment), ADR-0030, ADR-0043, ADR-0052, ADR-0092, ADR-0093, ADR-0108, ADR-0109,
 ADR-0116, ADR-0117, ADR-0130. Code: `host/src/wasm_exec.rs` (`invoke_core`, `compose_invoke_inner`,
 `invoke_error_to_ie`, `WasmtimeExecutor::invoke`, `invoke_metered`), `host/src/registry.rs`,
-`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/lib.rs`
+`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/server/dispatch.rs`
 (bare-path dispatch), `host/src/discovery.rs`, `examples/js-runner/src/lib.rs`,
 `examples/py-runner/src/lib.rs`, `wit/world.wit`.

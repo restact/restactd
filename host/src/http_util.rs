@@ -55,11 +55,12 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // all (lifetime caps, the storage dimension) — ADR-0057.
     let quota_retry = match &e {
         InvokeError::Quota(hit) => Some(hit.retry_after_secs),
-        // The object-count refusal as a verb frame carries it (a guest that let the call's
+        // The object-count or storage refusal as a verb frame carries it (a guest that let the call's
         // `quota` error through, or a worker's relayed answer): it keeps its meaning, so it
         // keeps the absence of a retry time too.
         InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
-            if code == "quota" && *text == crate::quota::QuotaHit::objects().detail() =>
+            if code == "quota"
+                && (*text == crate::quota::QuotaHit::objects().detail() || *text == crate::quota::QuotaHit::storage().detail()) =>
         {
             Some(None)
         }
@@ -534,6 +535,18 @@ mod tests {
             ("http_util.rs", include_str!("http_util.rs")),
             ("wasm_exec.rs", include_str!("wasm_exec.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("boot.rs", include_str!("boot.rs")),
+            ("custom_routes.rs", include_str!("custom_routes.rs")),
+            ("demo.rs", include_str!("demo.rs")),
+            ("edge_auth.rs", include_str!("edge_auth.rs")),
+            ("sse.rs", include_str!("sse.rs")),
+            ("worker.rs", include_str!("worker.rs")),
+            ("server.rs", include_str!("server.rs")),
+            ("server/access_log.rs", include_str!("server/access_log.rs")),
+            ("server/dispatch.rs", include_str!("server/dispatch.rs")),
+            ("server/middleware.rs", include_str!("server/middleware.rs")),
+            ("server/router.rs", include_str!("server/router.rs")),
+            ("server/serve.rs", include_str!("server/serve.rs")),
             ("invoke.rs", include_str!("invoke.rs")),
             ("management.rs", include_str!("management.rs")),
             ("data_plane.rs", include_str!("data_plane.rs")),

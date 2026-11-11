@@ -993,6 +993,7 @@ fn main() {
         }
     };
     let base = std::env::var("RESTACT_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let base = base.trim_end_matches('/').to_string();
     let token = std::env::var("RESTACT_CONFORMANCE_TOKEN").ok().filter(|s| !s.is_empty());
     let have_token = token.is_some();
     let c = Client::new(base.clone(), token);
@@ -1081,6 +1082,24 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/ADDR-02", Must, |c| {
         status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404)
+    });
+    // Dot segments in the request path. A server that sees the raw target refuses them with
+    // `400 invalid-input`; one whose platform normalizes first serves the normalized path
+    // (`RESTACT_CONFORMANCE_NORMALIZED_PATHS=1`), yet never serves a dot name that remains.
+    let normalized = std::env::var("RESTACT_CONFORMANCE_NORMALIZED_PATHS").is_ok_and(|v| v == "1" || v == "true");
+    r.run("CORE/ADDR-03", Must, move |c| {
+        dot_segments(c, normalized, &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"], &["/v1/x/../conf:wc", "/v1/./conf:wc"])
+    });
+    r.run("CORE/ADDR-04", Must, move |c| {
+        let raw = ["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"];
+        dot_segments(c, normalized, &raw, &["/v1/x/%2E%2E/conf:wc", "/v1/x/%2e%2E/conf:wc", "/v1/%2E/conf:wc"])
+    });
+    r.run("CORE/ADDR-05", Must, |c| {
+        for path in ["/v1/dotseg/..:noise", "/v1/dotseg/%2E%2E:noise", "/v1/dotseg/%2e:noise"] {
+            let r = c.send("GET", path, &[], None)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?;
+        }
+        Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
         let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
@@ -2333,7 +2352,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // Generous window: a process-isolation worker loads the store's verbs
             // per request (ADR-0019), so completion can take a few seconds.
             for _ in 0..150 {
-                let op = c.send("GET", &loc, &[], None)?;
+                let op = c.send_ref("GET", &loc, "/v1/conf:run", &[], None)?;
                 if op.body.contains("\"done\":true") {
                     return contains(&op.body, "polled").map(|_| None);
                 }
@@ -2349,7 +2368,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Ok(Some(ASYNC_DECLINED.into()));
             }
             let loc = r.location.ok_or("no Location to cancel")?;
-            let del = c.send("DELETE", &loc, &[], None)?;
+            let del = c.send_ref("DELETE", &loc, "/v1/conf:run", &[], None)?;
             status(&del, 200).map(|_| None)
         });
     }
@@ -3630,7 +3649,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let loc = dv["service"]["openapi"]
             .as_str()
             .ok_or("service.openapi missing from discovery")?;
-        let resp = c.send("GET", loc, &[], None)?;
+        let resp = c.send_ref("GET", loc, "/.well-known/restact", &[], None)?;
         status(&resp, 200)?;
         let doc: serde_json::Value =
             serde_json::from_str(&resp.body).map_err(|e| format!("openapi JSON: {e}"))?;
@@ -3686,6 +3705,32 @@ fn vnd_js_throw(code: &str, msg: &str) -> String {
 fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), String> {
     let h = [("content-type", lang)];
     status(&c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?, 201)
+}
+
+/// Dot-segment targets. By default each is refused `400 invalid-input`. With `normalized`, the `served`
+/// targets (over the deployed `conf:wc`) must answer what the clean path answers, or be refused the same way;
+/// a server with no deployed probe SKIPs, since 404 against 404 proves nothing.
+fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> Result<(), String> {
+    if !normalized {
+        for path in raw {
+            let r = c.send("GET", path, &[], None)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?;
+        }
+        return Ok(());
+    }
+    let body = Some(&b"alpha beta gamma"[..]);
+    let clean = c.send("GET", "/v1/conf:wc", &[], body)?;
+    if !(200..300).contains(&clean.status) {
+        return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
+    }
+    for path in served {
+        let r = c.send("GET", path, &[], body)?;
+        if r.status == clean.status && r.body == clean.body {
+            continue;
+        }
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: neither the clean path's answer nor a refusal: {e}"))?;
+    }
+    Ok(())
 }
 
 /// A problem body of `want` status with `restact_code` `code`.
@@ -4853,11 +4898,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?;
         status(&start, 202)?;
         let loc = start.location.ok_or("no Location for async op")?;
-        status(&c.send("GET", &loc, &[("authorization", bh.as_str())], None)?, 404)?;
-        status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)?;
+        status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", bh.as_str())], None)?, 404)?;
+        status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", ah.as_str())], None)?, 200)?;
         // The LISTING is owner-scoped the same way (ADR-0049): alice's op
         // appears in her /operations and never in bob's.
-        let id = loc.trim_start_matches("/operations/");
+        let id = c
+            .location_id(&loc, "/v1/conf:run")
+            .ok_or_else(|| format!("the Location {loc:?} names no operation id"))?;
+        let id = id.as_str();
         let mine = c.send("GET", "/operations", &[("authorization", ah.as_str())], None)?;
         if mine.status == 404 {
             return Ok(()); // pre-ADR-0049 host: no listing route, nothing to scope

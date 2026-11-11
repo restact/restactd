@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0151 - Blob reference counting and reclamation (restactd#722)
 
+Amended by [ADR-0152](0152-residency-storage-quota.md): reclaim and overwrite credit the owner's stored bytes; the table keeps the name `object_counts`.
+
 Proposed 2026-11-05, from the design for restactd#722; Chris Byrd decided its open questions OQ-2 and OQ-3 on
 restactd#722 the same day. Amends ADR-0053 (the blob store is no longer write-once), ADR-0125 (D2: what
 makes a snapshot reference-closed), ADR-0050 (schema, the first database triggers, mixed-version safety),

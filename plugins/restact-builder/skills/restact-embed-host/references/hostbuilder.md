@@ -1,6 +1,6 @@
 # HostBuilder — distilled API reference
 
-Verified against `docs/building-applications.md` and `host/src/lib.rs` /
+Verified against `docs/building-applications.md` and `host/src/lib.rs`, `host/src/custom_routes.rs` /
 `host/src/wasm_exec/native.rs`. This is the embedding surface (ADR-0052 Phase 3). It is a
 0.x API: `NativeVerbSpec`, `RouteContext`, `RouteResponse`, `RouteError` are all
 `#[non_exhaustive]` — construct with the provided constructor, then set fields.
@@ -22,7 +22,7 @@ bootstraps, and serves. `run_default()` is `run(configure_host())`.
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
 `VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
-`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `lib.rs`).
+`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `custom_routes.rs`).
 (`InvocationError` is a recent addition — on an older checkout without it, write handlers
 as closures so the error type is inferred from the `NativeHandler` alias.)
 
@@ -120,7 +120,7 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `RouteExecutor` (`rc.exec`) exposes `object_get` / `object_put` / `object_get_blob` /
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
-public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` is also checked and debited against its storage quota, as on the data plane, with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
+public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
 A `(path, method)` collision with a built-in route panics at startup. On a default
 `HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they

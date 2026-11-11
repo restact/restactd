@@ -7,11 +7,20 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
 
 ## Architecture (`host/src/`)
 
-- **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
+- **`lib.rs`** — the **library crate root**: the `run`/`run_default` entry points and `HostBuilder`
   (ADR-0052 §3 — the embedding boundary: a downstream crate depends on `restactd`, builds a
   `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
-  and calls `restactd::run(builder)`), `run_worker`, the `build_router` route table, the
-  `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
+  and calls `restactd::run(builder)`), the curated `pub use` block, and the `pub(crate) use` re-exports
+  that keep every item below reachable as `crate::<name>`. The server wiring lives in sibling modules:
+  **`boot.rs`** (env helpers, auth-env and OIDC checks, the data-dir lock, coordinator selection,
+  `open_backends`, the `fatal_*` boot refusals), **`server/`** (`serve.rs` the `serve()` boot sequence and
+  shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
+  CORS layers, `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
+  **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
+  **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
+  and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
+  **`tests.rs`** and live under **`tests/`**. **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
@@ -140,7 +149,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
   it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
   a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
-  `quota.rs` = per-tenant quotas, including the per-owner object-count cap (carried by the store as `Store::object_cap`).
+  `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.

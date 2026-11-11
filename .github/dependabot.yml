@@ -105,6 +105,7 @@ updates:
     multi-ecosystem-group: "weekly-tooling"
     patterns: ["*"]
     directories:
+      - "/examples/bytes-sdk"
       - "/examples/clock-probe-sdk"
       - "/examples/demo"
       - "/examples/netizen"

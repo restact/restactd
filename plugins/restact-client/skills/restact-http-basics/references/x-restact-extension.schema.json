@@ -611,18 +611,18 @@
           "default": "0.1.0"
         },
         "discovery": {
-          "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact.",
+          "description": "URI of the server's discovery document (draft §Discovery), conventionally /.well-known/restact. A URI reference (RFC 3986), resolved against the URL of the document or request that returned it; behind a base URL with a path prefix, a value that begins with `/` includes the prefix, for example /restact/.well-known/restact.",
           "type": "string",
           "format": "uri-reference"
         },
         "openapi": {
-          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. Resolved relative to the discovery document's URL. Advertised together with the openapi-document feature.",
+          "description": "URI of the OpenAPI document describing this server's live surface (draft §Discovery, ADR-0054), conventionally /openapi.json. A URI reference resolved relative to the discovery document's URL; behind a path prefix it carries the base URL's prefix. The advertised OpenAPI document of a prefixed server has a `servers` entry naming the base URL and writes its paths without the prefix. Advertised together with the openapi-document feature.",
           "type": "string",
           "format": "uri-reference"
         },
         "httpVerbs": { "$ref": "#/$defs/httpVerbs" },
         "asyncStatusPath": {
-          "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations.",
+          "description": "Base path under which asynchronous operation resources are exposed (AIP-151). Defaults to /operations; behind a base URL with a path prefix the default is the prefixed path, for example /restact/operations. A URI reference (RFC 3986), resolved against the URL of the document or request that returned it; behind a base URL with a path prefix, a value that begins with `/` includes the prefix, for example /restact/operations.",
           "type": "string",
           "format": "uri-reference",
           "default": "/operations"
@@ -715,29 +715,28 @@
       }
     },
     "asyncAccepted": {
-      "description": "Body of the 202 Accepted response returned when a verb is invoked asynchronously. The statusUrl mirrors the HTTP Location header.",
+      "description": "Body of the 202 Accepted response returned when a verb is invoked asynchronously: the operation resource in its first state. Its name carries the id the HTTP Location header points at.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["callId", "statusUrl"],
+      "required": ["name", "done"],
       "properties": {
-        "callId": {
-          "description": "Server-assigned id of this invocation.",
+        "name": {
+          "description": "Resource name of the operation, e.g. operations/4f3c.",
           "type": "string"
         },
-        "statusUrl": {
-          "description": "Absolute or relative URL of the operation resource to poll (under asyncStatusPath).",
-          "type": "string",
-          "format": "uri-reference"
+        "done": {
+          "description": "False in the 202 body.",
+          "const": false
         },
-        "estimatedDurationSeconds": {
-          "description": "Server's estimate of remaining time to completion, if known.",
-          "type": "number",
-          "minimum": 0
+        "metadata": {
+          "description": "Optional progress / diagnostic metadata.",
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },
     "asyncOperation": {
-      "description": "An asynchronous operation resource (AIP-151) returned by GET on statusUrl. DELETE on the same URL requests cancellation.",
+      "description": "An asynchronous operation resource (AIP-151) returned by GET on the Location URL. DELETE on the same URL requests cancellation.",
       "type": "object",
       "additionalProperties": true,
       "required": ["name", "done"],

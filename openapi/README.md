@@ -38,8 +38,8 @@ python3 openapi/scripts/validate.py        # requires pyyaml + jsonschema
   `rest-act:plugin/object` interface in `capabilities.interfaces` and targets a `plugin-object*` world.
 - **`components.x-restact-verbs`** — a map of reusable verb definitions referenced from operations.
 
-The extension also defines reusable response schemas: `asyncAccepted` (the `202` body —
-`callId`, `statusUrl`, `estimatedDurationSeconds`), `asyncOperation` (the AIP-151 pollable resource),
+The extension also defines reusable response schemas: `asyncAccepted` (the `202` body, the operation
+resource in its first state: `name`, `done`), `asyncOperation` (the AIP-151 pollable resource),
 and `problem` (RFC 9457 + `restact_code` / `restact_verb`).
 
 ## Constraints the schema enforces

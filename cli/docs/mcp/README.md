@@ -118,7 +118,7 @@ Unset keeps the default; an empty value is an error.
 
 ### Server
 
-- `RESTACT_MCP_HOST_URL`: the server to bridge. When neither this nor `RESTACT_MCP_HOSTS` is set,
+- `RESTACT_MCP_HOST_URL`: the server to bridge; a base URL, which may carry a path prefix. When neither this nor `RESTACT_MCP_HOSTS` is set,
   the URL comes from the selected `restact` context (`--context`, `--url`), and so does the token
   unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. With
   no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.

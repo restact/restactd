@@ -4,8 +4,8 @@ amends: [53, 126]
 summary: >-
   A compiled verb writes an object's binary value with set-bytes and set-bytes-at (feature
   object-binary-write). It is a binary PUT by the runs-as-caller principal: object write policy, no
-  property ACL, JSON types refused, the data plane's size cap, a storage quota charged to the frame
-  principal. set-bytes commits with the bound object's writes, set-bytes-at as set-at does.
+  property ACL, JSON types refused, the data plane's size cap, and the ADR-0152 storage residency
+  quota, charged to the row's owner. set-bytes commits with the bound object's writes, set-bytes-at as set-at does.
 ---
 # ADR-0160 — Verb-tier binary write: set-bytes and set-bytes-at
 
@@ -15,6 +15,8 @@ Access" and "Binary values" sections. Amends ADR-0053, which lists a
 verb's binary write as out of scope, and ADR-0126, which covers only the script tiers' reads. What a
 binary write fires is ADR-0157's and is not repeated here. **No `wit/`, x-restact schema or
 discovery-shape change beyond the one token.**
+
+Amended by [ADR-0152](0152-residency-storage-quota.md): the storage quota is the per-owner residency cap, charged to the row's `$owner`, and it replaces the per-node meter that D4 and D9 describe.
 
 ## Context
 
@@ -26,7 +28,7 @@ then made a `PUT`. The `object` interface now has `set-bytes(content-type, data)
 authority, which media types, which refusals, when the write commits, and what it costs against a
 quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm_exec.rs`,
 `blob_write_gate` and `check_blob_input` in `host/src/wasm_exec/data.rs`) and the tests that pin it
-(`host/src/blob_write_tests.rs`).
+(`host/src/tests/blob_write_tests.rs`).
 
 ## Decisions
 
@@ -139,7 +141,7 @@ quota. The decisions below restate the code (`set_bytes_value` in `host/src/wasm
   against the real locks.
 - A verb that writes in a loop pays for each call in storage quota, and its fuel and wall time bound the
   loop.
-- Tests: `host/src/blob_write_tests.rs` pins the refusal matrix, the authorization table against the
+- Tests: `host/src/tests/blob_write_tests.rs` pins the refusal matrix, the authorization table against the
   data plane's, both consistency levels, the debit, the trap reclaim and the advertised token, on both
   backends.
 - Docs: the authoring guide, the object-data guide, the HTTP API reference, the features table and the

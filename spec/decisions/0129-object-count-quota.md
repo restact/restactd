@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0129 — Per-principal object-count quota (restact#391)
 
+Amended by [ADR-0152](0152-residency-storage-quota.md): the per-owner tally gains a bytes dimension.
+
 Accepted 2026-10-27. Driven by restact#391. The scope: an
 object count, one environment variable, checked when an object is created, shipped before the
 open-source release; the byte ledger (restact#183) comes after the release. The design decisions:
