@@ -83,7 +83,6 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
             std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
             "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
         );
-        eprintln!("SKIP the PostgreSQL claim race test: RESTACT_DATABASE_URL unset");
         return None;
     };
     let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
@@ -167,7 +166,6 @@ async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
             std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
             "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
         );
-        eprintln!("SKIP the PostgreSQL pre-delete log test: RESTACT_DATABASE_URL unset");
         return;
     };
     let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());

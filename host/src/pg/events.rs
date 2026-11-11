@@ -485,7 +485,7 @@ impl EventTransport for PgEventTransport {
         match r {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event publish failed: {e}");
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "worker event republish failed: {e}");
                 Some(0)
             }
         }
