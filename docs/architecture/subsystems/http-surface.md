@@ -22,6 +22,7 @@ sources:
   - path: host/src/replay_floor.rs
   - path: host/src/http_util.rs
   - path: host/src/principal_inflight.rs
+  - path: host/src/body_budget.rs
   - path: host/src/site.rs
   - path: docs/http-api.md
   - path: spec/decisions/0001-url-verb-convention.md

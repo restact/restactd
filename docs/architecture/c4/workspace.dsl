@@ -16,6 +16,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
+                    body_budget = component "body_budget" "A per-node byte budget for buffered request bodies." "Rust module" "Component"
                     boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
@@ -189,6 +190,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_app_state_coordinator = restactd.host.app_state -> restactd.host.coordinator "uses" "" "Minor"
         r_app_state_executors = restactd.host.app_state -> restactd.host.executors "uses" "" "Minor"
         r_app_state_shared_state = restactd.host.app_state -> restactd.host.shared_state "uses" "" "Minor"
+        r_body_budget_lib = restactd.host.body_budget -> restactd.host.lib "uses" "" "Minor"
         r_boot_lib = restactd.host.boot -> restactd.host.lib "uses" "" "Minor"
         r_bootstrap_auth = restactd.host.bootstrap -> restactd.host.auth "uses" "" "Minor"
         r_bootstrap_install_layout = restactd.host.bootstrap -> restactd.host.install_layout "uses" "" "Minor"
@@ -509,6 +511,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostHttpSurface1" {
             include restactd.host.app_state
+            include restactd.host.body_budget
             include restactd.host.boot_error
             include restactd.host.cron
             include restactd.host.custom_routes

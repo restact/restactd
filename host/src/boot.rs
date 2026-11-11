@@ -365,6 +365,20 @@ pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// Parse a `u64` env var that refuses to start on a malformed value instead of falling back:
+/// unset is `default`, a whole number (surrounding whitespace allowed) is itself.
+pub(crate) fn env_u64_strict(key: &str, default: u64) -> Result<u64, String> {
+    let Some(raw) = std::env::var_os(key) else { return Ok(default) };
+    let raw = raw.to_string_lossy();
+    let v = raw.trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    Err(format!("{key}='{}' is not a whole number; refusing to start", crate::egress::escape_field(&raw)))
+}
+
 /// Is the boolean env var `key` truthy (`1`/`true`, case-insensitive)? The single source
 /// of truth for the host's on/off flags, so they all parse identically.
 pub(crate) fn env_bool(key: &str) -> bool {
