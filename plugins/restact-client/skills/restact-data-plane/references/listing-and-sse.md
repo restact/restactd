@@ -47,7 +47,7 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
   object now. A resume the edit cut starts with a `gap` that has no `missed`; refetch, then continue.
 - Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
   `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
-- Streams are capped in number (`503` past the cap) and in lifetime (the server
+- Streams are capped in number (`503` past the cap, or when the server cannot read its event log; retry) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
   `EventSource` does).
 - With eventing disabled server-side, the same request just returns the normal

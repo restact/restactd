@@ -1545,7 +1545,7 @@ fn claim_and_submit(
             Claim::Lost => continue,
             // The topic was deleted after the event in the shared log, which this node's own floor had not seen:
             // the skip is the read gate's, decided by the claim.
-            Claim::Refused => Err(decision.err().unwrap_or("pre-delete")),
+            Claim::Refused => Err("pre-delete"),
             Claim::Won => decision,
         };
         let slot = match decision {

@@ -144,7 +144,8 @@ that was running when the boundary was recorded.
   whose event's topic has a committed onDelete with a higher seq is decided without delivery, so no node
   delivers it even when its local bus has not yet seen the deletion. The log is read after the claim has
   locked the subscription's cursor rows and before it advances them, so a delete committed while the claim
-  waited is seen; the refused pair still advances the cursor.
+  waited is seen; the refused pair still advances the cursor. That log-only term is decided at the claim, after
+  the node's min gap and queue room, so a pair a node's min gap or full queue holds back is not reported as `pre-delete` by it.
 
   *The name.* `pre-delete` (approved with the ADR) reuses the vocabulary of `no-pre-delete-snapshot` and reads plainly in the
   log line. ADR-0146's codes (`quota`, `delegation-bound`, `application-error`, `internal`) do not apply

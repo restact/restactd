@@ -4178,7 +4178,8 @@ mod tests {
         let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
         let peer_seq = crate::events::EventTransport::publish(&*peer.event_transport, &del, "onDelete", "{}", Some(&set));
         assert!(peer_seq > 0, "setup: the peer committed its delete before the spawn");
-        pe.inner.event_bus().note_head(crate::events::EventTransport::head(&*pg.event_transport));
+        use crate::events::EventTransport as _;
+        pe.inner.event_bus().note_head(pg.event_transport.try_head().unwrap_or(0));
         invoke_with(&pe, started, go, |_bus| {});
         let del_names = replay_names(&pe, &del);
         assert!(del_names.iter().any(|n| n == "note"), "a delete before the spawn dropped the worker's events: {del_names:?}");

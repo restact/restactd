@@ -590,14 +590,11 @@ pub trait EventTransport: Send + Sync {
         let (events, missed) = self.replay(topic, after, max_events, max_bytes);
         (events, missed, 0)
     }
-    /// The newest committed seq now (`0` when unknown): what a stream that replays nothing takes at subscribe.
-    fn head(&self) -> u64 {
-        0
-    }
-    /// [`Self::head`], or `None` when the read failed: a stream that cannot learn its snapshot head is refused
-    /// rather than opened against a head of `0`, which would let a stale `onDelete` through.
+    /// The newest committed seq now, which a stream that replays nothing takes at subscribe; `None` when the read
+    /// failed, so a stream that cannot learn its snapshot head is refused rather than opened against a head of
+    /// `0`, which would let a stale `onDelete` through. A transport with no log reports `Some(0)`.
     fn try_head(&self) -> Option<u64> {
-        Some(self.head())
+        Some(0)
     }
     /// [`Self::publish`] unless `topic` was deleted after `mark`. `None` when dropped; `Some(0)` when the append
     /// failed. A transport whose delete can commit between the check and the append overrides this to hold one
@@ -1180,7 +1177,7 @@ impl EventBus {
     /// replay comes from the shared log). The replay starts at the topic's last deletion.
     #[cfg(test)]
     pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>, u64) {
-        let pre_head = self.transport.get().map_or(0, |t| t.head());
+        let pre_head = self.transport.get().map_or(0, |t| t.try_head().unwrap_or(0));
         let (replay, rx, missed, _head, _pre) = self.subscribe_snapshot(topic, after, true, pre_head);
         (replay, rx, missed)
     }

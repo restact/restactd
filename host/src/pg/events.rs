@@ -405,10 +405,6 @@ impl EventTransport for PgEventTransport {
         (events, missed)
     }
 
-    fn head(&self) -> u64 {
-        self.try_head().unwrap_or(0)
-    }
-
     fn try_head(&self) -> Option<u64> {
         let pool = self.backend.pool();
         let r: io::Result<i64> = self.backend.block(async move {
@@ -464,7 +460,7 @@ impl EventTransport for PgEventTransport {
             let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.map_err(to_io)?;
             if !deleted_since_on(&mut *tx, std::slice::from_ref(&t), mark).await?.is_empty() {
-                tx.rollback().await.map_err(to_io)?;
+                let _ = tx.rollback().await;
                 return Ok(None);
             }
             let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8, NULL)")
@@ -1936,8 +1932,8 @@ mod tests {
 
     /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
     /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
-    /// Half the claimers take the claim production takes, `claim_subscription_fires_on`, whose topic arm reads
-    /// the event log; the other half keep the no-topic claims, which share its insert arm.
+    /// Three of the twelve claimers (t in 3, 7, 11) take the claim production takes, `claim_subscription_fires_on`,
+    /// whose topic arm reads the event log; the rest keep the no-topic claims, which share its insert arm.
     /// Kills: a claim, single, batched or topic, that locks `subscription_cursors` before the tables the
     /// TRUNCATE takes first (`event_log`, `event_prune_marks`, `registrations`), on the hot path or on the
     /// insert arm.
@@ -1969,7 +1965,7 @@ mod tests {
                             let live = format!("s683k{}", (seq / 2) % 4);
                             if t % 2 == 1 {
                                 // Always an unregistered id beside a live one, so the insert arm races the
-                                // TRUNCATE too. Three of the four odd claimers carry the topic.
+                                // TRUNCATE too. Three of the six odd claimers carry the topic.
                                 if t % 4 == 1 {
                                     co.claim_subscription_fires(&[&live, "s683gone"], seq);
                                 } else {
@@ -2532,8 +2528,8 @@ mod tests {
             }
             self.inner.replay_head(topic, after, max_events, max_bytes)
         }
-        fn head(&self) -> u64 {
-            self.inner.head()
+        fn try_head(&self) -> Option<u64> {
+            self.inner.try_head()
         }
         fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
             self.inner.deleted_since(topics, mark)

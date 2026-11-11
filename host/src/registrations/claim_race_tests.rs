@@ -1,8 +1,8 @@
 //! A delete that commits between a subscription event's deletion check and its cross-node claim (PostgreSQL).
 //!
 //! The test holds the subscription's cursor row, which the claim's first statement updates, so the claim waits
-//! behind the delete the test commits from the holding transaction. A claim that decides the deletion in the
-//! same statement that advances the cursor sees it after the lock frees.
+//! behind the delete the test commits from the holding transaction. A claim that reads the log only after it
+//! holds the cursor rows sees that delete once the lock frees.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::await_holding_lock)]
 

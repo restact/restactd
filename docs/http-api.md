@@ -931,7 +931,8 @@ role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-che
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
 An event published before the topic's last deletion is skipped the same way with `reason=pre-delete`, checked
-before the read gate and on every node, even when the registrant can read the re-created object.
+before the read gate on a node that has seen the deletion, even when the registrant can read the re-created object.
+On PostgreSQL a deletion only the shared log knows is decided at the claim, after the node's min gap and queue room.
 An `onDelete` is checked against the read policy the object had when it was deleted, which the event carries
 with it on every store, PostgreSQL included. An `onDelete` that carries none is skipped. Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.

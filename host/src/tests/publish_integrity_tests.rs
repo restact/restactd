@@ -272,8 +272,11 @@ fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     assert_eq!(run(2), "ok:2", "a new invocation has its own total");
 }
 
-/// A transport whose head read always fails and whose log is otherwise empty.
-struct HeadDown;
+/// A transport whose head reads succeed while `good` is above zero and fail after, over an otherwise empty log.
+/// With one good read, the plain arm's passes, so a `?scope=subtree` stream is refused only by the subtree arm's own.
+struct HeadDown {
+    good: std::sync::atomic::AtomicUsize,
+}
 impl crate::events::EventTransport for HeadDown {
     fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
         0
@@ -282,7 +285,12 @@ impl crate::events::EventTransport for HeadDown {
         (Vec::new(), 0)
     }
     fn try_head(&self) -> Option<u64> {
-        None
+        use std::sync::atomic::Ordering::SeqCst;
+        // One thread reads this per request, so load-then-decrement is not racy.
+        (self.good.load(SeqCst) > 0).then(|| {
+            self.good.fetch_sub(1, SeqCst);
+            0
+        })
     }
     fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
         Some(Vec::new())
@@ -308,8 +316,10 @@ async fn a_stream_is_refused_when_the_head_read_fails() {
         crate::grants::test_router(st).oneshot(req)
     };
     assert_eq!(open(&st, "/v1/head503/t").await.unwrap().status(), StatusCode::OK, "control: a readable head opens the stream");
-    st.event_bus.set_transport(Arc::new(HeadDown));
-    for uri in ["/v1/head503/t", "/v1/head503/t?scope=subtree"] {
+    let down = Arc::new(HeadDown { good: Default::default() });
+    st.event_bus.set_transport(down.clone());
+    for (uri, good) in [("/v1/head503/t", 0), ("/v1/head503/t?scope=subtree", 1)] {
+        down.good.store(good, std::sync::atomic::Ordering::SeqCst);
         let resp = open(&st, uri).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
