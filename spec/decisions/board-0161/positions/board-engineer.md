@@ -1,7 +1,7 @@
 # Engineering Expert — position (Phase 1)
 
 Citation keys: **ADR** = `.claude/worktrees/fix-975/spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md`
-(6ea50f59); **plan** = `.superpowers/sdd/release-coord/975-plan.md`; **draft** =
+(6ea50f59); **plan** = `plan.md`; **draft** =
 `restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md`; **CR** = `975-critical-review.md`. Code
 lines are `origin/main` at a4f01255. The main checkout's local `main` (2782b37e) is 454 commits behind it, so line
 numbers taken from it are stale (see F11).

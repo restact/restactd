@@ -4,12 +4,12 @@ Convened by Chris Byrd. The output feeds the final plan that Nathan Byrd reviews
 
 ## Target
 - **The ADR:** `/home/chris/code/restact/.claude/worktrees/fix-975/spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md` (branch feat/975-http-verbs, commit 6ea50f59). It covers HTTP-shaped verbs and webhook verification in the reference host.
-- **The plan:** `/home/chris/code/restact/.superpowers/sdd/release-coord/975-plan.md`, with 26 tasks plus T4a and T7a, PR cuts, sizes, and recommendations on the draft's open items. Section 7 lists where the draft and the host disagree or the draft is silent.
+- **The plan:** `plan.md` (in this directory), with 26 tasks plus T4a and T7a, PR cuts, sizes, and recommendations on the draft's open items. Section 7 lists where the draft and the host disagree or the draft is silent.
 
 ## Materials
 - **The draft:** the HTTP Verbs extension draft, `/home/chris/code/restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md` (branch spec/975-http-verbs, stackumi/restact PR #90).
-- **The coordinator's critical review (F1–F10):** `/home/chris/code/restact/.superpowers/sdd/release-coord/975-critical-review.md`. The architect has already amended the ADR for it.
-- **Task tests and review notes:** in `/home/chris/code/restact/.superpowers/sdd/release-coord/`:
+- **The coordinator's critical review (F1–F10):** `critical-review.md` (in this directory). The architect has already amended the ADR for it.
+- **Task tests and review notes:** in the coordinator's working notes (not published):
   - T3: `975-t3-tests.md`, `975-t3-review.md`.
   - T4: `975-t4-tests.md`, `975-t4-review.md`.
   - T18: `975-t18-tests.md`, `975-t18-review.md`.
@@ -69,4 +69,4 @@ Convened by Chris Byrd. The output feeds the final plan that Nathan Byrd reviews
 3. Which draft sentences should go to PR #90? Plan section 7 lists the candidates.
 
 ## Facilitator
-The main session (release coordinator, session 53c705eb). Phase files are under `/home/chris/code/restact/.superpowers/sdd/release-coord/975-board/`.
+The main session (release coordinator, session 53c705eb). Phase files are in this directory.
