@@ -2484,14 +2484,22 @@ mod tests {
     /// The object `topic` exists and is public, a peer then publishes `LATE-A` and `LATE-B`, the owner changes
     /// the object's `$policy` (a mark above both, still readable by everyone), and the peer publishes
     /// `AFTER`. Nothing has reached this node's bus yet. Returns the node and the three events' seqs.
-    async fn late_node(pg: &crate::pg::PgBackends, topic: &str) -> (LateNode, [u64; 3]) {
+    async fn late_node(pg: &crate::pg::PgBackends, topic: &str, subscription: Option<&str>) -> (LateNode, [u64; 3]) {
         let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
         let bus = exec.event_bus();
         bus.set_transport(pg.event_transport.clone());
         let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
         Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+        if let Some(id) = subscription {
+            let rec = sub_rec(id, topic);
+            pg.store.put_registration(&rec).expect("put");
+            let regs = Arc::new(crate::registrations::RegState::new(pg.store.clone(), true, 1, 1000, 1000, 0));
+            regs.live.write().unwrap().insert(rec.id.clone(), rec);
+            st = crate::http_tests::with_regs(st, regs);
+        }
         assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
         let parent = topic.rsplit_once('/').map(|(p, _)| p).expect("a nested topic");
+        assert_eq!(http(&st, "PUT", &format!("/v1/{parent}"), r#"{"k":"anchor"}"#).await, axum::http::StatusCode::CREATED);
         let mut exact = open_stream(&st, &format!("/v1/{topic}")).await;
         let mut subtree = open_stream(&st, &format!("/v1/{parent}?scope=subtree")).await;
         // The streams are open past their replay once their keep-alive-free preamble has been read.
@@ -2519,7 +2527,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_late_drain_gives_an_exact_subscriber_a_gap_not_the_events_before_a_policy_change() {
         with_scratch_db(big_bounds(), |pg, _url| async move {
-            let (mut n, _) = late_node(&pg, "pglate/exact").await;
+            let (mut n, _) = late_node(&pg, "pglate/exact", None).await;
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &n.bus, &mut last_seen).await;
@@ -2540,7 +2548,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_late_drain_gives_a_subtree_subscriber_nothing_from_before_a_policy_change() {
         with_scratch_db(big_bounds(), |pg, _url| async move {
-            let (mut n, _) = late_node(&pg, "pglate/sub/x").await;
+            let (mut n, _) = late_node(&pg, "pglate/sub/x", None).await;
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
             deliver_since(&pool, &n.bus, &mut last_seen).await;
@@ -2560,13 +2568,8 @@ mod tests {
     async fn pg_a_late_drain_is_skipped_by_a_verb_subscription_as_not_readable() {
         use tracing_subscriber::layer::SubscriberExt as _;
         with_scratch_db(big_bounds(), |pg, _url| async move {
-            let (n, seqs) = late_node(&pg, "pglate/sub2/x").await;
+            let (n, seqs) = late_node(&pg, "pglate/sub2/x", Some("s1278late")).await;
             let st = n.st.clone();
-            let rec = sub_rec("s1278late", "pglate/sub2/x");
-            pg.store.put_registration(&rec).expect("put");
-            let regs = Arc::new(crate::registrations::RegState::new(pg.store.clone(), true, 1, 1000, 1000, 0));
-            regs.live.write().unwrap().insert(rec.id.clone(), rec.clone());
-            let st = crate::http_tests::with_regs(st, regs);
             let mut tap = n.bus.tap_subscribe();
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
