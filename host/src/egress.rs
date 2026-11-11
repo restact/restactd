@@ -1585,7 +1585,7 @@ fn audit(
 /// `principal` — a caller that predates ADR-0100), and ADR-0100's guest
 /// `host.log` line's MESSAGE field (`wasm_exec.rs`) — the one ADR-0100 field
 /// still on this escaper, because it is that line's last, free-form field.
-/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `lib.rs`,
+/// Every other ADR-0100 field (`access_log`'s `path`/`subject` in `server/access_log.rs`,
 /// the guest line's route and its drop marker's route in `wasm_exec.rs` /
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
 /// interpolates) moved to [`escape_field`] in fix round 2.
@@ -1665,7 +1665,7 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// spaces and read each field at its FIRST occurrence — true now, not
 /// merely "unsplittable" (ADR-0100 D10's superseded wording).
 ///
-/// Applied at: `access_log`'s `path=`/`subject=` (`lib.rs`, the one place
+/// Applied at: `access_log`'s `path=`/`subject=` (`server/access_log.rs`, the one place
 /// every `access ` line is built — every call site inherits it), the guest
 /// `host.log` line's `<route>` and its drop marker's `route=`
 /// (`wasm_exec.rs`, `guest_log.rs` — the MESSAGE stays on

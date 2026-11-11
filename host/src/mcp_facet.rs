@@ -1,7 +1,7 @@
 //! The optional remote MCP facet (ADR-0093, feature token `mcp-facet`).
 //!
 //! An env-gated (`RESTACT_MCP=1`, off by default) MCP server mounted at `/mcp` on
-//! the host's OWN axum router (`build_router`/`mount`, called from `lib.rs`) —
+//! the host's OWN axum router (`build_router`/`mount`, called from `server/router.rs`) —
 //! no second port, no second process, no separate credential. Implementation
 //! vehicle: `rmcp` 3.1.x's `StreamableHttpService`, a `tower::Service` nested
 //! directly into the router (D1).

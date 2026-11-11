@@ -378,7 +378,7 @@ pub enum LogFormat {
 /// `telemetry.rs` (D1's structural pin). `is_worker` is the one field whose
 /// underlying `RESTACT_WORKER` variable IS re-read outside this module, at
 /// the four pre-existing call sites D1's pin names as unchanged
-/// (`lib.rs` ×2, `wasm_exec.rs` ×1, `egress.rs` ×1) — those predate this
+/// (`lib.rs` ×1, `boot.rs` ×1, `wasm_exec.rs` ×1, `egress.rs` ×1) — those predate this
 /// struct and are untouched by it.
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
@@ -406,14 +406,14 @@ pub struct TelemetryConfig {
 
 /// The single accessor for the `RESTACT_WORKER` env var inside this module
 /// (D1's structural pin (i) — this file names that variable exactly once).
-/// The four pre-existing reads elsewhere (`lib.rs` ×2, `wasm_exec.rs` ×1,
+/// The four pre-existing reads elsewhere (`lib.rs` ×1, `boot.rs` ×1, `wasm_exec.rs` ×1,
 /// `egress.rs` ×1) are untouched by this increment.
 pub(crate) fn is_worker() -> bool {
     std::env::var_os("RESTACT_WORKER").is_some()
 }
 
 /// ADR-0100 C.8 (D9) — entered once, at the start of the `RESTACT_WORKER`
-/// child's request handling (`lib.rs::run_worker`), so every span the
+/// child's request handling (`worker.rs::run_worker`), so every span the
 /// worker's own execution creates gets a real (locally-assigned) trace id
 /// for stderr correlation — even though the worker builds no exporter and
 /// joins no trace (D9: "inert as a trace hop in phase 1"). If the parent set
@@ -765,7 +765,7 @@ pub fn outbound_traceparent() -> Option<String> {
 /// ADR-0100 D7/D8 — a strictly-parsed W3C `traceparent` header value: exactly
 /// `00-<32 lowercase hex>-<16 lowercase hex>-<2 hex>`, neither id all-zero,
 /// no trailing data. Feature-independent (plain string grammar, no
-/// OpenTelemetry type touched) so every call site in `lib.rs` can validate a
+/// OpenTelemetry type touched) so every call site in `server/dispatch.rs` can validate a
 /// header without itself naming an OTel type (D1).
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -973,8 +973,8 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// simply the module path of its call site, `concat!(module_path!(),
 /// "::facade")` evaluated here in the PARENT module, `restactd::telemetry`
 /// — and (2) any event explicitly targeted at `restact.<area>` (today
-/// `restact.access`, `lib.rs`'s `TARGET_ACCESS`, and `restact.sse`,
-/// `lib.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
+/// `restact.access`, `server/access_log.rs`'s `TARGET_ACCESS`, and `restact.sse`,
+/// `sse.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
 /// EXCEPT the reserved guest-log target (`facade::TARGET_GUEST`), excluded
 /// BY NAME even though it is `restact.`-prefixed (D6: the guest-log target
 /// must be excluded structurally ahead of stage C ever minting it, never
@@ -4254,7 +4254,7 @@ fn now_rfc3339() -> String {
 
 /// ADR-0100 B.5 — the in-memory capture `Layer` router-level span-tree tests
 /// compose alongside a real subscriber (`tracing_subscriber::registry().with(...)`).
-/// `#[cfg(test)]`-gated at this declaration, exactly like `lib.rs`'s own
+/// `#[cfg(test)]`-gated at this declaration, exactly like `tests.rs`'s own
 /// `#[cfg(test)] mod http_tests;` — never compiled into a non-test build.
 /// `allow(dead_code)` at the module boundary (not inside the pinned file
 /// itself, which this task's brief holds unedited): `parent`/`parent_name`
@@ -4618,7 +4618,7 @@ mod tests {
             "restact.worker at warn must be admitted (restact.=info admits every level AT and \
              above info, and warn > info): {text:?}"
         );
-        // restact.sse is emitted at DEBUG in production (`lib.rs`'s
+        // restact.sse is emitted at DEBUG in production (`sse.rs`'s
         // `TARGET_SSE` read), below the `restact.=info` floor — included
         // here only to show the floor is real, not a rubber-stamp target
         // match with no level component.

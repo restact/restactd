@@ -16,7 +16,7 @@
 //! - The redeem's code-expiry check reads the clock only through
 //!   `grants::code_clock_now()`, so a test moves it without a 120 s sleep.
 //! - `grants::parse_delegation_switch` and `grants::boot_delegation_switch` are
-//!   the pure/boot halves of `RESTACT_DELEGATION` (`lib.rs` calls the second
+//!   the pure/boot halves of `RESTACT_DELEGATION` (`boot.rs` calls the second
 //!   before it serves a request and refuses to boot on `Err`).
 //! - A superseded client secret is remembered as a LIST (D3: "one of this
 //!   grant's superseded secrets"), so a secret two rotations old still revokes.

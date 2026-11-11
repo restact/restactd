@@ -194,7 +194,7 @@ impl HttpJwksProvider {
         // per MIN_REFETCH_SECS). `timeout_global` is an overall deadline, applied to
         // every read, so a slow-drip response cannot outlast it.
         //
-        // F1 item 6: never follow a redirect. `secure_jwks_url` (`lib.rs`)
+        // F1 item 6: never follow a redirect. `secure_jwks_url` (`boot.rs`)
         // validates only the CONFIGURED url — the first hop — so a followed
         // redirect would fetch keys from a target that check never saw. The
         // JWKS URL is operator-configured and has no legitimate need to
@@ -950,7 +950,7 @@ mod tests {
 
     // ---- F1 item 6: the JWKS fetch must not follow redirects ----------------
     //
-    // `jwks_url_is_secure` (`lib.rs`) only ever validates the CONFIGURED URL —
+    // `jwks_url_is_secure` (`boot.rs`) only ever validates the CONFIGURED URL —
     // the first hop. If the HTTP client itself followed redirects, a
     // secure-looking `https://` (or loopback `http://`) JWKS URL could 302 to
     // an attacker-controlled, unvalidated target and the secure-URL check

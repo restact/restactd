@@ -844,10 +844,13 @@ fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
     // egress.rs=1 — NOT counting process_exec.rs's unrelated
     // `cmd.env("RESTACT_WORKER", "1")` WRITE, which the brief's D1 citation
     // does not include in "reads").
+    // `run` stays in lib.rs; `env_wants_cross_process_locks` moved to boot.rs. The total is unchanged.
     let lib_count = read_src("src/lib.rs").matches("\"RESTACT_WORKER\"").count();
+    let boot_count = read_src("src/boot.rs").matches("\"RESTACT_WORKER\"").count();
     let wasm_exec_count = read_src("src/wasm_exec.rs").matches("\"RESTACT_WORKER\"").count();
     let egress_count = read_src("src/egress.rs").matches("\"RESTACT_WORKER\"").count();
-    assert_eq!(lib_count, 2, "lib.rs's pre-existing RESTACT_WORKER reads must stay at 2");
+    assert_eq!(lib_count, 1, "lib.rs's `run` keeps one RESTACT_WORKER read");
+    assert_eq!(boot_count, 1, "boot.rs's `env_wants_cross_process_locks` carries the other RESTACT_WORKER read");
     assert_eq!(
         wasm_exec_count, 1,
         "wasm_exec.rs's pre-existing RESTACT_WORKER read must stay at 1"

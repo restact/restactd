@@ -1,7 +1,7 @@
 //! ADR-0158 (restactd#1278): event replay stops at an authorization change, and a deleted marked
 //! anchor leaves a tombstone.
 //!
-//! The executor and `AppState` share one event bus, as `lib.rs` wires them, so a data-plane write
+//! The executor and `AppState` share one event bus, as `server/serve.rs` wires them, so a data-plane write
 //! publishes its lifecycle event on the bus the SSE route replays and the write's mark is read from
 //! that same bus. alice owns every object, bob is a named reader, carol a reown target, `op` the
 //! `RESTACT_ADMIN_REOWN` operator. The loops run Mem, Fs and (with `RESTACT_DATABASE_URL`) PostgreSQL

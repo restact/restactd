@@ -539,7 +539,7 @@ async fn d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_ma
 // D5 - read-only at every edge
 // =========================================================================
 
-/// DELEG-READONLY on the data plane (`enforce_object_scope`, lib.rs ~3177). Under a
+/// DELEG-READONLY on the data plane (`enforce_object_scope`, `sub_tokens.rs`). Under a
 /// read-only grant: GET, HEAD and `?meta=` facet reads are served; PUT, PATCH,
 /// DELETE and POST are `403` `delegation-bound`, including a `$policy` write and
 /// a write to a path the subject does not own or that does not exist. The refusal
@@ -623,7 +623,7 @@ async fn deleg_write_grant_is_still_under_the_ceiling() {
     }
 }
 
-/// The verb arm (lib.rs ~3391, `deny_unscoped` site): under a read-only grant a
+/// The verb arm (`server/dispatch.rs`, `deny_unscoped` site): under a read-only grant a
 /// function `GET` is served; an ACTION invocation and every `:verb/<property>`
 /// write (code, policy, props, rollback) is `403` `delegation-bound`, even
 /// where ordinary policy would answer differently (the native verbs here are owned
@@ -732,7 +732,7 @@ async fn deleg_registrations_list_allowed_create_and_delete_are_changes() {
     }
 }
 
-/// `GET /v1` (lib.rs ~2703): the listing is a READ. A delegated token (read-only or
+/// `GET /v1` (`server/dispatch.rs`): the listing is a READ. A delegated token (read-only or
 /// write) lists the SUBJECT's readable objects, and the host does not refuse it
 /// (pinned: the sub-token refusal does not extend). Kills: a blanket
 /// `deny_unscoped`-style refusal copied onto the listing site.
@@ -887,7 +887,7 @@ async fn m8_mcp_facet_follows_its_routers_recognition() {
     }
 }
 
-/// Embedder custom routes (lib.rs ~1902). The handler never runs under a delegated
+/// Embedder custom routes (`custom_routes.rs`). The handler never runs under a delegated
 /// token (read-only or write grant): `403` `delegation-bound`. Control: the subject's
 /// own bearer reaches it. Kills: the custom-route guard.
 #[tokio::test(flavor = "multi_thread")]

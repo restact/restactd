@@ -109,7 +109,7 @@ fn js_auth_state() -> Arc<AppState> {
 
 /// A fresh JS-capable state with a trusted forwarded-identity header
 /// (`X-Spans-Subject`) configured, no bearer secret — so the auth chain's
-/// FIRST source (`principal_from_trusted_headers`, `lib.rs` ADR-0026) wins.
+/// FIRST source (`principal_from_trusted_headers`, `edge_auth.rs` ADR-0026) wins.
 fn js_trusted_header_state() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -364,7 +364,7 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 // embedder route's `http.route`, parameterized/checked over BOTH the
 // site-off and site-on modes (D7: the fallback changes which closure
 // answers but stays outside the span layer either way, so the span shape
-// must be identical). Uses `crate::build_router_with` (lib.rs, next to
+// must be identical). Uses `crate::build_router_with` (`server/router.rs`, next to
 // `build_router`; see its doc comment and the block comment above
 // `adr0106_send` in `http_tests.rs`): it mounts the site only when
 // `builtin_site` is `true`, so `/` is free by default and the
@@ -443,7 +443,7 @@ async fn adr0106_embedder_get_slash_records_http_route() {
 // ═════════════════════════════════════════════════════════════════════════
 // 1b. ADR-0100 D4 "one trace per inbound HTTP request":
 //     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
-//     doc-site fallback only — `lib.rs`'s router applies
+//     doc-site fallback only — `server/router.rs`'s router applies
 //     `http_server_span_middleware` at the outermost router layer, so
 //     `GET /v1`, `GET /operations/{id}`, and every static management route
 //     (`/v1/modules`, `/v1/schedules`, …) get exactly one http.server span.
@@ -757,7 +757,7 @@ async fn auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1b'. `http.request.method`/`url.scheme` (`http_server_span_middleware`,
-//     `lib.rs`) are derived onto their closed sets via the facade
+//     `server/middleware.rs`) are derived onto their closed sets via the facade
 //     (`http_method`/`url_scheme`) before ever reaching a span field —
 //     semconv requires an unknown method to fall back to `_OTHER`, and D4
 //     marks both attributes "span, metric" (an unbounded, attacker-chosen
@@ -888,7 +888,7 @@ async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
 // 1c. `server.address` is recorded ONLY when the
 //     Host header parses as `host[:port]`, ≤ 253 bytes total; otherwise the
 //     FIELD IS ABSENT (never a truncated or malformed value), validated by
-//     `http_server_span_middleware` (`lib.rs`) via the facade's
+//     `http_server_span_middleware` (`server/middleware.rs`) via the facade's
 //     `server_address` before it ever reaches a span field; the "present"
 //     pin below is a paired control for the two "absent" pins.
 // ═════════════════════════════════════════════════════════════════════════
@@ -1714,8 +1714,8 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
             // Inline `#[cfg(test)] mod … {` blocks, like the excluded test
             // files, assert against the facade's OUTPUT (e.g.
             // `process_exec.rs`'s worker-exit tests) and are skipped —
-            // production code before AND after such a block (`lib.rs` has
-            // `handle_v1` below one) stays policed. The block is recognised
+            // production code before AND after such a block (`server/dispatch.rs` has
+            // `handle_v1` above one) stays policed. The block is recognised
             // ONLY at column 0 (attribute, `mod` line, and the closing `}`
             // alone on its line), the shape rustfmt gives a top-level item;
             // braces are deliberately NOT counted, because a `"{"` string
@@ -3630,7 +3630,7 @@ async fn b6_step0_span_volume_get_v1_listing_of_fifty_objects() {
 // `TARGET_GUEST_AUDIT_EGRESS`/`TARGET_GUEST_AUDIT_LLM`) did NOT exist when
 // this test-engineer dispatch wrote the two tests below, BEFORE the
 // implementer ran. `mod spans_tests` compiles under EVERY `cargo test`
-// invocation (`#[cfg(test)]` on the declaration in `lib.rs`, not gated per
+// invocation (`#[cfg(test)]` on the declaration in `tests.rs`, not gated per
 // test file), so a compile-time reference to a missing `pub(crate) const`
 // here would have failed to build the WHOLE crate's test target — blocking
 // every other test in the tree, not only this cluster's pins. Bare string
@@ -3819,7 +3819,7 @@ fn export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0100 B.6 cluster 6 (`lib.rs`'s boot/auth/lifecycle diagnostics):
+// ADR-0100 B.6 cluster 6 (`boot.rs`'s, `edge_auth.rs`'s and `server/serve.rs`'s boot/auth/lifecycle diagnostics):
 // three NEW
 // host targets — `TARGET_BOOT` ("restact.boot", startup configuration
 // lines), `TARGET_LIFECYCLE` ("restact.lifecycle", shutdown/drain), and

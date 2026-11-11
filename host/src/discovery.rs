@@ -1084,7 +1084,7 @@ mod tests {
 
         // Configured (BOTH halves — AppState.egress discovery reads, and the
         // underlying executor's ExecCtx.egress the upload gate reads;
-        // production wires the same Arc into both, `lib.rs`'s `serve()`):
+        // production wires the same Arc into both, `server/serve.rs`'s `serve()`):
         // the token appears with NO verb deployed yet.
         let configured = crate::tests::http_tests::fresh_state_egress_configured();
         assert!(
