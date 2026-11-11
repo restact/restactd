@@ -97,6 +97,84 @@ async fn http_upload_of_a_component_importing_response_is_403_disallowed_import(
     }
 }
 
+// ---- the stub `request`/`response` behaviour, driven through a real guest and the linker ----
+
+/// A component that imports `response.set-status`, calls it with a status the stub refuses, drops
+/// the returned error, then runs `after`. It is linked through `ctx.linker`, which skips the deploy
+/// gate (the upload refusal is tested above).
+fn calls_set_status_then(after: &str) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(component
+  (import "rest-act:plugin/response@0.1.0" (instance $resp
+    (type $e (record (field "code" string) (field "message" string)))
+    (export "invocation-error" (type $e2 (eq $e)))
+    (export "set-status" (func (param "status" u16) (result (result (error $e2)))))))
+  (core module $mem
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 512))
+  (core instance $mi (instantiate $mem))
+  (alias export $resp "set-status" (func $set))
+  (core func $lowered (canon lower (func $set) (memory (core memory $mi "memory")) (realloc (core func $mi "realloc"))))
+  (core instance $r (export "set-status" (func $lowered)))
+  (core module $m
+    (import "m" "memory" (memory 1))
+    (import "r" "set-status" (func $ss (param i32 i32)))
+    (func (export "invoke") (param i32 i32) (result i32)
+      i32.const 201
+      i32.const 256
+      call $ss
+      {after}
+      i32.const 0))
+  (core instance $i (instantiate $m (with "m" (instance $mi)) (with "r" (instance $r))))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $mi "memory")) (realloc (core func $mi "realloc")))))"#
+    ))
+    .expect("fixture is valid WAT")
+}
+
+fn run(bytes: &[u8], fuel: u64) -> std::result::Result<Vec<u8>, InvokeError> {
+    let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
+    let component = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
+    let ip = exec.ctx.linker.instantiate_pre(&component).expect("the linker defines response");
+    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
+    let state = super::store_read_fault_tests::frame(&exec, "alice");
+    instantiate_and_call(&exec.ctx.engine, &pre, state, 100, exec.ctx.tick_ms, fuel, Vec::new()).0
+}
+
+#[test]
+fn a_refused_setter_is_sticky_even_when_the_verb_swallows_it() {
+    let (status, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then(""), 1_000_000).expect_err("sticky refusal"));
+    assert_eq!((status.as_u16(), code.as_str()), (500, "invalid-verb-response"), "{detail}");
+    assert!(detail.contains("response.setStatus") && detail.contains("http=true"), "{detail}");
+}
+
+#[test]
+fn a_trap_or_a_limit_wins_over_the_sticky_refusal() {
+    let (_, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then("unreachable"), 1_000_000).expect_err("trap"));
+    assert_ne!(code, "invalid-verb-response", "a trap outcome wins: {detail}");
+    let (_, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then("(loop $l br $l)"), 100_000).expect_err("fuel"));
+    assert_eq!(code, "cpu-budget", "a limit outcome wins: {detail}");
+}
+
+#[test]
+fn request_method_is_the_kinds_and_header_refuses_every_name_boundedly() {
+    use super::rest_act::plugin::request::Host as _;
+    let (_store, exec) = super::store_read_fault_tests::setup_on(Arc::new(MemStore::new()));
+    let mut st = super::store_read_fault_tests::frame(&exec, "alice");
+    assert_eq!(st.method(), "POST");
+    st.kind = VerbKind::Function;
+    assert_eq!(st.method(), "GET");
+    let e = st.header("x-api-key".into()).expect_err("every name is refused");
+    assert_eq!(e.code, "invalid-input");
+    assert!(e.message.contains("x-api-key") && e.message.contains("request_headers"), "{}", e.message);
+    let long = "é".repeat(5 * 1024);
+    let e = st.header(long).expect_err("refused");
+    assert!(e.message.len() < 400, "the echoed name is bounded: {} bytes", e.message.len());
+}
+
 fn wit_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("wit")
 }

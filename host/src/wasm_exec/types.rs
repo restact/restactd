@@ -69,9 +69,9 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
 }
 
-/// Does this import set declare the HTTP `request` or `response` interface (ADR-0161)?
-pub(crate) fn declares_http(imports: &[String]) -> bool {
-    imports.iter().any(|i| i.starts_with("rest-act:plugin/request") || i.starts_with("rest-act:plugin/response"))
+/// Is this one import the HTTP `request` or `response` interface?
+pub(crate) fn is_http_import(import: &str) -> bool {
+    import.starts_with("rest-act:plugin/request") || import.starts_with("rest-act:plugin/response")
 }
 
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's

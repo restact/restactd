@@ -11002,7 +11002,7 @@ async fn js_data_properties_shared_instance_final() {
 // world imports llm" is a per-component, compile-time fact there. For a
 // SOURCE-LANGUAGE (js/py) verb it is NOT: every script verb of a language
 // shares ONE runner, and from this task on that runner's own world is the
-// superset (`plugin-object-compose-event-llm`) for EVERY verb of that
+// superset (`plugin-object-compose-event-llm-http-handler`) for EVERY verb of that
 // language — function, view, and action alike, regardless of what that
 // verb's own source does. `deploy_source`'s own scope note
 // (`host/src/wasm_exec/deploy.rs`, at `validate_function_llm_purity` and
@@ -11838,8 +11838,8 @@ async fn a_verb_on_the_current_runner_has_the_llm_global() {
 ///
 /// Replaced with a POSITIVE pin against files every checkout has, however
 /// shallow: the committed `wit/llm.wit` declares the world that imports
-/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets that
-/// exact world. [`a_verb_on_the_current_runner_has_the_llm_global`] above
+/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets a world
+/// that includes it. [`a_verb_on_the_current_runner_has_the_llm_global`] above
 /// pins the DYNAMIC half (the built artifact actually exposes the
 /// global); this pins the STATIC half (the source declares the import) —
 /// together they cover presence tracking the runner, not the script,
@@ -11862,7 +11862,12 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
         .expect("read the current js-runner Cargo.toml");
     assert!(
         current_manifest.contains(r#"world = "plugin-object-compose-event-llm-http-handler""#),
-        "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
+        "the CURRENT js-runner manifest must target the superset world that includes the llm-importing one; got:\n{current_manifest}"
+    );
+    let http_wit = std::fs::read_to_string(root.join("wit/http.wit")).expect("read wit/http.wit");
+    assert!(
+        http_wit.contains("include plugin-object-compose-event-llm;"),
+        "wit/http.wit's superset world must include the llm-importing world; got:\n{http_wit}"
     );
 }
 

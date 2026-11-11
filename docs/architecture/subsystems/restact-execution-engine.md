@@ -20,6 +20,7 @@ sources:
   - path: wit/identity.wit
   - path: wit/event.wit
   - path: wit/llm.wit
+  - path: wit/http.wit
   - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md

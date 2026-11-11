@@ -149,8 +149,10 @@ const REGISTERED_CODES: &[&str] = &[
     "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
     "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
     "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
+    // The HTTP-verbs draft's response code.
+    "invalid-verb-response",
     // Core and connectors codes (restact#1088).
-    "unavailable", "internal", "invalid-verb-response", "unsupported-language", "payload-too-large", "cancelled",
+    "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
     "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
     "egress-blocked-address", "egress-connector-invalid", "egress-bounds-exceeded",
     "egress-redirect-refused", "egress-upstream-error", "connector-birth-ungoverned",

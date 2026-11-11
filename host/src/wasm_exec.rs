@@ -101,15 +101,17 @@ use frame::{
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
-// The host binds the SUPERSET world (host + compose + object + event + llm), so
-// it can instantiate verbs built against any of `plugin`, `plugin-compose`,
+// The host binds the SUPERSET world (host + compose + object + event + llm + request +
+// response), so it can instantiate verbs built against any of `plugin`, `plugin-compose`,
 // `plugin-object`, `plugin-object-compose`, `plugin-object-event`,
-// `plugin-object-compose-event`, `plugin-llm`, or `plugin-object-llm`: Wasmtime
+// `plugin-object-compose-event`, `plugin-llm`, `plugin-object-llm`, or the other `*-http-handler`
+// worlds (ADR-0161): Wasmtime
 // only wires the imports a component actually declares, so a verb that imports
 // neither `compose` nor `object` nor `event` nor `llm` simply never has them
 // linked — deny-by-default falls out for free. ADR-0095 renamed the bound
 // superset world from `plugin-object-compose-event` to
-// `plugin-object-compose-event-llm` — additive, so every
+// `plugin-object-compose-event-llm`, and ADR-0161 added `request` and `response` as
+// `plugin-object-compose-event-llm-http-handler` — additive, so every
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm-http-handler",
@@ -3628,20 +3630,6 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
     None
 }
 
-/// llm.complete — one bounded, synchronous, text-only model completion through a
-// governed connector object (ADR-0095). Linked only for a verb whose world
-// imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
-// down the tree like `compose`/`object`/`event`; D1 rule 2), refused for a
-// `function` frame (D4.1 — checked in `llm_refusal` AHEAD of the grant as of
-// fix round 1/I-1: for a wasm-COMPONENT verb this is belt-and-braces, since
-// deploy's `validate_function_llm_purity` already refuses a `function` that
-// DECLARES `llm`; for a SOURCE-LANGUAGE verb, whose shared runner world
-// carries no per-verb deploy-time signal — ADR-0095 amendment item 9 — this
-// arm is the sole D4.1 producer, firing unconditionally for `Function` kind
-// regardless of the grant), refused under process isolation (D7), refused
-// past the D3 per-tree call cap, and otherwise dispatched for real through
-// `crate::llm::complete` — the SAME `egress::send` machinery a
-// mediated HTTP call uses, never a second HTTP path.
 /// `request` and `response` for a verb that is not an HTTP verb (ADR-0161 D6): `method()` is the
 /// kind's method, `header()` refuses every name, and a setter is refused for the rest of the frame.
 impl rest_act::plugin::request::Host for HostState {
@@ -3649,9 +3637,15 @@ impl rest_act::plugin::request::Host for HostState {
         self.kind.method().to_string()
     }
     fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
+        // The name is the guest's, so the echo is bounded: the tree keeps each distinct detail.
+        let mut end = name.len().min(64);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let shown = &name[..end];
         Err(ie(
             "invalid-input",
-            format!("request.header('{name}') is available only to a verb that declares the header in request_headers"),
+            format!("request.header('{shown}') is available only to a verb that declares the header in request_headers"),
         ))
     }
 }
@@ -3676,6 +3670,20 @@ impl rest_act::plugin::response::Host for HostState {
     }
 }
 
+/// llm.complete — one bounded, synchronous, text-only model completion through a
+// governed connector object (ADR-0095). Linked only for a verb whose world
+// imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
+// down the tree like `compose`/`object`/`event`; D1 rule 2), refused for a
+// `function` frame (D4.1 — checked in `llm_refusal` AHEAD of the grant as of
+// fix round 1/I-1: for a wasm-COMPONENT verb this is belt-and-braces, since
+// deploy's `validate_function_llm_purity` already refuses a `function` that
+// DECLARES `llm`; for a SOURCE-LANGUAGE verb, whose shared runner world
+// carries no per-verb deploy-time signal — ADR-0095 amendment item 9 — this
+// arm is the sole D4.1 producer, firing unconditionally for `Function` kind
+// regardless of the grant), refused under process isolation (D7), refused
+// past the D3 per-tree call cap, and otherwise dispatched for real through
+// `crate::llm::complete` — the SAME `egress::send` machinery a
+// mediated HTTP call uses, never a second HTTP path.
 impl rest_act::plugin::llm::Host for HostState {
     fn complete(
         &mut self,

@@ -36,7 +36,7 @@ The world a verb is built against is its capability manifest.
 | `plugin-object-compose-event` | `plugin-object-compose` + gated `event` | Data access, composition and events. |
 | `plugin-llm` | `plugin` + gated `llm` | A verb that makes bounded model completions through a configured connector. |
 | `plugin-object-llm` | `plugin-object` + gated `llm` | A data verb that also makes model completions. |
-| `plugin-object-compose-event-llm` | `plugin-object-compose-event` + gated `llm` | Every capability. The reference host binds this superset, so a verb built against any narrower world still links. |
+| `plugin-object-compose-event-llm` | `plugin-object-compose-event` + gated `llm` | Every capability except HTTP verbs. The reference host binds the HTTP superset, which includes this world, so a verb built against any narrower world still links. |
 
 No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. A verb that does not import a capability
 cannot reach it. Targeting `plugin-compose` is itself the composition declaration: the host links

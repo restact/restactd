@@ -435,7 +435,7 @@ impl WasmtimeExecutor {
         // ADR-0161 D2/D6: the host does not advertise `verb-http-handler`, so these imports are
         // not granted. Wasm components only: a script verb's declared imports are the shared
         // runner's superset world.
-        if let Some(bad) = imports.iter().find(|i| declares_http(std::slice::from_ref(i))) {
+        if let Some(bad) = imports.iter().find(|i| is_http_import(i)) {
             return Err(DeployError::DisallowedImport(bad.clone()));
         }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
