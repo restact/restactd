@@ -1470,6 +1470,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if admitted.is_empty() {
                     return Ok(());
                 }
+                let read_props = crate::replay_floor::ReadProps::of(&fresh);
                 for (n, v) in admitted {
                     match v {
                         Some(v) => {
@@ -1487,6 +1488,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     fresh
                         .entry("$owner".to_string())
                         .or_insert_with(|| principal.label().to_string().into());
+                }
+                // ADR-0158 D11: a change to a property the object's own `prop:` read matcher names moves its
+                // replay floor, in this same write.
+                if read_props.changed_in(&fresh) {
+                    if let Err(e) = ctx.stamp_prop_replay_floor(&d.object_path, &mut fresh) {
+                        claim = Some(e);
+                        return Ok(());
+                    }
                 }
                 // M1c (restact#295): the per-object size caps, on the merged result
                 // (including the stamped `$owner`), checked before anything is
@@ -1733,6 +1742,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
             };
             let created = fresh.is_empty();
+            let read_props = crate::replay_floor::ReadProps::of(&fresh);
             let mut merged = fresh;
             let incoming: crate::store::Attrs = p
                 .written
@@ -1862,6 +1872,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 }
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
+                }
+                // ADR-0158 D11: a changed `prop:` read property moves the replay floor, in the same batch.
+                if read_props.changed_in(&merged) {
+                    ctx.stamp_prop_replay_floor(op, &mut merged)?;
                 }
                 // ADR-0109 D10: committed with the batch below, in the same map.
                 crate::provenance::stamp(
@@ -5057,6 +5071,11 @@ impl WasmtimeExecutor {
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
         self.ctx.event_bus.clone()
+    }
+
+    /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
+    pub fn replace_pending_replay_floor(&self, object_path: &str) {
+        self.ctx.replace_pending_replay_floor(object_path);
     }
 
     /// Test-only seam (mirrors `set_secrets_mount_pattern`/
