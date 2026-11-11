@@ -2497,9 +2497,11 @@ mod tests {
 
     /// The real transport, except that the first replay statement first commits the armed delete: the stream's
     /// receiver already exists when it commits and the replay runs after it.
+    type Commit = Box<dyn FnOnce(&PgEventTransport) + Send>;
+
     struct CommitBeforeReplay {
         inner: Arc<PgEventTransport>,
-        armed: std::sync::Mutex<Option<Box<dyn FnOnce(&PgEventTransport) + Send>>>,
+        armed: std::sync::Mutex<Option<Commit>>,
     }
 
     impl EventTransport for CommitBeforeReplay {

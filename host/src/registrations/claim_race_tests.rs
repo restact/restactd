@@ -4,6 +4,8 @@
 //! behind the delete the test commits from the holding transaction. A claim that decides the deletion in the
 //! same statement that advances the cursor sees it after the lock frees.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::await_holding_lock)]
+
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
