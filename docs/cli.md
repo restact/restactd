@@ -105,7 +105,7 @@ restact rm notes/x --yes
 
 ## Choosing the server
 
-The target comes from the first of these that is set:
+The target is a base URL and may carry a path prefix. It comes from the first of these that is set:
 
 1. `--url`
 2. `--context`

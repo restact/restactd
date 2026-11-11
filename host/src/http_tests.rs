@@ -31302,8 +31302,7 @@ mod route_executor_quota {
     }
 
     fn with_storage_cap(cap: u64, process: bool) -> crate::RouteExecutor {
-        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
-        exec.set_storage_quota(Some(cap));
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::with_caps(None, Some(cap)))).expect("exec");
         route_for(exec, crate::auth::Principal::anonymous(), process)
     }
 
@@ -31351,8 +31350,7 @@ mod route_executor_quota {
     }
 
     async fn blob_storage_follows_the_passed_principal_not_the_requester(process: bool) {
-        let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
-        exec.set_storage_quota(Some(10));
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::with_caps(None, Some(10)))).expect("exec");
         let re = route_for(exec, subj("bob"), process);
         assert!(blob(&re, "alice", "q/a1", 10).is_ok());
         assert_quota(blob(&re, "alice", "q/a2", 1), "the passed principal pays");

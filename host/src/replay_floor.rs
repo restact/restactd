@@ -3,7 +3,7 @@
 //! floors into where a replay starts.
 //!
 //! A mark is the reserved attribute [`ATTR`], `"<epoch>:<seq>"`, written by the same `put_attrs` as
-//! the `$policy` or `$owner` change it records, so it is atomic with it on every store. Like every
+//! the `$policy`, `$owner` or `prop:`-matcher property change it records, so it is atomic with it on every store. Like every
 //! `$` name it never reaches a representation, a listing or `shape`, and a client or verb write that
 //! names it is refused.
 
@@ -32,9 +32,55 @@ pub(crate) fn stamp(attrs: &mut Attrs, mark: &(String, u64)) {
 /// the host cannot say what it covered.
 pub(crate) fn mark_seq(attrs: &Attrs, epoch: &str, boot_seq: u64) -> u64 {
     let Some(v) = attrs.get(ATTR) else { return 0 };
+    // A worker's `pending` is above everything of its own epoch. Of another epoch the parent that never
+    // replaced it has gone, and its run's events were never republished, so the boot's history bounds it.
+    if let Some(e) = v.as_str().and_then(|s| s.strip_prefix(PENDING_PREFIX)) {
+        return if e == epoch { u64::MAX } else { boot_seq };
+    }
     let Some((e, seq)) = v.as_str().and_then(|s| s.rsplit_once(':')) else { return u64::MAX };
     let Ok(seq) = seq.parse::<u64>() else { return u64::MAX };
     if e == epoch { seq } else { boot_seq }
+}
+
+/// The stored value of every property the object's own `$policy.read` names with a `prop:` matcher, taken
+/// before a write. A matcher resolves against the object's own members only, so these values are all that
+/// can change who may read it through a property (ADR-0158 D11). A `write` or `delete` matcher decides who
+/// may write, not who may read, and is not named here.
+pub(crate) struct ReadProps(Vec<(String, Option<serde_json::Value>)>);
+
+impl ReadProps {
+    pub(crate) fn of(attrs: &Attrs) -> Self {
+        let Some(raw) = attrs.get("$policy").and_then(|v| v.as_str()) else { return Self(Vec::new()) };
+        let Ok(rec) = serde_json::from_str::<crate::store::ObjectPolicyRecord>(raw) else { return Self(Vec::new()) };
+        let mut names: Vec<String> = rec
+            .read
+            .iter()
+            .filter_map(|t| match crate::policy::Subject::parse(t) {
+                crate::policy::Subject::Prop(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        Self(names.into_iter().map(|n| { let v = attrs.get(&n).cloned(); (n, v) }).collect())
+    }
+
+    /// Whether the committed map holds a different value (or none, or a new one) for any of them.
+    pub(crate) fn changed_in(&self, after: &Attrs) -> bool {
+        self.0.iter().any(|(n, v)| after.get(n) != v.as_ref())
+    }
+}
+
+/// What a worker's commit stores for a change the parent must date: above every retained event, since it
+/// does not parse as a mark (ADR-0158 D11).
+pub(crate) const PENDING: &str = "pending";
+
+/// `pending` qualified by the parent's epoch: `pending:<epoch>`.
+pub(crate) const PENDING_PREFIX: &str = "pending:";
+
+/// Whether `v` is a worker's `pending` mark, qualified or not.
+pub(crate) fn is_pending(v: &str) -> bool {
+    v == PENDING || v.starts_with(PENDING_PREFIX)
 }
 
 /// Where a replay starts: after the cursor and after every floor term (ADR-0158 D8). The authorization
@@ -215,6 +261,15 @@ mod tests {
     #[test]
     fn the_epoch_is_split_at_the_last_colon() {
         assert_eq!(mark_seq(&attrs(Some("a:b:9")), "a:b", 0), 9);
+    }
+
+    #[test]
+    fn a_pending_mark_withholds_all_of_its_own_epoch_and_the_boot_history_of_another() {
+        assert_eq!(mark_seq(&attrs(Some("pending:e1")), "e1", 3), u64::MAX);
+        assert_eq!(mark_seq(&attrs(Some("pending:e1")), "e2", 5), 5, "a parent that died before replacing it leaves one boot's cost");
+        assert_eq!(mark_seq(&attrs(Some("pending:a:b")), "a:b", 3), u64::MAX, "the epoch is everything after the prefix");
+        assert_eq!(mark_seq(&attrs(Some("pending")), "e1", 3), u64::MAX, "an unqualified one withholds everything");
+        assert!(is_pending("pending") && is_pending("pending:e") && !is_pending("e:3"));
     }
 
     #[test]
