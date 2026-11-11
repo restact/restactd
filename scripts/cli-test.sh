@@ -2410,13 +2410,13 @@ err_has "...the refusal lists the declared names (x-delivery-id)" x-delivery-id
 cli call hooks:recv --input x --header x-event-type=push --header x-other=1
 own_usage "one undeclared header refuses the whole call"
 unsent "nothing was sent for the refused calls" POST /v1/hooks:recv "$n0"
-n0="$(rcount GET /v1/hooks:feed)"
+n2="$(rcount GET /v1/hooks:feed)"
 cli call hooks:feed --header x-event-type=push
 own_usage "a verb that declares no header refuses any"
 n1="$(rcount POST /v1/jobs:run)"
 cli call jobs:run --input x --header x-event-type=push
 own_usage "a listed verb with no httpVerb refuses any header"
-unsent "nothing was sent for the verb that declares none" GET /v1/hooks:feed "$n0"
+unsent "nothing was sent for the verb that declares none" GET /v1/hooks:feed "$n2"
 unsent "nothing was sent for the plain verb" POST /v1/jobs:run "$n1"
 cli call hooks:recv --input x --header 'authorization=Bearer evil'
 own_usage "a credential header is never sent from --header"
@@ -2438,6 +2438,19 @@ own_usage "a credential header is never sent from --header, listed or not"
 unsent "...nothing was sent" POST /v1/nosuch:thing "$n1"
 cli call nosuch:thing --header x-any=1
 own_usage "an unlisted verb without --get or --post is still refused for its method"
+
+say "HTTP verbs: --get/--post does not change the --header rule for a verb discovery lists"
+n0="$(rcount POST /v1/hooks:recv)"; n1="$(rcount GET /v1/hooks:feed)"
+cli call hooks:recv --post --input x --header x-other=1
+own_usage "--post with an undeclared header on a listed verb is refused"
+err_has "...the refusal lists the declared names" x-event-type
+cli call hooks:feed --get --header x-event-type=push
+own_usage "--get with an undeclared header on a listed verb is refused"
+unsent "nothing was sent for either refused call (POST)" POST /v1/hooks:recv "$n0"
+unsent "nothing was sent for either refused call (GET)" GET /v1/hooks:feed "$n1"
+cli call hooks:recv --post --input x --header x-event-type=pushed
+rc_is "--post with a declared header on a listed verb" 0
+eq "...the declared header is sent" pushed "$(rlast POST /v1/hooks:recv h:x-event-type)"
 
 say "HTTP verbs: whose error it is (three tests: httpVerb present, one of the kind's statuses, a type in produces)"
 fdisc http; : > "$RLOG"
@@ -2879,6 +2892,7 @@ t27_real() {
   start_host "${@:2}" || return
   cli --context real discover --raw
   case "$OUT" in *verb-http-handler*) bad "[$L] a default host advertises verb-http-handler (the refusal cells would be vacuous)" ;; *) ok "[$L] a default host does not advertise verb-http-handler" ;; esac
+  cli --context real put t27a "$T7/data.json"
   cli --context real deploy "$T7/hv.js" --verb t27a:hv --kind function --exec public --http
   rc_is "[$L] --http on a default host is exit 3" 3
   err_has "[$L] ...naming the feature" verb-http-handler
@@ -2894,6 +2908,7 @@ t27_real() {
   start_host RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_VERB_HTTP_REQUEST_HEADERS=x-event-type "${@:2}" || return
   doc="$(curl -s "localhost:$P/.well-known/restact")"
   case "$doc" in *verb-http-handler*) ok "[$L] the switch is on (verb-http-handler is advertised)" ;; *) bad "[$L] verb-http-handler is not advertised with RESTACT_VERB_HTTP_HANDLERS=1"; return ;; esac
+  cli --context real put t27b "$T7/data.json"
   cli --context real deploy "$T7/hv.js" --verb t27b:feed --kind function --exec public --http \
     --request-header x-event-type --http-produces text/csv --redirects same-origin
   rc_is "[$L] deploy with every HTTP flag" 0
