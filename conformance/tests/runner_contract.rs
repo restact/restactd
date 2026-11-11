@@ -41,6 +41,7 @@ fn bare_server(doc: Value) -> stub::Stub {
                 content_type: "application/problem+json",
                 body: json!({"title": "bad request", "restact_code": "invalid-input"}).to_string(),
                 location: None,
+                headers: Vec::new(),
             }
         } else if req.path() == "/v1/nocolon" {
             Reply::json(400, json!({"title": "bad request"}))
