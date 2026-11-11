@@ -74,6 +74,9 @@ pub struct WireRequest {
     /// the worker use its own process scope.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub blob_scope: String,
+    /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_epoch: Option<String>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -155,6 +158,10 @@ pub struct WireResponse {
     /// the worker's own host code for events a verb published, never read from the guest.
     #[serde(default)]
     pub events: Vec<(String, String, String, bool)>,
+    /// The objects the worker's commit stamped `pending` (ADR-0158 D11), at most `MAX_PENDING_MARKS`, for the
+    /// parent to replace by compare-and-set. Built by the worker's host code, never from the guest or events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_marks: Vec<String>,
     /// The worker's OWN `restact.invoke.outcome` classification of
     /// `code`/`detail` above — computed in-process, on the fully-typed
     /// `InvokeError`, via the SAME `facade::invoke_outcome` the parent uses,
@@ -491,6 +498,7 @@ impl ProcessExecutor {
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
+            replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -801,6 +809,12 @@ impl ProcessExecutor {
                 continue;
             }
             bus.publish(topic, name, data);
+        }
+        // ADR-0158 D11: a worker's commit of a property a `prop:` read matcher names stored `pending`, because
+        // it cannot read this bus's counter. Date exactly the objects it reports, after the run's events are
+        // republished, so the mark also covers what the run published before its commit.
+        for path in resp.pending_marks.iter().take(crate::events::MAX_PENDING_MARKS) {
+            self.inner.replace_pending_replay_floor(path);
         }
         // The type the response is served with is the one the worker's RAN definition declares.
         if let Some(ctx) = crate::request::current() {
@@ -1464,6 +1478,7 @@ mod tests {
             deadline_unix_ms: None,
             advertised_features: None,
             blob_scope: String::new(),
+            replay_epoch: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -3988,6 +4003,7 @@ mod tests {
             detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
             consumed_fuel: u64::MAX,
             events: Vec::new(),
+            pending_marks: Vec::new(),
             outcome: None,
             hook_usage: Vec::new(),
             unlinkable: Vec::new(),

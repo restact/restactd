@@ -600,7 +600,7 @@ impl WasmtimeExecutor {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        let pre_delete_attrs =
+        let pre_delete_read =
             self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()), &mut |_| Ok(()))?;
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
@@ -610,7 +610,7 @@ impl WasmtimeExecutor {
             &self.ctx,
             object_path,
             principal.subject.as_deref(),
-            pre_delete_attrs,
+            pre_delete_read,
         );
         Ok(())
     }
@@ -618,8 +618,8 @@ impl WasmtimeExecutor {
     /// The locked body of [`object_delete`](Self::object_delete): existence, delete
     /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
     /// (restact#983), `pre_step`, the cascade and the store delete all run
-    /// under one `with_locks`, and the pre-delete attrs snapshot is returned so the
-    /// caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
+    /// under one `with_locks`, and the pre-delete read set (the one the `onDelete` event carries) is
+    /// returned so the caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
     /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
     /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
     /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
@@ -633,7 +633,7 @@ impl WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
-    ) -> std::result::Result<Arc<crate::store::Attrs>, InvokeError> {
+    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
@@ -641,9 +641,9 @@ impl WasmtimeExecutor {
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
-        // The pre-delete attrs, captured inside the lock the instant the delete is known to proceed, for
-        // the `onDelete` hook's registrant read check after the lock is released.
-        let mut pre_delete_attrs: Option<Arc<crate::store::Attrs>> = None;
+        // The read set captured inside the lock the instant the delete is known to proceed; the
+        // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
+        let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
             // restact#205: a store error is a fault (503), never an empty "absent".
             let attrs = self.ctx.store.get_attrs(object_path).map_err(|_| {
@@ -693,10 +693,7 @@ impl WasmtimeExecutor {
             // gates, so a caller who may not delete gets `403` and an absent
             // object `404`, never `400` or `412`.
             let mut pending_pre = pre;
-            // Snapshot NOW: the delete gate above just confirmed this delete
-            // proceeds, and `attrs` is exactly the object's state the instant before
-            // it is removed — the same instant a `GET` would have read.
-            pre_delete_attrs = Some(Arc::new(attrs.clone()));
+            carried_read = Some(read_set.clone());
             if cascade {
                 // The definitions come from the STORE (not this node's registry), so one
                 // another node deployed is removed, and its authority checked, before this
@@ -817,10 +814,8 @@ impl WasmtimeExecutor {
             );
             result
         })?;
-        // `pre_delete_attrs` is always `Some` here (`with_locks` returned `Ok`, which
-        // only happens after the snapshot line above ran) — the `unwrap_or_default`
-        // is defense-in-depth, not an expected branch.
-        Ok(pre_delete_attrs.unwrap_or_default())
+        // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
+        Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
     }
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT` — the
@@ -1050,6 +1045,7 @@ filled: delete and recreate the slot as the anchor owner"
             for k in ["$blob", "$blob-type", "$blob-size"] {
                 fresh.remove(k);
             }
+            let read_props = crate::replay_floor::ReadProps::of(&fresh);
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1079,6 +1075,9 @@ filled: delete and recreate the slot as the anchor owner"
             // (ADR-0158 D1).
             if stamp_policy {
                 self.ctx.stamp_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
+            } else if read_props.changed_in(&fresh) {
+                // So does a member its own `prop:` read matcher names, `version` included (ADR-0158 D11).
+                self.ctx.stamp_prop_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
             }
             if let Err(e) = self.ctx.store.put_attrs(object_path, &fresh) {
                 purge_new();
@@ -1148,8 +1147,8 @@ filled: delete and recreate the slot as the anchor owner"
             })
         });
         match result {
-            Ok(snapshot) => {
-                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), snapshot);
+            Ok(read_set) => {
+                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), read_set);
                 crate::secrets::audit("delete", object_path, principal.label(), "ok");
                 Ok(())
             }
@@ -1974,6 +1973,7 @@ impl ExecCtx {
             }
         }
         let policy_before = fresh.get("$policy").cloned();
+        let read_props = crate::replay_floor::ReadProps::of(&fresh);
         for (name, value) in &incoming {
             fresh.insert(name.clone(), value.clone());
         }
@@ -2000,6 +2000,9 @@ impl ExecCtx {
         // creation) moves the object's replay floor, in the same write.
         if fresh.get("$policy") != policy_before.as_ref() {
             self.stamp_replay_floor(object_path, &mut fresh)?;
+        } else if read_props.changed_in(&fresh) {
+            // ADR-0158 D11: so does a change to a property its own `prop:` read matcher names.
+            self.stamp_prop_replay_floor(object_path, &mut fresh)?;
         }
         // ADR-0100 D4: `restact.store.op` wraps the actual store write —
         // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
@@ -3710,6 +3713,43 @@ impl ExecCtx {
         Ok(())
     }
 
+    /// [`stamp_replay_floor`](Self::stamp_replay_floor) for a commit that changed a property a `prop:` read
+    /// matcher names (ADR-0158 D11). A worker's bus has no counter to read, so its commit stores `pending`,
+    /// which the floor treats as above every retained event, until the parent dates it after the run.
+    pub(crate) fn stamp_prop_replay_floor(&self, object_path: &str, fresh: &mut crate::store::Attrs) -> std::result::Result<(), InvokeError> {
+        if self.event_bus.is_capturing() {
+            fresh.insert(crate::replay_floor::ATTR.to_string(), self.event_bus.pending_mark().into());
+            self.event_bus.note_pending(object_path);
+            return Ok(());
+        }
+        self.stamp_replay_floor(object_path, fresh)
+    }
+
+    /// Replace a worker's `pending` mark on `object_path` with a real one, once the run is over (ADR-0158
+    /// D11). The swap is a compare-and-set under the object's lock: a value that is no longer `pending` (a
+    /// newer authorization change recorded its own mark) is left alone.
+    pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) {
+        if !is_addressable_object_path(object_path) {
+            return;
+        }
+        let r = self.coordinator.with_locks(&[object_path], &mut || {
+            let mut attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            if !attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).is_some_and(crate::replay_floor::is_pending) {
+                return Ok(());
+            }
+            self.stamp_replay_floor(object_path, &mut attrs)?;
+            self.store.put_attrs(object_path, &attrs).map_err(|e| store_fault(object_path, "write", &e))
+        });
+        // A fault leaves `pending`, which withholds everything until the next authorization change.
+        if let Err(e) = r {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: could not replace a pending replay-floor mark on '{}': {e}",
+                crate::egress::escape_field(object_path)
+            );
+        }
+    }
+
     /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
     /// now were published under authority that is going away, and the path may be re-created. Written before
     /// anything is removed, so a fault refuses the delete; one left by a delete that then fails only withholds
@@ -4943,6 +4983,9 @@ pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod hook_gate_carried_tests;
 
 #[cfg(test)]
 mod tests {
@@ -9088,6 +9131,41 @@ mod tests {
         assert!(exec.resolve_kind("thing:poke").is_some(), "the verb is still served");
         assert!(faulty.deployment("thing:poke").expect("read").is_some(), "and still stored");
         assert!(faulty.get_attrs("thing").expect("read").contains_key("$owner"), "the object stays");
+    }
+
+    /// The parent's replacement of a worker's `pending` is a compare-and-set: a store already holding a
+    /// newer real mark (another authorization change landed since the worker committed) keeps it, an
+    /// absent mark is not invented, and `pending` becomes a real mark of this bus (ADR-0158 D11).
+    /// Kills: an unconditional overwrite; a replacement that stamps an object that was never pending.
+    #[test]
+    fn replacing_pending_never_overwrites_a_newer_mark() {
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let (epoch, _) = exec.event_bus().replay_mark().expect("an in-process bus has a mark");
+        let mark_of = |path: &str| store.get_attrs(path).expect("read").get(crate::replay_floor::ATTR).and_then(|v| v.as_str().map(String::from));
+        let put = |path: &str, mark: Option<&str>| {
+            let mut a = crate::store::Attrs::new();
+            a.insert("$owner".to_string(), "alice".into());
+            if let Some(m) = mark {
+                a.insert(crate::replay_floor::ATTR.to_string(), m.into());
+            }
+            store.put_attrs(path, &a).expect("seed");
+        };
+        for _ in 0..3 {
+            exec.event_bus().publish("noise", "note", "{}");
+        }
+        let newer = format!("{epoch}:2");
+        put("held", Some(&newer));
+        put("pending", Some("pending"));
+        put("qualified", Some(&format!("pending:{epoch}")));
+        put("none", None);
+        for p in ["held", "pending", "qualified", "none"] {
+            exec.replace_pending_replay_floor(p);
+        }
+        assert_eq!(mark_of("held").as_deref(), Some(newer.as_str()), "a real mark is not replaced");
+        assert_eq!(mark_of("none"), None, "an object with no mark is not stamped");
+        assert_eq!(mark_of("pending"), Some(format!("{epoch}:3")), "pending becomes the bus high-water of this epoch");
+        assert_eq!(mark_of("qualified"), Some(format!("{epoch}:3")), "so does an epoch-qualified pending");
     }
 
     /// The same for a secrets mount: a tombstone fault refuses the delete before the backend purge, so the

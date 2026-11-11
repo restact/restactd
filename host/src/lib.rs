@@ -204,6 +204,8 @@ mod reown_tests;
 #[cfg(test)]
 mod replay_floor_tests;
 #[cfg(test)]
+mod replay_floor_prop_tests;
+#[cfg(test)]
 mod replay_floor_bus_tests;
 #[cfg(test)]
 mod multi_node_mem_tests;
@@ -3781,6 +3783,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // SSE bus — the worker's own bus is ephemeral (ADR-0039).
         let bus = exec.event_bus();
         bus.start_capture();
+        bus.set_parent_epoch(req.replay_epoch.clone());
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,
@@ -3805,6 +3808,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
+        let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
@@ -3826,6 +3830,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 detail: None,
                 consumed_fuel,
                 events,
+                pending_marks,
                 outcome: None,
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
@@ -3845,6 +3850,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     detail: Some(detail),
                     consumed_fuel,
                     events,
+                    pending_marks,
                     outcome: Some(outcome),
                     hook_usage,
                     unlinkable,
