@@ -31,7 +31,7 @@ re-creation could commit before the topic held any deletion boundary, and under 
   (onCreate or onDelete; the names are reserved in `RESERVED_EVENT_NAMES`, so a verb cannot forge
   one). If it is an onCreate, keep it and everything after. If it is an onDelete, drop it and
   everything before. With no boundary, keep all. The rule is `events::current_incarnation_start`,
-  applied in the SSE replay in `host/src/lib.rs`. When the replay holds a boundary, no `gap` frame
+  applied in the SSE replay in `host/src/sse.rs`. When the replay holds a boundary, no `gap` frame
   is sent: everything evicted predates it.
 - **D2 — onDelete is recorded before the store delete.** `publish_delete_boundary`
   (`host/src/wasm_exec.rs`), called from `object_delete_locked` (`host/src/wasm_exec/data.rs`),

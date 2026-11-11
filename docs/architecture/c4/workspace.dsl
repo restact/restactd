@@ -17,7 +17,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
+                    custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
+                    edge_auth = component "edge_auth" "Request authentication: the identity chain and anonymous-mutation refusal." "Rust module" "Component"
                     egress = component "egress" "The mediated outbound call (feature mediated-egress)." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
@@ -29,6 +31,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
                     replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
+                    sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
                 }
                 group "Execution engine" {
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
@@ -41,10 +44,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     store = component "store" "Persistence: a content-addressed blob store + a verb-deployment manifest." "Rust module" "Component"
                 }
                 group "Executor backends" {
+                    boot = component "boot" "Process environment to running backends: env checks, data-dir lock, coordinator and store selection." "Rust module" "Component"
                     coordinator = component "coordinator" "The Coordinator seam: object-write coordination + server-initiated-work claims behind a trait." "Rust module" "Component"
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
                     process_exec = component "process_exec" "Process-isolation Executor backend." "Rust module" "Component"
+                    worker = component "worker" "The RESTACT_WORKER subprocess side of process isolation." "Rust module" "Component"
                 }
                 group "Discovery" {
                     discovery = component "discovery" "The discovery document and verb descriptors (/.well-known/restact)." "Rust module" "Component"
@@ -56,17 +61,14 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     admin_reown = component "admin_reown" "The operator ownership-recovery endpoint." "Rust module" "Component"
                     ancestry_audit = component "ancestry_audit" "The read-only ancestry audit." "Rust module" "Component"
                     ancestry_guard = component "ancestry_guard" "The ancestor-creation guard's shared vocabulary: the switch, the origin of a creating write, the…" "Rust module" "Component"
-                    boot = component "boot" "Process environment to running backends: env checks, data-dir lock, coordinator and store selection." "Rust module" "Component"
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
-                    custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     demo = component "demo" "Example and demo content wired at startup." "Rust module" "Component"
-                    edge_auth = component "edge_auth" "Request authentication: the identity chain and anonymous-mutation refusal." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
                     http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
@@ -88,13 +90,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     server = component "server" "The HTTP server: serve loop, router, middleware, /v1 dispatch, access log." "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
-                    sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
                     strict_json = component "strict_json" "Strict parsing of JSON request bodies: a body that repeats a member name in any object, at any depth, is refused." "Rust module" "Component"
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
                     telemetry = component "telemetry" "The tracing foundation and the OTLP exporter." "Rust module" "Component"
                     wasi_limits = component "wasi_limits" "The guest-driven allocation caps (WASI random, live handles, poll lists, stream writes) and the table-element cap, as…" "Rust module" "Component"
-                    worker = component "worker" "The RESTACT_WORKER subprocess side of process isolation." "Rust module" "Component"
                 }
             }
             verbs = container "Verbs" "Uploaded verb components, each confined to the capabilities it was granted." "wasip2 components"
@@ -506,7 +506,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostHttpSurface1" {
             include restactd.host.app_state
             include restactd.host.cron
+            include restactd.host.custom_routes
             include restactd.host.data_plane
+            include restactd.host.edge_auth
             include restactd.host.egress
             include restactd.host.events
             include restactd.host.http_util
@@ -530,6 +532,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.registrations
             include restactd.host.replay_floor
             include restactd.host.site
+            include restactd.host.sse
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_lib_app_state
@@ -592,6 +595,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout lr
         }
         component restactd.host "HostExecutorBackends" {
+            include restactd.host.boot
             include restactd.host.coordinator
             include restactd.host.executors
             include restactd.host.pg
@@ -599,6 +603,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
+            include restactd.host.worker
             exclude r_coordinator_store
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
@@ -619,13 +624,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.admin_reown
             include restactd.host.ancestry_audit
             include restactd.host.ancestry_guard
-            include restactd.host.boot
             include restactd.host.bootstrap
             include restactd.host.budget
             include restactd.host.checkpoint
             include restactd.host.cli
             include restactd.host.compile_cache
-            include restactd.host.custom_routes
             include restactd.host.datadir_lock
             include restactd.host.store
             include restactd.host.wasm_exec
@@ -641,11 +644,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
-            include restactd.host.cli
-            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.demo
-            include restactd.host.edge_auth
             include restactd.host.egress
             include restactd.host.grants
             include restactd.host.guest_log
@@ -654,16 +654,15 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
+            include restactd.host.mcp_facet
             include restactd.host.store
             include restactd.host.wasm_exec
-            exclude r_cli_egress
-            exclude r_cli_wasm_exec
             exclude r_egress_store
             exclude r_llm_wasm_exec
+            exclude r_mcp_facet_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
-            include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -682,14 +681,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.shared_state
-            include restactd.host.sse
             include restactd.host.strict_json
             include restactd.host.sub_tokens
             include restactd.host.sync
             include restactd.host.telemetry
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
-            include restactd.host.worker
             exclude r_pg_shared_state
             exclude r_pg_wasm_exec
             exclude r_telemetry_wasm_exec

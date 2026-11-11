@@ -78,7 +78,7 @@ then runs the whole write set in **one transaction**.
 
 Idempotency single-flight, async operations, and quota tallies. Default impl = today's `BoundedMap`s
 + `Quotas` HashMap; PG impl = rows. Kept separate from `Coordinator` for clarity; the two always
-co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `lib.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
+co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `boot.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
 
 The `EventBus` is **extended, not replaced**: a `with_transport(Arc<dyn Coordinator>)` hook and a
 `publish_local(ev)` entry point. SSE rings, broadcast, tap, and capture mode are untouched — the PG

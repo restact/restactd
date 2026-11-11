@@ -11,7 +11,7 @@ reference host and the guest-side crates around it.
 ## Scope
 
 - `host/src/**` and `host/tests/**`: the engine (`wasm_exec.rs` + `wasm_exec/`), the HTTP handlers
-  (`lib.rs`, `invoke.rs`, `management.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`,
+  (`lib.rs`, `boot.rs`, `server/`, `edge_auth.rs`, `sse.rs`, `worker.rs`, `custom_routes.rs`, `invoke.rs`, `management.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`,
   `egress.rs`, `discovery.rs`, `openapi_doc.rs`), `store.rs` + the PostgreSQL backend, `policy.rs`,
   `auth.rs`, `oidc.rs`, `quota.rs`, `process_exec.rs`.
 - `conformance/`, `wit/` (additive only), `sdk/`, `examples/` (example verbs and both runner TCBs).
