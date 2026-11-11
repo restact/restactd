@@ -873,3 +873,103 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         assert_eq!(a.count(&root).await, None, "the subscription deleted on node A (204) ran its target on node B");
     }
 }
+
+// ---- the deletion floor in the subscription claim (ADR-0156 D7) --------------------------------------
+
+/// A node on the leg's database whose bus writes its events through the shared log, with no listener: what a
+/// peer committed is not on this node's bus until something drains the log.
+#[cfg(feature = "postgres")]
+fn logged_node(url: &str, runner: &str) -> (Arc<AppState>, crate::pg::PgBackends) {
+    let pg = crate::pg::test_support::connect(url).expect("connect a PostgreSQL test node");
+    let exec = WasmtimeExecutor::with_backends(
+        pg.store.clone(),
+        pg.coordinator.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("executor");
+    let bus = exec.event_bus();
+    bus.set_transport(pg.event_transport.clone());
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = pg.store.clone();
+    st.coordinator = pg.coordinator.clone();
+    st.event_bus = bus;
+    st.regs = Arc::new(RegState::new(pg.store.clone(), true, 10, 32, 32, 0));
+    st.regs.live.write().unwrap().clear();
+    crate::bootstrap::bootstrap_js_runner(&st, runner);
+    (Arc::new(st), pg)
+}
+
+/// Node A deletes and re-creates a subscription's topic. Node B has not heard of the delete: its bus has no
+/// floor for the topic. An event published before the delete is still decided without delivery on B, because
+/// the claim consults the shared log; an event published after the re-create is delivered.
+/// Kills: a claim that does not look at the log (B delivers the earlier incarnation's event); a claim that
+/// refuses everything on a topic with an onDelete (the control fires nothing).
+#[cfg(feature = "postgres")]
+// The guard is the shared side of `PG_SHARED`, which only keeps the database-resetting suites out; nothing here takes the write side.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_subscription_event_from_before_a_delete_is_not_delivered_by_a_node_that_missed_the_delete() {
+    let Some(runner) = have_runner() else { return };
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP the PostgreSQL subscription-floor test: RESTACT_DATABASE_URL unset");
+        return;
+    };
+    let _shared = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let _scope = crate::pg::test_support::scope_for(2, 0);
+    let (a, pg_a) = logged_node(&url, &runner);
+    let tok = token("alice");
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let (root, topic) = (format!("ssf{n}"), format!("bellsf{n}/1"));
+    let src = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
+    let (s, b_) = raw(&a, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"), &tok, Some("text/javascript"), src).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b_}");
+    let (s, b_) = raw(&a, "PUT", &format!("/v1/{topic}"), &tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+    assert!(s.is_success(), "PUT {topic}: {b_}");
+    let (s, b_) = raw(&a, "POST", "/v1/subscriptions", &tok, Some("application/json"),
+        &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+    assert_eq!(s, StatusCode::CREATED, "{b_}");
+    let id = serde_json::from_str::<serde_json::Value>(&b_).unwrap()["id"].as_str().unwrap().to_string();
+
+    // After the subscription, so its cursor is below this row; before the delete.
+    let earlier = crate::events::EventTransport::publish(&*pg_a.event_transport, &topic, "onChange", "{}", None);
+    assert!(earlier > 0, "setup: the earlier incarnation's event is in the log");
+    let (s, b_) = raw(&a, "DELETE", &format!("/v1/{topic}"), &tok, None, "").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b_}");
+    let (s, b_) = raw(&a, "PUT", &format!("/v1/{topic}"), &tok, Some("application/json"), r#"{"k":"again"}"#).await;
+    assert_eq!(s, StatusCode::CREATED, "{b_}");
+    let later = crate::events::EventTransport::publish(&*pg_a.event_transport, &topic, "onChange", "{}", None);
+    assert!(later > earlier, "setup: the re-created object's event follows");
+
+    let (b, _pg_b) = logged_node(&url, &runner);
+    b.exec.reload_all();
+    b.regs.reload_from_store();
+    b.regs.live.write().unwrap().retain(|rid, _| *rid == id);
+    assert!(b.regs.live.read().unwrap().contains_key(&id), "control: node B holds the subscription");
+    assert_eq!(b.event_bus.deletion_floor(&topic), 0, "setup: node B's bus has not heard of the delete");
+    let count = |st: &Arc<AppState>| {
+        let st = st.clone();
+        let (tok, root) = (tok.clone(), root.clone());
+        async move {
+            let (s, body) = raw(&st, "GET", &format!("/v1/{root}"), &tok, None, "").await;
+            if s != StatusCode::OK {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(&body).ok()?["count"].as_str().map(str::to_string)
+        }
+    };
+
+    let ev = |seq: u64| crate::events::Event { seq, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+    assert_eq!(crate::registrations::deliver_event(&b, &ev(earlier)).await, 0, "node B delivered an event from before the delete");
+    b.regs.firings_idle().await;
+    assert_eq!(count(&b).await, None, "the earlier incarnation's event ran the target");
+
+    assert_eq!(crate::registrations::deliver_event(&b, &ev(later)).await, 1, "control: the re-created object's event is delivered");
+    b.regs.firings_idle().await;
+    assert_eq!(count(&b).await.as_deref(), Some("1"), "control: and runs the target");
+}
