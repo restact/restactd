@@ -155,3 +155,61 @@ async fn a_delayed_claim_with_no_delete_delivers_once() {
     let Some((delivered, ran)) = deliver_behind_a_held_cursor(false).await else { return };
     assert_eq!((delivered, ran), (1, 1));
 }
+
+/// A subscription event that the shared log's deletion term refuses is logged `reason=pre-delete` once across
+/// the cluster, by the node whose claim advanced the cursor, and is delivered by neither node. The delete is
+/// appended behind both buses, so only the shared-log term can decide it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_delete_skip_is_logged_once_across_two_nodes() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP the PostgreSQL pre-delete log test: RESTACT_DATABASE_URL unset");
+        return;
+    };
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let _scope = crate::pg::test_support::scope_for(2, 1);
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let topic = format!("@host/predel{}x{n}", std::process::id());
+    let (a, b) = (node(&url), node(&url));
+    let (s, body) = http(&a.st, Method::POST, "/v1/subscriptions", &json!({"target": TARGET, "topic": topic, "event": "onChange"}).to_string()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let rec = a.st.regs.live.read().unwrap().get(&id).cloned().expect("node A holds the registration");
+    b.st.regs.live.write().unwrap().insert(id.clone(), rec);
+
+    let earlier = crate::events::EventTransport::publish(&*a.pg.event_transport, &topic, "onChange", "{}", None);
+    let mut c = crate::pg::test_support::raw_connect(&url).await.expect("connection");
+    sqlx::query("SELECT restact_event_append($1, 'onDelete', '{}', 0, 70, sha256(convert_to($1, 'UTF8')), 1073741824, 100000, '[]')")
+        .bind(&topic)
+        .execute(&mut c)
+        .await
+        .expect("the delete lands in the shared log, behind both buses");
+    assert!(
+        a.st.event_bus.deleted_after_in_log(&topic, earlier) && b.st.event_bus.deleted_after_in_log(&topic, earlier),
+        "setup: both nodes see the delete after the event in the shared log"
+    );
+    assert!(a.st.event_bus.live_floor_refusal(&crate::events::Event { seq: earlier, topic: topic.clone(), ..Default::default() }, 0).is_none(), "setup: node A's bus has not seen the delete");
+
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let ev = crate::events::Event { seq: earlier, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+    let delivered = crate::registrations::deliver_event(&a.st, &ev).await + crate::registrations::deliver_event(&b.st, &ev).await;
+    a.st.regs.firings_idle().await;
+    b.st.regs.firings_idle().await;
+    let lines: Vec<String> = layer
+        .events()
+        .iter()
+        .filter_map(|e| e.fields.get("message").cloned())
+        .filter(|m| m.contains("delivery skipped by the read gate"))
+        .collect();
+    let _ = http(&a.st, Method::DELETE, &format!("/v1/subscriptions/{id}"), "").await;
+    assert_eq!(delivered, 0, "an event from before the delete is delivered by neither node");
+    assert_eq!(a.inputs.lock().unwrap().len() + b.inputs.lock().unwrap().len(), 0, "the target never ran");
+    assert_eq!(lines.len(), 1, "exactly one node logs the skip: {lines:?}");
+    assert!(lines[0].contains("reason=pre-delete") && lines[0].contains(&format!("seq={earlier}")), "{lines:?}");
+}

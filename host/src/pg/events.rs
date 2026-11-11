@@ -1931,9 +1931,11 @@ mod tests {
 
     /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
     /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
-    /// Kills: a claim, single or batched, that locks `subscription_cursors` then `registrations` against a
-    /// TRUNCATE that takes them in the other order, on the hot path or on the insert arm (the registrations
-    /// read removed).
+    /// Half the claimers take the claim production takes, `claim_subscription_fires_on`, whose topic arm reads
+    /// the event log; the other half keep the no-topic claims, which share its insert arm.
+    /// Kills: a claim, single, batched or topic, that locks `subscription_cursors` before the tables the
+    /// TRUNCATE takes first (`event_log`, `event_prune_marks`, `registrations`), on the hot path or on the
+    /// insert arm.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_wipe_races_claims_without_deadlock() {
         use std::sync::atomic::AtomicU64;
@@ -1951,7 +1953,7 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let next = Arc::new(AtomicU64::new(1));
             let started = std::time::Instant::now();
-            let claimers: Vec<_> = (0..8)
+            let claimers: Vec<_> = (0..12)
                 .map(|t| {
                     let (co, stop, next, layer) = (pg.coordinator.clone(), stop.clone(), next.clone(), layer.clone());
                     std::thread::spawn(move || {
@@ -1961,9 +1963,13 @@ mod tests {
                             let seq = next.fetch_add(1, Ordering::SeqCst);
                             let live = format!("s683k{}", (seq / 2) % 4);
                             if t % 2 == 1 {
-                                // Half the claimers take the batched claim (restact#691), always with an
-                                // unregistered id beside a live one, so its insert arm races the TRUNCATE too.
-                                co.claim_subscription_fires(&[&live, "s683gone"], seq);
+                                // Always an unregistered id beside a live one, so the insert arm races the
+                                // TRUNCATE too. Three of the four odd claimers carry the topic.
+                                if t % 4 == 1 {
+                                    co.claim_subscription_fires(&[&live, "s683gone"], seq);
+                                } else {
+                                    co.claim_subscription_fires_on(&[&live, "s683gone"], seq, "pgev/race");
+                                }
                                 n += 1;
                                 continue;
                             }
@@ -1980,23 +1986,27 @@ mod tests {
             let store = pg.store.clone();
             let wipes = tokio::task::spawn_blocking(move || {
                 let mut failed = Vec::new();
+                let mut committed = 0usize;
                 for r in 0..ROUNDS {
                     for i in 0..4 {
                         store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).expect("register");
                     }
                     std::thread::sleep(Duration::from_millis(30));
-                    if let Err(e) = store.wipe_all() {
-                        failed.push(format!("round {r}: {e}"));
+                    match store.wipe_all() {
+                        Ok(()) => committed += 1,
+                        Err(e) => failed.push(format!("round {r}: {e}")),
                     }
                 }
-                failed
+                (failed, committed)
             })
             .await
             .expect("wipes");
             stop.store(true, Ordering::SeqCst);
             let claims: u64 = claimers.into_iter().map(|h| h.join().expect("claimer")).sum();
             assert!(claims > 100, "the claimers ran ({claims} claims)");
+            let (wipes, committed) = wipes;
             assert!(wipes.is_empty(), "every reset completes: {wipes:?}");
+            assert_eq!(committed, ROUNDS, "control: every reset committed");
             let text = layer.all_text();
             assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
             // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
