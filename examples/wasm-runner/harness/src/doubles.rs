@@ -32,6 +32,18 @@ pub struct Doubles {
     pub roles: Vec<String>,
     pub objects: BTreeMap<String, object::PropertyValue>,
     pub self_path: Option<String>,
+    pub invoker: Option<String>,
+    pub actor: Option<String>,
+    pub scopes: Vec<String>,
+    pub groups: Vec<String>,
+    pub claims: BTreeMap<String, String>,
+    /// `(content-type, bytes)` the object's own blob and every path's blob answer with.
+    pub blob: Option<(String, Vec<u8>)>,
+    pub shape_at: (Vec<String>, Vec<String>, Vec<String>),
+    /// Objects a `query` answers with; the cursor is the last one's order value and path.
+    pub query_objects: Vec<(String, Vec<(String, object::PropertyValue)>, object::PropertyValue)>,
+    pub completion_text: String,
+    pub usd_micros: Option<u64>,
 }
 
 impl Default for Doubles {
@@ -45,6 +57,19 @@ impl Default for Doubles {
             roles: vec!["reader".into(), "writer".into()],
             objects: BTreeMap::new(),
             self_path: Some("/probe/self".into()),
+            invoker: Some("invoker-sub".into()),
+            actor: Some("actor-sub".into()),
+            scopes: vec!["scope:a".into(), "scope:b".into()],
+            groups: vec!["group:a".into(), "group:b".into()],
+            claims: BTreeMap::from([("tenant".to_string(), "acme".to_string()), ("tier".to_string(), "gold".to_string())]),
+            blob: Some(("application/x-probe".into(), vec![0, 1, 2, 254, 255])),
+            shape_at: (vec!["p1".into(), "p2".into()], vec!["c1".into()], vec!["v1".into(), "v2".into()]),
+            query_objects: vec![
+                ("/q/a".into(), vec![("kind".into(), object::PropertyValue::Text("doc".into()))], object::PropertyValue::Json("3".into())),
+                ("/q/b".into(), vec![("kind".into(), object::PropertyValue::Text("doc".into()))], object::PropertyValue::Json("2".into())),
+            ],
+            completion_text: "double completion".into(),
+            usd_micros: Some(7),
         }
     }
 }
@@ -113,39 +138,39 @@ impl identity::Host for Doubles {
     }
     fn scopes(&mut self) -> Vec<String> {
         self.note("identity.scopes()".into());
-        vec!["scope:a".into()]
+        self.scopes.clone()
     }
     fn groups(&mut self) -> Vec<String> {
         self.note("identity.groups()".into());
-        vec!["group:a".into()]
+        self.groups.clone()
     }
     fn claim(&mut self, name: String) -> Option<String> {
         self.note(format!("identity.claim({name:?})"));
-        (name == "tenant").then(|| "acme".to_string())
+        self.claims.get(&name).cloned()
     }
     fn invoker(&mut self) -> Option<String> {
         self.note("identity.invoker()".into());
-        None
+        self.invoker.clone()
     }
     fn actor(&mut self) -> Option<String> {
         self.note("identity.actor()".into());
-        None
+        self.actor.clone()
     }
 }
 
 impl llm::Host for Doubles {
     fn complete(&mut self, req: llm::CompletionRequest) -> Result<llm::Completion, types::InvocationError> {
-        self.note(format!("llm.complete({:?}, {} messages)", req.connector, req.messages.len()));
+        self.note(format!("llm.complete({req:?})"));
         Ok(llm::Completion {
-            text: "double completion".into(),
+            text: format!("{}:{}", self.completion_text, req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("+")),
             stop_reason: "end".into(),
             model: "double".into(),
             usage: llm::Usage {
                 input_tokens: 1,
                 output_tokens: 2,
                 cache_read_tokens: 0,
-                estimated_usd_micros: None,
-                meter_tier: 0,
+                estimated_usd_micros: self.usd_micros,
+                meter_tier: 2,
             },
         })
     }
@@ -210,22 +235,25 @@ impl object::Host for Doubles {
     }
     fn shape_at(&mut self, path: String) -> object::ObjectShape {
         self.note(format!("object.shape-at({path:?})"));
-        object::ObjectShape { properties: vec![], children: vec![], verbs: vec![] }
+        let (properties, children, verbs) = self.shape_at.clone();
+        object::ObjectShape { properties, children, verbs }
     }
     fn get_bytes(&mut self) -> Option<(String, Vec<u8>)> {
         self.note("object.get-bytes()".into());
-        None
+        self.blob.clone()
     }
     fn get_bytes_at(&mut self, path: String) -> Option<(String, Vec<u8>)> {
         self.note(format!("object.get-bytes-at({path:?})"));
-        None
+        self.blob.clone()
     }
     fn set_bytes(&mut self, content_type: String, data: Vec<u8>) -> Result<(), types::InvocationError> {
-        self.note(format!("object.set-bytes({content_type:?}, {} bytes)", data.len()));
+        self.note(format!("object.set-bytes({content_type:?}, {data:?})"));
+        self.blob = Some((content_type, data));
         Ok(())
     }
     fn set_bytes_at(&mut self, path: String, content_type: String, data: Vec<u8>) -> Result<(), types::InvocationError> {
-        self.note(format!("object.set-bytes-at({path:?}, {content_type:?}, {} bytes)", data.len()));
+        self.note(format!("object.set-bytes-at({path:?}, {content_type:?}, {data:?})"));
+        self.blob = Some((content_type, data));
         Ok(())
     }
     fn query(
@@ -238,9 +266,20 @@ impl object::Host for Doubles {
         cursor: Option<object::QueryCursor>,
     ) -> object::QueryPage {
         self.note(format!(
-            "object.query({prefix:?}, {order_by:?}, {descending}, {predicate:?}, {limit}, {})",
-            cursor.is_some()
+            "object.query({prefix:?}, {order_by:?}, {descending}, {predicate:?}, {limit}, {cursor:?})"
         ));
-        object::QueryPage { objects: vec![], cursor: None }
+        let objects: Vec<object::QueryObject> = self
+            .query_objects
+            .iter()
+            .filter(|(p, _, _)| p.starts_with(&prefix))
+            .take(limit as usize)
+            .map(|(path, properties, order)| object::QueryObject {
+                path: path.clone(),
+                properties: properties.clone(),
+                order_value: order.clone(),
+            })
+            .collect();
+        let cursor = objects.last().map(|o| object::QueryCursor { order_value: pv_text(&o.order_value), path: o.path.clone() });
+        object::QueryPage { objects, cursor }
     }
 }

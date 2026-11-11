@@ -50,14 +50,24 @@ pub fn ticking(engine: Engine) -> Engine {
 pub struct Caps {
     pub memory: usize,
     pub denied: bool,
+    /// Committed bytes across every memory of the store, as restactd's limiter counts them.
+    total: usize,
+}
+
+impl Caps {
+    pub fn new(memory: usize) -> Self {
+        Self { memory, denied: false, total: 0 }
+    }
 }
 
 impl ResourceLimiter for Caps {
-    fn memory_growing(&mut self, _current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > self.memory {
+    fn memory_growing(&mut self, current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
+        let total = self.total.saturating_sub(current).saturating_add(desired);
+        if total > self.memory {
             self.denied = true;
             return Ok(false);
         }
+        self.total = total;
         Ok(true)
     }
     fn table_growing(&mut self, _current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
@@ -184,7 +194,9 @@ impl Reply {
 pub const OUTER_TRAP: &str = "harness-outer-trap";
 pub const OUTER_SETUP: &str = "harness-setup";
 
-/// What to map a trap to: `restactd` classification (fuel, limiter, other) when `classify`.
+/// Run one frame. With `classify`, a trap is mapped as restactd maps it: a limiter denial first,
+/// then fuel, then any other trap.
+#[allow(clippy::too_many_arguments)]
 pub fn invoke(
     engine: &Engine,
     component: &wasmtime::component::Component,
@@ -206,6 +218,7 @@ pub fn invoke(
         .expect("the call thread panicked")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_here(
     engine: &Engine,
     component: &wasmtime::component::Component,
@@ -223,7 +236,7 @@ fn invoke_here(
     };
     let mut store = Store::new(
         engine,
-        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps { memory, denied: false } },
+        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory) },
     );
     store.limiter(|s| &mut s.caps);
     store.set_epoch_deadline(deadline_secs());
@@ -248,11 +261,11 @@ fn invoke_here(
 }
 
 fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
-    if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
-        return Inv::new("cpu-budget", "cpu budget exhausted");
-    }
     if store.data().caps.denied {
         return Inv::new("memory-limit", "memory limit exceeded");
+    }
+    if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
+        return Inv::new("cpu-budget", "cpu budget exhausted");
     }
     Inv::new("trap", &format!("{e:#}"))
 }

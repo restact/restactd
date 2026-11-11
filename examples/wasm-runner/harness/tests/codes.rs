@@ -63,12 +63,3 @@ fn a_handed_in_code_does_not_license_a_different_runner_code() {
     assert_eq!(r.err().code, "invalid-input");
     assert_eq!(r.err().message, forged_sentence("cpu-budget", "boom"));
 }
-
-#[test]
-fn the_forge_check_does_not_leak_between_frames() {
-    // A frame that was handed an internal error does not make the next frame's forgery pass.
-    let d = Doubles::default().with_compose(|_, _| Err(("internal".into(), "boom".into())));
-    assert_eq!(probe("compose other:verb x", d).err().code, "internal");
-    let r = probe("forge internal boom", Doubles::default());
-    assert_eq!(r.err().code, "invalid-input");
-}

@@ -57,12 +57,12 @@ fn pad_to_reaches_exact_sizes_across_leb_boundaries() {
     for total in [base.len() + 20, 300, 20_000, 3_000_000, frame::MAX_COMPONENT_BYTES, frame::MAX_COMPONENT_BYTES + 1] {
         let p = fixtures::pad_to(&base, total);
         assert_eq!(p.len(), total);
-        wasmparser_free_check(&p);
+        compiles_as_a_component(&p);
     }
 }
 
 /// A padded component still compiles: the custom section is well formed.
-fn wasmparser_free_check(bytes: &[u8]) {
+fn compiles_as_a_component(bytes: &[u8]) {
     let e = wasmtime::Engine::default();
     wasmtime::component::Component::new(&e, bytes).expect("padded component compiles");
 }
@@ -98,5 +98,47 @@ fn direct_answers_every_input_the_parity_suite_sends() {
         assert!(d.run(&wc, input.as_bytes(), FUEL, MEM, Doubles::default()).result.is_ok(), "{input:?}");
     }
     let r = d.run(&fixtures::probe(), b"compose-forge other:verb internal boom", FUEL, MEM, Doubles::default());
-    assert_eq!(r.err().code, "internal");
+    let e = r.err();
+    assert_eq!((e.code.as_str(), e.message.as_str()), ("internal", "boom"));
+}
+
+#[test]
+fn direct_mode_policy_gives_the_vector_verdict_for_every_entry() {
+    let path = fixtures::repo_root().join("examples/wasm-runner/tests/import-policy.json");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(doc["refusal_text"], frame::DISALLOWED_IMPORT_TEMPLATE, "the harness's refusal text drifted from the vector");
+    let d = Direct::get();
+    for e in doc["entries"].as_array().unwrap() {
+        let name = e["import"].as_str().unwrap();
+        let ours = d.run(&fixtures::importing(name), b"", FUEL, MEM, Doubles::default());
+        let accepted = ours.result.is_ok();
+        let gap = e.get("known_gap").is_some();
+        // A known gap is a name restactd accepts and the runner refuses.
+        let want = e["runner"] == "accept" || gap;
+        assert_eq!(accepted, want, "{name}: direct mode answered {:?}", ours.result.as_ref().err());
+        if !accepted {
+            assert_eq!(ours.err().message, frame::disallowed_import_message(name), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_probe_answers_each_interface_function_with_the_doubles_values() {
+    let d = Direct::get();
+    let p = fixtures::probe();
+    let run = |i: &str| d.run(&p, i.as_bytes(), FUEL, MEM, Doubles::default());
+    assert_eq!(run("invoker").ok(), b"invoker-sub");
+    assert_eq!(run("actor").ok(), b"actor-sub");
+    assert_eq!(run("claim tier").ok(), b"gold");
+    assert_eq!(run("obj-get-bytes").ok(), b"application/x-probe:000102feff");
+    assert_eq!(run("obj-shape-at /x").ok(), br#"["p1", "p2"]|["c1"]|["v1", "v2"]"#);
+    assert_eq!(run("obj-query /q 10").ok(), b"/q/a[kind=text:doc]@json:3;/q/b[kind=text:doc]@json:2|json:2:/q/b");
+    assert_eq!(run("llm c1 hello").ok(), b"double completion:hello|end|double|1/2/0/Some(7)/2");
+    assert_eq!(run("random 40").ok().len(), 80);
+    let set = run("obj-set-bytes text/plain some data");
+    assert_eq!(set.ok(), b"ok");
+    assert_eq!(set.trace.of("object.set-bytes"), vec![r#"object.set-bytes("text/plain", [115, 111, 109, 101, 32, 100, 97, 116, 97])"#]);
+    let cas = run("obj-set-at-if /p n - v");
+    assert_eq!(cas.ok(), b"ok");
+    assert!(cas.trace.of("object.set-at-if")[0].contains("None"));
 }

@@ -6,7 +6,6 @@
 //! - [`pair`]: the compiler and runtime builds, driven one frame at a time.
 //! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.
 //! - [`fixtures`]: the verbs and hand-written components the tests feed in.
-#![allow(clippy::too_many_arguments)]
 
 pub mod artifact;
 pub mod bindings;

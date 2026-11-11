@@ -1,10 +1,20 @@
 //! A test-only verb. The input is `<command> <args...>`; every command answers with a plain-text
 //! rendering of what the host (or WASI) handed back, so a test can compare a direct run with a run
 //! through the wasm-runner byte for byte.
-use restact_sdk::object::{self, PropertyValue};
-use restact_sdk::{caller, compose, export_verb, log, publish, Error, ErrorExt, LogLevel, Payload, Verb};
+wit_bindgen::generate!({
+    world: "plugin-object-compose-event-llm",
+    path: "../../../../../wit",
+});
+
+use rest_act::plugin::object::{PropertyValue, QueryCursor};
+use rest_act::plugin::types::LogLevel;
+use rest_act::plugin::{compose, event, host, identity, llm, object};
 
 struct Probe;
+
+fn err(code: &str, message: impl Into<String>) -> InvocationError {
+    InvocationError { code: code.into(), message: message.into() }
+}
 
 fn pv(v: &PropertyValue) -> String {
     match v {
@@ -17,7 +27,7 @@ fn opt<T>(v: Option<T>, f: impl Fn(&T) -> String) -> String {
     v.as_ref().map(f).unwrap_or_else(|| "none".into())
 }
 
-fn unit(r: Result<(), Error>) -> Result<Payload, Error> {
+fn unit(r: Result<(), InvocationError>) -> Result<Payload, InvocationError> {
     r.map(|()| b"ok".to_vec())
 }
 
@@ -31,65 +41,110 @@ fn level(s: &str) -> LogLevel {
     }
 }
 
-impl Verb for Probe {
-    fn invoke(input: Payload) -> Result<Payload, Error> {
-        let text = String::from_utf8(input).map_err(|_| Error::invalid_input("input is not UTF-8"))?;
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn shape(s: &object::ObjectShape) -> String {
+    format!("{:?}|{:?}|{:?}", s.properties, s.children, s.verbs)
+}
+
+impl Guest for Probe {
+    fn invoke(input: Payload) -> Result<Payload, InvocationError> {
+        let text = String::from_utf8(input).map_err(|_| err("invalid-input", "input is not UTF-8"))?;
         let mut it = text.splitn(4, ' ');
         let cmd = it.next().unwrap_or("");
         let (a, b, c) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+        let bc = format!("{b} {c}").trim_end().to_string();
         let out = match cmd {
-            // The runner's own codes, raised by the verb itself.
-            "forge" => return Err(Error::new(a, format!("{b} {c}").trim_end())),
-            // Call out first, then raise `<code> <message>` whatever the call answered.
+            // The verb raises `<code> <message>` itself.
+            "forge" => return Err(err(a, bc)),
+            // Calls out, then raises `<code> <message>` whatever the call answered.
             "compose-forge" => {
-                let _ = compose(a, b"");
-                let (code, message) = b.split_once(' ').unwrap_or((b, ""));
-                return Err(Error::new(code, format!("{message} {c}").trim_end()));
+                let _ = compose::invoke(a, b"");
+                return Err(err(b, c));
             }
             "log" => {
-                log(level(a), &format!("{b} {c}").trim_end().to_string());
+                host::log(level(a), &bc);
                 "ok".into()
             }
-            "compose" => return compose(a, format!("{b} {c}").trim_end().as_bytes()),
-            "publish" => return unit(publish(a, b, c)),
+            "compose" => return compose::invoke(a, bc.as_bytes()),
+            "publish" => return unit(event::publish(a, b, c)),
             "obj-path" => opt(object::path(), |s| s.clone()),
             "obj-get" => opt(object::get(a), pv),
-            "obj-set" => return unit(object::set(a, PropertyValue::Text(format!("{b} {c}").trim_end().into()))),
+            "obj-set" => return unit(object::set(a, &PropertyValue::Text(bc))),
             "obj-get-at" => opt(object::get_at(a, b), pv),
-            "obj-set-at" => return unit(object::set_at(a, b, PropertyValue::Text(c.into()))),
+            "obj-set-at" => return unit(object::set_at(a, b, &PropertyValue::Text(c.into()))),
+            // `obj-set-at-if <path> <name> <expected|-> <value>`
+            "obj-set-at-if" => {
+                let (exp, val) = c.split_once(' ').unwrap_or((c, ""));
+                let expected = (exp != "-").then(|| PropertyValue::Text(exp.into()));
+                return unit(object::set_at_if(a, b, &PropertyValue::Text(val.into()), expected.as_ref()));
+            }
             "obj-remove" => return unit(object::remove(a)),
             "obj-remove-at" => return unit(object::remove_at(a, b)),
-            "obj-shape" => {
-                let s = object::shape();
-                format!("{:?}|{:?}|{:?}", s.properties, s.children, s.verbs)
+            "obj-shape" => shape(&object::shape()),
+            "obj-shape-at" => shape(&object::shape_at(a)),
+            "obj-get-bytes" => opt(object::get_bytes(), |(ct, d)| format!("{ct}:{}", hex(d))),
+            "obj-get-bytes-at" => opt(object::get_bytes_at(a), |(ct, d)| format!("{ct}:{}", hex(d))),
+            "obj-set-bytes" => return unit(object::set_bytes(a, bc.as_bytes())),
+            "obj-set-bytes-at" => return unit(object::set_bytes_at(a, b, c.as_bytes())),
+            // `obj-query <prefix> <limit> [<cursor-order> <cursor-path>]`
+            "obj-query" => {
+                let cursor = c.split_once(' ').map(|(o, p)| QueryCursor { order_value: o.into(), path: p.into() });
+                let page = object::query(a, Some("rank"), true, Some(("kind", "doc")), b.parse().unwrap_or(10), cursor.as_ref());
+                let objs: Vec<String> = page
+                    .objects
+                    .iter()
+                    .map(|o| {
+                        let props: Vec<String> = o.properties.iter().map(|(k, v)| format!("{k}={}", pv(v))).collect();
+                        format!("{}[{}]@{}", o.path, props.join(","), pv(&o.order_value))
+                    })
+                    .collect();
+                format!("{}|{}", objs.join(";"), opt(page.cursor, |c| format!("{}:{}", c.order_value, c.path)))
             }
-            "obj-get-bytes" => opt(object::get_bytes(), |(ct, d)| format!("{ct}:{}", d.len())),
-            "subject" => opt(caller::subject(), |s| s.clone()),
-            "anonymous" => caller::is_anonymous().to_string(),
-            "roles" => caller::roles().join(","),
-            "scopes" => caller::scopes().join(","),
-            "groups" => caller::groups().join(","),
-            "claim" => opt(caller::claim(a), |s| s.clone()),
-            "invoker" => opt(restact_sdk::bindings::rest_act::plugin::identity::invoker(), |s| s.clone()),
-            "actor" => opt(restact_sdk::bindings::rest_act::plugin::identity::actor(), |s| s.clone()),
+            "subject" => opt(identity::subject(), |s| s.clone()),
+            "anonymous" => identity::is_anonymous().to_string(),
+            "roles" => identity::roles().join(","),
+            "scopes" => identity::scopes().join(","),
+            "groups" => identity::groups().join(","),
+            "claim" => opt(identity::claim(a), |s| s.clone()),
+            "invoker" => opt(identity::invoker(), |s| s.clone()),
+            "actor" => opt(identity::actor(), |s| s.clone()),
+            // `llm <connector> <prompt>`
+            "llm" => {
+                let req = llm::CompletionRequest {
+                    connector: a.into(),
+                    system: Some("system text".into()),
+                    messages: vec![llm::Message { role: "user".into(), content: bc.clone() }],
+                    model: Some("model-x".into()),
+                    max_output_tokens: Some(64),
+                    temperature: Some(0.5),
+                };
+                let r = llm::complete(&req)?;
+                format!(
+                    "{}|{}|{}|{}/{}/{}/{:?}/{}",
+                    r.text,
+                    r.stop_reason,
+                    r.model,
+                    r.usage.input_tokens,
+                    r.usage.output_tokens,
+                    r.usage.cache_read_tokens,
+                    r.usage.estimated_usd_micros,
+                    r.usage.meter_tier
+                )
+            }
             // Inner WASI.
             "env" => format!("{}|{}", std::env::vars().count(), std::env::args().count()),
             "clock" => {
                 let w = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-                let m = std::time::Instant::now();
-                format!("{w}|{}", m.elapsed().as_nanos() == m.elapsed().as_nanos())
+                let m0 = wasip2::clocks::monotonic_clock::now();
+                let res = wasip2::clocks::monotonic_clock::resolution();
+                format!("{w}|{m0}|{res}")
             }
-            "random" => {
-                let n: usize = a.parse().unwrap_or(8);
-                let mut buf = vec![0u8; n];
-                // std has no direct `getrandom`; hashing a fresh RandomState draws from the same WASI source.
-                use std::hash::{BuildHasher, Hasher};
-                for chunk in buf.chunks_mut(8) {
-                    let h = std::collections::hash_map::RandomState::new().build_hasher().finish().to_le_bytes();
-                    chunk.copy_from_slice(&h[..chunk.len()]);
-                }
-                buf.iter().map(|b| format!("{b:02x}")).collect()
-            }
+            // Exactly n bytes from the WASI random interface in one call.
+            "random" => hex(&wasip2::random::random::get_random_bytes(a.parse().unwrap_or(8))),
+            "insecure-random" => hex(&wasip2::random::insecure::get_insecure_random_bytes(a.parse().unwrap_or(8))),
             "stdout" => {
                 use std::io::Write;
                 let n: usize = a.parse().unwrap_or(0);
@@ -102,10 +157,10 @@ impl Verb for Probe {
             }
             "exit" => std::process::exit(a.parse().unwrap_or(0)),
             "echo" => format!("{a} {b} {c}").trim_end().to_string(),
-            other => return Err(Error::invalid_input(format!("unknown probe command '{other}'"))),
+            other => return Err(err("invalid-input", format!("unknown probe command '{other}'"))),
         };
         Ok(out.into_bytes())
     }
 }
 
-export_verb!(Probe);
+export!(Probe);

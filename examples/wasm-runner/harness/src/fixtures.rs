@@ -55,7 +55,7 @@ pub fn wat(src: &str) -> Vec<u8> {
 }
 
 /// The world's `invoke` export, lifted from a trivial core module that returns an empty `ok`.
-const INVOKE_EXPORT: &str = r#"
+pub const INVOKE_FIELDS: &str = r#"
   (core module $m
     (memory (export "memory") 1)
     (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
@@ -69,7 +69,7 @@ const INVOKE_EXPORT: &str = r#"
 
 /// A valid verb component whose imports are `extra` (WAT component fields, normally `(import ...)`).
 pub fn verb_component(extra: &str) -> Vec<u8> {
-    wat(&format!("(component {extra}{INVOKE_EXPORT})"))
+    wat(&format!("(component {extra}{INVOKE_FIELDS})"))
 }
 
 /// A valid verb that imports `name` as an empty instance.

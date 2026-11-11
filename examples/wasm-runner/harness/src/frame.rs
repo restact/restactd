@@ -108,7 +108,10 @@ pub fn forged_sentence(code: &str, message: &str) -> String {
     format!("the verb raised '{code}', a code only the host may raise: {message}")
 }
 
-/// restactd's refusal text for a disallowed import.
+/// restactd's refusal text for a disallowed import. `tests/import-policy.json` carries the same
+/// template and both harness and restactd tests hold it to this.
+pub const DISALLOWED_IMPORT_TEMPLATE: &str = "module imports forbidden interface '{import}'";
+
 pub fn disallowed_import_message(import: &str) -> String {
-    format!("module imports forbidden interface '{import}'")
+    DISALLOWED_IMPORT_TEMPLATE.replace("{import}", import)
 }

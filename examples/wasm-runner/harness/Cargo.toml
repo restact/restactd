@@ -3,13 +3,14 @@ name = "wasm-runner-harness"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.99"
 publish = false
 description = "Native test harness for the wasm-runner component pair"
 
 # Native Wasmtime hosts the two runner components and a direct (restactd-shaped) engine, so the
 # same doubles and fixtures drive both sides of every parity test.
 [dependencies]
+# gc, gc-drc and threads only so restactd's engine config calls compile.
 wasmtime = { version = "=50.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "wat", "std", "anyhow", "gc", "gc-drc", "threads"] }
 wasmtime-wasi = "=50.0.1"
 sha2 = "0.10"

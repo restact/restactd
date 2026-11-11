@@ -159,3 +159,18 @@ fn parse_reads_the_documented_shape() {
     assert!(e[0].runner_accepts && e[0].known_gap.is_none());
     assert!(!e[1].runner_accepts && e[1].known_gap.as_deref() == Some("why"));
 }
+
+/// The runner words a disallowed import as restactd's deploy refusal does; the vector carries the
+/// template and the management plane must still produce it.
+#[test]
+fn the_vectors_refusal_text_is_the_one_the_management_plane_sends() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/tests/import-policy.json");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let template = doc["refusal_text"].as_str().expect("refusal_text");
+    let as_format = template.replace("{import}", "{bad}");
+    let source = include_str!("management.rs");
+    assert!(
+        source.contains(&format!("format!(\"{as_format}\")")),
+        "management.rs no longer words a disallowed import as '{template}'"
+    );
+}

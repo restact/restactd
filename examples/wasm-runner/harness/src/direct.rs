@@ -1,5 +1,7 @@
 //! "Direct" mode: a verb run natively under restactd's engine shape, with the same doubles. It is
-//! the reference side of every parity test.
+//! the reference side of every parity test. It shares restactd's engine config, import policy and
+//! limiter accounting, but not the linker's clamps on the monotonic clock, output streams and
+//! poll, so a test of those must not read direct mode as "what restactd answers".
 use std::sync::OnceLock;
 
 use wasmtime::component::Component;

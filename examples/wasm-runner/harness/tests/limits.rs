@@ -56,12 +56,18 @@ fn the_cap_follows_the_header_not_a_constant() {
 }
 
 #[test]
-fn a_header_for_another_artifact_size_does_not_change_the_limit_semantics() {
-    // The limit applies to the verb, not to the artifact copy: a large artifact under a cap smaller
-    // than itself still runs when the verb needs little.
-    let demo = fixtures::demo();
-    let env = fixtures::compiled(&demo);
-    let h = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, 1_000_000_000, 16 * 1024 * 1024) };
-    let r = Pair::get().run(&h, &env.artifact, b"echo hi", Doubles::default());
-    assert_eq!(r.ok(), b"hi");
+fn the_cap_applies_to_the_verb_not_to_the_artifact_copy() {
+    // The artifact is larger than the smallest cap the header allows; a verb that needs one page
+    // still runs under it.
+    let big = fixtures::wat(&format!(
+        r#"(component
+          (core module $pad (data "{}"))
+          {})"#,
+        "a".repeat(200_000),
+        fixtures::INVOKE_FIELDS
+    ));
+    let env = fixtures::compiled(&big);
+    assert!(env.artifact.len() as u64 > wasm_runner_harness::frame::MIN_INNER_MEMORY, "the artifact must exceed the cap");
+    let h = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, 1_000_000_000, wasm_runner_harness::frame::MIN_INNER_MEMORY) };
+    assert_eq!(Pair::get().run(&h, &env.artifact, b"", Doubles::default()).ok(), b"");
 }

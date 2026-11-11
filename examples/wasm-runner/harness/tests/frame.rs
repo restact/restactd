@@ -27,6 +27,13 @@ fn run_with(h: &RunHeader, env: &Envelope) -> Reply {
     send_run(&frame::run_frame(h, &env.artifact, b"echo hi"))
 }
 
+/// The unmutated frame runs. Every refusal below first proves this, so a runner that refuses every
+/// RUN frame cannot pass for refusing the one field a test breaks.
+fn control(env: &Envelope) {
+    let r = run_with(&header(env), env);
+    assert_eq!(r.ok(), b"hi", "the unmutated frame must run before a mutation can be blamed");
+}
+
 #[test]
 fn a_valid_run_frame_answers_the_verbs_output() {
     let env = probe();
@@ -36,22 +43,24 @@ fn a_valid_run_frame_answers_the_verbs_output() {
 #[test]
 fn a_wrong_magic_is_internal_on_both_builds() {
     let env = probe();
-    for build in ["compiler", "runner"] {
-        for magic in [[0x00, 0x41], [0x52, 0x00], [0x41, 0x52]] {
-            let mut f = frame::run_frame(&header(&env), &env.artifact, b"echo hi");
-            f[..2].copy_from_slice(&magic);
-            let r = match build {
-                "compiler" => Pair::get().compiler_call(&f, &Env::default(), Doubles::default()),
-                _ => send_run(&f),
-            };
-            assert_internal(&r, &format!("magic {magic:02x?} to the {build}"));
-        }
+    control(&env);
+    let component = fixtures::verb_component("");
+    assert!(Pair::get().validate(&component).is_ok(), "the unmutated VALIDATE frame must run first");
+    for magic in [[0x00, 0x41], [0x52, 0x00], [0x41, 0x52]] {
+        let mut run = frame::run_frame(&header(&env), &env.artifact, b"echo hi");
+        run[..2].copy_from_slice(&magic);
+        assert_internal(&send_run(&run), &format!("magic {magic:02x?} to the runner"));
+        let mut validate = frame::validate_frame(&component);
+        validate[..2].copy_from_slice(&magic);
+        let r = Pair::get().compiler_call(&validate, &Env::default(), Doubles::default());
+        assert_internal(&r, &format!("magic {magic:02x?} to the compiler"));
     }
 }
 
 #[test]
 fn a_frame_shorter_than_its_own_prefix_or_declared_length_is_internal() {
     let env = probe();
+    control(&env);
     let full = frame::run_frame(&header(&env), &env.artifact, b"echo hi");
     for cut in [0usize, 1, 2, 3, 6] {
         assert_internal(&send_run(&full[..cut]), &format!("a frame cut to {cut} bytes"));
@@ -64,8 +73,12 @@ fn a_frame_shorter_than_its_own_prefix_or_declared_length_is_internal() {
 
 #[test]
 fn a_run_header_shorter_than_its_fixed_size_is_internal() {
-    for len in [0usize, 1, 4, 36, frame::HEADER_LEN - 1] {
-        let script = vec![frame::HEADER_VERSION; len];
+    control(&probe());
+    for len in [0usize, 1, 4, 20, frame::HEADER_LEN - 1] {
+        let mut script = vec![0u8; len];
+        if let Some(v) = script.first_mut() {
+            *v = frame::HEADER_VERSION;
+        }
         assert_internal(&send_run(&frame::outer(MODE_RUN, &script, b"echo hi")), &format!("a {len}-byte header"));
     }
 }
@@ -73,6 +86,7 @@ fn a_run_header_shorter_than_its_fixed_size_is_internal() {
 #[test]
 fn a_header_version_other_than_one_is_internal() {
     let env = probe();
+    control(&env);
     for v in [0u8, 2, 0x7f, 0xff] {
         let h = RunHeader { version: v, ..header(&env) };
         assert_internal(&run_with(&h, &env), &format!("header version {v}"));
@@ -82,6 +96,7 @@ fn a_header_version_other_than_one_is_internal() {
 #[test]
 fn a_non_zero_reserved_byte_is_internal_at_each_position() {
     let env = probe();
+    control(&env);
     for at in 0..3 {
         let mut reserved = [0u8; 3];
         reserved[at] = 1;
@@ -93,6 +108,7 @@ fn a_non_zero_reserved_byte_is_internal_at_each_position() {
 #[test]
 fn fuel_of_zero_or_above_the_maximum_is_internal() {
     let env = probe();
+    control(&env);
     for fuel in [0, frame::MAX_INNER_FUEL + 1, u64::MAX] {
         let h = RunHeader { fuel, ..header(&env) };
         assert_internal(&run_with(&h, &env), &format!("fuel {fuel}"));
@@ -102,6 +118,7 @@ fn fuel_of_zero_or_above_the_maximum_is_internal() {
 #[test]
 fn memory_below_the_minimum_or_above_the_maximum_is_internal() {
     let env = probe();
+    control(&env);
     for memory in [0, 1, frame::MIN_INNER_MEMORY - 1, frame::MAX_INNER_MEMORY + 1, u64::MAX] {
         let h = RunHeader { memory, ..header(&env) };
         assert_internal(&run_with(&h, &env), &format!("memory {memory}"));
@@ -124,6 +141,7 @@ fn the_ceilings_themselves_are_accepted() {
 #[test]
 fn an_unknown_mode_is_unsupported_on_both_builds() {
     let env = probe();
+    control(&env);
     for build in ["compiler", "runner"] {
         for mode in [0x00u8, 0x03, 0x04, 0xff] {
             let f = frame::outer(mode, &env.artifact, b"");
@@ -141,6 +159,7 @@ fn an_unknown_mode_is_unsupported_on_both_builds() {
 #[test]
 fn run_sent_to_the_compiler_and_validate_sent_to_the_runner_are_unsupported() {
     let env = probe();
+    control(&env);
     let run = frame::run_frame(&header(&env), &env.artifact, b"echo hi");
     let r = Pair::get().compiler_call(&run, &Env::default(), Doubles::default());
     assert!(r.err().message.contains("unsupported frame mode"), "{:?}", r.err());
