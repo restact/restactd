@@ -754,11 +754,39 @@ impl ProcessExecutor {
             topics.dedup();
             bus.topics_deleted_since(&topics, spawn_mark)
         };
+        // ADR-0158 D7: a topic whose authorization floor moved while the worker ran (at or above the
+        // dispatch mark) may hold events the worker wrote under the old policy, and a failed floor read
+        // cannot say, so both withhold the run's events there and tell the topic's live subscribers.
+        let mut moved: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for (topic, ..) in &resp.events {
+                // The worker's own pending mark (ADR-0158 D11) reads as above everything, yet it dates the
+                // worker's own commit, which its events follow.
+                if overlapped.contains(topic) || resp.pending_marks.contains(topic) || !seen.insert(topic.as_str()) {
+                    continue;
+                }
+                let floor_moved = match self.inner.replay_floor_marked(topic) {
+                    Ok(f) => f.is_some_and(|f| f >= spawn_mark),
+                    Err(_) => true,
+                };
+                if floor_moved {
+                    moved.insert(topic.clone());
+                }
+            }
+        }
         let mut dropped_deleted = 0usize;
+        let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (topic, name, data, by_verb) in &resp.events {
             // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
             if overlapped.contains(topic) {
                 dropped_deleted += 1;
+                continue;
+            }
+            if moved.contains(topic) {
+                if gapped.insert(topic.as_str()) {
+                    bus.signal_topic_gap(topic);
+                }
                 continue;
             }
             // ADR-0120 D2: a worker is not trusted to have validated the name.

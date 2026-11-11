@@ -307,7 +307,10 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                         }
                         set.map(Arc::new)
                     });
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read });
+                    // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
+                    // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
+                    let late = Some(Arc::new(std::sync::OnceLock::new()));
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late });
                     *last_seen = seq;
                 }
             }
@@ -2488,14 +2491,14 @@ mod tests {
         let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
         let bus = exec.event_bus();
         bus.set_transport(pg.event_transport.clone());
-        let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+        let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
         Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
         if let Some(id) = subscription {
             let rec = sub_rec(id, topic);
             pg.store.put_registration(&rec).expect("put");
             let regs = Arc::new(crate::registrations::RegState::new(pg.store.clone(), true, 1, 1000, 1000, 0));
             regs.live.write().unwrap().insert(rec.id.clone(), rec);
-            st = crate::http_tests::with_regs(st, regs);
+            st = crate::tests::http_tests::with_regs(st, regs);
         }
         assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
         let parent = topic.rsplit_once('/').map(|(p, _)| p).expect("a nested topic");
@@ -2617,7 +2620,7 @@ mod tests {
             let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
             let bus = exec.event_bus();
             bus.set_transport(pg.event_transport.clone());
-            let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
             Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
             let topic = "pglate/plain/x";
             assert_eq!(http(&st, "PUT", &format!("/v1/{topic}"), r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);

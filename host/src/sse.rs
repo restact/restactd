@@ -337,12 +337,14 @@ pub(crate) fn sse_subscribe(
     let gate_exec = state.exec.clone();
     let gate_subscriber = principal.clone();
     let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
-    let sse_admits = move |ev: &crate::events::Event| -> bool {
-        gate_host_topic
-            // The gap the bus signals itself says nothing about any object, so no read gate applies.
-            || (ev.name == "gap" && ev.seq == 0)
-            || crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber).is_ok()
+    let sse_verdict = move |ev: &crate::events::Event| -> Result<(), &'static str> {
+        // The gap the bus signals itself says nothing about any object, so no read gate applies.
+        if gate_host_topic || (ev.name == "gap" && ev.seq == 0) {
+            return Ok(());
+        }
+        crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber)
     };
+    let sse_admits = |ev: &crate::events::Event| sse_verdict(ev).is_ok();
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
     // When the replay holds an onCreate/onDelete boundary, everything the ring evicted predates it and belongs
@@ -379,16 +381,29 @@ pub(crate) fn sse_subscribe(
     // Whether an event past the snapshot head has arrived: before that, a lag count can include rows the
     // replay already delivered, cut or counted, so it cannot be told as a number (ADR-0156 D6).
     let mut past_head = false;
+    // A run of late events held back by the authorization floor is told as one `gap` without a count
+    // (ADR-0158 D7): the subscriber may have missed events it could not have been shown.
+    let mut in_late_gap = false;
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
             if live_bus.live_floor_refusal(&ev, snapshot_head).is_some() {
                 return None;
             }
             past_head |= ev.seq > snapshot_head;
-            if !sse_admits(&ev) {
-                return None;
+            match sse_verdict(&ev) {
+                Ok(()) => {
+                    in_late_gap = false;
+                    event_to_sse(ev)
+                }
+                Err(crate::registrations::LATE_BELOW_FLOOR) => {
+                    if std::mem::replace(&mut in_late_gap, true) {
+                        None
+                    } else {
+                        Some(Ok(axum::response::sse::Event::default().event("gap").data(gap_data(u64::MAX))))
+                    }
+                }
+                Err(_) => None,
             }
-            event_to_sse(ev)
         }
         // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
         // `gap` signal (instead of silently dropping it) so the client knows it

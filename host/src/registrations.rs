@@ -1359,6 +1359,10 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
     fired
 }
 
+/// The internal refusal for a late event at or below the authorization floor; a delivery path logs it as
+/// `not-readable`, so ADR-0110 D3's skip set does not grow.
+pub(crate) const LATE_BELOW_FLOOR: &str = "below-floor";
+
 /// ADR-0110 D3: the ONE read gate for an event delivered to a principal, shared
 /// by `deliver_event` (the verb-subscription gate) and the subtree SSE branch so
 /// the two cannot drift. `Ok(())` admits. `Err(reason)` is the closed skip-reason
@@ -1375,6 +1379,14 @@ pub(crate) fn event_read_gate(
     ev: &crate::events::Event,
     principal: &crate::auth::Principal,
 ) -> Result<(), &'static str> {
+    // ADR-0158 D7: an event drained from the shared log may predate an authorization change this node has
+    // since seen; it is read against the topic's floor, which fails closed. An `onDelete` carries its own set.
+    if let Some(cell) = ev.late.as_ref().filter(|_| ev.name != "onDelete" && ev.seq > 0) {
+        let floor = *cell.get_or_init(|| exec.replay_floor(&ev.topic).ok());
+        if floor.is_none_or(|f| ev.seq <= f) {
+            return Err(LATE_BELOW_FLOOR);
+        }
+    }
     if ev.name == "onDelete" {
         return match ev.pre_delete_read.as_deref() {
             None => Err("no-pre-delete-snapshot"),
@@ -1406,7 +1418,7 @@ fn delivery_gate_refusal(
         }
         return None;
     }
-    event_read_gate(&*state.exec, ev, &registrant).err()
+    event_read_gate(&*state.exec, ev, &registrant).err().map(|r| if r == LATE_BELOW_FLOOR { "not-readable" } else { r })
 }
 
 /// Deliver one published event to its matching subscriptions: exact topic match

@@ -113,6 +113,11 @@ pub struct Event {
     /// gate decides from instead of a store read. Never serialized, never held by the ring or durable log.
     #[serde(skip, default)]
     pub pre_delete_read: Option<std::sync::Arc<crate::policy::PreDeleteRead>>,
+    /// ADR-0158 D7: set on an event drained from the shared log rather than published on this node. Its
+    /// delivery gates hold it to the topic's authorization floor, computed once for all subscribers (`None`
+    /// inside the cell is a failed floor read, which refuses). Never serialized.
+    #[serde(skip, default)]
+    pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
 }
 
 struct Topic {
@@ -962,6 +967,7 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
+                late: None,
             }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -976,11 +982,12 @@ impl EventBus {
                 name: name.to_string(),
                 data: data.to_string(),
                 pre_delete_read,
+                late: None,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1096,6 +1103,20 @@ impl EventBus {
         }
         // The tap carries an empty topic, which no subscription matches.
         let _ = self.tap.send(gap(""));
+    }
+
+    /// Tell `topic`'s live subscribers, exact and subtree, that events on it were withheld because an
+    /// authorization change overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained.
+    pub fn signal_topic_gap(&self, topic: &str) {
+        let data = with_host_publisher(serde_json::json!({})).to_string();
+        let rings = self.topics.lock_safe();
+        if let Some(t) = rings.map.get(topic) {
+            for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
+                if tx.receiver_count() > 0 {
+                    let _ = tx.send(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() });
+                }
+            }
+        }
     }
 
     /// Subscribe to `topic`'s DESCENDANT events (ADR-0083 half 2, `?scope=subtree`):
@@ -1218,7 +1239,7 @@ impl EventBus {
             self.publish(topic, name, data);
             return true;
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 
