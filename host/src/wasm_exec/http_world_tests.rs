@@ -151,6 +151,14 @@ fn a_refused_setter_is_sticky_even_when_the_verb_swallows_it() {
     assert!(detail.contains("response.setStatus") && detail.contains("http=true"), "{detail}");
 }
 
+/// The sticky refusal also replaces a guest's own error return (tag 1 at the result area).
+#[test]
+fn a_refused_setter_wins_over_the_guests_own_error() {
+    let bytes = calls_set_status_then("i32.const 0 i32.const 1 i32.store");
+    let (status, code, detail) = crate::http_util::invoke_error_parts(run(&bytes, 1_000_000).expect_err("sticky refusal"));
+    assert_eq!((status.as_u16(), code.as_str()), (500, "invalid-verb-response"), "{detail}");
+}
+
 #[test]
 fn a_trap_or_a_limit_wins_over_the_sticky_refusal() {
     let (_, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then("unreachable"), 1_000_000).expect_err("trap"));
@@ -170,9 +178,11 @@ fn request_method_is_the_kinds_and_header_refuses_every_name_boundedly() {
     let e = st.header("x-api-key".into()).expect_err("every name is refused");
     assert_eq!(e.code, "invalid-input");
     assert!(e.message.contains("x-api-key") && e.message.contains("request_headers"), "{}", e.message);
-    let long = "é".repeat(5 * 1024);
+    // 64 is not a multiple of 3, so the cut must back off to a char boundary.
+    let long = "€".repeat(3 * 1024);
     let e = st.header(long).expect_err("refused");
     assert!(e.message.len() < 400, "the echoed name is bounded: {} bytes", e.message.len());
+    assert!(e.message.contains(&"€".repeat(21)) && !e.message.contains(&"€".repeat(22)), "cut at 63 bytes: {}", e.message);
 }
 
 fn wit_dir() -> PathBuf {

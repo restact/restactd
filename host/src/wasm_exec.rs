@@ -108,10 +108,7 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 // worlds (ADR-0161): Wasmtime
 // only wires the imports a component actually declares, so a verb that imports
 // neither `compose` nor `object` nor `event` nor `llm` simply never has them
-// linked — deny-by-default falls out for free. ADR-0095 renamed the bound
-// superset world from `plugin-object-compose-event` to
-// `plugin-object-compose-event-llm`, and ADR-0161 added `request` and `response` as
-// `plugin-object-compose-event-llm-http-handler` — additive, so every
+// linked — deny-by-default falls out for free. Adding an import is additive, so every
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm-http-handler",

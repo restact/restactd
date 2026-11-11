@@ -18,10 +18,10 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 | `plugin-object` | `host`, `object`, `identity` | `invoke` | a verb that reads/writes its object's data (`plugin` ⊕ gated `object`) |
 | `plugin-object-compose` | `host`, `compose`, `object`, `identity` | `invoke` | data access **and** composition |
 | `plugin-object-event` | `host`, `object`, `identity`, `event` | `invoke` | data access **and** event publish (`plugin-object` ⊕ gated `event`) |
-| `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | data access, composition, **and** event publish (superseded as the host-bound superset by the row below) |
+| `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | data access, composition, **and** event publish |
 | `plugin-llm` | `host`, `llm` | `invoke` | a verb that performs bounded model completions only (`plugin` ⊕ gated `llm`) |
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | `invoke` | data access **and** bounded model completions (`plugin-object` ⊕ gated `llm`) |
-| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | the full set before HTTP verbs (data access, composition, event publish, **and** bounded model completions) |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | data access, composition, event publish, **and** bounded model completions |
 | `plugin-http-handler` | `host`, `request`, `response` | `invoke` | an HTTP-shaped verb (`plugin` ⊕ gated `request` and `response`, feature `verb-http-handler`) |
 | `plugin-object-http-handler` | `host`, `object`, `identity`, `request`, `response` | `invoke` | data access **and** an HTTP response (`plugin-object` ⊕ `request`, `response`) |
 | `plugin-object-compose-event-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `request`, `response` | `invoke` | data access, composition, event publish **and** an HTTP response |
