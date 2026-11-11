@@ -336,7 +336,7 @@ fn legs_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] two
     let mut v = vec![Leg {
         name: "mem",
         store: Arc::new(MemStore::new()),
-        inner: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        inner: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         _dir: None,
         #[cfg(feature = "postgres")]
         _pg: None,
@@ -344,10 +344,10 @@ fn legs_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] two
     // The in-process coordinator persists a claim into ITS store: share it with the registry's.
     let mem: Arc<dyn Store> = Arc::new(MemStore::new());
     v[0].store = mem.clone();
-    v[0].inner = Arc::new(InProcessCoordinator::new(mem));
+    v[0].inner = Arc::new(InProcessCoordinator::new(mem).expect("coordinator"));
     let dir = tempfile::tempdir().expect("tempdir");
     let fs: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("FsStore"));
-    v.push(Leg { name: "fs", store: fs.clone(), inner: Arc::new(InProcessCoordinator::new(fs)), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None });
+    v.push(Leg { name: "fs", store: fs.clone(), inner: Arc::new(InProcessCoordinator::new(fs).expect("coordinator")), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None });
     #[cfg(feature = "postgres")]
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(url) if !url.is_empty() => {

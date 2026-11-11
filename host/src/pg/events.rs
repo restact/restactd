@@ -1403,7 +1403,7 @@ mod tests {
                 let (store, bus) = (store.clone(), bus.clone());
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+                        let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator");
                         crate::replay_floor::sweep_once(&*store, &bus, &coord);
                     })
                     .await
