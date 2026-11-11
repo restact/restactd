@@ -250,6 +250,56 @@ async fn wnr_a_governed_descendants_policy_takes_the_anchors_owner() {
     }
 }
 
+/// Under a marked anchor the readback follows the set: the anchor's owner reads a descendant's
+/// policy and the descendant's own owner does not, whether or not the descendant stores a
+/// `$policy` of its own.
+#[tokio::test]
+async fn wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), true);
+        let anchor = fx.p("anchor");
+        fx.must_put(&fx.alice, &anchor, r#"{"$policy":{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        let d = format!("{anchor}/d");
+        fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
+        for stage in ["inherited", "own policy"] {
+            if stage == "own policy" {
+                let set = fx.put(&fx.alice, &d, r#"{"$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#, &[]).await;
+                assert_eq!(set.status, StatusCode::NO_CONTENT, "[{n}] setup: the anchor's owner sets it: {}", set.body);
+            }
+            for raw in [false, true] {
+                let a = fx.meta(&fx.alice, &d, raw).await;
+                assert_eq!(a.status, StatusCode::OK, "[{n}] {stage} raw={raw}: the anchor's owner reads it: {}", a.body);
+                let r = fx.meta(&fx.bob, &d, raw).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {stage} raw={raw}: the child's owner does not: {}", r.body);
+            }
+        }
+    }
+}
+
+/// An object created before auth was configured is owned by `anonymous`; with auth on, an
+/// anonymous caller may not set its `$policy`, so it may not read it back either.
+#[tokio::test]
+async fn wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::on(b.store.clone(), false);
+        let o = fx.p("anon-owned");
+        let mut attrs = Attrs::new();
+        attrs.insert("k".to_string(), json!("v"));
+        attrs.insert("$policy".to_string(), json!(OPEN));
+        attrs.insert("$owner".to_string(), json!("anonymous"));
+        fx.st.store.put_attrs(&o, &attrs).expect("seed");
+        let req = Request::builder().method("GET").uri(format!("/v1/{o}?meta=policy")).body(Body::empty()).expect("request");
+        let resp = crate::grants::test_router(&fx.st).oneshot(req).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "[{n}] anonymous");
+        let own = fx.p("alice-owned");
+        fx.seed(&own, OPEN).await;
+        let c = fx.meta(&fx.alice, &own, false).await;
+        assert_eq!(c.status, StatusCode::OK, "[{n}] control: an owner reads its own: {}", c.body);
+    }
+}
+
 /// `?meta=policy` and `?meta=policy&raw=1` answer only whoever may set `$policy`; every other
 /// caller, a writer and a reader included, gets `404`.
 #[tokio::test]

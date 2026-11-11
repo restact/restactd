@@ -355,6 +355,25 @@ suite_inherit_auth() {
   body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/9:probe"
 }
 
+# suite_manage_inherit <label>: under a marked anchor the `?meta=policy` read-back follows the
+# `$policy` set: the anchor's owner reads a child's policy, with or without a `$policy` of the
+# child's own, and the child's owner (bob, who created it) never does.
+suite_manage_inherit() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
+  local OPENP='{"read":["public"],"write":["public"],"delete":["owner"]}'
+  say "[$m] the policy read-back follows the set under an anchor"
+  code  "[$m] alice creates the anchor mi"                     201 "${A[@]}" -X PUT -H "$JA" -d "{\"\$policy\":{\"inherit\":true,\"read\":[\"public\"],\"write\":[\"public\"],\"delete\":[\"owner\"]}}" "$B/v1/mi"
+  code  "[$m] bob creates mi/c"                               201 "${BOB[@]}" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/mi/c"
+  code  "[$m] the anchor's owner reads the inherited policy"   200 "${A[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] the child's owner does not"                      404 "${BOB[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] alice sets the child's own policy"               204 "${A[@]}" -X PUT -H "$JA" -d "{\"\$policy\":$OPENP}" "$B/v1/mi/c"
+  code  "[$m] the anchor's owner reads it (effective)"         200 "${A[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] the anchor's owner reads it (raw)"               200 "${A[@]}" "$B/v1/mi/c?meta=policy&raw=1"
+  code  "[$m] the child's owner does not (effective)"          404 "${BOB[@]}" "$B/v1/mi/c?meta=policy"
+  code  "[$m] the child's owner does not (raw)"                404 "${BOB[@]}" "$B/v1/mi/c?meta=policy&raw=1"
+}
+
 # suite_manage <label>: `$policy` is the object's owner's alone (the `manage` action) and a
 # writer who may not read gets no entity tag. alice owns, bob may write and not read (a drop
 # box), carol may read and not write. Every negative cell has a control on the same path.
@@ -429,9 +448,11 @@ if command -v openssl >/dev/null 2>&1; then
   say "Inherited values gated at the holder, in-process (HS256)"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_manage "in-process+manage"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_manage_inherit "in-process+manage-inherit"
   say "Inherited values gated at the holder, process isolation (HS256)"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_manage "process+manage"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process && suite_manage_inherit "process+manage-inherit"
 else
   echo "skip: inherit-gate legs need openssl to mint JWTs"
 fi

@@ -6527,7 +6527,7 @@ async fn adr64_manage_gates_the_anchors_own_policy_rewrite() {
 /// With the feature flag OFF, a write-admitted editor's rewrite of an (inert,
 /// never-live) marked record is refused like any non-owner's `$policy` write.
 #[tokio::test]
-async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
+async fn adr64_flag_off_anchor_policy_rewrite_is_the_owners_alone() {
     let st = auth_state(); // inheritance OFF
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -6551,6 +6551,11 @@ async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
         .await,
         StatusCode::FORBIDDEN,
         "only the owner sets $policy, even a marked record with the feature off"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &alice, br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT,
+        "control: the owner rewrites it"
     );
 }
 
@@ -26154,7 +26159,7 @@ async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
 /// A caller who may write but not read an existing object holds no tag, so `If-Match: *`
 /// is 412 for them. A caller with no write authority is still refused 403.
 #[tokio::test]
-async fn if_match_star_works_for_a_write_only_caller() {
+async fn if_match_star_is_412_for_a_write_only_caller() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
     assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::CREATED);

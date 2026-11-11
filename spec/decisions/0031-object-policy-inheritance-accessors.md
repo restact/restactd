@@ -76,6 +76,12 @@ is already public via discovery), whereas this object channel is a **manage (wri
 `obj:policy`, which the dispatcher would parse as invoking a verb named `policy`); the representation
 GET is byte-unchanged. An unknown `?meta=` facet is a `400`.
 
+**Amendment (2026-11-11):** the read-back is no longer gated on the `write` policy. `$policy` is set
+only by the object's owner (an ownerless object is owned by `anonymous`; under inheritance a governed
+object takes its nearest marked anchor's owner), with no `write` grant involved, and `?meta=policy`
+answers exactly that principal. Anyone else, and an anonymous caller once authentication is
+configured, gets `404`. A delegated `role:`/`scope:`/`sub:` manager no longer qualifies.
+
 ### 2. Property value inheritance (`inherit`) — feature `property-inheritance`
 
 A per-property boolean **`inherit`** (default false). When set, reading a concrete object that lacks

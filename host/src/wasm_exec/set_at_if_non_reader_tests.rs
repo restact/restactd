@@ -35,6 +35,10 @@ fn seed(exec: &WasmtimeExecutor, path: &str, policy: &str, members: &[(&str, &st
 }
 
 fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read: Subject, write: Subject) {
+    declare_with(exec, route, name, final_, false, read, write)
+}
+
+fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
     let dv = DeployedVerb {
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
@@ -58,7 +62,7 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
             final_,
             ty: None,
             default: None,
-            inherit: false,
+            inherit,
             acl: PropAcl { read: vec![read], write: vec![write] },
         }],
         runs_as_owner: false,
@@ -86,8 +90,7 @@ const DROP_BOX: &str = r#"{"read":["owner"],"write":["public"],"delete":["owner"
 const OPEN_WRITE: &str = r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#;
 
 /// Drop box, stored `x`: the right value, a wrong one and none are all `precondition-failed`, and
-/// the stored value is untouched. Today none matches (get-at is none for bob) and overwrites, and
-/// the right value swaps. Controls: alice reads it, so the right value swaps and a wrong one fails.
+/// the stored value is untouched. Controls: alice reads it, so the right value swaps and a wrong one fails.
 #[test]
 fn nr_drop_box_never_compares_expected() {
     let e = exec();
@@ -183,4 +186,20 @@ fn nr_no_object_at_the_path_evaluates_expected_as_usual() {
     let r = cas(&e, "free/1", "k", "second", None, &who("bob"));
     assert!(is_precondition_failed(&r), "a second create-if-absent: {r:?}");
     assert_eq!(stored(&e, "free/1", "k"), Some(json!("first")));
+}
+
+/// A declared `inherit` member that is not stored on the object and that the caller may not read
+/// (no holder gives a readable value, and its acl withholds the default) is withheld by get-at, so
+/// `expected` is never compared: none does not create it. Control: its owner creates it.
+#[test]
+fn nr_unstored_inherit_member_the_caller_cannot_read_never_compares_expected() {
+    let e = exec();
+    declare_with(&e, "inh/1", "m", false, true, Subject::Owner, Subject::Public);
+    seed(&e, "inh/1", OPEN_WRITE, &[("other", "o")]);
+    let bob = who("bob");
+    assert_eq!(e.ctx.object_get_at("inh/1", "m", &bob), None, "vacuity: get-at withholds m from bob");
+    let r = cas(&e, "inh/1", "m", "bob-was-here", None, &bob);
+    assert!(is_precondition_failed(&r), "{r:?}");
+    assert_eq!(stored(&e, "inh/1", "m"), None, "nothing was written");
+    cas(&e, "inh/1", "m", "alice-was-here", None, &who("alice")).expect("control: the owner's create-if-absent lands");
 }

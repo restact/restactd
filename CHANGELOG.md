@@ -30,6 +30,13 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - U+0000 is refused on every write, on every store (ADR-0140). A string or member name holding it in a property value, a JSON request body, a property name, an object path or a deploy parameter is `400` `invalid-input` (`invalid-input` in a verb), a URL path containing `%00` is `400` on every method, and a grant is refused for a credential whose roles, groups, scopes or claims hold it. All three stores refuse it the same way. A U+0000 in an async operation's recorded error is shown as U+FFFD. Data a store already holds keeps loading.
 - An object's `ETag` covers its own stored `$owner` and `$policy` (ADR-0148, #252): a policy write, policy removal or owner reassignment now changes the tag, so `If-Match` detects it. The tag is opaque and keyed to the store and the object path, and a binary value's tag is no longer its content hash. Every object's tag changes once at upgrade, so a cached validator misses once and an earlier `If-Match` gets `412` once. `?meta=policy` has no `ETag`: read the object's tag first, then the policy, then `PUT` with `If-Match`.
 
+### Security
+
+- Only an object's owner sets its `$policy`, and no `write` grant admits it. An ownerless object is owned by `anonymous`, and under policy inheritance a governed object takes its anchor's owner. A caller who may read the object and is not the owner gets `403`, and one who may not read it gets `404`.
+- `GET /v1/<object>?meta=policy` answers only the caller who may set the policy, and never an anonymous caller once authentication is configured. Everyone else gets `404`. It no longer answers a caller who merely holds `write`.
+- A caller who may write an object but not read it is sent no `ETag`, and their `If-Match` (a tag list or `*`) is always `412`. Before, `If-Match: *` let such a caller write.
+- A verb's `set-at-if` by a caller who may write but not read the property always fails with `precondition-failed` and never compares `expected`, so it no longer reveals or guesses a stored value. Before, `expected = none` wrote over an existing value, and a final property answered `property-final`.
+
 ### Fixed
 
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
