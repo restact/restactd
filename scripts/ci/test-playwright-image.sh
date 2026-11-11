@@ -33,6 +33,11 @@ row fail "lock resolves several versions"       "PLAYWRIGHT_IMAGE := $IMG@$DG" "
 # The in-image build must receive the deployment's origin and base: without them the container builds for the
 # defaults while the host-side sync rewrote links for the real base.
 cmd="$(make -n -C "$root" docs-site DOCS_SITE_IN_IMAGE=1 2>/dev/null | grep -- '-w ')"
+# The host-mode browser step is a prerequisite of install, build and dev; image mode has none.
+for t in docs-site-install docs-site docs-site-dev; do
+  make -n -C "$root" "$t" 2>/dev/null | grep -q 'playwright install chromium' && echo "ok   - $t installs Chromium on the host" || { echo "FAIL - $t does not install Chromium on the host"; fail=1; }
+  make -n -C "$root" "$t" DOCS_SITE_IN_IMAGE=1 2>/dev/null | grep -q 'playwright install' && { echo "FAIL - $t installs a browser in image mode"; fail=1; } || echo "ok   - $t installs no browser in image mode"
+done
 for v in DOCS_SITE DOCS_BASE; do
   case "$cmd" in *" -e $v "*) echo "ok   - the image build forwards $v" ;; *) echo "FAIL - the image build does not forward $v"; fail=1 ;; esac
 done

@@ -296,6 +296,9 @@ The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` 
 `check-playwright-image-test` stays red until the lockfile locks the same version (and an npm playwright
 bump needs the tracker's `FROM` line moved to it first, then the sync).
 
+No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
+(`check-no-apt-test`), so a distro-mirror outage cannot fail a job.
+
 ## Conventions & constraints
 
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public

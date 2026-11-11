@@ -677,7 +677,7 @@ STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
-# Empty (the default): Chromium on the host, as `make docs-site-install` provisions it. Non-empty: the
+# Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.
 DOCS_SITE_IN_IMAGE ?=
@@ -699,8 +699,14 @@ docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 	cd docs-site && pnpm install --frozen-lockfile
 	touch docs-site/node_modules/.make-stamp
 
+# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip. A no-op in image mode, which
+# carries its own; otherwise it needs the installed playwright, and exits 0 offline once the browser is cached.
+.PHONY: docs-site-browser
+docs-site-browser: docs-site/node_modules/.make-stamp
+	$(if $(strip $(DOCS_SITE_IN_IMAGE)),@:,cd docs-site && pnpm exec playwright install chromium)
+
 .PHONY: docs-site-install
-docs-site-install: docs-site/node_modules/.make-stamp ## Install the docs site's dependencies (pnpm, frozen lockfile)
+docs-site-install: docs-site/node_modules/.make-stamp docs-site-browser ## Install the docs site's dependencies (pnpm, frozen lockfile) and, on the host, Chromium
 
 .PHONY: c4-gen
 c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl) from the source tree; commit the result
@@ -733,15 +739,13 @@ docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C
 	cd docs-site && pnpm run sync $(if $(filter skip,$(strip $(C4_EXPORT))),--c4-missing placeholder)
 
 .PHONY: docs-site
-docs-site: docs-site-sync ## Build the docs site into docs-site/dist, logging to docs-site/build.log
+docs-site: docs-site-sync docs-site-browser ## Build the docs site into docs-site/dist, logging to docs-site/build.log
 	@# The image runs as the caller with the workspace at the same path, so the host's node_modules resolve unchanged.
-	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip; the image carries its own.
-	$(if $(strip $(DOCS_SITE_IN_IMAGE)),@:,cd docs-site && pnpm exec playwright install chromium)
 	@# Only the variables the build reads cross into the container, by name.
-	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e DOCS_SITE -e DOCS_BASE -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
+	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -e DOCS_SITE -e DOCS_BASE -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
 
 .PHONY: docs-site-dev
-docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
+docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 .PHONY: docs-site-check
