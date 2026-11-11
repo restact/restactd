@@ -34,6 +34,7 @@
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
+pub use boot_error::BootError;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
@@ -54,6 +55,7 @@ mod ancestry_guard;
 mod strict_json;
 mod app_state;
 mod auth;
+mod boot_error;
 mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
@@ -161,7 +163,6 @@ mod server;
 mod sse;
 mod worker;
 
-use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -391,7 +392,11 @@ impl HostBuilder {
 /// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing; the built-in static
 /// site + repo-doc fallback gated by `RESTACT_BUILTIN_SITE`, ADR-0106, otherwise
 /// off). The `restactd` binary's entry point.
-pub fn run_default() -> anyhow::Result<()> {
+///
+/// A boot refusal or a failure comes back as a [`BootError`]; this never ends the process. Map it
+/// with `fn main() -> ExitCode` (see [`BootError`]), not by returning the `Result` from `main`,
+/// which would print a second line after the one the host already logged.
+pub fn run_default() -> Result<(), BootError> {
     run(configure_host())
 }
 
@@ -401,6 +406,10 @@ pub fn run_default() -> anyhow::Result<()> {
 /// isolation-worker subprocess (`RESTACT_WORKER`, which re-execs the same binary), so
 /// the embedder's native verbs resolve in both processes — the binary must construct
 /// the builder identically each time it is exec'd (the worker re-runs `main`).
+///
+/// A boot refusal or a failure comes back as a [`BootError`] and the library never ends the
+/// process itself. Map it with `fn main() -> ExitCode` (see [`BootError`]); returning the
+/// `Result` from `main` would print a second `Error:` line after the one already logged.
 ///
 /// # Embedding example
 ///
@@ -429,10 +438,13 @@ pub fn run_default() -> anyhow::Result<()> {
 ///         }),
 ///     );
 ///
-/// restactd::run(builder)?;
-/// # Ok::<(), anyhow::Error>(())
+/// // The host logs every failure once; the embedder only maps it to an exit status.
+/// let _status: std::process::ExitCode = match restactd::run(builder) {
+///     Ok(()) => std::process::ExitCode::SUCCESS,
+///     Err(e) => e.into(),
+/// };
 /// ```
-pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
+pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();
@@ -462,14 +474,17 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
             Ok(guard) => guard,
             Err(e) => {
                 eprintln!("fatal: telemetry initialization failed: {e}");
-                std::process::exit(1);
+                return Err(BootError::refused(format!("telemetry initialization failed: {e}")));
             }
         };
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.
     if std::env::var("RESTACT_WORKER").is_ok() {
-        let result = run_worker(&builder);
+        let result = run_worker(&builder).map_err(BootError::from);
+        if let Err(e) = &result {
+            e.log_if_runtime();
+        }
         drop(telemetry_guard);
         return result;
     }
@@ -484,8 +499,18 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     // the directory must stay locked until then (ADR-0125 D1). The slot is declared BEFORE the
     // runtime so an unwind (a panic in `serve`) drops the runtime first, as the normal path does.
     let mut data_dir_lock = None;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            let e = BootError::from(e);
+            e.log_if_runtime();
+            return Err(e);
+        }
+    };
     let result = rt.block_on(serve(builder, &mut data_dir_lock));
+    if let Err(e) = &result {
+        e.log_if_runtime();
+    }
     drop(rt);
     drop(data_dir_lock);
     // Outside the runtime by choice, not necessity (see the guard comment above).

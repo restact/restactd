@@ -294,7 +294,10 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 #[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
-        Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
+        Ok(Cli { command: None, .. }) => Ok(match crate::run_default() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => e.into(),
+        }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))

@@ -191,8 +191,8 @@ impl PgCoordinator {
             .collect()
     }
 
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend, locks: LockStripes::new() }
+    pub(crate) fn new(backend: Arc<PgBackend>) -> Result<Self, crate::coordinator::RandomSourceError> {
+        Ok(Self { backend, locks: LockStripes::new()? })
     }
 }
 

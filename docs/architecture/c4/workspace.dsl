@@ -16,6 +16,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
+                    boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
@@ -259,6 +260,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_lib_app_state = restactd.host.lib -> restactd.host.app_state "uses" "" "Minor"
         r_lib_auth = restactd.host.lib -> restactd.host.auth "uses" "" "Minor"
         r_lib_boot = restactd.host.lib -> restactd.host.boot "uses" "" "Minor"
+        r_lib_boot_error = restactd.host.lib -> restactd.host.boot_error "uses" "" "Minor"
         r_lib_bootstrap = restactd.host.lib -> restactd.host.bootstrap "uses" "" "Minor"
         r_lib_coordinator = restactd.host.lib -> restactd.host.coordinator "uses" "" "Minor"
         r_lib_custom_routes = restactd.host.lib -> restactd.host.custom_routes "uses" "" "Minor"
@@ -348,6 +350,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_replay_floor_events = restactd.host.replay_floor -> restactd.host.events "uses" "" "Minor"
         r_replay_floor_store = restactd.host.replay_floor -> restactd.host.store "uses" "" "Minor"
         r_request_sync = restactd.host.request -> restactd.host.sync "uses" "" "Minor"
+        r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
@@ -506,6 +509,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostHttpSurface1" {
             include restactd.host.app_state
+            include restactd.host.boot_error
             include restactd.host.cron
             include restactd.host.custom_routes
             include restactd.host.data_plane
@@ -513,19 +517,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.events
             include restactd.host.http_util
-            include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.registrations
             include restactd.host.wasm_exec
             exclude r_http_util_wasm_exec
             exclude r_llm_wasm_exec
             exclude r_registrations_http_util
-            exclude r_registrations_invoke
             exclude r_wasm_exec_app_state
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
             include restactd.host.app_state
+            include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.management
             include restactd.host.object_list

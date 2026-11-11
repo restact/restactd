@@ -1242,7 +1242,7 @@ async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
         let faulty = FaultStore::new(b.store.clone());
         let store: Arc<dyn Store> = faulty.clone();
         let bus = crate::events::EventBus::new();
-        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+        let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator");
         let epoch = bus.floor_basis().expect("basis").0;
         let seed_all = || {
             put_log(&*store, Some("logged-epoch"), &[("so/a/x", 2), ("so/z/y", 3), ("so/s/x", 4)]);
@@ -1289,7 +1289,7 @@ async fn with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep() {
         let n = b.name;
         let store = b.store.clone();
         let bus = crate::events::EventBus::new();
-        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+        let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator");
         let epoch = bus.floor_basis().expect("basis").0;
         for i in 0..60 {
             seed(&*store, &format!("@replay-floor/off/{i}"), Some(&format!("{epoch}:0")));
@@ -1307,7 +1307,7 @@ async fn a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained() {
     for b in crate::tests::grants_tests::backends_exclusive() {
         let n = b.name;
         let fx = Fx::on(b.store.clone(), true);
-        let coord = crate::coordinator::InProcessCoordinator::new(fx.st.store.clone());
+        let coord = crate::coordinator::InProcessCoordinator::new(fx.st.store.clone()).expect("coordinator");
         let (a, x, q) = (fx.p("a"), fx.p("a/x"), fx.p("q"));
         fx.must_put(&fx.alice, &a, &policy(&["owner", "sub:bob"], true)).await;
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
@@ -1347,7 +1347,7 @@ async fn a_tombstone_written_while_the_sweep_pages_is_kept() {
                 seed(&*store2, "@replay-floor/zz/a", Some(&format!("{}:{}", mark.0, mark.1)));
             }),
         );
-        let coord = crate::coordinator::InProcessCoordinator::new(store.clone());
+        let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         assert!(kept(&*store, "@replay-floor/zz/a"), "[{n}] the event under zz/a is still retained and its mark covers it");
         assert!((0..250).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))), "[{n}] the removable tombstones went");

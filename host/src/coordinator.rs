@@ -204,20 +204,34 @@ pub(crate) struct LockStripes {
     key: ring::hmac::Key,
 }
 
+/// The OS random source failed, so the lock stripes cannot be seeded unpredictably.
+#[derive(Debug)]
+pub(crate) struct RandomSourceError;
+
+impl std::fmt::Display for RandomSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the OS random source failed; cannot seed the lock stripes")
+    }
+}
+
+impl std::error::Error for RandomSourceError {}
+
+impl From<RandomSourceError> for std::io::Error {
+    fn from(e: RandomSourceError) -> Self {
+        std::io::Error::other(e)
+    }
+}
+
 impl LockStripes {
-    /// Stripes keyed by a random per-process seed (no data directory to persist one in).
-    pub(crate) fn new() -> Self {
+    /// Stripes keyed by a random per-process seed (no data directory to persist one in). A fixed
+    /// fallback would make the stripe mapping predictable, so a dead OS random source refuses
+    /// startup; the caller logs it.
+    pub(crate) fn new() -> Result<Self, RandomSourceError> {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        // `new` is infallible (it has many callers), and a fixed fallback would reintroduce
-        // a predictable mapping, so a failing OS random source stops startup loudly.
         if getrandom::fill(&mut seed[..]).is_err() {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "fatal: the OS random source failed; cannot seed the lock stripes"
-            );
-            std::process::exit(1);
+            return Err(RandomSourceError);
         }
-        Self::with_seed(&seed)
+        Ok(Self::with_seed(&seed))
     }
 
     /// Stripes keyed by `seed` (the data directory's `locks/stripe.key`).
@@ -261,8 +275,8 @@ pub struct InProcessCoordinator {
 }
 
 impl InProcessCoordinator {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self { stripes: LockStripes::new(), store }
+    pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, RandomSourceError> {
+        Ok(Self { stripes: LockStripes::new()?, store })
     }
 
     /// A coordinator whose stripe hash is keyed by `seed`.
@@ -696,7 +710,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_lock_array_is_bounded_however_many_keys_are_seen() {
-        let stripes = LockStripes::new();
+        let stripes = LockStripes::new().expect("stripes");
         let mut distinct: Vec<Arc<Mutex<()>>> = Vec::new();
         for n in 0..10_000 {
             let m = stripes.lock_for(&format!("bound/{n}"));
@@ -821,7 +835,7 @@ mod tests {
     }
 
     fn coord() -> InProcessCoordinator {
-        InProcessCoordinator::new(Arc::new(MemStore::new()))
+        InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")
     }
 
     /// Poll `f` until it is true or `ms` elapses; returns whether it became true.
@@ -912,7 +926,7 @@ mod tests {
     #[test]
     fn claim_schedule_single_node_always_wins_and_persists() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = InProcessCoordinator::new(store.clone());
+        let c = InProcessCoordinator::new(store.clone()).expect("coordinator");
         let rec = RegistrationRecord {
             id: "sch-1".into(),
             kind: "schedule".into(),
