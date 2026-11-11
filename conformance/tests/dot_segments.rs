@@ -40,6 +40,8 @@ enum Server {
     UndecodedRemainder,
     /// Normalizing, but no fixture verb is ever stored: the clean probe is 404.
     NothingDeployed,
+    /// Normalizes, but a path that held a dot segment answers 2xx with a different body.
+    WrongBody,
 }
 
 fn problem(status: u16, code: &str) -> Reply {
@@ -135,6 +137,14 @@ fn server(kind: Server) -> (stub::Stub, Arc<Mutex<Vec<String>>>) {
                     return problem(400, "invalid-input");
                 }
                 answer(req.path(), &deployed)
+            }
+            Server::WrongBody => {
+                let path = removed(req.path());
+                let reply = answer(&path, &deployed);
+                if path != req.path() && reply.status == 200 {
+                    return Reply::json(200, json!({"ok": false}));
+                }
+                reply
             }
             Server::PartialNormalizer => {
                 let path = removed_literal(req.path());
@@ -308,7 +318,15 @@ fn flag_mode_fails_a_server_that_keeps_dot_segments_as_names() {
 fn flag_mode_does_not_pass_when_the_clean_probe_is_not_2xx() {
     let (rep, _) = run(Server::NothingDeployed, true, &[]);
     for id in ["CORE/ADDR-03", "CORE/ADDR-04"] {
-        assert_ne!(rep.tag(id), "PASS", "404 = 404 proves nothing: {}", rep.dump());
+        assert_eq!(rep.tag(id), "SKIP", "404 = 404 proves nothing: {}", rep.dump());
+    }
+}
+
+#[test]
+fn flag_mode_fails_a_dotted_path_that_answers_a_different_body() {
+    let (rep, _) = run(Server::WrongBody, true, &[]);
+    for id in ["CORE/ADDR-03", "CORE/ADDR-04"] {
+        assert_eq!(rep.tag(id), "FAIL", "same status, different body must fail: {}", rep.dump());
     }
 }
 
