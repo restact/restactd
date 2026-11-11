@@ -570,6 +570,23 @@ pub trait EventTransport: Send + Sync {
     /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
     /// cut to stay in those bounds (zero without a cursor).
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64);
+    /// [`Self::replay`] plus the newest committed seq in the same snapshot (`0` when the transport cannot
+    /// say): every row at or below it was visible to the replay, which delivered, cut or counted it, so a
+    /// live event at or below it is one the stream already has (ADR-0156 D6).
+    fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
+        let (events, missed) = self.replay(topic, after, max_events, max_bytes);
+        (events, missed, 0)
+    }
+    /// The newest committed seq now (`0` when unknown): what a stream that replays nothing takes at subscribe.
+    fn head(&self) -> u64 {
+        0
+    }
+    /// Which of `topics` had an `onDelete` committed with a seq above `mark`, or may have lost history past it
+    /// (a prune mark above it, or the marks floor above it, which answers every topic). `None` when the log
+    /// cannot be read, which callers treat as deleted. A transport that keeps no history has nothing to add.
+    fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
     /// The sequence space's `(epoch, high-water)` for an authorization mark (ADR-0158 D2): an upper bound on every
     /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
     /// the caller treats as a refusal.
@@ -618,6 +635,18 @@ pub struct EventBus {
     /// the subscription-delivery loop observes all topics through one receiver.
     /// Worker-captured publishes reach it when the parent republishes them.
     tap: broadcast::Sender<Event>,
+    /// The highest seq fanned out locally or noted at start: the PostgreSQL bus's `seq` counter is unused,
+    /// so [`Self::deletion_mark`] reads this too.
+    head: AtomicU64,
+}
+
+/// What [`EventBus::subscribe_live`] hands a stream: the replay, the live receiver, the evicted count, and the
+/// newest seq the replay's snapshot already covered (`0` in-process).
+pub struct LiveSubscription {
+    pub replay: Vec<Event>,
+    pub rx: broadcast::Receiver<Event>,
+    pub missed: u64,
+    pub head: u64,
 }
 
 /// A captured publish: `(topic, name, data, by_verb)`.
@@ -661,6 +690,7 @@ impl EventBus {
             capture: Mutex::new(None),
             durable: None,
             tap: broadcast::channel(256).0,
+            head: AtomicU64::new(0),
         }
     }
 
@@ -935,6 +965,7 @@ impl EventBus {
             if allocate {
                 ev.seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
             }
+            self.head.fetch_max(ev.seq, Ordering::SeqCst);
             if checked && self.durable.as_ref().is_some_and(|d| !d.append(&ev, true)) {
                 return (ev, false);
             }
@@ -1025,18 +1056,26 @@ impl EventBus {
     #[cfg(test)]
     pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>) {
         // Unfloored: tests use this to inspect the whole ring, including what precedes a deletion.
-        let (replay, rx, _missed) = self.subscribe_snapshot(topic, after, false);
+        let (replay, rx, _missed, _head) = self.subscribe_snapshot(topic, after, false);
         (replay, rx)
     }
 
     /// [`Self::subscribe`] plus how many events after the cursor were evicted from the topic's
     /// ring before the replay begins (zero without a cursor, and on a cross-node transport, whose
     /// replay comes from the shared log). The replay starts at the topic's last deletion.
+    #[cfg(test)]
     pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>, u64) {
-        self.subscribe_snapshot(topic, after, true)
+        let s = self.subscribe_live(topic, after);
+        (s.replay, s.rx, s.missed)
     }
 
-    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool) -> (Vec<Event>, broadcast::Receiver<Event>, u64) {
+    /// [`Self::subscribe_with_gap`] for a live stream, which also needs the snapshot head.
+    pub fn subscribe_live(&self, topic: &str, after: u64) -> LiveSubscription {
+        let (replay, rx, missed, head) = self.subscribe_snapshot(topic, after, true);
+        LiveSubscription { replay, rx, missed, head }
+    }
+
+    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool) -> (Vec<Event>, broadcast::Receiver<Event>, u64, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
         let chan_cap = self.chan_cap;
@@ -1050,16 +1089,73 @@ impl EventBus {
         });
         match self.transport.get() {
             Some(t) => {
-                let (mut replay, missed) = t.replay(topic, after, self.ring_cap, self.ring_max_bytes);
+                let (mut replay, missed, head) = t.replay_head(topic, after, self.ring_cap, self.ring_max_bytes);
                 replay.retain(|e| e.seq >= floor);
-                (replay, rx, missed)
+                (replay, rx, missed, head)
             }
-            None => (ring_replay, rx, ring_missed),
+            None => (ring_replay, rx, ring_missed, 0),
         }
     }
 
+    /// The shared live-delivery floor (ADR-0156 D6): why `ev` must not reach a subscriber, or `None`. Every
+    /// delivery path asks it, so a later floor lands in one place. `snapshot_head` is the newest seq the
+    /// subscriber's own replay already covered (`0` for none); a seq-0 event (the bus's own `gap`) is never
+    /// refused. The floor is exclusive: the `onDelete` at it is delivered.
+    pub fn live_floor_refusal(&self, ev: &Event, snapshot_head: u64) -> Option<&'static str> {
+        if ev.seq == 0 {
+            return None;
+        }
+        if ev.seq <= snapshot_head {
+            return Some("already-delivered");
+        }
+        (ev.seq < self.deletion_floor(&ev.topic)).then_some("pre-delete")
+    }
+
+    /// The live receiver of a `?scope=subtree` stream and its snapshot head. The head is read before the
+    /// receiver exists, so every row at or below it predates the stream.
+    pub fn subscribe_subtree_live(&self, topic: &str) -> (broadcast::Receiver<Event>, u64) {
+        let head = self.transport.get().map_or(0, |t| t.head());
+        (self.subscribe_subtree(topic), head)
+    }
+
+    /// The seq a worker's events are measured against: everything this node has seen so far.
+    pub fn deletion_mark(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst).max(self.head.load(Ordering::SeqCst))
+    }
+
+    /// Raise the locally known head, so a node that starts on a long log does not read its history as new.
+    #[cfg(feature = "postgres")]
+    pub fn note_head(&self, seq: u64) {
+        self.head.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// Whether `topic` was deleted after `mark`, or may have lost history after it (so it fails closed): its
+    /// last `onDelete` or its ring floor is past the mark, or, for a topic the bus no longer holds, the
+    /// bus's drop watermark is.
+    pub fn deleted_since(&self, topic: &str, mark: u64) -> bool {
+        let r = self.topics.lock_safe();
+        match r.map.get(topic) {
+            Some(t) => t.deleted_at > mark || t.floor > mark,
+            None => r.dropped_watermark > mark,
+        }
+    }
+
+    /// Of `topics`, those deleted after `mark` by this bus's own account or by the transport's log.
+    pub fn topics_deleted_since(&self, topics: &[String], mark: u64) -> std::collections::HashSet<String> {
+        let mut gone: std::collections::HashSet<String> = topics.iter().filter(|t| self.deleted_since(t, mark)).cloned().collect();
+        if let Some(t) = self.transport.get() {
+            let rest: Vec<String> = topics.iter().filter(|t| !gone.contains(*t)).cloned().collect();
+            if !rest.is_empty() {
+                match t.deleted_since(&rest, mark) {
+                    Some(found) => gone.extend(found),
+                    None => gone.extend(rest),
+                }
+            }
+        }
+        gone
+    }
+
     /// Seq of the topic's last `onDelete` seen by this bus's ring (0 if none): the replay drops anything below it.
-    #[cfg(test)]
     pub fn deletion_floor(&self, topic: &str) -> u64 {
         self.topics.lock_safe().map.get(topic).map_or(0, |t| t.deleted_at)
     }

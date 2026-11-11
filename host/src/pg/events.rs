@@ -55,6 +55,7 @@ impl PgEventTransport {
         let pool = self.backend.pool();
         let listen_pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
         let start_head = self.start_head;
+        event_bus.note_head(start_head.max(0) as u64);
         self.backend.spawn(async move {
             let mut last_seen: i64 = start_head;
             loop {
@@ -397,21 +398,74 @@ impl EventTransport for PgEventTransport {
     }
 
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
+        let (events, missed, _head) = self.replay_head(topic, after, max_events, max_bytes);
+        (events, missed)
+    }
+
+    fn head(&self) -> u64 {
+        let pool = self.backend.pool();
+        let r: io::Result<i64> = self.backend.block(async move {
+            sqlx::query_scalar(
+                "SELECT GREATEST(COALESCE((SELECT max(seq) FROM event_log), 0), COALESCE((SELECT trimmed_to FROM event_log_ledger LIMIT 1), 0))",
+            )
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        match r {
+            Ok(n) => n.max(0) as u64,
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event head read failed: {e}");
+                0
+            }
+        }
+    }
+
+    fn deleted_since(&self, topics: &[String], mark: u64) -> Option<Vec<String>> {
+        let pool = self.backend.pool();
+        let keys: Vec<Vec<u8>> = topics.iter().map(|t| crate::events::topic_key(t).to_vec()).collect();
+        let names = topics.to_vec();
+        let mark = i64::try_from(mark).unwrap_or(i64::MAX);
+        let r: io::Result<(i64, Vec<String>)> = self.backend.block(async move {
+            sqlx::query_as(
+                "SELECT COALESCE((SELECT marks_floor FROM event_log_ledger LIMIT 1), 0), \
+                        ARRAY(SELECT t.topic FROM unnest($1::bytea[], $2::text[]) AS t(k, topic) \
+                              WHERE EXISTS (SELECT 1 FROM event_log WHERE topic_key = t.k AND topic = t.topic AND name = 'onDelete' AND seq > $3) \
+                                 OR EXISTS (SELECT 1 FROM event_prune_marks m WHERE m.topic_key = t.k AND (m.seq > $3 OR m.del_seq > $3)))",
+            )
+            .bind(keys)
+            .bind(names)
+            .bind(mark)
+            .fetch_one(&pool)
+            .await
+            .map_err(to_io)
+        });
+        match r {
+            Ok((floor, found)) => Some(if floor > mark { topics.to_vec() } else { found }),
+            Err(e) => {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event deletion check failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn replay_head(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64, u64) {
         let pool = self.backend.pool();
         let t = topic.to_string();
         let key = crate::events::topic_key(topic).to_vec();
         let after_i = after as i64;
         let limit = max_events as i64;
-        let r: io::Result<(Vec<Event>, u64)> = self.backend.block(async move {
+        let r: io::Result<(Vec<Event>, u64, u64)> = self.backend.block(async move {
             // OFFSET 0 keeps the planner from inlining the onDelete lookup at each use of d.f.
             // One statement, so the newest rows, the count of the topic's rows after the cursor, its
             // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
             // read stops at the count cap whatever the log holds.
-            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64);
+            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64, i64, i64);
             let rows: Vec<Row> = sqlx::query_as(
                 "SELECT e.seq, e.topic, e.name, e.data, \
                         CASE WHEN $3 > 0 THEN (SELECT count(*) FROM event_log WHERE topic_key = $1 AND topic = $2 AND seq > GREATEST($3, d.f)) ELSE 0 END, \
-                        m.seq, m.n, l.marks_floor, d.f \
+                        m.seq, m.n, l.marks_floor, d.f, \
+                        GREATEST(COALESCE((SELECT max(seq) FROM event_log), 0), l.trimmed_to) \
                  FROM event_log_ledger l \
                  LEFT JOIN event_prune_marks m ON m.topic_key = $1 \
                  CROSS JOIN LATERAL (SELECT GREATEST(COALESCE((SELECT seq FROM event_log \
@@ -430,10 +484,10 @@ impl EventTransport for PgEventTransport {
             .map_err(to_io)?;
             // The topic's last deletion (a retained onDelete row, or the one its prune mark kept) floors the count
             // (ADR-0156): the earlier incarnation's events are not the re-creator's gap.
-            let (total, mark, floor, del_floor) = rows
+            let (total, mark, floor, del_floor, head) = rows
                 .first()
-                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64, r.8.max(0) as u64))
-                .unwrap_or((0, None, 0, 0));
+                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64, r.8.max(0) as u64, r.9.max(0) as u64))
+                .unwrap_or((0, None, 0, 0, 0));
             let mut kept: Vec<Event> = Vec::with_capacity(rows.len());
             let mut bytes = 0usize;
             for (seq, topic, name, data, ..) in rows {
@@ -452,7 +506,7 @@ impl EventTransport for PgEventTransport {
             if after > 0 {
                 missed = total.saturating_sub(kept.len() as u64).saturating_add(pruned_missed(after.max(del_floor), mark, floor));
             }
-            Ok((kept, missed))
+            Ok((kept, missed, head))
         });
         r.unwrap_or_else(|e| {
             // A failed read is a gap, never silence: the cursor may have missed anything. Without a cursor
@@ -461,7 +515,7 @@ impl EventTransport for PgEventTransport {
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "event replay failed: {e}"
             );
-            (Vec::new(), if after > 0 { u64::MAX } else { 0 })
+            (Vec::new(), if after > 0 { u64::MAX } else { 0 }, 0)
         })
     }
 }

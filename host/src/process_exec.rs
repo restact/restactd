@@ -518,6 +518,9 @@ impl ProcessExecutor {
                 }
             }
         };
+        // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
+        // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
+        let spawn_mark = self.inner.event_bus().deletion_mark();
         let mut cmd = self.worker_command();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -732,7 +735,19 @@ impl ProcessExecutor {
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
+        let overlapped = {
+            let mut topics: Vec<String> = resp.events.iter().map(|e| e.0.clone()).collect();
+            topics.sort();
+            topics.dedup();
+            bus.topics_deleted_since(&topics, spawn_mark)
+        };
+        let mut dropped_deleted = 0usize;
         for (topic, name, data, by_verb) in &resp.events {
+            // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
+            if overlapped.contains(topic) {
+                dropped_deleted += 1;
+                continue;
+            }
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
                 tracing::warn!(
@@ -801,6 +816,12 @@ impl ProcessExecutor {
                 continue;
             }
             bus.publish(topic, name, data);
+        }
+        if dropped_deleted > 0 {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: dropped {dropped_deleted} worker events on topics deleted while the worker ran"
+            );
         }
         // The type the response is served with is the one the worker's RAN definition declares.
         if let Some(ctx) = crate::request::current() {

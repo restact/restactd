@@ -53,7 +53,10 @@ before authentication. Handlers are split per concern over the shared `AppState`
   shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a marked anchor writes a tombstone
   key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads the tombstone at every path
   the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained event at or under its path is one it withholds, in the rings, the
-  durable `@events/log` record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term.
+  durable `@events/log` record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term. Live delivery asks one function,
+  `EventBus::live_floor_refusal`, from the exact and subtree SSE streams and the subscription loop: it drops an event
+  below the topic's deletion floor (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already
+  covered.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under
