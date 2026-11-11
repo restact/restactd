@@ -80,7 +80,7 @@ source_headers() {
   st="$(printf '%s\n' "$out" | head -1 | awk '{print $2}')"
   if [ "$st" = 200 ]; then ok "$d is served (HTTP 200)"; else bad "$d — wanted HTTP 200, got '$st'"; return; fi
   if printf '%s\n' "$out" | grep -qi '^x-content-type-options: *nosniff *$'; then ok "$d carries X-Content-Type-Options: nosniff"; else bad "$d — no X-Content-Type-Options: nosniff"; fi
-  csp="$(printf '%s\n' "$out" | awk -F': ' 'tolower($1)=="content-security-policy"{print $2}')"
+  csp="$(printf '%s\n' "$out" | awk 'tolower(substr($0, 1, index($0, ":") - 1))=="content-security-policy"{sub(/^[^:]*: /, ""); print}')"
   case "$csp" in
     *"default-src 'none'"*"form-action 'none'"*"frame-ancestors 'self'"*) ok "$d carries the strict Content-Security-Policy" ;;
     *) bad "$d — Content-Security-Policy is not the strict one: '$csp'" ;;
