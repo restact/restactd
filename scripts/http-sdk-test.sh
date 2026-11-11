@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Port knob + port-scoped cleanup: RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+# examples/http-sdk (restact-sdk with the `http` feature, ADR-0161 D24, ADR-0036) deployed with
+# http=true answers 201 to POST, on both executor backends. Controls and negatives:
+#   - the same component is refused at deploy on a host whose switch is off (it is not advertised);
+#   - with the switch on, a deploy that omits http=true is refused (the verb imports the setters).
+#
+# GUARD. A host refuses any component importing `request`/`response` with 403 disallowed-import
+# whether or not RESTACT_VERB_HTTP_HANDLERS is on (host/src/wasm_exec/deploy.rs, `is_http_import`),
+# until the task that grants those imports once the token is advertised lands. While that holds,
+# the 201 cells print SKIP and name the task; RESTACT_HTTP_SDK_REQUIRE=1 turns the SKIP into a
+# failure, so the cell cannot stay vacuous once the grant exists. The grant's own refusal is
+# asserted every run, so the guard stays tied to the exact refusal it waits on.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+WASM=examples/http-sdk/target/wasm32-wasip2/release/http_sdk.wasm
+B=localhost:$RESTACT_TEST_PORT
+PASS=0; FAIL=0; SKIP=0; HOST=
+
+ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+skip() { SKIP=$((SKIP+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; test_host_kill_port; }
+trap stop_host EXIT
+
+start_host() { # start_host SWITCH [ENV...]
+  local sw="$1"; shift
+  stop_host
+  env RESTACT_VERB_HTTP_HANDLERS="$sw" RESTACT_OBJECT_BINDING=implicit "$@" ./target/debug/restactd >"${TMPDIR:-/tmp}/http-sdk-test.$$.log" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start"; return 1
+}
+
+deploy() { # deploy VERB [EXTRA-QUERY] -> prints "<status> <body>"
+  curl -gs -w ' %{http_code}' -X POST --data-binary @"$WASM" "$B/v1/modules?verb=$1&kind=action&exec=public&wall_ms=30000$2"
+}
+
+matrix() {
+  local p="$1"
+  start_host 0 ${ISO:+RESTACT_ISOLATION=process} || return 1
+  local out; out="$(deploy hs:make '&http=true')"
+  case "$out" in *' 403') ok "[$p] switch off: the component is refused at deploy";; *) bad "[$p] switch off: wanted 403, got $out";; esac
+  case "$out" in *disallowed-import*) ok "[$p] ... naming the import";; *) bad "[$p] switch off: refusal does not say disallowed-import: $out";; esac
+
+  start_host 1 ${ISO:+RESTACT_ISOLATION=process} || return 1
+  out="$(deploy hs:make '&http=true')"
+  case "$out" in
+    *disallowed-import*' 403')
+      if [ "${RESTACT_HTTP_SDK_REQUIRE:-0}" = 1 ]; then
+        bad "[$p] switch on: deploy still refused disallowed-import (the grant has not landed): $out"
+      else
+        skip "[$p] 201 cells need the task that grants request/response imports once verb-http-handler is advertised (still refused: 403 disallowed-import); no plan task names it, T4/T5 is where the setters get wired"
+      fi
+      return 0;;
+  esac
+  case "$out" in *' 201') ok "[$p] switch on: deploy http=true -> 201";; *) bad "[$p] switch on: deploy wanted 201, got $out"; return 1;; esac
+  local hdr; hdr="$(curl -gsi -X POST --data-binary 'x' "$B/v1/hs:make")"
+  case "$hdr" in HTTP/*' 201'*) ok "[$p] POST hs:make answers 201";; *) bad "[$p] POST hs:make wanted 201, got: $(echo "$hdr" | head -1)";; esac
+
+  # Negative: the verb imports the setters, so a deploy that does not declare http=true must not run it.
+  out="$(deploy hs:plain '')"
+  case "$out" in *' 201') bad "[$p] a deploy without http=true was accepted: $out";; *) ok "[$p] a deploy without http=true is refused";; esac
+  hdr="$(curl -gsi -X POST --data-binary 'x' "$B/v1/hs:plain")"
+  case "$hdr" in HTTP/*' 201'*) bad "[$p] undeclared hs:plain answered 201";; *) ok "[$p] undeclared hs:plain does not answer 201";; esac
+}
+
+echo "==> build host + examples/http-sdk"
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+if [ ! -d examples/http-sdk ]; then echo "FAIL examples/http-sdk does not exist"; exit 1; fi
+( cd examples/http-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "FAIL examples/http-sdk does not build"; exit 1; }
+[ -f "$WASM" ] || { echo "FAIL no component at $WASM"; exit 1; }
+
+ISO= matrix "in-proc"
+ISO=1 matrix "iso"
+echo; echo "PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
+[ "$FAIL" -eq 0 ]
