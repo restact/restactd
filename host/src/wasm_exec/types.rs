@@ -732,6 +732,63 @@ mod tests {
         assert!(m.starts_with("lead: ") && m.contains("end"), "{m:?}");
     }
 
+    /// The text an import-name render keeps of `c`, between two ordinary marker letters.
+    fn kept_between_markers(rendered: &str) -> String {
+        let (Some(a), Some(z)) = (rendered.find('Q'), rendered.rfind('Z')) else {
+            return format!("<markers lost: {rendered:?}>");
+        };
+        rendered[a + 1..z].to_string()
+    }
+
+    /// A `DisallowedImport` name is cleaned by the same rule as `invalid_component`: for every
+    /// scalar value, both keep or drop exactly the same text, so there is one character set.
+    #[test]
+    fn disallowed_import_display_cleans_the_same_characters_as_invalid_component() {
+        let mut diverged = Vec::new();
+        for cp in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(cp) else { continue };
+            let name = format!("Q{c}Z");
+            let DeployError::InvalidComponent(want) = DeployError::invalid_component("", &name) else {
+                panic!("not InvalidComponent")
+            };
+            let got = DeployError::DisallowedImport(name).to_string();
+            if kept_between_markers(&got) != kept_between_markers(&want) {
+                diverged.push(format!("U+{cp:04X}"));
+                if diverged.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        assert!(diverged.is_empty(), "DisallowedImport renders these differently from invalid_component: {diverged:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_drops_control_and_format_characters_but_keeps_the_name() {
+        let hostile = "url=<\u{1b}[31m\u{202e}EVIL\n\u{2028}\u{2029}\u{200b}\u{e0041}>";
+        let shown = DeployError::DisallowedImport(hostile.to_string()).to_string();
+        for c in shown.chars() {
+            let cp = c as u32;
+            let bad = c.is_control()
+                || crate::auth::is_format_char(c)
+                || matches!(cp, 0x2060..=0x206F | 0xE0000..=0xE007F | 0x2028 | 0x2029);
+            assert!(!bad, "U+{cp:04X} survived: {shown:?}");
+        }
+        assert!(shown.contains("EVIL") && shown.contains("url="), "the name must stay readable: {shown:?}");
+        assert!(shown.starts_with("disallowed import: "), "{shown:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_is_capped_like_invalid_component() {
+        let long = format!("Q{}Z", "x".repeat(5000));
+        let shown = DeployError::DisallowedImport(long).to_string();
+        assert!(
+            shown.chars().count() <= INVALID_COMPONENT_DETAIL_CAP + 64,
+            "an over-long name must be cut, got {} chars",
+            shown.chars().count()
+        );
+        assert!(!shown.contains('Z'), "the tail of an over-long name is cut");
+    }
+
     /// restact#1067 review I2: a cut that lands inside a multi-byte character is still a valid
     /// string, ends with the ellipsis, and the whole detail respects the cap (counted in chars,
     /// as the helper counts them).
