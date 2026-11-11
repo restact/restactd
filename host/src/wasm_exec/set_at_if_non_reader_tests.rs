@@ -55,6 +55,7 @@ fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, 
         produces: None,
         description: None,
         requires: Vec::new(),
+        http: None,
         schemas: Default::default(),
         data_properties: vec![PropertyDef {
             name: name.to_string(),
