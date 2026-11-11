@@ -75,7 +75,7 @@ pub trait Guest {
     fn invoke(input: Payload) -> Result<Payload, InvocationError>;
 }
 #[doc(hidden)]
-macro_rules! __export_world_plugin_object_compose_event_llm_cabi {
+macro_rules! __export_world_plugin_object_compose_event_llm_http_handler_cabi {
     ($ty:ident with_types_in $($path_to_types:tt)*) => {
         const _ : () = { #[unsafe (export_name = "invoke")] unsafe extern "C" fn
         export_invoke(arg0 : * mut u8, arg1 : usize,) -> * mut u8 { unsafe {
@@ -86,7 +86,7 @@ macro_rules! __export_world_plugin_object_compose_event_llm_cabi {
     };
 }
 #[doc(hidden)]
-pub(crate) use __export_world_plugin_object_compose_event_llm_cabi;
+pub(crate) use __export_world_plugin_object_compose_event_llm_http_handler_cabi;
 #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
 struct _RetArea([::core::mem::MaybeUninit<u8>; 5 * ::core::mem::size_of::<*const u8>()]);
@@ -176,6 +176,405 @@ pub mod rest_act {
             /// Opaque request/response payloads. Encoding (JSON by default, or a
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
+        }
+        /// REST:ACT HTTP verbs (feature `verb-http-handler`): the request that started a
+        /// frame, and the verb's own HTTP response. Added as two gated interfaces in the
+        /// same package, like `object` and `llm`; the `invoke` export is unchanged and its
+        /// payload is the response body. Only a verb deployed with `http=true` may set a
+        /// response; the host validates every setter (ADR-0161).
+        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
+        pub mod request {
+            #[used]
+            #[doc(hidden)]
+            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
+            pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
+            #[allow(unused_unsafe, clippy::all)]
+            /// The method of the request that started this frame, or the
+            /// method of the synthetic request every other frame sees.
+            pub fn method() -> _rt::String {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 2 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 2
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/request@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "method"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = *ptr0.add(0).cast::<*mut u8>();
+                    let l3 = *ptr0
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    let len4 = l3;
+                    let bytes4 = _rt::Vec::from_raw_parts(l2.cast(), len4, len4);
+                    let result5 = _rt::string_lift(bytes4);
+                    result5
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The value of a request header field that the verb declared
+            /// in `request_headers`, matched case-insensitively; none when
+            /// the request does not carry it. An undeclared name is an
+            /// error (`invalid-input`) that names `request_headers`.
+            pub fn header(name: &str) -> Result<Option<_rt::String>, InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/request@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "header"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result14 = match l3 {
+                        0 => {
+                            let e = {
+                                let l4 = i32::from(
+                                    *ptr1.add(::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                                );
+                                match l4 {
+                                    0 => None,
+                                    1 => {
+                                        let e = {
+                                            let l5 = *ptr1
+                                                .add(2 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<*mut u8>();
+                                            let l6 = *ptr1
+                                                .add(3 * ::core::mem::size_of::<*const u8>())
+                                                .cast::<usize>();
+                                            let len7 = l6;
+                                            let bytes7 = _rt::Vec::from_raw_parts(
+                                                l5.cast(),
+                                                len7,
+                                                len7,
+                                            );
+                                            _rt::string_lift(bytes7)
+                                        };
+                                        Some(e)
+                                    }
+                                    _ => _rt::invalid_enum_discriminant(),
+                                }
+                            };
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l8 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                let bytes10 = _rt::Vec::from_raw_parts(
+                                    l8.cast(),
+                                    len10,
+                                    len10,
+                                );
+                                let l11 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l12 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len13 = l12;
+                                let bytes13 = _rt::Vec::from_raw_parts(
+                                    l11.cast(),
+                                    len13,
+                                    len13,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes10),
+                                    message: _rt::string_lift(bytes13),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result14
+                }
+            }
+        }
+        #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
+        pub mod response {
+            #[used]
+            #[doc(hidden)]
+            static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
+            use super::super::super::_rt;
+            pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
+            #[allow(unused_unsafe, clippy::all)]
+            /// Set the response status. Refused (`invalid-verb-response`)
+            /// when the status is outside what this verb may answer.
+            pub fn set_status(status: u16) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/response@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-status"]
+                        fn wit_import1(_: i32, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: i32, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(_rt::as_i32(&status), ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result9 = match l2 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                let l6 = *ptr0
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l7 = *ptr0
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len8 = l7;
+                                let bytes8 = _rt::Vec::from_raw_parts(
+                                    l6.cast(),
+                                    len8,
+                                    len8,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes5),
+                                    message: _rt::string_lift(bytes8),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result9
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Set a response header field from the allowed set.
+            pub fn set_header(name: &str, value: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = value;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let ptr2 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/response@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-header"]
+                        fn wit_import3(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import3(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import3(ptr0.cast_mut(), len0, ptr1.cast_mut(), len1, ptr2)
+                    };
+                    let l4 = i32::from(*ptr2.add(0).cast::<u8>());
+                    let result11 = match l4 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l5 = *ptr2
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l6 = *ptr2
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len7 = l6;
+                                let bytes7 = _rt::Vec::from_raw_parts(
+                                    l5.cast(),
+                                    len7,
+                                    len7,
+                                );
+                                let l8 = *ptr2
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr2
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                let bytes10 = _rt::Vec::from_raw_parts(
+                                    l8.cast(),
+                                    len10,
+                                    len10,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes7),
+                                    message: _rt::string_lift(bytes10),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result11
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Set the content type, one of the verb's declared types.
+            pub fn set_content_type(value: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = value;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/response@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "set-content-type"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                let l7 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes6),
+                                    message: _rt::string_lift(bytes9),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
         }
         /// REST:ACT `llm` typed-connector capability: one bounded, synchronous,
         /// TEXT-ONLY model completion per call, executed BY THE HOST through a governed
@@ -3418,7 +3817,20 @@ mod _rt {
     #![allow(dead_code, clippy::all)]
     pub use alloc_crate::string::String;
     pub use alloc_crate::vec::Vec;
-    pub use alloc_crate::alloc;
+    pub unsafe fn string_lift(bytes: Vec<u8>) -> String {
+        if cfg!(debug_assertions) {
+            String::from_utf8(bytes).unwrap()
+        } else {
+            String::from_utf8_unchecked(bytes)
+        }
+    }
+    pub unsafe fn invalid_enum_discriminant<T>() -> T {
+        if cfg!(debug_assertions) {
+            panic!("invalid enum discriminant")
+        } else {
+            unsafe { core::hint::unreachable_unchecked() }
+        }
+    }
     pub fn as_i32<T: AsI32>(t: T) -> i32 {
         t.as_i32()
     }
@@ -3478,6 +3890,7 @@ mod _rt {
             self as i32
         }
     }
+    pub use alloc_crate::alloc;
     pub fn as_f32<T: AsF32>(t: T) -> f32 {
         t.as_f32()
     }
@@ -3493,20 +3906,6 @@ mod _rt {
         #[inline]
         fn as_f32(self) -> f32 {
             self as f32
-        }
-    }
-    pub unsafe fn string_lift(bytes: Vec<u8>) -> String {
-        if cfg!(debug_assertions) {
-            String::from_utf8(bytes).unwrap()
-        } else {
-            String::from_utf8_unchecked(bytes)
-        }
-    }
-    pub unsafe fn invalid_enum_discriminant<T>() -> T {
-        if cfg!(debug_assertions) {
-            panic!("invalid enum discriminant")
-        } else {
-            unsafe { core::hint::unreachable_unchecked() }
         }
     }
     pub unsafe fn cabi_dealloc(ptr: *mut u8, size: usize, align: usize) {
@@ -3551,73 +3950,79 @@ mod _rt {
 /// ```
 #[allow(unused_macros)]
 #[doc(hidden)]
-macro_rules! __export_plugin_object_compose_event_llm_impl {
+macro_rules! __export_plugin_object_compose_event_llm_http_handler_impl {
     ($ty:ident) => {
         self::export!($ty with_types_in self);
     };
     ($ty:ident with_types_in $($path_to_types_root:tt)*) => {
         $($path_to_types_root)*::
-        __export_world_plugin_object_compose_event_llm_cabi!($ty with_types_in
-        $($path_to_types_root)*);
+        __export_world_plugin_object_compose_event_llm_http_handler_cabi!($ty
+        with_types_in $($path_to_types_root)*);
     };
 }
 #[doc(inline)]
-pub(crate) use __export_plugin_object_compose_event_llm_impl as export;
+pub(crate) use __export_plugin_object_compose_event_llm_http_handler_impl as export;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(
-    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-object-compose-event-llm:encoded world"
+    link_section = "component-type:wit-bindgen:0.41.0:rest-act:plugin@0.1.0:plugin-object-compose-event-llm-http-handler:encoded world"
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2100] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9e\x0f\x01A\x02\x01\
-A\x16\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2401] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xbe\x11\x01A\x02\x01\
+A\x1a\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B\x12\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
-\0\0\x01r\x02\x04roles\x07contents\x04\0\x07message\x03\0\x02\x01ks\x01p\x03\x01\
-ky\x01kv\x01r\x06\x09connectors\x06system\x04\x08messages\x05\x05model\x04\x11ma\
-x-output-tokens\x06\x0btemperature\x07\x04\0\x12completion-request\x03\0\x08\x01\
-kw\x01r\x05\x0cinput-tokensw\x0doutput-tokensw\x11cache-read-tokensw\x14estimate\
-d-usd-micros\x0a\x0ameter-tier}\x04\0\x05usage\x03\0\x0b\x01r\x04\x04texts\x0bst\
-op-reasons\x05models\x05usage\x0c\x04\0\x0acompletion\x03\0\x0d\x01j\x01\x0e\x01\
-\x01\x01@\x01\x03req\x09\0\x0f\x04\0\x08complete\x01\x10\x03\0\x19rest-act:plugi\
-n/llm@0.1.0\x05\x02\x01B\x05\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\
-\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04datas\0\x02\x04\0\x07publish\x01\
-\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x03\x01B7\x02\x03\x02\x01\x01\x04\0\
-\x10invocation-error\x03\0\0\x01q\x02\x04text\x01s\0\x04json\x01s\0\x04\0\x0epro\
-perty-value\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\x08children\x04\x05verbs\x04\
-\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-values\x04paths\x04\0\x0cquer\
-y-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04paths\x0aproperties\x0a\x0b\
-order-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\x01k\x08\x01r\x02\x07ob\
-jects\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01ks\x01@\0\0\x11\x04\0\x04\
-path\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03get\x01\x14\x01j\0\x01\x01\
-\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\x16\x01@\x02\x04paths\x04\
-names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04names\x05value\x03\0\x15\
-\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05value\x03\x08expected\x13\
-\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04names\0\x15\x04\0\x06remove\x01\x1a\
-\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove-at\x01\x1b\x01@\0\0\x06\x04\0\x05\
-shape\x01\x1c\x01@\x01\x04paths\0\x06\x04\0\x08shape-at\x01\x1d\x01p}\x01o\x02s\x1e\
-\x01k\x1f\x01@\0\0\x20\x04\0\x09get-bytes\x01!\x01@\x01\x04paths\0\x20\x04\0\x0c\
-get-bytes-at\x01\"\x01@\x02\x0ccontent-types\x04data\x1e\0\x15\x04\0\x09set-byte\
-s\x01#\x01@\x03\x04paths\x0ccontent-types\x04data\x1e\0\x15\x04\0\x0cset-bytes-a\
-t\x01$\x01o\x02ss\x01k%\x01@\x06\x06prefixs\x08order-by\x11\x0adescending\x7f\x09\
-predicate&\x05limity\x06cursor\x0e\0\x10\x04\0\x05query\x01'\x03\0\x1crest-act:p\
-lugin/object@0.1.0\x05\x04\x01B\x0e\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01\
-@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\
-\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05\
-claim\x01\x05\x04\0\x07invoker\x01\x01\x04\0\x05actor\x01\x01\x03\0\x1erest-act:\
-plugin/identity@0.1.0\x05\x05\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x06\
-\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\
-\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\
-\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x07\x03\0\x07payload\x03\0\x06\x03\0\
-\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\
-\x0a\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03\
-log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0b\x01j\x01\x08\x01\x09\x01\
-@\x01\x05input\x08\0\x0c\x04\0\x06invoke\x01\x0d\x04\05rest-act:plugin/plugin-ob\
-ject-compose-event-llm@0.1.0\x04\0\x0b%\x01\0\x1fplugin-object-compose-event-llm\
-\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10\
-wit-bindgen-rust\x060.41.0";
+\0\0\x10invocation-error\x01B\x08\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x01@\0\0s\x04\0\x06method\x01\x02\x01ks\x01j\x01\x03\x01\x01\x01@\x01\x04na\
+mes\0\x04\x04\0\x06header\x01\x05\x03\0\x1drest-act:plugin/request@0.1.0\x05\x02\
+\x01B\x09\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01\
+@\x01\x06status{\0\x02\x04\0\x0aset-status\x01\x03\x01@\x02\x04names\x05values\0\
+\x02\x04\0\x0aset-header\x01\x04\x01@\x01\x05values\0\x02\x04\0\x10set-content-t\
+ype\x01\x05\x03\0\x1erest-act:plugin/response@0.1.0\x05\x03\x01B\x12\x02\x03\x02\
+\x01\x01\x04\0\x10invocation-error\x03\0\0\x01r\x02\x04roles\x07contents\x04\0\x07\
+message\x03\0\x02\x01ks\x01p\x03\x01ky\x01kv\x01r\x06\x09connectors\x06system\x04\
+\x08messages\x05\x05model\x04\x11max-output-tokens\x06\x0btemperature\x07\x04\0\x12\
+completion-request\x03\0\x08\x01kw\x01r\x05\x0cinput-tokensw\x0doutput-tokensw\x11\
+cache-read-tokensw\x14estimated-usd-micros\x0a\x0ameter-tier}\x04\0\x05usage\x03\
+\0\x0b\x01r\x04\x04texts\x0bstop-reasons\x05models\x05usage\x0c\x04\0\x0acomplet\
+ion\x03\0\x0d\x01j\x01\x0e\x01\x01\x01@\x01\x03req\x09\0\x0f\x04\0\x08complete\x01\
+\x10\x03\0\x19rest-act:plugin/llm@0.1.0\x05\x04\x01B\x05\x02\x03\x02\x01\x01\x04\
+\0\x10invocation-error\x03\0\0\x01j\0\x01\x01\x01@\x03\x05topics\x04names\x04dat\
+as\0\x02\x04\0\x07publish\x01\x03\x03\0\x1brest-act:plugin/event@0.1.0\x05\x05\x01\
+B7\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\0\x01q\x02\x04text\x01s\0\
+\x04json\x01s\0\x04\0\x0eproperty-value\x03\0\x02\x01ps\x01r\x03\x0aproperties\x04\
+\x08children\x04\x05verbs\x04\x04\0\x0cobject-shape\x03\0\x05\x01r\x02\x0border-\
+values\x04paths\x04\0\x0cquery-cursor\x03\0\x07\x01o\x02s\x03\x01p\x09\x01r\x03\x04\
+paths\x0aproperties\x0a\x0border-value\x03\x04\0\x0cquery-object\x03\0\x0b\x01p\x0c\
+\x01k\x08\x01r\x02\x07objects\x0d\x06cursor\x0e\x04\0\x0aquery-page\x03\0\x0f\x01\
+ks\x01@\0\0\x11\x04\0\x04path\x01\x12\x01k\x03\x01@\x01\x04names\0\x13\x04\0\x03\
+get\x01\x14\x01j\0\x01\x01\x01@\x02\x04names\x05value\x03\0\x15\x04\0\x03set\x01\
+\x16\x01@\x02\x04paths\x04names\0\x13\x04\0\x06get-at\x01\x17\x01@\x03\x04paths\x04\
+names\x05value\x03\0\x15\x04\0\x06set-at\x01\x18\x01@\x04\x04paths\x04names\x05v\
+alue\x03\x08expected\x13\0\x15\x04\0\x09set-at-if\x01\x19\x01@\x01\x04names\0\x15\
+\x04\0\x06remove\x01\x1a\x01@\x02\x04paths\x04names\0\x15\x04\0\x09remove-at\x01\
+\x1b\x01@\0\0\x06\x04\0\x05shape\x01\x1c\x01@\x01\x04paths\0\x06\x04\0\x08shape-\
+at\x01\x1d\x01p}\x01o\x02s\x1e\x01k\x1f\x01@\0\0\x20\x04\0\x09get-bytes\x01!\x01\
+@\x01\x04paths\0\x20\x04\0\x0cget-bytes-at\x01\"\x01@\x02\x0ccontent-types\x04da\
+ta\x1e\0\x15\x04\0\x09set-bytes\x01#\x01@\x03\x04paths\x0ccontent-types\x04data\x1e\
+\0\x15\x04\0\x0cset-bytes-at\x01$\x01o\x02ss\x01k%\x01@\x06\x06prefixs\x08order-\
+by\x11\x0adescending\x7f\x09predicate&\x05limity\x06cursor\x0e\0\x10\x04\0\x05qu\
+ery\x01'\x03\0\x1crest-act:plugin/object@0.1.0\x05\x06\x01B\x0e\x01ks\x01@\0\0\0\
+\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01@\0\
+\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\x01\
+@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07invoker\x01\x01\x04\0\x05acto\
+r\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x07\x02\x03\0\0\x07payload\
+\x01B\x07\x02\x03\x02\x01\x08\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\0\
+\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\x01\
+\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x09\x03\
+\0\x07payload\x03\0\x08\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09log-l\
+evel\x01B\x04\x02\x03\x02\x01\x0c\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\
+\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x0d\
+\x01j\x01\x0a\x01\x0b\x01@\x01\x05input\x0a\0\x0e\x04\0\x06invoke\x01\x0f\x04\0B\
+rest-act:plugin/plugin-object-compose-event-llm-http-handler@0.1.0\x04\0\x0b2\x01\
+\0,plugin-object-compose-event-llm-http-handler\x03\0\0\0G\x09producers\x01\x0cp\
+rocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

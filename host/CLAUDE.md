@@ -60,7 +60,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
-  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Fuel/epoch/memory
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
