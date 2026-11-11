@@ -16,6 +16,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.1" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
+                    boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
@@ -61,7 +62,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     admin_reown = component "admin_reown" "The operator ownership-recovery endpoint." "Rust module" "Component"
                     ancestry_audit = component "ancestry_audit" "The read-only ancestry audit." "Rust module" "Component"
                     ancestry_guard = component "ancestry_guard" "The ancestor-creation guard's shared vocabulary: the switch, the origin of a creating write, the…" "Rust module" "Component"
-                    boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
@@ -508,6 +508,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostHttpSurface1" {
             include restactd.host.app_state
+            include restactd.host.boot_error
             include restactd.host.cron
             include restactd.host.custom_routes
             include restactd.host.data_plane
@@ -515,19 +516,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.events
             include restactd.host.http_util
-            include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.registrations
             include restactd.host.wasm_exec
             exclude r_http_util_wasm_exec
             exclude r_llm_wasm_exec
             exclude r_registrations_http_util
-            exclude r_registrations_invoke
             exclude r_wasm_exec_app_state
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
             include restactd.host.app_state
+            include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.management
             include restactd.host.object_list
@@ -627,7 +627,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.admin_reown
             include restactd.host.ancestry_audit
             include restactd.host.ancestry_guard
-            include restactd.host.boot_error
             include restactd.host.bootstrap
             include restactd.host.budget
             include restactd.host.checkpoint
@@ -648,8 +647,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
-            include restactd.host.cli
-            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
@@ -660,16 +657,15 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
+            include restactd.host.mcp_facet
             include restactd.host.store
             include restactd.host.wasm_exec
-            exclude r_cli_egress
-            exclude r_cli_wasm_exec
             exclude r_egress_store
             exclude r_llm_wasm_exec
+            exclude r_mcp_facet_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
-            include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -679,12 +675,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
+            include restactd.host.secrets
             autoLayout tb
         }
         component restactd.host "HostSupport4" {
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.shared_state
