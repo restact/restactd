@@ -222,8 +222,9 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 - Bytes are deleted once no object references them (see [Binary values and reclamation](operate/storage.md#binary-values-and-reclamation)). A binary write whose bytes were
   reclaimed before it committed, which needs a pin that expired or a node racing the reclaim, answers
   `503` (`unavailable`, "the object store could not be written: the binary value was reclaimed before it committed; retry") and commits nothing.
-- The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
-  metered (bytes-written) against the per-tenant quota.
+- The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and the bytes a blob `PUT`
+  stores are held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` (an overwrite or a delete frees
+  them), and a `PUT` that would take the owner past it is refused `429` `quota`.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
   the script heap) — the read-time media-transform pattern.
@@ -237,13 +238,12 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   - The media type must be a single type with no control character, else `invalid-input`; an empty one
     stores `application/octet-stream`. A JSON media type (`application/json`, `text/json`, any `+json` type) is refused
     `invalid-input` too, because a client `PUT` with that type writes properties, so no client could overwrite the stored value.
-  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take that
-    principal past the storage quota is refused `quota`.
+  - A value over `RESTACT_MAX_BLOB_BYTES` is refused `object-too-large`, and one that would take the
+    row's `$owner` (not the principal the verb runs as) past `RESTACT_QUOTA_STORAGE_BYTES` is refused `quota`.
   - A path that is empty or in the reserved `@` namespace, or a write the policy refuses, is `forbidden`.
   - A path on the secrets mount, or one containing U+0000, is `invalid-input`. A write that creates
     the object meets the creation rules a binary `PUT` does (`ancestor-claim`, the object-count `quota`).
-  - A `function` verb that calls either gets `forbidden-side-effect`. Under process isolation with
-    `RESTACT_QUOTA_STORAGE_BYTES` set, the write is refused `unavailable` rather than written unmetered.
+  - A `function` verb that calls either gets `forbidden-side-effect`.
 
 ### Object collection (`GET /v1`) and queries
 

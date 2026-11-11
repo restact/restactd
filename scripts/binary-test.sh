@@ -369,33 +369,31 @@ write_matrix() {  # write_matrix <label> [extra env...]
   body "$P read-your-writes inside one invocation" 'type=text/plain text=ryw' "${BOB[@]}" -X POST --data-binary $'multi\nsetbytes text/plain ryw\nbytestext' "$B/v1/wr/shared:probe"
 }
 
-quota_matrix() {  # quota_matrix <label> <expect>: expect = quota (the second write is 429) | closed (nothing is stored)
-  local label="$1" expect="$2"; shift 2
+quota_matrix() {  # quota_matrix <label> [env...]: the owner's second object is refused once the cap is held
+  local label="$1"; shift
   local P="[$label]" ATT=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
+  local POL='"$policy":{"read":["public"],"write":["owner","sub:bob"]}'
   say "set-bytes against RESTACT_QUOTA_STORAGE_BYTES — $label"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || return
-  code "$P PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d '{"k":"v","$policy":{"read":["public"],"write":["owner","sub:bob"]}}' "$B/v1/wr/q"
+  code "$P PUT wr/q" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/v1/wr/q"
+  code "$P PUT wr/q2 (a second object of alice's)" 201 "${ATT[@]}" -X PUT -H 'Content-Type: application/json' -d "{\"k\":\"v\",$POL}" "$B/v1/wr/q2"
   code "$P deploy wr/q:probe" 201 "${ATT[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=wr/q:probe&kind=action&exec=public&$WALL"
   local sixty; sixty="$(head -c 60 /dev/zero | tr '\0' 'a')"
-  case "$expect" in
-    quota)
-      code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
-      code "$P the second write → 429" 429 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe" ;;
-    closed)
-      # No allowance reaches the worker yet, so it must refuse (quota or unavailable), never write unmetered.
-      code_in "$P set-bytes with a storage cap, under isolation: refused (fail closed)" "429 503" "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
-      code_in "$P ... and again" "429 503" "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
-      code_in "$P ... set-bytes-at too" "429 503" "${BOB[@]}" -X POST --data-binary "setbytesat wr/q text/plain $sixty" "$B/v1/wr/q:probe"
-      nbody "$P ... nothing was stored" "$sixty" "${BOB[@]}" "$B/v1/wr/q" ;;
-  esac
+  code "$P the first 60 bytes fit under the 100-byte cap" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
+  # Residency: an overwrite of the held object fits (60 replaces 60); only a second object adds bytes.
+  code "$P overwriting the same object fits" 200 "${BOB[@]}" -X POST --data-binary "setbytes text/plain $sixty" "$B/v1/wr/q:probe"
+  local r; r="$(curl -gsi "${BOB[@]}" -X POST --data-binary "setbytesat wr/q2 text/plain $sixty" "$B/v1/wr/q:probe" | tr -d '\r')"
+  case "$r" in HTTP/*" 429"*) ok "$P a second object over the cap -> 429";; *) bad "$P second object: wanted 429, got $(printf '%s' "$r" | head -1)";; esac
+  case "$r" in *'"restact_code":"quota"'*) ok "$P ... code quota (never closed/503)";; *) bad "$P ... no quota code in: $(printf '%s' "$r" | tail -1)";; esac
+  body "$P control: the bound object still holds its blob" 'text/plain' "${BOB[@]}" -X POST --data-binary 'bytes' "$B/v1/wr/q:probe"
+  nbody "$P ... wr/q2 holds no bytes" "$sixty" "${BOB[@]}" "$B/v1/wr/q2"
 }
 
 if [ -n "$OP" ] && command -v openssl >/dev/null 2>&1; then
   write_matrix "in-process" RESTACT_MAX_BLOB_BYTES=1048576
   write_matrix "in-process atomic-invocation" RESTACT_MAX_BLOB_BYTES=1048576 RESTACT_CONSISTENCY=atomic-invocation
-  quota_matrix "in-process" quota
-  # Until the isolation storage-quota plumbing lands (dispatch b), an isolated verb with a storage cap fails closed.
-  quota_matrix "process-isolation, storage cap set" closed RESTACT_ISOLATION=process
+  quota_matrix "in-process"
+  quota_matrix "process-isolation" RESTACT_ISOLATION=process
 else
   say "skip: verb-level set-bytes legs need obj-probe (cargo-component) and openssl"
 fi
@@ -773,15 +771,19 @@ events_matrix "in-process"
 events_matrix "in-process atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
 events_matrix "process-isolation" RESTACT_ISOLATION=process
 
-# Per-tenant STORAGE quota (ADR-0053, RESTACT_QUOTA_STORAGE_BYTES): a blob is metered
-# against a dedicated storage dimension (not fuel), checked BEFORE the write → over-cap
-# PUT is 429. Cap = 1500 bytes; each PUT below is ~1000 bytes.
-say "Storage quota — RESTACT_QUOTA_STORAGE_BYTES bounds cumulative blob bytes"
+# Per-owner STORAGE residency cap (ADR-0152, RESTACT_QUOTA_STORAGE_BYTES): the cap bounds the blob
+# bytes an owner holds NOW, so an overwrite replaces its own bytes, a delete frees them, and only
+# a write that would take the holdings past the cap is 429. Cap = 1500 bytes; each blob is 1000.
+say "Storage quota — RESTACT_QUOTA_STORAGE_BYTES bounds the blob bytes held"
 start_host RESTACT_QUOTA_STORAGE_BYTES=1500 || true
 head -c 1000 /dev/zero > "$TMP/k1.bin"
 code "[quota] 1st blob (1000B, under 1500 cap) -> 201" 201 \
      -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
-code "[quota] 2nd blob (→2000B, over cap) -> 429" 429 \
+code "[quota] overwriting the held object, repeatedly, fits -> 204" 204 \
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
+code "[quota] ... and again -> 204" 204 \
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/a"
+code "[quota] 2nd object (→2000B held, over cap) -> 429" 429 \
      -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/b"
 # ADR-0057 signaling: a STORAGE 429 is not a "wait and retry" condition (stored
 # bytes don't expire with time), so it names the dimension and carries NO
@@ -796,6 +798,12 @@ if printf '%s' "$sresp" | grep -qi '^retry-after:'; then
 else
   ok "[quota] storage 429 carries no Retry-After (waiting never helps)"
 fi
+# A delete frees the bytes: the refused object now fits, and is then refused again behind a third.
+code "[quota] DELETE the held object -> 204" 204 -X DELETE "$B/v1/store/a"
+code "[quota] the refused blob now fits -> 201" 201 \
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/b"
+code "[quota] and a further object is refused again -> 429" 429 \
+     -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/k1.bin" "$B/v1/store/d"
 # A JSON PUT is unaffected by the storage cap (storage ≠ compute/calls).
 code "[quota] JSON PUT unaffected by storage cap -> 201" 201 \
      -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/store/json"

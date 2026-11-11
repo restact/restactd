@@ -228,7 +228,7 @@ fn open(
         Some(b) => b,
         None => super::event_log_bounds_from_env()?,
     };
-    let pg = super::connect_inner(url, None, bounds, test_sizes())?;
+    let pg = super::connect_inner(url, None, None, bounds, test_sizes())?;
     pg.event_transport.backend().attach_budget(budget);
     Ok(pg)
 }
