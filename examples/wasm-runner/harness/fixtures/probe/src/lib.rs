@@ -151,6 +151,24 @@ impl Guest for Probe {
                 let r = std::io::stdout().write_all(&vec![b'x'; n]).and_then(|()| std::io::stdout().flush());
                 format!("{}", r.is_ok())
             }
+            // Bytes read from stdin until end-of-file.
+            "stdin" => {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                match std::io::stdin().read_to_end(&mut buf) {
+                    Ok(n) => n.to_string(),
+                    Err(e) => format!("err:{e}"),
+                }
+            }
+            "stderr" => {
+                use std::io::Write;
+                let n: usize = a.parse().unwrap_or(0);
+                let r = std::io::stderr().write_all(&vec![b'x'; n]).and_then(|()| std::io::stderr().flush());
+                format!("{}", r.is_ok())
+            }
+            "preopens" => wasip2::filesystem::preopens::get_directories().len().to_string(),
+            // Whether the path opens for reading.
+            "open" => std::fs::File::open(a).is_ok().to_string(),
             "poll" => {
                 std::thread::sleep(std::time::Duration::from_millis(a.parse().unwrap_or(1)));
                 "ok".into()

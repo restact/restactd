@@ -202,3 +202,52 @@ fn only_an_address_map_artifact_carries_the_addrmap_section_name() {
 }
 
 const ADDRMAP: &[u8] = b".wasmtime.addrmap";
+
+// The WASI cells and the probe's WASI commands, run natively: the fixtures are sound, and the
+// interception the wait test relies on fires.
+
+fn served_directly(wasm: &[u8]) -> u32 {
+    let r = Direct::get().run(wasm, b"", FUEL, MEM, Doubles::default());
+    u32::from_le_bytes(r.ok().try_into().expect("a four byte answer"))
+}
+
+#[test]
+fn direct_serves_every_wasi_fixture_at_a_count_under_its_cap() {
+    use wasm_runner_harness::wasi_fixtures as wf;
+    assert_eq!(served_directly(&wf::random(65_536, false)), 65_536);
+    assert_eq!(served_directly(&wf::random(65_536, true)), 65_536);
+    assert_eq!(served_directly(&wf::write(65_536)), 0);
+    assert_eq!(served_directly(&wf::write_method("blocking-write-and-flush", 4096)), 0);
+    assert_eq!(served_directly(&wf::write_zeroes("write-zeroes", 65_536)), 0);
+    assert_eq!(served_directly(&wf::write_zeroes("blocking-write-zeroes-and-flush", 4096)), 0);
+    assert_eq!(served_directly(&wf::check_write()), 65_536);
+    assert_eq!(served_directly(&wf::nested_poll(9_000)), 9_000);
+    assert_eq!(served_directly(&wf::poll_list(9_000)), 9_000);
+    let _ = served_directly(&wf::own_resources(9_000));
+    let _ = served_directly(&wf::handles(9_000));
+}
+
+#[test]
+fn direct_runs_the_probes_wasi_commands() {
+    let run = |input: &str| Direct::get().run(&fixtures::probe(), input.as_bytes(), FUEL, MEM, Doubles::default());
+    assert_eq!(run("env").ok(), b"0|0");
+    assert_eq!(run("stdin").ok(), b"0");
+    assert_eq!(run("stdout 100000").ok(), b"true");
+    assert_eq!(run("stderr 100000").ok(), b"true");
+    assert_eq!(run("preopens").ok(), b"0");
+    assert_eq!(run("open /etc/passwd").ok(), b"false");
+    assert_eq!(run("random 16").ok().len(), 32);
+    assert_eq!(run("exit 3").err().code, "trap");
+    // The clock double's subscription is traced, so a wait that reaches it can be asserted.
+    let r = run("poll 20");
+    assert_eq!(r.ok(), b"ok");
+    assert_eq!(r.trace.of("clock."), vec!["clock.subscribe-duration(20000000)"]);
+}
+
+#[test]
+fn a_denying_double_answers_every_fallible_call_with_its_error() {
+    let r = Direct::get().run(&fixtures::probe(), b"obj-set k v", FUEL, MEM, Doubles::default().denying("forbidden", "no"));
+    let e = r.err();
+    assert_eq!((e.code.as_str(), e.message.as_str()), ("forbidden", "no"));
+    assert_eq!(r.trace.of("object.set(").len(), 1);
+}

@@ -6,6 +6,7 @@
 //! - [`pair`]: the compiler and runtime builds, driven one frame at a time.
 //! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.
 //! - [`pulley`]: native pulley32 cross-compilation, for artifacts the runner did not make.
+//! - [`wasi_fixtures`]: hand-written components that drive WASI imports at and past their caps.
 //! - [`fixtures`]: the verbs and hand-written components the tests feed in.
 
 pub mod artifact;
@@ -17,6 +18,7 @@ pub mod fixtures;
 pub mod frame;
 pub mod pair;
 pub mod pulley;
+pub mod wasi_fixtures;
 
 pub use doubles::{Doubles, Trace};
 pub use engine::{Env, Inv, Reply};

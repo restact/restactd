@@ -70,6 +70,11 @@ impl Pair {
         self.runner_call(&frame::run_frame(header, artifact, input), &Env::default(), doubles)
     }
 
+    /// RUN `artifact` under the outer WASI `env`.
+    pub fn run_in(&self, header: &RunHeader, artifact: &[u8], input: &[u8], env: &Env, doubles: Doubles) -> Reply {
+        self.runner_call(&frame::run_frame(header, artifact, input), env, doubles)
+    }
+
     /// RUN an envelope's own artifact under its own hash.
     pub fn run_envelope(&self, env: &Envelope, fuel: u64, memory: u64, input: &[u8], doubles: Doubles) -> Reply {
         let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fuel, memory) };

@@ -6,8 +6,8 @@ use wasm_runner_harness::{Env, Pair};
 
 #[test]
 fn fresh_compilers_under_different_seeds_and_clocks_give_identical_artifacts() {
-    let a = Env { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000 };
-    let b = Env { seed: 0xdead_beef, wall_ns: 1_900_000_000_000_000_000, mono_ns: 77_000_000_000 };
+    let a = Env { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000, ..Env::default() };
+    let b = Env { seed: 0xdead_beef, wall_ns: 1_900_000_000_000_000_000, mono_ns: 77_000_000_000, ..Env::default() };
     for (name, wasm) in [
         ("demo", fixtures::demo()),
         ("word_count", fixtures::word_count()),
