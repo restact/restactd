@@ -338,8 +338,9 @@ pub(crate) fn sse_subscribe(
     let gate_subscriber = principal.clone();
     let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
     let sse_verdict = move |ev: &crate::events::Event| -> Result<(), &'static str> {
-        // The gap the bus signals itself says nothing about any object, so no read gate applies.
-        if gate_host_topic || (ev.name == "gap" && ev.seq == 0) {
+        // The trim gap says nothing about any object, so no read gate applies. A floor gap (it carries a
+        // `late` cell) does: it tells of withheld events on this topic, so only a reader gets it.
+        if gate_host_topic || (ev.name == "gap" && ev.seq == 0 && ev.late.is_none()) {
             return Ok(());
         }
         crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber)
@@ -442,7 +443,7 @@ pub(crate) fn sse_subscribe(
                             // (`ev.topic`), never against the subscribed anchor —
                             // subscribe authority on `topic` does not imply read
                             // authority on everything under it.
-                            let allowed = (ev.name == "gap" && ev.seq == 0)
+                            let allowed = (ev.name == "gap" && ev.seq == 0 && ev.late.is_none())
                                 || crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
                             if allowed {
                                 event_to_sse_no_id(ev)

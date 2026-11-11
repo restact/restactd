@@ -373,6 +373,10 @@ impl EventTransport for PgEventTransport {
         sequence_mark(&self.backend)
     }
 
+    fn reserve_seq(&self) -> Option<u64> {
+        reserve_sequence_value(&self.backend)
+    }
+
     fn retains_under(&self, path: &str, up_to: u64) -> Option<bool> {
         let pool = self.backend.pool();
         // Byte-order ranges on the topic. `event_log_topic_c_seq` keys a 512-character prefix (`left` is monotone
@@ -561,6 +565,22 @@ pub(super) fn sequence_mark(backend: &PgBackend) -> Option<(String, u64)> {
         Ok(n) => Some((SEQUENCE_EPOCH.to_string(), n.max(0) as u64)),
         Err(e) => {
             tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event sequence read failed: {e}");
+            None
+        }
+    }
+}
+
+/// The next value of the event sequence, spent on no event. `nextval` moves the sequence for every session at
+/// once (it keeps `CACHE 1`), so a `last_value` read after it is at or above the value.
+fn reserve_sequence_value(backend: &PgBackend) -> Option<u64> {
+    let pool = backend.pool();
+    let r: io::Result<i64> = backend.block(async move {
+        sqlx::query_scalar("SELECT nextval('event_log_seq_seq')").fetch_one(&pool).await.map_err(to_io)
+    });
+    match r {
+        Ok(n) => Some(n.max(0) as u64),
+        Err(e) => {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_STORE_PG, "event sequence reservation failed: {e}");
             None
         }
     }

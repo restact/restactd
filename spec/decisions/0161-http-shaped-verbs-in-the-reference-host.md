@@ -256,15 +256,15 @@ Several of the draft's rules meet the engine as it stands:
 - **D10 — An HTTP frame's events wait for the commit.**
   - `event.publish` in an HTTP frame appends to a frame buffer. The buffer is published after a
     successful commit, in call order.
-  - **The authorization floor.** The frame captures the bus's high-water sequence `S0` when it
-    starts. Before each buffered event is published, ADR-0158's shared floor predicate drops it,
+  - **The authorization floor.** The frame reserves `S0` when it starts, as ADR-0158 D7 does for a worker.
+    Before each buffered event is published, ADR-0158's shared floor predicate drops it,
     with a sequence-0 `gap`, once the topic's floor has reached `S0`. Otherwise an event built
     before a `$policy` or `$owner` change and published after it would reach readers the change
     admitted.
   - The checks on the event (size, name, the publisher stamp, the per-invocation charge) still run at
     the call, so a verb learns of a refused event at once.
   - Under isolation, the worker already returns its events in `WireResponse.events`. The parent
-    publishes them only when the re-validated status is below 400, and it captures `S0` before it
+    publishes them only when the re-validated status is below 400, and it reserves `S0` before it
     starts the worker, since the parent's bus is the one that publishes.
 - **D11 — Setters and the assembled response.** One pure module holds the response rules. They are
   checked at three points: each setter checks what its own argument decides; `invoke_http` checks

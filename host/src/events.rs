@@ -605,6 +605,12 @@ pub trait EventTransport: Send + Sync {
     /// seq allocated so far, committed or not, the same on every node. `None` when it cannot be read, which
     /// the caller treats as a refusal.
     fn replay_mark(&self) -> Option<(String, u64)>;
+
+    /// Take the next sequence value without publishing an event under it (ADR-0158 D7): a mark read after
+    /// this call is at or above the value, one read before it is below. `None` when unsupported or failed.
+    fn reserve_seq(&self) -> Option<u64> {
+        None
+    }
     /// The epoch alone, for a caller that needs no high-water. A transport whose epoch is a constant answers
     /// without I/O; the default reads the mark.
     fn epoch(&self) -> Option<String> {
@@ -1105,16 +1111,17 @@ impl EventBus {
         let _ = self.tap.send(gap(""));
     }
 
-    /// Tell `topic`'s live subscribers, exact and subtree, that events on it were withheld because an
-    /// authorization change overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained.
+    /// Tell `topic`'s live exact subscribers that events on it were withheld because an authorization change
+    /// overtook them (ADR-0158 D7). A seq-0 `gap` without a count, never retained, and never on a subtree
+    /// channel (ADR-0083: a subtree stream gets nothing for a withheld event). The frame carries an empty
+    /// `late` cell, which marks it as a floor gap so a stream sends it only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
         let rings = self.topics.lock_safe();
-        if let Some(t) = rings.map.get(topic) {
-            for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
-                if tx.receiver_count() > 0 {
-                    let _ = tx.send(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() });
-                }
+        if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
+            if tx.receiver_count() > 0 {
+                let late = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
+                let _ = tx.send(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, late, ..Default::default() });
             }
         }
     }
@@ -1214,15 +1221,20 @@ impl EventBus {
         self.seq.load(Ordering::SeqCst).max(self.head.load(Ordering::SeqCst))
     }
 
-    /// The seq a worker's run is dated against for the authorization floor (ADR-0158 D7): a floor at or above
-    /// it was stamped after the dispatch. In-process the counter moves past every earlier stamp first, so a
-    /// change committed just before the dispatch, with no event since, reads as below it; with a transport the
-    /// cluster's own high-water is read, where that case reads as above (a gap, never a leak).
+    /// The seq a worker's run is dated against for the authorization floor (ADR-0158 D7), reserved so that no
+    /// event ever takes it: a floor at or above it was stamped after the dispatch, one below it before. A
+    /// failed reservation, and a capturing bus, date the run at 0, which every marked topic is at or above.
     pub fn dispatch_mark(&self) -> u64 {
-        if self.transport.get().is_none() && !self.is_capturing() {
-            return self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.is_capturing() {
+            return 0;
         }
-        self.replay_mark().map_or_else(|| self.deletion_mark(), |m| m.1)
+        if let Some(t) = self.transport.get() {
+            return t.reserve_seq().unwrap_or_else(|| {
+                tracing::warn!("event sequence reservation failed; the run's events on marked topics are withheld");
+                0
+            });
+        }
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Raise the locally known head, so a node that starts on a long log does not read its history as new.
