@@ -87,8 +87,8 @@ reference in a cached response.
   and `location_id` takes an operation id from the last non-empty segment of a `Location`. A reference
   that resolves to another origin carries no `authorization` header.
 - **`restact` and the MCP bridge.** Both join as text; the bridge resolves `service.openapi` against
-  `<base>/.well-known/restact`. Checking the CLI's handling of `Location` and the operation resource and the bridge's
-  own hint is separate work.
+  `<base>/.well-known/restact`. How the CLI follows `Location` and the operation resource, and the bridge's own hint,
+  are checked separately.
 - **Skills.** Each says the URL it is given is a base URL, appends paths to it as text, follows `Location`
   by resolving it against the request URL, and never tries the origin's root.
 
