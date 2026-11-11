@@ -3978,6 +3978,24 @@ mod tests {
     }
 
     #[test]
+    fn get_operation_describes_the_202_body_as_the_operation_resource() {
+        let doc = rich_doc();
+        let catalog =
+            build_catalog_with_gates(&[hd(0, "default", &doc)], false, &registrations_open());
+        let tool = catalog
+            .tools
+            .iter()
+            .find(|t| t.name == "get_operation")
+            .expect("get_operation listed");
+        let d = tool.description.as_deref().unwrap_or_default();
+        assert!(
+            !d.contains("callId") && !d.contains("statusUrl"),
+            "the 202 body has neither member: {d}"
+        );
+        assert!(d.contains("name"), "points at the body's `name` member: {d}");
+    }
+
+    #[test]
     fn blob_tools_need_the_binary_values_feature_as_well_as_the_flags() {
         let both = Gates {
             file_root: true,

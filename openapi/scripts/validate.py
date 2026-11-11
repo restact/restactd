@@ -7,6 +7,8 @@ Checks:
      only the x-restact-* keywords; the rest of the OpenAPI doc passes through).
   3. Every operation `{ $ref: '#/components/x-restact-verbs/<name>' }` resolves
      to a definition that exists in components.x-restact-verbs.
+  4. asyncAccepted accepts the operation resource in its first state and
+     refuses a body that carries members outside it.
 
 Requires: PyYAML, jsonschema. Run: python3 openapi/scripts/validate.py
 """
@@ -81,6 +83,27 @@ def check_example(validator: Draft202012Validator, path: Path) -> bool:
     return False
 
 
+ASYNC_ACCEPTED_CASES = [
+    ("operation resource in its first state", {"name": "operations/op-1-abc", "done": False}, True),
+    ("callId/statusUrl body", {"callId": "op-1-abc", "statusUrl": "/operations/op-1-abc"}, False),
+    ("operation resource carrying callId", {"name": "operations/op-1-abc", "done": False, "callId": "op-1-abc"}, False),
+    ("operation resource carrying statusUrl", {"name": "operations/op-1-abc", "done": False, "statusUrl": "/operations/op-1-abc"}, False),
+    ("missing name", {"done": False}, False),
+]
+
+
+def check_async_accepted(schema: dict) -> bool:
+    """asyncAccepted describes the 202 body as the operation resource in its first state."""
+    v = Draft202012Validator({"$ref": "#/$defs/asyncAccepted", "$defs": schema["$defs"]})
+    ok = True
+    for label, doc, want in ASYNC_ACCEPTED_CASES:
+        got = v.is_valid(doc)
+        if got != want:
+            fail(f"asyncAccepted {label}: valid={got}, want {want}")
+            ok = False
+    return ok
+
+
 # Members whose value is a URI reference; behind a base URL with a path prefix it includes the prefix.
 PREFIXED_REFERENCES = ("discovery", "openapi", "asyncStatusPath")
 
@@ -120,6 +143,7 @@ def check_base_url(schema: dict, validator: Draft202012Validator) -> bool:
 def main() -> int:
     schema = json.loads(SCHEMA_PATH.read_text())
     ok = check_schema(schema)
+    ok = check_async_accepted(schema) and ok
     validator = Draft202012Validator(schema)
     ok = check_base_url(schema, validator) and ok
     examples = sorted(EXAMPLES_DIR.glob("*.openapi.yaml"))

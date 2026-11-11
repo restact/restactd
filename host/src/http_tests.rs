@@ -5480,7 +5480,7 @@ async fn async_op_id_is_unguessable_and_owner_scoped() {
     let (s, _, b) = send(&st, req).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
     let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
-    let id = v["callId"].as_str().unwrap();
+    let id = v["name"].as_str().unwrap().strip_prefix("operations/").expect("operations/ prefix");
     // op-<counter>-<~22-char random base64> — carries an unguessable suffix.
     assert!(id.starts_with("op-"), "id: {id}");
     assert!(
@@ -5522,7 +5522,9 @@ async fn async_operation_lifecycle_and_cancel() {
         .unwrap()
         .to_string();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["statusUrl"].as_str().unwrap(), loc);
+    let id = loc.strip_prefix("/operations/").expect("Location is /operations/<id>");
+    assert_eq!(v, serde_json::json!({"name": format!("operations/{id}"), "done": false}));
+    assert!(v.get("callId").is_none() && v.get("statusUrl").is_none(), "{v}");
 
     // Poll until done.
     let mut done_body = String::new();
@@ -15459,7 +15461,7 @@ async fn operations_listing_is_owner_scoped_and_oldest_first() {
             let (s, _, b) = send(&st, req).await;
             assert_eq!(s, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&b));
             let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
-            v["callId"].as_str().unwrap().to_string()
+            v["name"].as_str().unwrap().strip_prefix("operations/").expect("operations/ prefix").to_string()
         }
     };
     let a1 = start_async(alice.clone()).await;
@@ -15647,7 +15649,7 @@ async fn anonymous_operation_probes_are_empty_404_and_401_when_auth_is_configure
     let (s, _, b) = demo_run(&st, Some(&alice), true).await;
     assert_eq!(s, StatusCode::ACCEPTED, "alice's async start: {b}");
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-    let id = v["callId"].as_str().unwrap().to_string();
+    let id = v["name"].as_str().unwrap().strip_prefix("operations/").expect("operations/ prefix").to_string();
 
     // Seed an anonymous-OWNED operation directly (as a pre-auth database or a
     // no-auth peer node would hold) and settle it with a result: the gates, not an
@@ -15703,7 +15705,7 @@ async fn authenticated_async_flow_is_unchanged_by_the_anonymous_rules() {
     assert_eq!(s, StatusCode::ACCEPTED, "{b}");
     assert!(h.get(header::LOCATION).is_some());
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
-    let id = v["callId"].as_str().unwrap().to_string();
+    let id = v["name"].as_str().unwrap().strip_prefix("operations/").expect("operations/ prefix").to_string();
 
     assert_eq!(get_as(&st, &format!("/operations/{id}"), &alice).await.0, StatusCode::OK);
     let (_, list) = get_as(&st, "/operations", &alice).await;

@@ -605,6 +605,32 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   if [ "$c" = 200 ]; then ok "[$p] once the run ended the key settled (HTTP 200)"; else bad "[$p] the key never settled: HTTP $c"; fi
   # A fresh run would answer slept:10; only a replay of the dropped run says slept:2000.
   case "${g%$'\n'*}" in slept:2000) ok "[$p] the retry replayed the first run's result" ;; *) bad "[$p] wanted a replay of slept:2000, got '${g%$'\n'*}'" ;; esac
+  # The header is capped at 255 bytes and a longer key is refused before any idempotency work:
+  # 400 invalid-input naming the header, no claim (a repeat is 400 again, never 409) and no run
+  # (a 1.5 s sleeper answers at once). The 255-byte key is the positive control for every refusal.
+  local k255 k256 kmb255 kmb256 g2 t
+  k255="$(printf 'k%.0s' $(seq 1 255))"; k256="${k255}k"
+  kmb256="$(printf '\303\251%.0s' $(seq 1 128))"; kmb255="$(printf '\303\251%.0s' $(seq 1 127))k"
+  g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k255" --data-binary 'sleep:10' "$B/v1/ik:sleep")"
+  case "$g2" in "slept:10"$'\n'200) ok "[$p] a 255-byte key is accepted and runs" ;; *) bad "[$p] a 255-byte key: '$g2'" ;; esac
+  g2="$(curl -gs -m 5 -w '\n%{http_code} %{time_total}' -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:1500' "$B/v1/ik:sleep")"
+  t="${g2##*$'\n'}"
+  case "$t" in 400\ *) ok "[$p] a 256-byte key -> 400" ;; *) bad "[$p] a 256-byte key: wanted 400, got '$t'" ;; esac
+  case "$g2" in *invalid-input*) ok "[$p] the refusal is invalid-input" ;; *) bad "[$p] refusal is not invalid-input: '$g2'" ;; esac
+  case "$g2" in *[Ii]dempotency-[Kk]ey*) ok "[$p] the refusal names the header" ;; *) bad "[$p] refusal does not name the header: '$g2'" ;; esac
+  awk -v t="${t#* }" 'BEGIN{exit !(t<1.0)}' && ok "[$p] the refused request did not run the verb" || bad "[$p] the refused request took ${t#* }s, so the verb ran"
+  code "[$p] a repeat of the refused key is 400 again, not 409 (no claim was left)" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a 256-byte multibyte key (128 two-byte characters) -> 400" 400 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb256" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  code "[$p] a 255-byte multibyte key is accepted" 200 -m 5 -X POST -H "Authorization: Bearer $A" -H "Idempotency-Key: $kmb255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  # The cap holds in async mode too: 400, no operation created, no run; the 255-byte key is accepted (202).
+  g2="$(curl -gs -m 5 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k256" --data-binary 'sleep:10' "$B/v1/ik:sleep")"
+  case "$g2" in *invalid-input*$'\n'400) ok "[$p] a 256-byte key with respond-async -> 400 invalid-input" ;; *) bad "[$p] 256-byte key with respond-async: '$g2'" ;; esac
+  g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
+  case "$g2" in *operations/*) bad "[$p] the refused async request created an operation: '$g2'" ;; *) ok "[$p] the refused async request created no operation" ;; esac
+  code "[$p] a 255-byte key with respond-async -> 202" 202 -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H "Idempotency-Key: $k255" --data-binary 'sleep:10' "$B/v1/ik:sleep"
+  g2="$(curl -gs -m 5 -H "Authorization: Bearer $A" "$B/operations")"
+  n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
+  [ "$n" -eq 1 ] && ok "[$p] the listing shows exactly the control's operation" || bad "[$p] expected exactly one operation, got $n: '$g2'"
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
   HOST=
   rm -rf "$PI_DATA"
