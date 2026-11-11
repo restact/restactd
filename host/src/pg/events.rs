@@ -2501,7 +2501,7 @@ mod tests {
                 let bus = exec.event_bus();
                 let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
                 bus.set_transport(wrapper.clone());
-                let mut st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+                let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
                 Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
                 let topic = "pgrace/x";
                 assert_eq!(http(&st, "PUT", "/v1/pgrace/x", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);

@@ -48,7 +48,7 @@ fn node(url: &str) -> Node {
     );
     let bus = exec.event_bus();
     bus.set_transport(pg.event_transport.clone());
-    let st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = pg.store.clone();
     st.coordinator = pg.coordinator.clone();
@@ -84,7 +84,7 @@ async fn deliver_behind_a_held_cursor(commit_delete: bool) -> Option<(usize, usi
         eprintln!("SKIP the PostgreSQL claim race test: RESTACT_DATABASE_URL unset");
         return None;
     };
-    let _shared = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
     let _scope = crate::pg::test_support::scope_for(1, 1);
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     // A host topic has no backing object, so no read gate stands between the event and the claim.
