@@ -415,6 +415,13 @@ def check_release_r1(t, d):
     for x in steps(jobs['verify']):
         if str(x.get('uses', '')).startswith('actions/upload-artifact@') and 'notes' in str((x.get('with') or {}).get('path')):
             out.append('R35-NOTES verify: must not upload notes')
+    # The release notes print the WebAssembly runner's hashes, so every notes.sh call needs its sums file.
+    wn = [(n, x) for n in ('verify', 'publish') for x in steps(jobs[n]) if 'notes.sh' in x.get('run', '')]
+    if not any(n == 'verify' for n, _ in wn):
+        out.append('R36-WASM-SUMS verify: must run notes.sh')
+    for n, x in wn:
+        if '--wasm-runner-sums runners/wasm-runner/SHA256SUMS' not in x['run']:
+            out.append(f'R36-WASM-SUMS {n}: notes.sh must be given --wasm-runner-sums runners/wasm-runner/SHA256SUMS')
     return out
 
 
@@ -797,6 +804,8 @@ REAL_MUTANTS = [
     ('a build version from github.ref_name', lambda d: _build_version(d, '${{ github.ref_name }}'), 'R26-VERSION-SRC'),
     ('a build version from github.event.inputs.version', lambda d: _build_version(d, '${{ github.event.inputs.version }}'), 'R26-VERSION-SRC'),
     ('publish: notes without --no-images', lambda d: _sub_runs(d['jobs']['publish'], '--no-images', ''), 'R35-NOTES'),
+    ('verify: notes without --wasm-runner-sums', lambda d: _sub_runs(d['jobs']['verify'], ' --wasm-runner-sums runners/wasm-runner/SHA256SUMS', ''), 'R36-WASM-SUMS'),
+    ('publish: notes without --wasm-runner-sums', lambda d: _sub_runs(d['jobs']['publish'], ' --wasm-runner-sums runners/wasm-runner/SHA256SUMS', ''), 'R36-WASM-SUMS'),
     ('verify: writing notes into assets', lambda d: _add_step(d['jobs']['verify'], {'run': 'scripts/release/notes.sh > assets/notes.md'}), 'R35-NOTES'),
     ('permissions: write-all on a job is a rule violation, not a crash', lambda d: d['jobs']['build-hosted'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
     ('permissions: write-all on publish', lambda d: d['jobs']['publish'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
