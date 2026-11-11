@@ -3,8 +3,9 @@
 //! Two nodes = two `connect_serialized` backends (own pools, own `PgCoordinator`) over one
 //! database. No LISTEN loop runs, so a node's in-memory registry stays stale on purpose: every
 //! decision must re-read the committed route under the cluster lock. In one test process both
-//! nodes share the static `with_verb_key` map, so these cells prove the RE-READ, not the advisory
-//! lock itself; the lock's cross-process exclusion is `scripts/postgres-test.sh` Phase D.
+//! nodes share the static `with_verb_key` map, so the two-node cells prove the RE-READ; the
+//! advisory lock itself is pinned by `pg_vcr_verb_lock_is_cluster_wide` and
+//! `pg_vcr_strict_management_write_waits_for_its_anchor`, which hold the key from a raw session.
 //! Components are runner-free WAT, so this runs before the JS runner is built.
 //! Skips without `RESTACT_DATABASE_URL`; fails under `RESTACT_TEST_REQUIRE_PG`.
 // The feature gate lives here so lib.rs can declare the module with the exact `#[cfg(test)]` the
@@ -44,6 +45,12 @@ fn two_nodes(native: Option<(&str, &str)>) -> Option<(std::sync::RwLockReadGuard
 }
 
 fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node)> {
+    two_nodes_spare(native, binding, 0).map(|(g, a, b, _)| (g, a, b))
+}
+
+/// Like [`two_nodes_bound`], plus the budget for `spare` more nodes, reserved up front with the pair so a
+/// test never waits for connection units while it already holds two nodes.
+fn two_nodes_spare(native: Option<(&str, &str)>, binding: crate::policy::ObjectBinding, spare: u32) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, Node, crate::pg::test_support::Budget)> {
     let url = match std::env::var("RESTACT_DATABASE_URL") {
         Ok(u) if !u.is_empty() => u,
         _ => {
@@ -54,8 +61,28 @@ fn two_nodes_bound(native: Option<(&str, &str)>, binding: crate::policy::ObjectB
     };
     let g = PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
     use crate::pg::test_support as ts;
-    let mut budget = ts::reserve(2 * ts::POOLS_WEIGHT);
-    Some((g, node(budget.split(ts::POOLS_WEIGHT), &url, native, binding), node(budget.split(ts::POOLS_WEIGHT), &url, native, binding)))
+    let mut budget = ts::reserve((2 + spare) * ts::POOLS_WEIGHT);
+    let a = node(budget.split(ts::POOLS_WEIGHT), &url, native, binding);
+    let b = node(budget.split(ts::POOLS_WEIGHT), &url, native, binding);
+    Some((g, a, b, budget))
+}
+
+/// One node plus `lockers` raw sessions, reserved in one call. Keep the returned `Scope` alive: it makes the
+/// leftover budget the thread's allowance for `raw_conn`.
+fn one_node_with_lockers(binding: crate::policy::ObjectBinding, lockers: u32) -> Option<(std::sync::RwLockReadGuard<'static, ()>, Node, crate::pg::test_support::Scope)> {
+    let url = match std::env::var("RESTACT_DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg_vcr: RESTACT_DATABASE_URL unset");
+            return None;
+        }
+    };
+    let g = PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+    use crate::pg::test_support as ts;
+    let mut budget = ts::reserve(ts::POOLS_WEIGHT + lockers);
+    let a = node(budget.split(ts::POOLS_WEIGHT), &url, None, binding);
+    Some((g, a, ts::scope(budget)))
 }
 
 /// A unique object part (alphanumeric) for this run.
@@ -329,4 +356,207 @@ async fn pg_vcr_props_conflict_across_nodes() {
         assert_eq!(got, [StatusCode::NO_CONTENT, StatusCode::CONFLICT], "object {o}: exactly one 204 and one 409 ({ba} / {bb})");
         assert_eq!(declared(&a, &o), 1, "object {o}: the store declares count once");
     }
+}
+
+// ---- restact#204: a stale peer's management write is decided on the stored row, and the verb's
+// cluster lock is a real advisory lock other sessions contend on ----
+
+fn db_url() -> String {
+    std::env::var("RESTACT_DATABASE_URL").expect("RESTACT_DATABASE_URL (checked by two_nodes)")
+}
+
+/// A raw session counted against the budget `one_node_with_lockers` reserved; needs its `Scope` open.
+async fn raw_conn() -> sqlx::PgConnection {
+    crate::pg::test_support::raw_connect(&db_url()).await.expect("raw connection")
+}
+
+async fn lock_key(conn: &mut sqlx::PgConnection, key: &str) {
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))").bind(key).execute(conn).await.expect("take the advisory lock");
+}
+
+async fn unlock_key(conn: &mut sqlx::PgConnection, key: &str) {
+    sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))").bind(key).fetch_one(conn).await.expect("release the advisory lock");
+}
+
+async fn put_json(n: &Node, path: &str, who: &str) {
+    let (s, _, b) = send(n, "PUT", &format!("/v1/{path}"), &token(who), Some("application/json"), &[], br#"{"k":"v"}"#.to_vec()).await;
+    assert_eq!(s, StatusCode::CREATED, "{who} creates {path}: {b}");
+}
+
+/// A verb deleted on A is not brought back by a policy, props, rollback or code write on B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    for op in ["policy", "props", "rollback", "code"] {
+        let r = format!("{}{op}:go", obj());
+        let (s, body) = deploy(&a, &r, &alice, false, v1()).await;
+        assert_eq!(s, StatusCode::CREATED, "{body}");
+        b.st.exec.reload_route(&r);
+        let sha = sha_of(&body);
+        let (s, _, body) = send(&a, "DELETE", &format!("/v1/{r}/code"), &alice, None, &[], vec![]).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{op}] delete on A: {body}");
+        let (s, _, body) = match op {
+            "policy" => send(&b, "PUT", &format!("/v1/{r}/policy"), &alice, Some("application/json"), &[], br#"{"execute":"owner"}"#.to_vec()).await,
+            "props" => { let (s, b_) = props_put(&b, &r, &alice).await; (s, HeaderMap::new(), b_) }
+            "rollback" => send(&b, "POST", &format!("/v1/{r}/rollback"), &alice, Some("application/json"), &[], json!({"sha256": sha}).to_string().into_bytes()).await,
+            _ => send(&b, "PUT", &format!("/v1/{r}/code"), &alice, Some("application/wasm"), &[], v2()).await,
+        };
+        assert_eq!(s, StatusCode::NOT_FOUND, "[{op}] on the peer after the delete: {body}");
+        assert!(a.store.deployment(&r).expect("store read").is_none(), "[{op}] the deleted verb was resurrected");
+    }
+}
+
+/// After A reowns a verb, its former owner's writes on B are refused; the new owner's succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_stale_peer_former_owner_cannot_undo_a_reown() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let (route, alice, carol) = (route(), token("alice"), token("carol"));
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    b.st.exec.reload_route(&route);
+    assert!(a.st.exec.reown(&route, "alice", "carol").is_some_and(|r| r.is_ok()), "reown on A");
+    assert_eq!(stored(&a, &route).owner, "carol");
+
+    assert_eq!(policy_put(&b, &route, &alice, None, json!({"execute": "public"})).await, StatusCode::FORBIDDEN);
+    let (s, _, body) = send(&b, "DELETE", &format!("/v1/{route}/code"), &alice, None, &[], vec![]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(policy_put(&b, &route, &carol, None, json!({"execute": "public"})).await, StatusCode::NO_CONTENT);
+    assert_eq!(stored(&a, &route).owner, "carol");
+}
+
+/// A policy write on B after a peer's change keeps the peer's change, and the PUT's ETag is the
+/// committed row's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
+    let Some((_g, a, b, mut spare)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
+    let (route, alice) = (route(), token("alice"));
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    b.st.exec.reload_route(&route);
+    assert_eq!(policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await, StatusCode::NO_CONTENT);
+
+    let (s, h, body) = send(&b, "PUT", &format!("/v1/{route}/policy"), &alice, Some("application/json"), &[], br#"{"execute":"owner"}"#.to_vec()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
+    let put_tag = h.get(header::ETAG).expect("PUT ETag").to_str().unwrap().to_string();
+    let c = node(spare.split(crate::pg::test_support::POOLS_WEIGHT), &db_url(), None, crate::policy::ObjectBinding::Implicit);
+    let (s, h, body) = send(&c, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("sub:bob"), "A's change survived B's write: {body}");
+    assert_eq!(h.get(header::ETAG).expect("GET ETag").to_str().unwrap(), put_tag, "the PUT's tag is the committed row's");
+}
+
+/// A management write waits for the verb's cluster lock (every spelling of a wildcard route shares
+/// the canonical key), and an unrelated advisory-lock key does not block it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_verb_lock_is_cluster_wide() {
+    let Some((_g, a, _scope)) = one_node_with_lockers(crate::policy::ObjectBinding::Implicit, 1) else { return };
+    let (alice, o) = (token("alice"), obj());
+    let a = Arc::new(a);
+    let defined = format!("{o}/{{id}}:go");
+    assert_eq!(deploy(&a, &defined, &alice, false, v1()).await.0, StatusCode::CREATED);
+    let mut conn = raw_conn().await;
+
+    for (i, (spelled, what)) in [(defined.clone(), "the defined spelling"), (format!("{o}/{{k}}:go"), "another wildcard spelling")].into_iter().enumerate() {
+        let key = format!("verb:{o}/{{}}:go");
+        let before = serde_json::to_value(stored(&a, &defined)).unwrap();
+        lock_key(&mut conn, &key).await;
+        let w = {
+            let (a, alice) = (a.clone(), alice.clone());
+            tokio::spawn(async move { policy_put(&a, &spelled, &alice, None, json!({"execute": ["owner", format!("sub:u{i}")]})).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let blocked = !w.is_finished();
+        assert_eq!(serde_json::to_value(stored(&a, &defined)).unwrap(), before, "the write committed while the lock was held ({what})");
+        unlock_key(&mut conn, &key).await;
+        let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
+        assert!(blocked, "a write through {what} must wait for the verb's cluster lock");
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+
+    lock_key(&mut conn, &format!("verb:{o}/other:go")).await;
+    let s = tokio::time::timeout(std::time::Duration::from_secs(5), policy_put(&a, &defined, &alice, None, json!({"execute": ["owner", "sub:bob"]})))
+        .await
+        .expect("another verb's lock must not block this write");
+    unlock_key(&mut conn, &format!("verb:{o}/other:go")).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+/// Under a coupled mode a management write waits for its anchor object's lock, so it cannot
+/// interleave with a DELETE of that object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
+    let Some((_g, a, _scope)) = one_node_with_lockers(crate::policy::ObjectBinding::Strict, 1) else { return };
+    let (alice, tag) = (token("alice"), obj());
+    let a = Arc::new(a);
+    let route = format!("{tag}:go");
+    put_json(&a, &tag, "alice").await;
+    assert_eq!(deploy(&a, &route, &alice, false, v1()).await.0, StatusCode::CREATED);
+    let mut anchor = raw_conn().await;
+
+    for op in ["PUT policy", "POST deploy"] {
+        let before = serde_json::to_value(stored(&a, &route)).unwrap();
+        lock_key(&mut anchor, &tag).await;
+        let w = {
+            let (a, route, alice) = (a.clone(), route.clone(), alice.clone());
+            tokio::spawn(async move {
+                if op == "PUT policy" {
+                    policy_put(&a, &route, &alice, None, json!({"execute": ["owner", "sub:anch"]})).await
+                } else {
+                    deploy(&a, &route, &alice, false, v2()).await.0
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let blocked = !w.is_finished();
+        assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "[{op}] the write committed while the anchor was held");
+        unlock_key(&mut anchor, &tag).await;
+        let s = tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("finishes once released").unwrap();
+        assert!(blocked, "[{op}] a coupled-mode write must wait for its anchor's lock");
+        assert!(s.is_success(), "[{op}] {s}");
+    }
+}
+
+/// A create-only deploy racing a DELETE of its anchor object, from two nodes: both finish, and a
+/// definition never outlives the object it hangs from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
+    let (a, b, alice) = (Arc::new(a), Arc::new(b), token("alice"));
+    for round in 0..6 {
+        let tag = format!("{}r{round}", obj());
+        let route = format!("{tag}:go");
+        put_json(&a, &tag, "alice").await;
+        let d = { let (b, route, alice) = (b.clone(), route.clone(), alice.clone()); tokio::spawn(async move { deploy(&b, &route, &alice, true, v1()).await.0 }) };
+        let x = { let (a, tag, alice) = (a.clone(), tag.clone(), alice.clone()); tokio::spawn(async move { send(&a, "DELETE", &format!("/v1/{tag}"), &alice, None, &[], vec![]).await.0 }) };
+        let bound = std::time::Duration::from_secs(20);
+        let d = tokio::time::timeout(bound, d).await.expect("the create-only deploy finishes (no deadlock)").unwrap();
+        let x = tokio::time::timeout(bound, x).await.expect("the DELETE finishes (no deadlock)").unwrap();
+        assert_eq!(x, StatusCode::NO_CONTENT, "[{round}]");
+        assert!(matches!(d, StatusCode::CREATED | StatusCode::CONFLICT | StatusCode::NOT_FOUND), "[{round}] deploy: {d}");
+        assert!(a.store.deployment(&route).expect("store read").is_none(), "[{round}] a definition outlived its anchor (deploy was {d})");
+    }
+}
+
+/// Under strict, a writer revoked on A cannot roll back from a stale B: rollback skips the
+/// ancestor-ownership check, so only the stored policy can refuse it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
+    let (alice, bob, tag) = (token("alice"), token("bob"), obj());
+    let route = format!("{tag}:go");
+    put_json(&a, &tag, "alice").await;
+    let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let first = sha_of(&body);
+    assert!(deploy(&a, &route, &alice, false, v2()).await.0.is_success());
+    assert_ne!(stored(&a, &route).sha256, first, "the code changed");
+    assert_eq!(policy_put(&a, &route, &alice, None, json!({"write": ["owner", "sub:bob"]})).await, StatusCode::NO_CONTENT);
+    b.st.exec.reload_route(&route);
+    assert_eq!(policy_put(&a, &route, &alice, None, json!({"write": ["owner"]})).await, StatusCode::NO_CONTENT, "revoke on A");
+    let (_, _, stale) = send(&b, "GET", &format!("/v1/{route}/policy"), &alice, None, &[], vec![]).await;
+    assert!(stale.contains("sub:bob"), "B still lists bob: {stale}");
+    let before = serde_json::to_value(stored(&a, &route)).unwrap();
+
+    let (s, _, body) = send(&b, "POST", &format!("/v1/{route}/rollback"), &bob, Some("application/json"), &[], json!({"sha256": first}).to_string().into_bytes()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob's rollback after the revocation, strict: {body}");
+    assert_eq!(serde_json::to_value(stored(&a, &route)).unwrap(), before, "a refused rollback changed the row");
 }
