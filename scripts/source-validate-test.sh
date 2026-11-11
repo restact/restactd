@@ -16,7 +16,7 @@
 #       (success, or a well-formed 503 that changed nothing), judges it from ONE response,
 #       and the summary says which branch each case took. The deterministic timeout
 #       assertions (all four paths, both tiers, both backends) are the host tests in
-#       host/src/source_validate_budget_tests.rs, which shrink the window instead of racing it;
+#       host/src/tests/source_validate_budget_tests.rs, which shrink the window instead of racing it;
 #   (3) a genuine syntax error stays 422 `invalid-source`, also under the tiny window;
 #   (4) the window is operator-only: a bad / out-of-range value refuses to boot (below
 #       100, non-numeric, above the effective RESTACT_MAX_VERB_WALL_MS).

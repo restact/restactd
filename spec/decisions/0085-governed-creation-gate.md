@@ -73,7 +73,7 @@ record removes it.
 non-zero exit; the fail-safe "never half-on" posture of the OIDC partial-config refusal). With
 inheritance off the anchor walk never returns, so *every* create is ungoverned, and since verbs can
 never write `$policy` (ADR-0062 R2), every verb-driven create would refuse — a flag that looks like
-protection and behaves like an outage. The check is at the top of `serve()` (`lib.rs`), never
+protection and behaves like an outage. The check is at the top of `serve()` (`server/serve.rs`), never
 reached on the `RESTACT_WORKER` re-exec path, which resolves the same flag the parent validated.
 
 ### D3 — What verbs can and cannot do under the gate
@@ -192,6 +192,6 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
   [ADR-0031](0031-object-policy-inheritance-accessors.md); [ADR-0013](0013-consistency-and-transactions.md) /
   [ADR-0015](0015-conformance-minimal-core.md); [ADR-0087](0087-secrets-backend-and-mediated-mount.md);
   [ADR-0095](0095-typed-connectors-llm.md).
-- `host/src/wasm_exec/data.rs` (`check_creation_gate`, `nearest_marked_anchor`), `host/src/lib.rs`
+- `host/src/wasm_exec/data.rs` (`check_creation_gate`, `nearest_marked_anchor`), `host/src/server/serve.rs`
   (the D2 boot check), `host/src/discovery.rs` (the token), `host/src/wasm_exec/types.rs`
   (`governed_creation_from_env`).

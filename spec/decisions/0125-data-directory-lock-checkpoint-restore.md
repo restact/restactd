@@ -106,7 +106,7 @@ because it lives in `open_backends`.
 
 `restactd checkpoint [--out DIR] [--token-stdin] [--timeout D] [--json]` acts on the filesystem
 store only. It reads the server's variables through the server's functions: the store decision in
-`open_backends` and the checkpoint-directory default (factored out of `lib.rs` for it).
+`open_backends` and the checkpoint-directory default (in `boot.rs`).
 
 The store decision, shared with `restore`, comes before anything else:
 

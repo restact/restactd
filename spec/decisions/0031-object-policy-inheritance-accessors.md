@@ -126,7 +126,7 @@ as usual, resolved lazily because the snapshot cannot know the write is coming.
 A bare-object CRUD request dispatches to a defined accessor verb, **on by default**
 (`RESTACT_ACCESSOR_DISPATCH=off` is a kill-switch; advertised as `service.accessorDispatch`). Per
 method, candidates are tried in preference order and the first deployed wins
-(`accessor_for_method` in `lib.rs`; ADR-0037 added `set`/`list`, feature `set-list-accessors`):
+(`accessor_for_method` in `server/dispatch.rs`; ADR-0037 added `set`/`list`, feature `set-list-accessors`):
 
 | Method | Accessors tried | Kind |
 |---|---|---|
@@ -207,7 +207,7 @@ has no conformance check.
   `ObjectPolicyRecord` and `object_policy_from_attrs`; `registry.rs` gains `effective_properties`;
   `data.rs`/`data_plane.rs` gain the three gates, the `$policy` carve-out and the inheritance read;
   `wasm_exec.rs` seeds inherited values in the snapshot and honors `inherit` in `get-at`; `deploy.rs`
-  validates accessor name/kind; `lib.rs` dispatches; `discovery.rs` advertises the features.
+  validates accessor name/kind; `server/dispatch.rs` dispatches; `discovery.rs` advertises the features.
 - **Process-isolation parity is automatic, no wire change.** `$policy` rides in the same per-object
   attrs map as `$owner`, read parent-side; an accessor verb runs in the worker like any verb.
 - **Frozen WIT untouched.** Host policy/resolution/dispatch + a new `dataProperty` field and feature

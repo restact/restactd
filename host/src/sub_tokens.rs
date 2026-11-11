@@ -41,7 +41,7 @@
 //!   `GET /v1` collection listing, `/operations*`, `/admin/*`,
 //!   `/v1/schedules*`, `/v1/subscriptions*`) — refused outright for a
 //!   sub-scoped principal, as before.
-//! - `lib.rs`'s `custom_route_handler` wrapper (every embedder-registered
+//! - `custom_routes.rs`'s `custom_route_handler` wrapper (every embedder-registered
 //!   route, e.g. a downstream `/chat` proxy) refuses a request that verifies
 //!   as a sub-token BEFORE the embedder's own handler ever runs — a v1
 //!   sub-token has no authority on any surface an embedder controls, and an

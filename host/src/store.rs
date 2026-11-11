@@ -8142,7 +8142,7 @@ mod objcount_tests {
 #[cfg(test)]
 pub(crate) mod ownerbytes_scenarios {
     use super::*;
-    use crate::blob_gc_tests::sc as gc;
+    use crate::tests::blob_gc_tests::sc as gc;
     use std::sync::Arc;
 
     /// Opens a store with the given (object cap, storage cap).

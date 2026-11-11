@@ -164,7 +164,7 @@ pub(crate) fn from_env(global: usize) -> Result<PrincipalInflight, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_tests::{fresh_state, mk_state};
+    use crate::tests::http_tests::{fresh_state, mk_state};
     use crate::store::MemStore;
     use crate::wasm_exec::WasmtimeExecutor;
     use axum::http::StatusCode;

@@ -942,7 +942,7 @@ mod tests {
     /// the PARENT half), the second process here has to be this binary.
     fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
         ChildGuard(
-            crate::test_support::host_command(std::env::current_exe().unwrap())
+            crate::tests::test_support::host_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "coordinator::tests::child_process_entrypoint",

@@ -81,10 +81,10 @@ impl Fx {
     }
 
     /// [`Fx::new`] with a claim-recording coordinator that can be told to lose claims.
-    fn with_recorder() -> (Self, Arc<crate::http_tests::ClaimRecorder>) {
+    fn with_recorder() -> (Self, Arc<crate::tests::http_tests::ClaimRecorder>) {
         let mut rec = None;
         let fx = Self::build(RegState::new(Arc::new(MemStore::new()), true, 1, 1000, 1000, 0), |st| {
-            let (st, r) = crate::http_tests::with_claim_recorder(st);
+            let (st, r) = crate::tests::http_tests::with_claim_recorder(st);
             rec = Some(r);
             st
         });
@@ -93,9 +93,9 @@ impl Fx {
 
     fn build(regs: RegState, wrap: impl FnOnce(Arc<AppState>) -> Arc<AppState>) -> Self {
         let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
-        let st = crate::http_tests::mk_state(exec.clone(), None, Default::default());
+        let st = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
         let regs = Arc::new(regs);
-        let st = wrap(crate::http_tests::with_regs(st, regs));
+        let st = wrap(crate::tests::http_tests::with_regs(st, regs));
         Self { probe: Arc::new(Probe::default()), exec, st, n: 0 }
     }
 
