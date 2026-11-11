@@ -78,7 +78,7 @@ The host pins the WebAssembly features it accepts, and a newer proposal does not
 | compact imports | a core module that groups imports under one module name |
 | newer component-model name forms | import names with a version suffix, a `[get]` accessor, `implements`, or an `external-id` |
 
-The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters turned into spaces and invisible formatting characters removed. The whole `detail` is held to 512 characters, with a trailing `…` when it was cut. It never names a path on the host. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
+The fix is on the build side: turn the feature off, or use a toolchain mode that does not emit it. The text is the engine's error chain with control characters turned into spaces and invisible formatting characters removed. The whole `detail` is held to 512 characters, with a trailing `…` when it was cut. It never names a path on the host. The `disallowed-import` detail quotes the import name cleaned and capped the same way. A component that parses but lacks the verb's `invoke` export gets the same code with a different `detail`.
 
 ## Resource limits
 
