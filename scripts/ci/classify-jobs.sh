@@ -55,7 +55,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
     host/src/cli/token.rs) plugins=true ;;
     host/src/shared_state.rs) postgres=true ;;
-    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|scripts/postgres-test.sh) postgres=true ;;
+    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|scripts/postgres-test.sh) postgres=true ;;
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;
     plugins/*|.claude-plugin/*|scripts/plugins-e2e.sh) plugins=true ;;
     cli/*) plugins=true; mcp=true ;;

@@ -89,9 +89,9 @@ fn public_action_policy() -> Policy {
 }
 
 fn state_over(exec: Arc<WasmtimeExecutor>, regs_store: Arc<dyn Store>) -> Arc<AppState> {
-    let st = crate::http_tests::mk_state(exec, None, Default::default());
+    let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
     let regs = Arc::new(RegState::new(regs_store, true, 1, 1000, 1000, 0));
-    crate::http_tests::with_regs(st, regs)
+    crate::tests::http_tests::with_regs(st, regs)
 }
 
 impl Fx {
@@ -142,7 +142,7 @@ impl Fx {
         let body = if trap { "unreachable" } else { "i32.const 0" };
         // `realloc` hands out room at 1024, so the input the host copies in never lands on the result
         // record at 0 (which has to stay zero for `invoke` to return `ok(empty)`).
-        let wat = crate::link_at_deploy_tests::INVOKE_EXPORT
+        let wat = crate::tests::link_at_deploy_tests::INVOKE_EXPORT
             .replace(r#"(param i32 i32 i32 i32) (result i32) i32.const 0)"#, r#"(param i32 i32 i32 i32) (result i32) i32.const 1024)"#)
             .replace(r#"(func (export "invoke") (param i32 i32) (result i32) i32.const 0)"#, &format!(r#"(func (export "invoke") (param i32 i32) (result i32) {body})"#));
         let bytes = wat::parse_str(format!("(component {wat})")).expect("fixture is valid WAT");

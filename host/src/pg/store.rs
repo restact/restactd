@@ -3026,7 +3026,7 @@ mod tests {
         ob::put(&*s, &tag, &path, "b2", &alice, 25).unwrap();
         assert_ne!(xmin(&url, &alice).await, before, "a size change must update the counts row");
         ob::assert_bytes(&*s, &alice, 25, "after the binary overwrite");
-        crate::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+        crate::tests::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
         ob::assert_bytes(&*s, &alice, 0, "credited back");
     }
 
@@ -3061,7 +3061,7 @@ mod tests {
         s.recount_owner_objects().unwrap();
         ob::assert_bytes(&*s, &alice, 60, "an inflated tally is rebuilt from the rows");
         ob::assert_bytes(&*s, &ghost, 0, "an owner with no rows ends at zero");
-        crate::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
+        crate::tests::blob_gc_tests::sc::finish(&*s, &tag, &[path]);
     }
 
     /// S11: migration 0018 seeds `bytes` from the rows already present (the 4.1 rule: string and number
@@ -3088,7 +3088,7 @@ mod tests {
         let earlier: Vec<String> =
             files.iter().filter(|(n, _)| *n < 18).map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
         let t = ancestry_tag("ob11");
-        let (h1, h2) = (crate::blob_gc_tests::sc::blob(&t, "h1"), crate::blob_gc_tests::sc::blob(&t, "h2"));
+        let (h1, h2) = (crate::tests::blob_gc_tests::sc::blob(&t, "h1"), crate::tests::blob_gc_tests::sc::blob(&t, "h2"));
         let schema = format!("ob11_{}", t.to_lowercase());
         let _units = raw_units(1);
         let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");

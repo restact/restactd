@@ -60,7 +60,7 @@
 //! this cluster's implementer ran — exactly like cluster 1's own
 //! `export_filter_admits_the_cluster_1_registrations_and_events_targets`
 //! ("with NO filter code change needed for this cluster"). That behavioral
-//! pin lives in `src/spans_tests.rs` (`export_filter()` is `pub(crate)`,
+//! pin lives in `src/tests/spans_tests.rs` (`export_filter()` is `pub(crate)`,
 //! unreachable from this external test binary). At the time this
 //! test-engineer dispatch wrote it — BEFORE the implementer — it
 //! DELIBERATELY used bare string literals rather than
@@ -75,7 +75,7 @@
 //! all five constants with the exact expected values.
 //!
 //! **Current state (3e7de5d, the implementation commit; m-3, review
-//! B6-c34.md):** the five constants now exist, and `src/spans_tests.rs`'s
+//! B6-c34.md):** the five constants now exist, and `src/tests/spans_tests.rs`'s
 //! two tests (`export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets`,
 //! `export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling`)
 //! were swapped to reference the named `TARGET_*` constants directly,
@@ -771,7 +771,7 @@ fn b6c34_audit_sites_are_info_level_on_their_guest_audit_targets() {
 // ═════════════════════════════════════════════════════════════════════════
 // Export-filter pin, part 1 (RED today; see the module doc comment's
 // "Export-filter pin" section for why the BEHAVIORAL half lives in
-// `src/spans_tests.rs` instead, using string literals rather than these
+// `src/tests/spans_tests.rs` instead, using string literals rather than these
 // constant names, and why that split is deliberate).
 // ═════════════════════════════════════════════════════════════════════════
 

@@ -3043,7 +3043,7 @@ mod parse_props_tests {
 #[cfg(test)]
 mod store_error_tests {
     use super::*;
-    use crate::http_tests::mk_state;
+    use crate::tests::http_tests::mk_state;
     use crate::telemetry::test_capture::CaptureLayer;
     use crate::wasm_exec::WasmtimeExecutor;
     use axum::http::HeaderMap;
@@ -3051,7 +3051,7 @@ mod store_error_tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {

@@ -916,7 +916,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
 fn b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_modules() {
     let (_, excluded) = production_print_sites();
     let src = host_dir().join("src");
-    for f in ["http_tests.rs", "spans_tests.rs", "telemetry/test_capture.rs"] {
+    for f in ["tests/http_tests.rs", "tests/spans_tests.rs", "telemetry/test_capture.rs"] {
         assert!(excluded.contains(&src.join(f)), "{f} must be excluded as test-only; excluded = {excluded:#?}");
     }
     assert!(!excluded.contains(&src.join("lib.rs")), "lib.rs is production");
