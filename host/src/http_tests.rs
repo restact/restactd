@@ -11861,7 +11861,7 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
     let current_manifest = std::fs::read_to_string(root.join("examples/js-runner/Cargo.toml"))
         .expect("read the current js-runner Cargo.toml");
     assert!(
-        current_manifest.contains(r#"world = "plugin-object-compose-event-llm""#),
+        current_manifest.contains(r#"world = "plugin-object-compose-event-llm-http-handler""#),
         "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
     );
 }

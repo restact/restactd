@@ -150,7 +150,7 @@ const REGISTERED_CODES: &[&str] = &[
     "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
     "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
     // Core and connectors codes (restact#1088).
-    "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
+    "unavailable", "internal", "invalid-verb-response", "unsupported-language", "payload-too-large", "cancelled",
     "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
     "egress-blocked-address", "egress-connector-invalid", "egress-bounds-exceeded",
     "egress-redirect-refused", "egress-upstream-error", "connector-birth-ungoverned",
@@ -243,6 +243,7 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("budget-exhausted", 429, false),
     ("trap", 500, false),
     ("internal", 500, false),
+    ("invalid-verb-response", 500, false),
     ("invalid-input", 422, true),
     ("application-error", 422, false),
     ("cancelled", 422, false),

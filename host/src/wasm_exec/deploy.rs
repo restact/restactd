@@ -432,6 +432,12 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
+        // ADR-0161 D2/D6: the host does not advertise `verb-http-handler`, so these imports are
+        // not granted. Wasm components only: a script verb's declared imports are the shared
+        // runner's superset world.
+        if let Some(bad) = imports.iter().find(|i| declares_http(std::slice::from_ref(i))) {
+            return Err(DeployError::DisallowedImport(bad.clone()));
+        }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
         // `validate_function_call_edges` above (same purity-contradiction shape,
@@ -457,7 +463,7 @@ impl WasmtimeExecutor {
             let text = format!("{e:#}");
             DeployError::DisallowedImport(unlinked_import(&text))
         })?;
-        let pre = PluginObjectComposeEventLlmPre::new(ip)
+        let pre = PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
             .map_err(|e| DeployError::invalid_component("the component does not implement the verb world: ", &e))?;
         Ok(Some(Arc::new(pre)))
     }
@@ -659,6 +665,7 @@ impl WasmtimeExecutor {
             invoker: Principal::anonymous(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
+            setter_refusal: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,

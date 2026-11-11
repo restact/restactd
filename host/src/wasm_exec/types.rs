@@ -69,6 +69,11 @@ pub(crate) fn declares_llm(imports: &[String]) -> bool {
     imports.iter().any(|i| i.starts_with("rest-act:plugin/llm"))
 }
 
+/// Does this import set declare the HTTP `request` or `response` interface (ADR-0161)?
+pub(crate) fn declares_http(imports: &[String]) -> bool {
+    imports.iter().any(|i| i.starts_with("rest-act:plugin/request") || i.starts_with("rest-act:plugin/response"))
+}
+
 /// Per-object data caps (ADR-0023 / review H-sec3): bound how much an object's
 /// data plane can hold so an (anonymous) caller can't fill the store unbounded.
 pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
@@ -516,7 +521,7 @@ pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[
 /// The interfaces the host defines under `rest-act:plugin/`, one per interface in the WIT
 /// package. The linker accepts an import whose instance type is empty even when the host defines
 /// nothing under that name, so an unknown interface under the allowed prefix is refused by name.
-pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm", "request", "response"];
 
 /// Reject a module that imports any interface outside the allow-list. Returns
 /// the offending interface id on rejection.

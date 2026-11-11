@@ -121,6 +121,7 @@ fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         data: None,
         request: None,
         script_heap: None,
+        setter_refusal: None,
     }
 }
 

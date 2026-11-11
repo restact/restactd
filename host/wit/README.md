@@ -21,7 +21,11 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 | `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | `invoke` | data access, composition, **and** event publish (superseded as the host-bound superset by the row below) |
 | `plugin-llm` | `host`, `llm` | `invoke` | a verb that performs bounded model completions only (`plugin` ⊕ gated `llm`) |
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | `invoke` | data access **and** bounded model completions (`plugin-object` ⊕ gated `llm`) |
-| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | the full superset the reference host binds (data access, composition, event publish, **and** bounded model completions) |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | the full set before HTTP verbs (data access, composition, event publish, **and** bounded model completions) |
+| `plugin-http-handler` | `host`, `request`, `response` | `invoke` | an HTTP-shaped verb (`plugin` ⊕ gated `request` and `response`, feature `verb-http-handler`) |
+| `plugin-object-http-handler` | `host`, `object`, `identity`, `request`, `response` | `invoke` | data access **and** an HTTP response (`plugin-object` ⊕ `request`, `response`) |
+| `plugin-object-compose-event-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `request`, `response` | `invoke` | data access, composition, event publish **and** an HTTP response |
+| `plugin-object-compose-event-llm-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `llm`, `request`, `response` | `invoke` | the full superset the reference host binds and the script runners import |
 
 The `object` interface and the `plugin-object` and `plugin-object-compose` worlds are defined
 additively in [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
@@ -60,7 +64,12 @@ additions rather than a version bump or a sibling package.
   somehow reaches it is refused `forbidden-side-effect`), and refused under process isolation
   (`RESTACT_ISOLATION=process`). Added additively in
   [`llm.wit`](llm.wit) as the `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm`
-  worlds — the last of which is the world the reference host binds.
+  worlds.
+
+The `request` and `response` interfaces and the four `*-http-handler` worlds are defined additively
+in [`http.wit`](http.wit): `request` reads the method and the declared request headers, `response`
+sets the status, a header and the content type. Both are **gated** by feature `verb-http-handler`;
+the last world is the one the reference host binds.
 
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
 runtime call-graph/budget/attenuation enforcement of the core draft's §Composition).
