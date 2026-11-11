@@ -129,8 +129,8 @@ the tree). The host mediates every edge, deny-by-default:
    authority (consistent with runs-as-caller).
 3. **One shared budget** — the entire call tree debits a single resource pool (the primary
    denial-of-wallet defense).
-4. **Bounds** — max depth, max fan-out, and host-side cycle detection (depth over the bound, a cycle, and fan-out over
-   the bound each answer `508 composition-cycle`).
+4. **Bounds** — max depth, max fan-out, and host-side cycle detection (depth over the bound,
+   a cycle, and fan-out over the bound each answer `508 composition-cycle`).
 5. **Side-effect rule** — functions chain freely; actions chain only when declared.
 6. **Cross-server composition** is just REST:ACT calling REST:ACT over HTTP — the protocol is
    recursive.
