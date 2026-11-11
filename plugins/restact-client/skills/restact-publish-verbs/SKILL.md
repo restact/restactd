@@ -30,6 +30,11 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > won't `415`. No `text/javascript` there = this host has no JS tier; no
 > `text/x-python` = no Python tier. `application/wasm` is always accepted.
 
+> **The URL you are given is a base URL** and may carry a path. Append paths to
+> it as text, follow `Location` and other URI references by resolving them
+> against the request URL, and never try the origin's root
+> (`restact-http-basics` has the rule).
+
 > **Then read the OpenAPI document before writing a new verb.**
 > `service.openapi` → `GET /openapi.json` (over MCP, a resource) — an already-
 > deployed verb turns up there with its `x-restact-verb` descriptor (call

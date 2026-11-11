@@ -27,6 +27,10 @@ The response has two top-level members: `service`, the server's configuration, a
 
 This is trimmed; the real document carries more members. Some, such as `delegation` and `subTokenTtl`, appear only when their feature is on. See the [HTTP API](../http-api.md#discovery) for the full shape.
 
+## The base URL
+
+The URL a client is given is a base URL: a scheme, an authority and, for a server mounted under a path, a prefix, as in `https://h.example/restact`. restactd has no prefix. A client appends every path to the base as text, so discovery is at `<base>/.well-known/restact`, and it does not derive the base from another URL or ask the origin's root. A `Location` (the one on a `202` too), `service.openapi`, `$links` or `$verbs` value is a reference: resolve it against the URL of the request that returned it. Object paths and routes (a discovery `route`, a `$name`, an event topic) never carry the prefix.
+
 ## What `service` tells you
 
 | Field | Meaning |

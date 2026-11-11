@@ -175,7 +175,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 | Variable | Meaning |
 |---|---|
-| `RESTACT_URL` | Server URL, below `--url` and `--context` in precedence. A target set this way gets no stored token. |
+| `RESTACT_URL` | Server base URL, which may carry a path (`https://h.example/restact`). Below `--url` and `--context` in precedence. A target set this way gets no stored token. |
 | `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. |
 | `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
 | `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
