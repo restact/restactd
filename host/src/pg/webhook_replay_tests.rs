@@ -533,3 +533,57 @@ async fn pg_a_start_whose_row_is_gone_answers_in_flight() {
     })
     .await;
 }
+
+/// The claim statement itself failing (counts still cached) answers `InFlight` and records nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_failed_claim_statement_fails_closed() {
+    with_scratch("pg_a_failed_claim_statement_fails_closed", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 1000);
+        won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim caches the counts");
+        exec(&b, "ALTER TABLE webhook_replay RENAME TO webhook_replay_away");
+        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::InFlight);
+        exec(&b, "ALTER TABLE webhook_replay_away RENAME TO webhook_replay");
+        assert!(row(&b, 2).is_none(), "the refused claim left no row");
+    })
+    .await;
+}
+
+/// A pending row past `retain_until` but inside its lease still counts against the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_pending_row_past_retain_until_still_counts_against_the_cap() {
+    with_scratch("pg_a_pending_row_past_retain_until_still_counts_against_the_cap", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let mut c = cfg(1, None);
+        c.lease_secs = 600;
+        let g = PgSharedState::with_replay(b.clone(), c);
+        won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
+        exec(&b, "UPDATE webhook_replay SET retain_until = extract(epoch FROM now())::bigint - 10");
+        assert_eq!(g.webhook_claim(&id(2), &owner(0), ret(&b)), WebhookClaim::Full(FullScope::Host));
+        assert_eq!(g.webhook_replay_fill(&owner(0)).host_count, 1, "the gauge counts it too");
+    })
+    .await;
+}
+
+/// A pending row with no lapse would never be taken over, so the table refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_pending_row_without_a_lapse_is_refused() {
+    with_scratch("pg_a_pending_row_without_a_lapse_is_refused", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let pool = b.pool();
+        let r = b.block(async move {
+            sqlx::query(
+                "INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
+                 VALUES (decode(repeat('01', 32), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('02', 16), 'hex'), 'pending', 1, 1, NULL)",
+            )
+            .execute(&pool)
+            .await
+            .map_err(io::Error::other)?;
+            Ok(())
+        });
+        assert!(r.is_err(), "a pending row with a NULL lapse_at is refused");
+        exec(&b, "INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
+                  VALUES (decode(repeat('01', 32), 'hex'), decode(repeat('00', 16), 'hex'), decode(repeat('02', 16), 'hex'), 'accepted', 1, 1, NULL)");
+    })
+    .await;
+}

@@ -612,8 +612,8 @@ fn fs_the_log_is_compacted_when_it_doubles() {
     assert!(live < 100 * one, "200 expired records were compacted away, the file holds {live} bytes (one record is {one})");
 }
 
-/// The guard file travels with a snapshot, after `state/` (a delivery's effect is never in a snapshot
-/// that lacks its identity) and before `blobs/`.
+/// The guard file travels with a snapshot, after `state/` (the identity is copied after the effect) and
+/// before `blobs/`.
 #[test]
 fn fs_the_checkpoint_plan_lists_the_log_after_state() {
     let root = std::path::Path::new("/store");
@@ -686,7 +686,7 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
 }
 
 /// An identity accepted while `state/` is being copied is in the snapshot's log, because the log is
-/// copied after it: a delivery whose effect `state/` holds is never missing its identity.
+/// copied after it, so an identity is not left behind by a delivery that finished before the log copy.
 #[test]
 fn fs_a_live_checkpoint_copies_the_log_after_state() {
     let rig = FsRig::new();

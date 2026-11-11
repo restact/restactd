@@ -96,7 +96,7 @@ impl PgSharedState {
         tracing::error!(target: crate::telemetry::facade::TARGET_STORE_PG, "webhook replay guard {op} failed err={e}");
     }
 
-    /// The table's count of unexpired identities, for the host (`owner` `None`) or one owner.
+    /// The table's count of live identities (accepted and unexpired, or pending), for the host (`owner` `None`) or one owner.
     fn count_now(&self, owner: Option<OwnerTag>) -> io::Result<usize> {
         let pool = self.backend.pool();
         let n: i64 = self.backend.block(async move {

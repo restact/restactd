@@ -93,6 +93,6 @@ own cap is tested before the host's, and an identity already present answers bef
 - **PostgreSQL:** the `webhook_replay` table (migration 0019). Every time is the database's `now()`:
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
-  prune job deletes on the row's own `retain_until`.
+  prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
 
 `reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.

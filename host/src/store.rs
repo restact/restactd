@@ -4551,8 +4551,9 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
 /// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
 /// manifest or object naming a blob it lacks. The webhook replay log follows `state/`: a delivery that
-/// commits during the copy may then be missing from the snapshot, but its identity is never absent while
-/// its effect is present, so a restore cannot replay it. Pure: it names paths and touches nothing.
+/// commits during the copy may be missing from the snapshot, and its identity is copied after its effect,
+/// which narrows replay after a restore to a delivery whose commit and identity append straddle the log
+/// copy. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()

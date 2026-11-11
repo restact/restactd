@@ -379,6 +379,11 @@ Several of the draft's rules meet the engine as it stands:
 - **The crash window.** A crash between a delivery's commit and the `fdatasync` of its identity lets
   that delivery run once more after the restart. The draft's "anti-replay, not deduplication" note
   already tells a verb to deduplicate on the event's own identifier.
+- **A live checkpoint.** The snapshot copies `webhook-replay.log` after `state/`, so a delivery that commits
+  during the copy may be missing from it, and an identity is copied after its effect. A delivery whose
+  commit lands before the `state/` copy but whose identity append lands after the log copy is in the
+  snapshot without its identity, and a restore lets it run once more. It is the crash window above, taken
+  at a copy instead of a crash.
 - **Shared secrets.** Routes that share a secret each accept, once, a delivery captured at another.
   Deployment warns (D22).
 - **The cost of a check.** An anonymous sender can make the host compute a MAC over up to 12 MiB per
