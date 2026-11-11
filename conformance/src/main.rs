@@ -1083,6 +1083,20 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("CORE/ADDR-02", Must, |c| {
         status(&c.send("POST", "/v1/no:such", &[], Some(b"x"))?, 404)
     });
+    // Dot segments in the request path. A server that sees the raw target refuses them with
+    // `400 invalid-input`; one whose platform normalizes first serves the normalized path
+    // (`RESTACT_CONFORMANCE_NORMALIZED_PATHS=1`), yet never serves a dot name that remains.
+    let normalized = std::env::var("RESTACT_CONFORMANCE_NORMALIZED_PATHS").is_ok_and(|v| v == "1" || v == "true");
+    r.run("CORE/ADDR-03", Must, move |c| {
+        dot_segments(c, normalized, &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"])
+    });
+    r.run("CORE/ADDR-04", Must, move |c| {
+        dot_segments(c, normalized, &["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"])
+    });
+    r.run("CORE/ADDR-05", Must, |c| {
+        let r = c.send("GET", "/v1/dotseg/..:noise", &[], None)?;
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET /v1/dotseg/..:noise: {e}"))
+    });
     r.run("CORE/METH-01", Must, |c| {
         let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
@@ -3687,6 +3701,19 @@ fn vnd_js_throw(code: &str, msg: &str) -> String {
 fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), String> {
     let h = [("content-type", lang)];
     status(&c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?, 201)
+}
+
+/// Dot-segment targets: refused `400 invalid-input`, or with `normalized` served as the clean path is.
+fn dot_segments(c: &Client, normalized: bool, paths: &[&str]) -> Result<(), String> {
+    let clean = if normalized { Some(c.send("GET", "/v1/dotseg/ok:probe", &[], None)?.status) } else { None };
+    for path in paths {
+        let r = c.send("GET", path, &[], None)?;
+        match clean {
+            Some(want) => status(&r, want).map_err(|e| format!("GET {path}: {e}"))?,
+            None => vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?,
+        }
+    }
+    Ok(())
 }
 
 /// A problem body of `want` status with `restact_code` `code`.
