@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::{Attrs, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
@@ -59,7 +59,7 @@ impl Fx {
     fn on(store: Arc<dyn Store>, inherit: bool) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(inherit);
-        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         st.policy_inheritance = inherit;
