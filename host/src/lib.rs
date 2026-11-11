@@ -5133,10 +5133,10 @@ async fn handle_v1_inner(
                                     .await
                             }
                             VerbKind::Action => {
-                                let idem = headers
-                                    .get("idempotency-key")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(String::from);
+                                let idem = match invoke::idempotency_key(&headers, &route) {
+                                    Ok(k) => k,
+                                    Err(resp) => return *resp,
+                                };
                                 invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
@@ -5424,10 +5424,10 @@ async fn handle_v1_inner(
                     return resp;
                 }
                 // F-3: Idempotency-Key replays a prior successful result.
-                let idem = headers
-                    .get("idempotency-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                let idem = match invoke::idempotency_key(&headers, &route) {
+                    Ok(k) => k,
+                    Err(resp) => return *resp,
+                };
                 let who = principal.label().to_string();
                 let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("POST", &route, &who, resp.status());

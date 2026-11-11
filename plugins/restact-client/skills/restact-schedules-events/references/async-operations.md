@@ -33,6 +33,8 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
   -H "Authorization: Bearer $TOKEN" "$BASE/v1/billing:charge"
 ```
 
+- The key is at most **255 bytes** (bytes, not characters); a longer one is `400` `invalid-input`
+  and nothing runs.
 - A replay with the same key returns the **original** result — safe against
   network flakes and duplicated agents.
 - A repeat while the first request is still running → `409`; once it has
