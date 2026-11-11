@@ -1088,15 +1088,18 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // (`RESTACT_CONFORMANCE_NORMALIZED_PATHS=1`), yet never serves a dot name that remains.
     let normalized = std::env::var("RESTACT_CONFORMANCE_NORMALIZED_PATHS").is_ok_and(|v| v == "1" || v == "true");
     r.run("CORE/ADDR-03", Must, move |c| {
-        dot_segments(c, normalized, &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"])
+        dot_segments(c, normalized, &["/v1/dotseg/x/../ok:probe", "/v1/dotseg/./ok:probe"], &["/v1/x/../conf:wc", "/v1/./conf:wc"])
     });
     r.run("CORE/ADDR-04", Must, move |c| {
-        dot_segments(c, normalized, &["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"])
+        let raw = ["/v1/dotseg/x/%2E%2E/ok:probe", "/v1/dotseg/x/%2e%2E/ok:probe", "/v1/dotseg/%2E/ok:probe"];
+        dot_segments(c, normalized, &raw, &["/v1/x/%2E%2E/conf:wc", "/v1/x/%2e%2E/conf:wc", "/v1/%2E/conf:wc"])
     });
     r.run("CORE/ADDR-05", Must, |c| {
-        fixture("RESTACT_FIX_DEMO")?;
-        let r = c.send("GET", "/v1/dotseg/..:noise", &[], None)?;
-        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET /v1/dotseg/..:noise: {e}"))
+        for path in ["/v1/dotseg/..:noise", "/v1/dotseg/%2E%2E:noise", "/v1/dotseg/%2e:noise"] {
+            let r = c.send("GET", path, &[], None)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?;
+        }
+        Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
         let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
@@ -3704,17 +3707,28 @@ fn vnd_deploy(c: &Client, verb_q: &str, lang: &str, src: &[u8]) -> Result<(), St
     status(&c.send("POST", &format!("/v1/modules?verb={verb_q}&exec=public&lang={lang}&wall_ms=30000"), &h, Some(src))?, 201)
 }
 
-/// Dot-segment targets: refused `400 invalid-input`, or with `normalized` served as the clean path is.
-fn dot_segments(c: &Client, normalized: bool, paths: &[&str]) -> Result<(), String> {
-    // A run without fixtures is a bare-probe run: a server with nothing deployed answers these paths 404, so SKIP.
-    fixture("RESTACT_FIX_DEMO")?;
-    let clean = if normalized { Some(c.send("GET", "/v1/dotseg/ok:probe", &[], None)?.status) } else { None };
-    for path in paths {
-        let r = c.send("GET", path, &[], None)?;
-        match clean {
-            Some(want) => status(&r, want).map_err(|e| format!("GET {path}: {e}"))?,
-            None => vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?,
+/// Dot-segment targets. By default each is refused `400 invalid-input`. With `normalized`, the `served`
+/// targets (over the deployed `conf:wc`) must answer what the clean path answers, or be refused the same way;
+/// a server with no deployed probe SKIPs, since 404 against 404 proves nothing.
+fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> Result<(), String> {
+    if !normalized {
+        for path in raw {
+            let r = c.send("GET", path, &[], None)?;
+            vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: {e}"))?;
         }
+        return Ok(());
+    }
+    let body = Some(&b"alpha beta gamma"[..]);
+    let clean = c.send("GET", "/v1/conf:wc", &[], body)?;
+    if !(200..300).contains(&clean.status) {
+        return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
+    }
+    for path in served {
+        let r = c.send("GET", path, &[], body)?;
+        if r.status == clean.status && r.body == clean.body {
+            continue;
+        }
+        vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("GET {path}: neither the clean path's answer nor a refusal: {e}"))?;
     }
     Ok(())
 }
