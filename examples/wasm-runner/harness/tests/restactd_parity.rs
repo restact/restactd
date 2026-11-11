@@ -343,3 +343,26 @@ fn an_invalid_component_message_is_cut_at_512_characters() {
     assert_eq!(code, "invalid-component");
     assert!(message.chars().count() <= 512, "{} characters", message.chars().count());
 }
+
+/// A top-level import name holding control or format characters is refused `invalid-component`, and
+/// the text never quotes it raw: that would carry ANSI and bidi controls to an operator's terminal.
+/// The oracle is not asserted here: Wasmtime 50's own validation accepts these names, so it reaches
+/// the import check and quotes the name; this pins the runner's side of the ruling.
+#[test]
+fn an_import_name_with_control_or_format_characters_is_invalid_component_and_clean() {
+    let bad = r"\1b[31m\u{202e}EVIL\0a";
+    let cases = [
+        ("an instance import", format!(r#"(import "{bad}" (instance))"#)),
+        ("a function import", format!(r#"(import "{bad}" (func))"#)),
+        ("under an allowed wasi prefix", format!(r#"(import "wasi:cli/{bad}" (instance))"#)),
+        ("under the host prefix", format!(r#"(import "rest-act:plugin/{bad}" (instance))"#)),
+    ];
+    for (label, import) in cases {
+        let wasm = fixtures::wat(&format!("(component {import} {INVOKE_FIELDS})"));
+        let (code, message) = runner(&wasm).unwrap_or_else(|| panic!("{label}: the runner accepted it"));
+        assert_eq!(code, "invalid-component", "{label}: {message:?}");
+        assert!(message.contains("EVIL"), "{label}: the name's visible part survives: {message:?}");
+        let bad_chars: Vec<char> = message.chars().filter(|c| dropped_by_restactd(*c)).collect();
+        assert!(bad_chars.is_empty(), "{label}: the message carries {bad_chars:?}: {message:?}");
+    }
+}
