@@ -96,3 +96,13 @@ async fn the_bearer_goes_to_the_base_origin_and_never_to_another() {
     assert_eq!(hit.len(), 1, "the off-origin reference was resolved and requested, so the test is not vacuous");
     assert_eq!(hit[0].header("authorization"), None, "a credential is never sent to another origin");
 }
+
+#[tokio::test]
+async fn a_name_that_climbs_out_by_encoded_or_split_dots_is_refused() {
+    let host = server().await;
+    for name in ["operations/%2e%2e/%2e%2e/other-app/steal", "operations/.\t./.\t./other-app/steal"] {
+        let got = follow(&host, None, &json!({"name": name})).await;
+        assert!(got.is_err(), "{name:?} must be refused");
+    }
+    assert!(paths(&host).is_empty(), "nothing is requested: {:?}", paths(&host));
+}

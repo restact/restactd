@@ -1248,7 +1248,11 @@ impl HostCall<'_> {
                     .filter(|n| n.starts_with("operations/") && !n.contains(['?', '#', '\\']))
                     .filter(|n| n.split('/').all(|s| s != ".." && s != "."))
                     .ok_or_else(|| anyhow::anyhow!("the reply names no operation (no Location, no `name`)"))?;
-                reqwest::Url::parse(&format!("{}/{name}", self.host.base_url))?
+                let url = reqwest::Url::parse(&format!("{}/{name}", self.host.base_url))?;
+                // The parser folds `%2e%2e` and tab-split dots into dot segments; the result must still sit under the base.
+                let prefix = format!("{}/operations/", reqwest::Url::parse(&self.host.base_url)?.path().trim_end_matches('/'));
+                anyhow::ensure!(url.path().starts_with(&prefix), "operation name {name:?} leaves {prefix}");
+                url
             }
         };
         let home = reqwest::Url::parse(&self.host.base_url)?;
