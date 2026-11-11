@@ -285,7 +285,11 @@ fn validate_target(
         return Err(Box::new(problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "the target's object path is not addressable".into(),
+            if target_obj.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                crate::wasm_exec::path_cap_detail()
+            } else {
+                "the target's object path is not addressable".into()
+            },
             noun,
         )));
     }
@@ -542,7 +546,11 @@ async fn create_registration(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    format!("'{t}' is not an addressable topic (object path)"),
+                    if t.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                        crate::wasm_exec::path_cap_detail()
+                    } else {
+                        format!("'{t}' is not an addressable topic (object path)")
+                    },
                     noun,
                 )
             }
@@ -1357,25 +1365,20 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
 /// set `not-readable` | `no-pre-delete-snapshot`. Object topics only — host
 /// topics (`@host/…`) have no backing object and are decided by the caller.
 ///
-/// An `onDelete` is gated against the host's PRE-DELETE snapshot (the object is
-/// already gone), failing closed when none is carried (a guest-published
-/// `onDelete`, or a PostgreSQL-transported one) and when the snapshot is empty.
+/// An `onDelete` is gated on the read set the host computed under the delete lock (ADR-0159), with no
+/// store read: the object is already gone, and a live anchor walk could land on a later, wider policy.
+/// It fails closed when no set is carried (a guest-published `onDelete`, or a column cleared by
+/// retention) and when the set admits no one.
 pub(crate) fn event_read_gate(
     exec: &dyn crate::executors::Executor,
     ev: &crate::events::Event,
     principal: &crate::auth::Principal,
 ) -> Result<(), &'static str> {
     if ev.name == "onDelete" {
-        return match ev.delete_pre_attrs.as_deref() {
+        return match ev.pre_delete_read.as_deref() {
             None => Err("no-pre-delete-snapshot"),
-            Some(attrs) if attrs.is_empty() => Err("not-readable"),
-            Some(attrs) => {
-                if exec.object_readable_from_snapshot(&ev.topic, attrs, principal) {
-                    Ok(())
-                } else {
-                    Err("not-readable")
-                }
-            }
+            Some(set) if set.admits(principal) => Ok(()),
+            Some(_) => Err("not-readable"),
         };
     }
     if exec.object_directly_readable(&ev.topic, principal) {

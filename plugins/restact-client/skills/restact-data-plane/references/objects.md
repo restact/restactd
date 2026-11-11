@@ -41,7 +41,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
-(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls. A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls, and so is a path longer than 1024 bytes after decoding (the detail names the cap, never the path). A path containing `%00`, or a string or member name holding U+0000 in a stored value or JSON body, is `400 invalid-input` too. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 
@@ -93,7 +93,9 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
   overwrites unless `overwrite: true` (which also needs `RESTACT_MCP_ALLOW_DATA_WRITES`; the replaced file is written 0600) and never creates directories;
   `inline: true` returns base64 (at most 64 KiB) instead of writing a file;
   `put_blob` needs `RESTACT_MCP_ALLOW_DATA_WRITES` and refuses a file over
-  `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) before sending. It also refuses a
+  `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) before sending. The same cap bounds a body
+  `get_object`, `resources/read` and a verb tool return inline; a larger one is refused naming
+  that variable (an object read also points at `get_blob`). `put_blob` also refuses a
   JSON-family `content_type` (`application/json`, `text/json`, any `+json`): the
   host would merge that body into the object's properties, not store a blob, so
   use `put_object` for properties. The object `path`

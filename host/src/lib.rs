@@ -43,6 +43,7 @@ pub(crate) use executors::Executor;
 mod admin;
 mod admin_reown;
 mod reown;
+mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
@@ -99,6 +100,8 @@ mod preconditions;
 mod principal_inflight;
 #[cfg(test)]
 mod principal_inflight_http_tests;
+#[cfg(test)]
+mod idem_claim_tests;
 #[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -198,6 +201,10 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod replay_floor_tests;
+#[cfg(test)]
+mod replay_floor_bus_tests;
+#[cfg(test)]
 mod multi_node_mem_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;
@@ -259,6 +266,9 @@ mod put_create_tests;
 mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
@@ -387,7 +397,7 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
@@ -781,7 +791,11 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
     } else {
         Err(InvocationError {
             code: "invalid-input".into(),
-            message: "object path is empty or uses the reserved '@' namespace".into(),
+            message: if path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
         })
     }
 }
@@ -2370,6 +2384,9 @@ async fn serve(
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Replay-floor tombstones that can no longer withhold anything (ADR-0158 D4): swept at boot, then hourly.
+    // Whether or not events are served, since a delete writes one either way.
+    replay_floor::spawn_sweeper(state.store.clone(), state.event_bus.clone(), state.coordinator.clone());
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
@@ -4687,7 +4704,20 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
-    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
+    // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
+    // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
+    // snapshot, so a change racing the subscribe can only withhold more.
+    let floor = match state.exec.replay_floor(topic) {
+        Ok(f) => f,
+        Err(_) => return data_plane::store_fault_problem(topic),
+    };
+    let start_seq = crate::replay_floor::replay_start(after, &[floor]);
+    // A resume the floor cut is told so, without a count: the number cannot be split at the floor, and it
+    // must not include events the subscriber may not have. A cursorless subscribe has nothing to repair.
+    let floor_withheld = after > 0 && start_seq > after && (missed > 0 || replay.iter().any(|e| e.seq <= start_seq));
+    let replay: Vec<crate::events::Event> = replay.into_iter().filter(|e| e.seq > start_seq).collect();
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered non-delete event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
     let gate_exec = state.exec.clone();
@@ -4697,10 +4727,7 @@ fn sse_subscribe(
         gate_host_topic
             // The gap the bus signals itself says nothing about any object, so no read gate applies.
             || (ev.name == "gap" && ev.seq == 0)
-            || matches!(
-                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
-                Ok(()) | Err("no-pre-delete-snapshot")
-            )
+            || crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber).is_ok()
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
@@ -4708,10 +4735,10 @@ fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = (missed > 0 && !held_boundary).then(|| {
+    let gap_frame = ((floor_withheld || missed > 0) && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
-            .data(gap_data(missed)))
+            .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
     let replay_stream = tokio_stream::iter(
         // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
@@ -4731,11 +4758,9 @@ fn sse_subscribe(
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
-    // events. Host topics have no backing object and were decided at open. A topic-self
-    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
-    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
-    // today's behavior for its own object's deletion (orchestrator decision; recorded
-    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    // events. Host topics have no backing object and were decided at open. A topic's own
+    // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
+    // that carries none is withheld.
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
             if !sse_admits(&ev) {
@@ -4891,6 +4916,9 @@ async fn handle_v1_inner(
             "object path has a '.' or '..' segment".into(),
             "",
         );
+    }
+    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
     }
     if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
         return problem(
@@ -5136,7 +5164,7 @@ async fn handle_v1_inner(
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
-                        // `on_object_write`/`on_object_delete`) is bypassed, so the HTTP
+                        // `publish_write_event`/`fire_write_hook`/`on_object_delete`) is bypassed, so the HTTP
                         // request itself fires no lifecycle hook (ADR-0039). Hooks DO
                         // fire on an accessor's own `object.set`/`set-at` writes; the
                         // hook→write→hook recursion is bounded by `MAX_HOOK_DEPTH`.

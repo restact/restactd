@@ -56,6 +56,9 @@ impl Executor for WasmtimeExecutor {
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         WasmtimeExecutor::object_fire_created(self, object_path, principal)
     }
+    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
+        WasmtimeExecutor::object_publish_created(self, object_path, principal)
+    }
     fn object_discard_created(&self, object_path: &str) {
         WasmtimeExecutor::object_discard_created(self, object_path)
     }
@@ -294,16 +297,11 @@ impl Executor for WasmtimeExecutor {
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)
     }
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError> {
+        self.ctx.replay_floor(topic)
+    }
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::readers_can_read(self, object_path, principal)
-    }
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool {
-        WasmtimeExecutor::object_readable_from_snapshot(self, object_path, attrs, principal)
     }
     fn quota_egress_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_egress_exceeded(self, tenant)

@@ -102,8 +102,12 @@ pub(crate) fn data_plane_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     // ADR-0109 D12: the delegation paths are reserved on every server, so no
@@ -649,8 +653,12 @@ pub(crate) fn meta_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     match facet {

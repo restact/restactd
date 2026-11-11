@@ -153,6 +153,8 @@ pub(crate) trait Executor: Send + Sync {
     /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
     /// the object's lock is released.
     fn object_fire_created(&self, object_path: &str, principal: &Principal);
+    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
+    fn object_publish_created(&self, object_path: &str, principal: &Principal);
 
     /// Remove an object [`Self::object_create_held`] just created, because the work it
     /// was created for failed. The caller still holds the object's lock.
@@ -284,7 +286,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
     /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
-    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL).
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::verb_section`, cluster-wide on PostgreSQL, ADR-0155).
     /// `None` when the route has no stored deployment or its owner is no longer `from`.
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
@@ -457,6 +459,12 @@ pub(crate) trait Executor: Send + Sync {
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError>;
 
+    /// The authorization floor of `topic`'s event replay (ADR-0158 D5): events at or below it were published
+    /// before the latest change to the authority governing reads of the object, and are never replayed. `Err`
+    /// is a store fault or a governance walk that failed closed, which the caller answers `503`. A pure
+    /// stored-state read, so `ProcessExecutor` answers it in-process like `object_directly_readable`.
+    fn replay_floor(&self, topic: &str) -> std::result::Result<u64, InvokeError>;
+
     /// restact#205: did a denial of `object_path` come from the object store failing
     /// (its own record unreadable, or the governing-policy walk could not complete)
     /// rather than from a policy decision? The handlers call this only on a denial,
@@ -472,24 +480,6 @@ pub(crate) trait Executor: Send + Sync {
     /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
     /// that one is a disclosure filter whose anchor walk skips store errors.
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
-
-    /// ADR-0083 half 2's `onDelete` read-gate pin: would
-    /// `principal` have been able to read `object_path` DIRECTLY, evaluated against
-    /// `attrs` — a PRE-DELETE snapshot of the object's own attrs — rather than the
-    /// live store (which no longer holds the object by the time a subtree delivery
-    /// renders). Resolves the standard ADR-0062 ladder over the snapshot: the
-    /// object's OWN `$policy` if `attrs` carries one; else the nearest marked
-    /// governing anchor AS OF NOW (the anchor is a separate, non-deleted object, so
-    /// a live lookup here is the same benign point-in-time TOCTOU every other gate
-    /// already tolerates); else the global default. A policy check only — no verb
-    /// code runs — so `ProcessExecutor` answers in-process, exactly like
-    /// `object_directly_readable` above.
-    fn object_readable_from_snapshot(
-        &self,
-        object_path: &str,
-        attrs: &crate::store::Attrs,
-        principal: &Principal,
-    ) -> bool;
 
     /// Read a bare object's representation for ONE data-plane GET — binary OR JSON OR
     /// absent — so the handler reads the attribute map a single time and branches,

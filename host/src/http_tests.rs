@@ -1172,7 +1172,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
     use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
     let store = Arc::new(MemStore::new());
     let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
-    let route = format!("{}:v", "x".repeat(1100));
+    let route = format!("{}:v", "x".repeat(1000));
     exec.deploy(
         &route,
         &component_with_no_imports(),
@@ -1199,7 +1199,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
         },
     )
     .expect("seed over-long route");
-    let st = mk_state(exec, None, Default::default());
+    let st = with_max_route_bytes(mk_state(exec, None, Default::default()), 512);
     let (s, b) = get(&st, &format!("/v1/{route}/meta")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (s, _) = get(&st, &format!("/v1/{route}/code")).await;
@@ -1785,6 +1785,26 @@ fn component_importing(interface: &str) -> Vec<u8> {
 /// A component with no imports at all (a `function` that never declares `llm`).
 fn component_with_no_imports() -> Vec<u8> {
     crate::link_at_deploy_tests::verb_component("")
+}
+
+/// A raised route bound never admits a route whose object part is over the object-path cap:
+/// such a verb could be deployed but never read, managed or deleted.
+#[tokio::test]
+async fn deploy_refuses_an_object_part_over_the_path_cap_whatever_the_route_bound() {
+    let component = component_with_no_imports();
+    let st = with_max_route_bytes(fresh_state(), 4096);
+    let long = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1);
+    // `{}` is stored as `{id}`: 1024 bytes as sent, 1026 as stored.
+    let edge = format!("{}/%7B%7D", "z".repeat(1021));
+    for q in [format!("verb={long}:v"), format!("verb={long}/%7Bid%7D:v"), format!("verb={edge}:v")] {
+        let (s, body) = upload(&st, &q, Some("application/wasm"), &component).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("1024") && body.contains("invalid-input"), "{body}");
+        assert!(body.len() < 600, "the route is not echoed: {} bytes", body.len());
+    }
+    let at_cap = "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES);
+    let (s, body) = upload(&st, &format!("verb={at_cap}:v"), Some("application/wasm"), &component).await;
+    assert_eq!(s, StatusCode::CREATED, "control at the cap: {body}");
 }
 
 #[tokio::test]
@@ -4807,6 +4827,115 @@ async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
     }
 }
 
+/// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
+/// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
+/// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
+/// frame's `missed` is mallory's own evictions only, never alice's.
+#[tokio::test]
+async fn sse_gap_missed_excludes_the_earlier_incarnation() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    let pol = br#"{"k":"v","$policy":{"read":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/rooms/gf", &alice, pol).await, StatusCode::CREATED);
+    for _ in 0..5 {
+        st.event_bus.publish("rooms/gf", "n", "{}");
+    }
+    let (hist, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let cursor = hist[0].seq;
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/gf")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let del_seq = hist.iter().find(|e| e.name == "onDelete").expect("setup: the delete's boundary is recorded").seq;
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/gf")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3]))
+        .unwrap();
+    assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    for _ in 0..300 {
+        st.event_bus.publish("rooms/gf", "n", "{}");
+    }
+    let (held, _rx) = st.event_bus.subscribe("rooms/gf", 0);
+    let oldest = held[0].seq;
+    assert!(oldest > del_seq, "setup: the ring evicted the onDelete");
+    let want = oldest - del_seq - 1;
+
+    let text = sse_replay_as(&st, "/v1/rooms/gf", &mallory, Some(&cursor.to_string()), "event: n").await;
+    assert!(text.contains("event: gap"), "control: the resume reports a gap: {text:?}");
+    assert!(
+        text.contains(&format!("\"missed\":{want}")),
+        "missed must count only mallory's {want} evictions after the deletion: {text:?}"
+    );
+}
+
+/// restact#1020 / ADR-0156: an event with a seq below the topic's deletion that lands in the ring after the
+/// `onDelete` (a late cross-node delivery) belongs to the earlier incarnation; the replay must not carry it.
+#[tokio::test]
+async fn sse_replay_drops_a_late_ring_entry_below_the_deletion_floor() {
+    let st = auth_state_shared_bus();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let mallory = mint(r#"{"sub":"mallory","exp":9999999999}"#);
+    let pol = br#"{"k":"v","$policy":{"read":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/rooms/ooo", &alice, pol).await, StatusCode::CREATED);
+    let del = Request::builder()
+        .method("DELETE")
+        .uri("/v1/rooms/ooo")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(&st, del).await.0.is_success(), "alice deletes her object");
+    let (hist, _rx) = st.event_bus.subscribe("rooms/ooo", 0);
+    let d = hist.iter().find(|e| e.name == "onDelete").expect("setup: boundary recorded").seq;
+    st.event_bus.publish_local(crate::events::Event {
+        seq: d - 1,
+        topic: "rooms/ooo".into(),
+        name: "late-note".into(),
+        data: "{\"msg\":\"alice-late-payload\"}".into(),
+        ..Default::default()
+    });
+    let (hist, _rx) = st.event_bus.subscribe("rooms/ooo", 0);
+    assert!(hist.iter().any(|e| e.name == "late-note"), "setup: the late entry sits in the ring");
+    let bin = Request::builder()
+        .method("PUT")
+        .uri("/v1/rooms/ooo")
+        .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8]))
+        .unwrap();
+    assert!(send(&st, bin).await.0.is_success(), "mallory re-creates the path with a binary body");
+    st.event_bus.publish("rooms/ooo", "mine-note", "{\"msg\":\"mallory-own\"}");
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/rooms/ooo")
+                .header(header::ACCEPT, "text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {mallory}"))
+                .header("last-event-id", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    use tokio_stream::StreamExt;
+    let mut stream = resp.into_body().into_data_stream();
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(text.contains("event: mine-note"), "control: the replay still carries the new incarnation's own event: {text:?}");
+    assert!(!text.contains("late-note") &&!text.contains("alice-late-payload"), "a ring entry below the deletion floor was replayed: {text:?}");
+}
+
 /// restact#983 guards: an object never deleted replays its full history, and a cursor past the current
 /// incarnation's `onCreate` still resumes normally.
 #[tokio::test]
@@ -4946,7 +5075,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// real data-plane write's auto-publish: this in-process harness's `AppState`
 /// deliberately builds its OWN `event_bus` (`mk_state_bound` above, "this
 /// in-process helper just needs a bus to satisfy the struct"), separate from the
-/// `WasmtimeExecutor`'s internal bus that a real write's `on_object_write`/
+/// `WasmtimeExecutor`'s internal bus that a real write's `publish_write_event`/
 /// `on_object_delete` publish to. In PRODUCTION (`lib.rs`'s `run()`) they are the
 /// SAME `Arc` (`let event_bus = wexec.event_bus(); … event_bus,` on `AppState`) —
 /// every pre-existing SSE test in this file (`sse_delivers_replay_and_honors_
@@ -4959,7 +5088,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// state (via genuine `PUT`/`DELETE`, so `state.exec`'s read-gate resolves against
 /// real store data) and the full `lib.rs` SSE delivery/gating/id-omission wiring
 /// this task adds. The separate, lower-level test
-/// `wasm_exec::data::tests::object_delete_threads_the_pre_delete_snapshot_into_the_published_ondelete_event`
+/// `wasm_exec::data::tests::object_delete_threads_the_pre_delete_read_set_into_the_published_ondelete_event`
 /// proves the OTHER half: that a real `object_delete` call captures and threads
 /// the correct pre-delete attrs end to end through the SAME executor's own bus.
 async fn open_sse(
@@ -5130,8 +5259,8 @@ async fn subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies()
 /// all) is deleted. Bob's opted-in connection still receives the `onDelete` — the
 /// pre-delete read-gate pin means the gate a delivery gets is the gate a `GET` at
 /// T−ε would have gotten, so a subscriber the object admitted YESTERDAY is not
-/// ghosted by its own removal. The pre-delete snapshot is exactly what a real
-/// `object_delete` would have captured (own `$policy` + `$owner`), constructed by
+/// ghosted by its own removal. The read set is exactly what a real
+/// `object_delete` would have carried (the object's own read list), constructed by
 /// hand here only because this harness's bus can't observe the real capture — see
 /// `open_sse`'s doc, and the separate real end-to-end proof named there.
 #[tokio::test]
@@ -5158,18 +5287,16 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
     let (status, mut stream) = open_sse(&st, "ws3", &bob, true).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(delete_as(&st, "/v1/ws3/note", &alice).await, StatusCode::NO_CONTENT);
-    // The delete succeeded for real (proven above); simulate its auto-publish with
-    // the pre-delete snapshot the real object_delete would have captured.
-    let mut pre_attrs = std::collections::BTreeMap::new();
-    pre_attrs.insert(
-        "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+    // The delete succeeded for real (proven above); simulate its auto-publish with the read set the
+    // real object_delete would have carried: the object's own read list, owner alice and bob.
     st.event_bus.publish_delete(
         "ws3/note",
         "onDelete",
         r#"{"event":"onDelete","object":"ws3/note","subject":"alice"}"#,
-        Arc::new(pre_attrs),
+        Arc::new(crate::policy::PreDeleteRead::from_atoms(vec![
+            crate::policy::ReadAtom::Sub("alice".into()),
+            crate::policy::ReadAtom::Sub("bob".into()),
+        ])),
     );
     let text = read_until(&mut stream, "onDelete").await;
     assert!(text.contains("onDelete"), "bob still gets the onDelete: {text:?}");
@@ -5179,7 +5306,7 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
 /// Test intent 4 (explicit-own-policy, no-leak — "the disclosure case"): a child
 /// carrying its OWN `$policy` TIGHTER than its anchor (denies carol; the anchor
 /// alone would admit her) is deleted. Carol's opted-in connection receives
-/// NOTHING — the pre-delete snapshot's OWN `$policy` wins over the anchor
+/// NOTHING — the pre-delete read set comes from the object's OWN `$policy`, which wins over the anchor
 /// (exactly as a live read always would have), so deletion is not the one
 /// operation that discloses what the object's whole life concealed.
 #[tokio::test]
@@ -5212,16 +5339,11 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
     let (status, mut stream) = open_sse(&st, "ws4", &carol, true).await;
     assert_eq!(status, StatusCode::OK, "ws4 itself is publicly subscribable");
     assert_eq!(delete_as(&st, "/v1/ws4/secret", &alice).await, StatusCode::NO_CONTENT);
-    let mut pre_attrs = std::collections::BTreeMap::new();
-    pre_attrs.insert(
-        "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-    pre_attrs.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     st.event_bus.publish_delete(
         "ws4/secret",
         "onDelete",
         r#"{"event":"onDelete","object":"ws4/secret","subject":"alice"}"#,
-        Arc::new(pre_attrs),
+        Arc::new(crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Sub("alice".into())])),
     );
     let text = read_through_sentinel(&st, &mut stream, "ws4").await;
     assert!(
@@ -19683,7 +19805,7 @@ async fn delivery_tracks_anchor_policy_changes() {
 
 /// Subscribe bob to `alice/gone` (readable, or readable-then-revoked) for
 /// `onDelete`, delete it as alice, and return the real `onDelete` event the bus
-/// published (it carries `delete_pre_attrs`).
+/// published (it carries the pre-delete read set).
 async fn rg_delete_and_tap(st: &Arc<AppState>, alice: &str, revoke_first: bool) -> crate::events::Event {
     let mut tap = st.event_bus.tap_subscribe();
     if revoke_first {
@@ -19696,7 +19818,7 @@ async fn rg_delete_and_tap(st: &Arc<AppState>, alice: &str, revoke_first: bool) 
             .expect("an onDelete event within 5s")
             .expect("tap open");
         if ev.name == "onDelete" && ev.topic == "alice/gone" {
-            assert!(ev.delete_pre_attrs.is_some(), "the real event carries the snapshot");
+            assert!(ev.pre_delete_read.is_some(), "the real event carries the pre-delete read set");
             return ev;
         }
     }
@@ -19732,7 +19854,7 @@ async fn on_delete_withheld_from_a_principal_revoked_before_delete() {
     assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "not invoked");
 }
 
-/// D6: an `onDelete` with no pre-delete snapshot fails closed, even on a topic
+/// D6: an `onDelete` with no pre-delete read set fails closed, even on a topic
 /// the registrant can read (a forged event, or one that crossed PostgreSQL).
 #[tokio::test]
 async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
@@ -19749,7 +19871,7 @@ async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
     );
     st.regs.firings_idle().await;
     let forged = crate::events::Event {
-        delete_pre_attrs: None,
+        pre_delete_read: None,
         ..rg_event("alice/shared", "onDelete", 2)
     };
     assert_eq!(crate::registrations::deliver_event(&st, &forged).await, 0);
@@ -23517,13 +23639,11 @@ async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
     );
 }
 
-/// restact#308 decision (orchestrator): a topic-self `onDelete` carrying NO
-/// pre-delete snapshot (every `onDelete` on PostgreSQL, ADR-0110 residual 1) is
-/// ADMITTED to an exact-topic subscriber who was gated at open. PASSES today and
-/// must keep passing once the per-event gate lands: it pins the carve-out so the
-/// gate cannot regress the subscriber's own object's deletion.
+/// ADR-0159 D4: an exact-topic stream admits an `onDelete` only through the same gate as every other
+/// delivery. One carrying no read set (every `onDelete` on a store that cannot carry one, and a forged
+/// one) is withheld, so a reader revoked before the deletion never learns of it.
 #[tokio::test]
-async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
+async fn an_ondelete_without_a_read_set_is_not_delivered_to_an_exact_topic_stream() {
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -23533,35 +23653,30 @@ async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
     );
     let mut bob_stream = sse_open_as(&st, "room/gone", &bob).await;
     let _ = sse_drain(&mut bob_stream, 300).await;
-    // The object is deleted (as on a PG node, where the origin's own event carries no
-    // snapshot). Nothing reaches `st.event_bus` from this DELETE; the drain is a
-    // harmless guard, and only the hand-published marker frame below can satisfy the
-    // assertion.
     assert_eq!(
         send_method_as(&st, "DELETE", "/v1/room/gone", &alice).await,
         StatusCode::NO_CONTENT
     );
     let _ = sse_drain(&mut bob_stream, 600).await;
-    // Now the PG shape: an onDelete with NO carried snapshot and a unique marker. Only
-    // the carve-out admits it (`event_read_gate` alone answers no-pre-delete-snapshot).
+    // A set-less onDelete with a unique marker, then the object is created again: a sentinel on the topic
+    // is readable once more, and `read_through_sentinel` asserts it arrives, so the marker's absence
+    // is the gate and not a dead stream. The verdict on a set-less onDelete does not read the store.
     st.event_bus.publish(
         "room/gone",
         "onDelete",
-        "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"pg-shape-308\"}",
+        "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"set-less-159\"}",
     );
-    let b = read_until(&mut bob_stream, "pg-shape-308").await;
-    assert!(
-        b.contains("pg-shape-308"),
-        "a snapshot-less topic-self onDelete must still reach the subscriber: {b:?}"
-    );
+    assert_eq!(put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"again"}"#).await, StatusCode::CREATED);
+    let b = read_through_sentinel(&st, &mut bob_stream, "room/gone").await;
+    assert!(!b.contains("set-less-159"), "a set-less onDelete must be withheld from an exact-topic stream: {b:?}");
 }
 
-/// restact#308: an `onDelete` whose carried snapshot DENIES the subscriber is
-/// suppressed on an exact-topic stream (as `event_read_gate` already does for the
-/// subtree scope), while one whose snapshot admits him is delivered (the control
-/// that proves the intercept fired).
+/// restact#308, on read sets: an `onDelete` whose carried set DENIES the subscriber is suppressed on an
+/// exact-topic stream (as `event_read_gate` does for the subtree scope), while one whose set admits him is
+/// delivered (the control that proves the intercept fired).
 #[tokio::test]
-async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch() {
+async fn issue_308_exact_topic_ondelete_read_set_gate_matches_the_subtree_branch() {
+    use crate::policy::{PreDeleteRead, ReadAtom};
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -23571,21 +23686,68 @@ async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch
     );
     let mut bob_stream = sse_open_as(&st, "room/snap", &bob).await;
     let _ = sse_drain(&mut bob_stream, 300).await;
-    let snap = |read: &str| {
-        let mut m = std::collections::BTreeMap::new();
-        m.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        m.insert("$policy".to_string(), serde_json::Value::from(format!(r#"{{"read":["{read}"]}}"#)));
-        m.insert("k".to_string(), serde_json::Value::from("v".to_string()));
-        Arc::new(m)
-    };
-    // Snapshot admits public: delivered (control).
-    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"ADMIT\"}", snap("public"));
+    let set = |atoms: Vec<ReadAtom>| Arc::new(PreDeleteRead::from_atoms(atoms));
+    // The set admits everyone: delivered (control).
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"ADMIT\"}", set(vec![ReadAtom::Everyone]));
     let b = read_until(&mut bob_stream, "ADMIT").await;
-    assert!(b.contains("ADMIT"), "control: a snapshot that admits bob is delivered: {b:?}");
-    // Snapshot owner-only: bob may not have read it, so no frame.
-    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", snap("owner"));
+    assert!(b.contains("ADMIT"), "control: a set that admits bob is delivered: {b:?}");
+    // The set names only the owner: bob may not have read it, so no frame.
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", set(vec![ReadAtom::Sub("alice".into())]));
     let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
-    assert!(!b.contains("DENY"), "an onDelete whose snapshot denies bob must be suppressed: {b:?}");
+    assert!(!b.contains("DENY"), "an onDelete whose set denies bob must be suppressed: {b:?}");
+    // The empty set admits no one.
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"EMPTY\"}", set(vec![]));
+    let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
+    assert!(!b.contains("EMPTY"), "the empty set admits no one: {b:?}");
+}
+
+/// An HS256 state whose `AppState` shares the executor's bus (as `run()` wires it), so a real DELETE's
+/// `onDelete` reaches an open stream.
+fn shared_bus_state() -> Arc<AppState> {
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus;
+    st
+}
+
+/// A pin, not a red test: on the in-memory store the snapshot gate already withheld this event, so it passes
+/// with or without ADR-0159. The PostgreSQL tests and black-box phase carry the red side.
+/// ADR-0159 D4: a reader revoked after opening an exact-topic stream, before the object is deleted, does
+/// not receive that deletion; a stream on a twin object left readable does (the control), and the owner's
+/// stream on the revoked topic proves the onDelete was published.
+#[tokio::test]
+async fn a_reader_revoked_before_the_delete_gets_no_ondelete_on_an_exact_topic_stream() {
+    let st = shared_bus_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    for t in ["x", "y"] {
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/room/{t}"), &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
+            StatusCode::CREATED
+        );
+    }
+    let mut bob_x = sse_open_as(&st, "room/x", &bob).await;
+    let mut bob_y = sse_open_as(&st, "room/y", &bob).await;
+    let mut alice_x = sse_open_as(&st, "room/x", &alice).await;
+    for s in [&mut bob_x, &mut bob_y, &mut alice_x] {
+        let _ = sse_drain(s, 300).await;
+    }
+    assert_eq!(
+        put_json_as(&st, "/v1/room/x", &alice, br#"{"$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    for s in [&mut bob_x, &mut alice_x] {
+        let _ = sse_drain(s, 300).await;
+    }
+    assert_eq!(delete_as(&st, "/v1/room/x", &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(delete_as(&st, "/v1/room/y", &alice).await, StatusCode::NO_CONTENT);
+    let a = read_until(&mut alice_x, "onDelete").await;
+    assert!(a.contains("onDelete"), "control: the owner's stream gets the onDelete (it was published): {a:?}");
+    let y = read_until(&mut bob_y, "onDelete").await;
+    assert!(y.contains("onDelete"), "control: bob's stream on the twin he can still read gets its onDelete: {y:?}");
+    let x = sse_drain(&mut bob_x, 800).await;
+    assert!(!x.contains("onDelete"), "bob was revoked before the delete and must not learn of it: {x:?}");
 }
 
 // ---- restact#205 (review I3): every object-plane surface answers a store fault, not a denial ----
@@ -26135,11 +26297,14 @@ async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() 
 async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
     struct Failing;
     impl crate::events::EventTransport for Failing {
-        fn publish(&self, _t: &str, _n: &str, _d: &str) -> u64 {
+        fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
         fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<crate::events::Event>, u64) {
             (Vec::new(), 0)
+        }
+        fn replay_mark(&self) -> Option<(String, u64)> {
+            Some(("test".to_string(), 0))
         }
     }
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
@@ -30597,6 +30762,65 @@ mod issue_999_native_blob_read {
         fs.hide_blob(&sha);
         assert_eq!(native_read(&exec, "bob", ""), "none", "unreadable");
     }
+}
+
+// ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
+
+/// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
+/// bus records into a [`crate::test_support::OrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
+fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, Arc<crate::test_support::OrderProbe>) {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let exec = Arc::new(
+        WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
+            .expect("exec"),
+    );
+    let probe = Arc::new(crate::test_support::OrderProbe {
+        armed: std::sync::atomic::AtomicBool::new(armed),
+        delete: Default::default(),
+        order: Default::default(),
+        deleter: Default::default(),
+    });
+    let e = exec.clone();
+    let del: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = e.object_delete("ws/notyet", &crate::auth::Principal::anonymous(), false, None);
+    });
+    assert!(probe.delete.set(del).is_ok());
+    exec.event_bus().set_transport(probe.clone());
+    let st = mk_state_bound(exec, None, Default::default(), crate::policy::ObjectBinding::AutoCreate);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.coordinator = coord;
+    (Arc::new(st), fs, probe)
+}
+
+#[tokio::test]
+async fn issue_1020_deploy_auto_create_event_precedes_a_racing_delete() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _fs, probe) = deploy_order_fx(true);
+    deploy_demo(&st, "verb=ws/notyet:squat&kind=action", &demo).await;
+    let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the auto-create published an event");
+    h.join().expect("the racing delete thread");
+    assert_eq!(
+        *probe.order.lock().unwrap(),
+        ["onCreate", "onDelete"],
+        "the auto-create's onCreate must be on the bus before a racing delete's boundary"
+    );
+}
+
+#[tokio::test]
+async fn issue_1020_failed_deploy_publishes_no_oncreate_for_the_object_it_removes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs, probe) = deploy_order_fx(false);
+    fs.fail_put_deployment();
+    let (s, body) = upload(&st, "verb=ws/notyet:squat&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
+    assert!(!s.is_success(), "the injected put_deployment fault must fail the deploy: {s} {body}");
+    assert_eq!(get(&st, "/v1/ws/notyet").await.0, StatusCode::NOT_FOUND, "the failed deploy removed the object it auto-created");
+    assert!(
+        !probe.order.lock().unwrap().iter().any(|n| n == "onCreate"),
+        "a discarded auto-create must leave no onCreate on the bus: {:?}",
+        probe.order.lock().unwrap()
+    );
 }
 
 // =========================================================================
