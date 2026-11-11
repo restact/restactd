@@ -19,8 +19,8 @@ const LOOPS: [(&str, &str); 2] = [
     ("arithmetic loop", "function invoke(i){ var x = 0; for(;;){ x = (x * 31 + 7) | 0; } }"),
 ];
 
-/// Test fuel: far below what the runner's tick cap would burn, far above what a clock read every
-/// few ticks needs to stop the script.
+/// Test fuel: far below what the runner's tick cap would burn, far above what a clock read on
+/// every tick needs to stop the script.
 const FUEL: u64 = 1_000_000_000;
 /// A clock read must stop the script within this much fuel of the read. Measured with a read on
 /// every handler call: 0.5M fuel (empty loop) and 7.8M (arithmetic loop, under a millisecond). The

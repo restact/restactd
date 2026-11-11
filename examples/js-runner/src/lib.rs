@@ -105,7 +105,8 @@ const _: () = assert!(MAX_INTERRUPT_TICKS as u64 * MIN_FUEL_PER_TICK >= 100_000_
 
 /// Every this many handler calls the handler reads the monotonic clock and discards it, so a host
 /// with no fuel or epochs can end a runaway script by trapping in its clock import at its deadline.
-/// 1: the handler runs at most every ~7.8M fuel (under a millisecond), the read costs well under 1%.
+/// 1: on the costliest simple loop measured the handler runs about every 7.8M fuel (under a
+/// millisecond), and the read costs well under 1%.
 const CLOCK_POLL_TICKS: u32 = 1;
 
 /// Handler calls allowed after a trip before the instance is stopped. After a trip each further
