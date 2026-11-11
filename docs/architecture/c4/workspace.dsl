@@ -61,6 +61,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     admin_reown = component "admin_reown" "The operator ownership-recovery endpoint." "Rust module" "Component"
                     ancestry_audit = component "ancestry_audit" "The read-only ancestry audit." "Rust module" "Component"
                     ancestry_guard = component "ancestry_guard" "The ancestor-creation guard's shared vocabulary: the switch, the origin of a creating write, the…" "Rust module" "Component"
+                    boot_error = component "boot_error" "The error run returns when the host cannot start or stops with a failure." "Rust module" "Component"
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
@@ -259,6 +260,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_lib_app_state = restactd.host.lib -> restactd.host.app_state "uses" "" "Minor"
         r_lib_auth = restactd.host.lib -> restactd.host.auth "uses" "" "Minor"
         r_lib_boot = restactd.host.lib -> restactd.host.boot "uses" "" "Minor"
+        r_lib_boot_error = restactd.host.lib -> restactd.host.boot_error "uses" "" "Minor"
         r_lib_bootstrap = restactd.host.lib -> restactd.host.bootstrap "uses" "" "Minor"
         r_lib_coordinator = restactd.host.lib -> restactd.host.coordinator "uses" "" "Minor"
         r_lib_custom_routes = restactd.host.lib -> restactd.host.custom_routes "uses" "" "Minor"
@@ -347,6 +349,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_replay_floor_events = restactd.host.replay_floor -> restactd.host.events "uses" "" "Minor"
         r_replay_floor_store = restactd.host.replay_floor -> restactd.host.store "uses" "" "Minor"
         r_request_sync = restactd.host.request -> restactd.host.sync "uses" "" "Minor"
+        r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
@@ -624,6 +627,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.admin_reown
             include restactd.host.ancestry_audit
             include restactd.host.ancestry_guard
+            include restactd.host.boot_error
             include restactd.host.bootstrap
             include restactd.host.budget
             include restactd.host.checkpoint
@@ -644,6 +648,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
+            include restactd.host.cli
+            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
@@ -654,15 +660,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
-            include restactd.host.mcp_facet
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_cli_egress
+            exclude r_cli_wasm_exec
             exclude r_egress_store
             exclude r_llm_wasm_exec
-            exclude r_mcp_facet_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
+            include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -672,12 +679,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
-            include restactd.host.secrets
             autoLayout tb
         }
         component restactd.host "HostSupport4" {
             include restactd.host.pg
             include restactd.host.process_exec
+            include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.shared_state
