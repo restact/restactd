@@ -736,8 +736,8 @@ impl ProcessExecutor {
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
         // The batched check carries the PostgreSQL log's answer. Each publish below re-checks this node's own
-        // account under the rings' lock in-process; on PostgreSQL it is check-then-publish, so a peer's delete
-        // landing in that window is #1259's residual.
+        // account under the rings' lock in-process; with a transport it is check-then-publish, so a delete
+        // (a peer's, or a same-node delete and re-create) landing in that window is restactd#1259's residual.
         let overlapped = {
             let mut topics: Vec<String> = resp.events.iter().map(|e| e.0.clone()).collect();
             topics.sort();

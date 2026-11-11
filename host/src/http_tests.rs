@@ -31575,6 +31575,7 @@ mod live_floor_tests {
         assert_eq!(delete_as(&st, "/v1/rooms/lf5", &alice).await, StatusCode::NO_CONTENT);
         let text = read_until(&mut stream, "event: onDelete").await;
         let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
         assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
     }
 
@@ -31590,6 +31591,7 @@ mod live_floor_tests {
         assert_eq!(delete_as(&st, "/v1/rsub2/c1", &alice).await, StatusCode::NO_CONTENT);
         let text = read_until(&mut stream, "event: onDelete").await;
         let text = text + &sse_drain(&mut stream, 300).await;
+        assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
         assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
     }
 

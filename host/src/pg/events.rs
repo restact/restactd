@@ -2436,6 +2436,8 @@ mod tests {
             let mut last_seen = 0i64;
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(bus.live_floor_refusal(&note, 0), Some("pre-delete"));
+            let del = Event { seq: bus.deletion_floor(topic), topic: topic.to_string(), name: "onDelete".to_string(), ..note.clone() };
+            assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
         })
         .await;
     }

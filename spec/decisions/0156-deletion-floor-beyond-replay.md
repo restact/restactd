@@ -124,7 +124,7 @@ that was running when the boundary was recorded.
     and a new registration.
 
   A stream that has not yet read its pre-delete events loses them once the delete reaches its node, and
-  receives the onDelete. The per-event read gate judges an event against the object now at the path, which
+  receives the onDelete if it was open and authorized to read the object when the delete committed. The per-event read gate judges an event against the object now at the path, which
   a reader may have re-created, so keeping those events would show a re-creator the earlier incarnation's
   history. A stream that read them before the delete keeps what it read.
 

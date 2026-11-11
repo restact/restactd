@@ -2416,9 +2416,10 @@ mod tests {
         assert_eq!(names("rp/none"), vec!["note"]);
     }
 
-    /// ADR-0156 D7: a topic the bus evicted and forgot was never deleted, so no floor refuses its event.
+    /// ADR-0156 D7: a topic the bus evicted and forgot was never deleted, so no floor refuses its event; the
+    /// claim's log check goes to the transport (the PostgreSQL test pins its SQL).
     #[test]
-    fn an_evicted_never_deleted_topic_is_not_below_any_floor() {
+    fn an_evicted_never_deleted_topic_is_delivered_and_the_log_is_asked() {
         let bus = EventBus::with_budgets(64 * 1024, 64 * 1024);
         let first = bus.publish("rv/a", "note", "{}");
         for i in 0..64 {
