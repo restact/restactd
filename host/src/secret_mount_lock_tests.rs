@@ -292,6 +292,43 @@ fn a_mount_write_that_sets_the_policy_carries_the_replay_mark() {
     assert_eq!(exec.store().get_attrs(PATH).expect("attrs").get("$replay-floor"), marked.get("$replay-floor"));
 }
 
+/// A rotation that changes a member the slot's own `prop:` read matcher names, or the host's `version`
+/// when a matcher names that, records the replay mark (ADR-0158 D11); one that changes neither does not.
+#[test]
+fn a_mount_rotation_that_changes_a_prop_matcher_member_carries_the_replay_mark() {
+    let (exec, _backend) = fixture();
+    let bus = exec.event_bus();
+    put_value(&exec, &who("alice"), b"v1").expect("create");
+    let mut stored = exec.store().get_attrs(PATH).expect("attrs");
+    stored.insert("team".to_string(), "bob".into());
+    stored.insert("$policy".to_string(), r#"{"read":["owner","prop:team","prop:version"],"write":["owner"],"delete":["owner"]}"#.into());
+    exec.store().put_attrs(PATH, &stored).expect("a stored record can name matchers");
+    let put = |team: Option<&str>| {
+        let mut m = BTreeMap::new();
+        if let Some(t) = team {
+            m.insert("team".to_string(), serde_json::Value::from(t));
+        }
+        exec.secret_mount_put(PATH, &who("alice"), Zeroizing::new(b"v".to_vec()), m, &crate::Preconditions::default())
+    };
+    let mark = || exec.store().get_attrs(PATH).expect("attrs").get("$replay-floor").cloned();
+    let before = mark();
+    bus.publish(PATH, "note", "{}");
+    // The rotation bumps `version`, which a matcher names.
+    put(Some("bob")).expect("rotate");
+    let after_version = mark();
+    assert_ne!(after_version, before, "a changed `version` moves the mark");
+    // Drop the version matcher: now only `team` counts.
+    stored = exec.store().get_attrs(PATH).expect("attrs");
+    stored.insert("$policy".to_string(), r#"{"read":["owner","prop:team"],"write":["owner"],"delete":["owner"]}"#.into());
+    exec.store().put_attrs(PATH, &stored).expect("narrow the matchers");
+    bus.publish(PATH, "note", "{}");
+    put(Some("bob")).expect("restate team");
+    assert_eq!(mark(), after_version, "restating `team` records no mark");
+    bus.publish(PATH, "note", "{}");
+    put(Some("carol")).expect("change team");
+    assert_ne!(mark(), after_version, "changing `team` moves the mark");
+}
+
 /// A mount write whose mark cannot be taken refuses and leaves no backend value on a creation.
 #[test]
 fn a_mount_creation_whose_mark_cannot_be_read_leaves_no_backend_value() {

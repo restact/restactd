@@ -583,7 +583,8 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
         cmd.env("RESTACT_WORKER", "1")
             .env("RESTACT_DATA_DIR", dir.path())
             .env("RESTACT_ANCESTRY_GUARD", "off")
-            .env("RESTACT_QUOTA_OBJECTS", "off");
+            .env("RESTACT_QUOTA_OBJECTS", "off")
+            .env("RESTACT_QUOTA_STORAGE_BYTES", "off");
         for (k, v) in WasiLimits::default().as_env() {
             if k != missing {
                 cmd.env(k, v);

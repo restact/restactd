@@ -46,14 +46,19 @@ before authentication. Handlers are split per concern over the shared `AppState`
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.
 
-- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization
-  floor of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's
-  `(epoch, high-water)`, in the same write; a subscribe replays only events after the cursor and after the
-  highest floor on the object and the ancestors its governance walk reads (`Executor::replay_floor`, which
-  shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a marked anchor writes a tombstone
-  key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads the tombstone at every path
-  the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained event at or under its path is one it withholds, in the rings, the
-  durable `@events/log` record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one `replay_start` function takes every floor as a term.
+- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization floor
+  of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
+  high-water)`, in the same write, as does a committed change to a property the object's own `$policy.read` names with
+  `prop:` (`ReadProps` compares the values around the write). An isolation worker stores `pending:<parent epoch>` and
+  reports the paths; `mark_seq` reads that mark as above every event, or as the boot's history when it is
+  of another epoch. The parent swaps it for a real mark after the run, by compare-and-set under the object's lock; a
+  subscribe replays only events after the cursor and after the highest floor on the object and the ancestors its
+  governance walk reads (`Executor::replay_floor`, which shares `nearest_marked_anchor`'s walk and its fail-closed
+  rules). Deleting a marked anchor writes a tombstone key (`@replay-floor/<path>`) in the delete's critical section;
+  the floor also reads the tombstone at every path the walk crosses, and `replay_floor::spawn_sweeper` removes a
+  tombstone once no retained event at or under its path is one it withholds, in the rings, the durable `@events/log`
+  record whatever its epoch, or the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on
+  every serving parent). The one `replay_start` function takes every floor as a term.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under
