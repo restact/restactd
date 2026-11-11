@@ -823,7 +823,8 @@ retry with its key runs the action again.
 ### Async operations
 
 An action `POST` that carries `Prefer: respond-async` returns `202 Accepted` with
-`Location: /operations/{id}`. Poll the operation resource; `DELETE` cancels it:
+`Location: /operations/{id}` and the operation resource in its first state as the body,
+`{"name":"operations/{id}","done":false}`. Poll the operation resource; `DELETE` cancels it:
 
 ```sh
 GET    /operations           # the caller's own operations, oldest first

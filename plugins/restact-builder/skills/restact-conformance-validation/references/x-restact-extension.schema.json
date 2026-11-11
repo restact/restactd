@@ -633,29 +633,28 @@
       }
     },
     "asyncAccepted": {
-      "description": "Body of the 202 Accepted response returned when a verb is invoked asynchronously. The statusUrl mirrors the HTTP Location header.",
+      "description": "Body of the 202 Accepted response returned when a verb is invoked asynchronously: the operation resource in its first state. Its name carries the id the HTTP Location header points at.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["callId", "statusUrl"],
+      "required": ["name", "done"],
       "properties": {
-        "callId": {
-          "description": "Server-assigned id of this invocation.",
+        "name": {
+          "description": "Resource name of the operation, e.g. operations/4f3c.",
           "type": "string"
         },
-        "statusUrl": {
-          "description": "Absolute or relative URL of the operation resource to poll (under asyncStatusPath). A URI reference; behind a path prefix it carries the base URL's prefix.",
-          "type": "string",
-          "format": "uri-reference"
+        "done": {
+          "description": "False in the 202 body.",
+          "const": false
         },
-        "estimatedDurationSeconds": {
-          "description": "Server's estimate of remaining time to completion, if known.",
-          "type": "number",
-          "minimum": 0
+        "metadata": {
+          "description": "Optional progress / diagnostic metadata.",
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },
     "asyncOperation": {
-      "description": "An asynchronous operation resource (AIP-151) returned by GET on statusUrl. DELETE on the same URL requests cancellation.",
+      "description": "An asynchronous operation resource (AIP-151) returned by GET on the Location URL. DELETE on the same URL requests cancellation.",
       "type": "object",
       "additionalProperties": true,
       "required": ["name", "done"],
