@@ -35,6 +35,44 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::now_unix;
 
+/// One resolved secret value, alive only while a request is being built.
+///
+/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
+/// `{:?}` on any structure that transitively holds one — a tracing span, a
+/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
+/// There is deliberately NO `Display`, no `Serialize`, and no public accessor: the
+/// accessors are crate-private and borrow, so a value is never copied out.
+pub(crate) struct SecretValue(pub(crate) zeroize::Zeroizing<Vec<u8>>);
+
+impl SecretValue {
+    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
+    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
+    pub(crate) fn expose_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
+    /// `None` when the material is not valid UTF-8, which the splicer refuses by
+    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
+    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
+    /// credential byte, and `from_utf8_lossy` would additionally allocate a
+    /// non-zeroized copy of the material to do it. Two callers: the
+    /// untyped connector's template substitutor (`substitute`, below) and
+    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
+    /// ONE fixed credential header slot directly (no template — D2 forbids a
+    /// typed connector from carrying `splice` at all).
+    pub(crate) fn expose_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the value, never its LENGTH (D9: "never values, never lengths").
+        f.write_str("[redacted:secret]")
+    }
+}
+
 /// Metadata about a stored secret — **never a value, never a value length**
 /// (ADR-0087 D1). `version` is monotonic, bumped on every `put` (create counts as
 /// version 1).

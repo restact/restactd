@@ -53,6 +53,7 @@ use base64::Engine as _;
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::store::ObjectPolicyRecord;
+use crate::secrets::SecretValue;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -295,45 +296,6 @@ impl std::fmt::Display for EgressError {
 // enters a caller-visible or persisted string, and the primary guarantee is
 // structural — the host never formats the bytes at all — not the part-4 scrub.
 // ---------------------------------------------------------------------------
-
-/// One resolved secret value, alive only while a request is being built.
-///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor:
-/// [`SecretValue::expose`] is crate-private and has exactly one caller, the
-/// splicer below.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
-
-impl SecretValue {
-    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
-    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
-    pub(crate) fn expose_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
-    /// `None` when the material is not valid UTF-8, which the splicer refuses by
-    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
-    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
-    /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it. Two callers: the
-    /// untyped connector's template substitutor (`substitute`, below) and
-    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
-    /// ONE fixed credential header slot directly (no template — D2 forbids a
-    /// typed connector from carrying `splice` at all).
-    pub(crate) fn expose_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-}
-
-impl std::fmt::Debug for SecretValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the value, never its LENGTH (D9: "never values, never lengths").
-        f.write_str("[redacted:secret]")
-    }
-}
 
 /// The request as it will go on the wire: the caller's data with the
 /// connector's `splice` templates substituted (D4.4/D4.5). Header values and the

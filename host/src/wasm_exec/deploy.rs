@@ -538,6 +538,8 @@ impl WasmtimeExecutor {
         // `Function` kind can never reach this with `declares_llm(&imports)`
         // true.
         let granted_llm = declares_llm(&imports) && grant_llm;
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -862,6 +864,8 @@ impl WasmtimeExecutor {
         // upload handler, bootstrap seeding), so a policy or code re-save carries
         // the stored grant through.
         let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior

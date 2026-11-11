@@ -4,6 +4,7 @@ name: 'HTTP-shaped verbs: configuration, deployment, responses and webhook verif
 sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
+  - path: host/src/http_verb/verify_deploy.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
   - path: host/src/management.rs
@@ -51,8 +52,8 @@ as it was: the parameters are unknown and no config exists.
 `management::deploy_params` is the accepted deploy-parameter list: the core list, plus `http`,
 `request_headers`, `http_produces` and `redirects` when `http_verbs` is set, plus `verify` and
 `verify_secret` when webhooks are. The strict-parameter check refuses any other name, so a host
-without the token refuses them as unknown. While webhook verification is not built, `verify` is
-refused even when listed, so a receiver never deploys unverified.
+without the token refuses them as unknown, and the detail names the feature that would add the
+parameter.
 
 `http_verb::declaration` validates the four parameters and returns an `HttpDecl`, which is stored in
 `DeploymentRecord.http` and mirrored on `DeployedVerb` and `VerbInfo`:
@@ -69,7 +70,22 @@ refused even when listed, so a receiver never deploys unverified.
   checked in `wasm_exec/deploy.rs` with the other call-graph rules.
 
 A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
-deployment states it again, so omitting the parameters declares none.
+deployment states it again, so omitting the parameters declares none and draws a warning.
+
+`verify` and `verify_secret` are parsed by `http_verb::parse_verify` and resolved against the stored
+record by `management::resolve_verify`, inside the verb's critical section:
+
+- A verify-gated verb keeps its scheme, reference and whole `http` declaration when a profile
+  deployment omits `verify`; `verify=none` clears them. Only the owner sets, keeps or clears it
+  (`403` otherwise, on a deployment, `PUT :code` and a rollback).
+- `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
+- `http_verb::check_record` holds the record's invariants and runs from the commit in
+  `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
+  refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
+- `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
+  closures: the deployer's own read of the reference and the backend's resolve.
+
+The deploy response carries `warnings` (always) and the effective `http`.
 
 ## The stamp, the off switch and the release gate
 

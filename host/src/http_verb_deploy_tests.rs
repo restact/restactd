@@ -609,6 +609,7 @@ async fn the_record_round_trips_on_every_backend() {
             request_headers: vec!["x-a".into(), "x-b".into()],
             produces: vec!["text/csv".into()],
             redirects: Redirects::ListedOrigins,
+            ..Default::default()
         });
         be.store.put_deployment(&plain).expect("put");
         let got = be.store.deployments().expect("list").into_iter().find(|r| r.route == route).expect("stored");
