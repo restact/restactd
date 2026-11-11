@@ -42,6 +42,10 @@ A live checkpoint writes `locks/blob-reclaim.hold` while it copies and removes i
 
 Two rare answers are `503`: a binary `PUT` or `set-bytes` whose bytes were reclaimed before it committed (retry it), and a binary `GET` that lost three races against an overwrite of the same object in a row (see [HTTP API](../http-api.md#binary-object-values)).
 
+#### Replay-floor tombstones
+
+Deleting an object whose policy governs its descendants (`inherit: true`) stores a small internal record under the reserved key `@replay-floor/<path>`, so that deleting and re-creating the object does not re-admit its descendants' earlier events to an event stream replay. It is not an object: it is never listed, counted against an owner or reachable over HTTP, and a checkpoint carries it like any other record. The server removes a record once no retained event at or under its path is one it withholds, anywhere a boot serves events from: the in-memory rings, the durable event log (whatever epoch it records, since the next durable boot resumes it even after a boot that kept no log), and on PostgreSQL the retained event rows. It does this at boot and then every hour, whether or not events are served, since a delete writes the record either way. An event of another path, or of a sibling that only shares a prefix, does not keep it. With `RESTACT_DISABLE_EVENTS` set nothing is published, so a record goes at the next sweep and creating and deleting anchors in a loop does not grow the store. A log record that cannot be read keeps every record. On PostgreSQL the check is an indexed range lookup per record on the event log's topic.
+
 ### PostgreSQL
 
 PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same. Data a file store already holds keeps loading.
@@ -79,10 +83,10 @@ Tuning variables, with defaults:
 | `RESTACT_PG_LOCK_POOL_SIZE` | 16 | Connections that hold write locks; the ceiling on concurrent object writes and verb-management writes per node. |
 | `RESTACT_PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout`; bounds a stuck write or a hot-key lock wait. |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | 10000 | How long a writer waits for a pooled connection before failing. |
-| `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys, settled operations and expired blob pins. The event log is bounded on insert instead. Expired idempotency keys and operations are deleted 1000 at a time, at most a million per table per tick; a larger backlog drains over later ticks. |
-| `RESTACT_PG_RETENTION_SECS` | 3600 | Age after which settled idempotency keys and async operations are pruned. Also the age after which a blob pin expires: it must exceed your longest invocation's wall time, or binary commits in long trees answer `503`; pins older than this are dropped by the leader's prune, and their unreferenced binary values are deleted (see [Binary values](#binary-values-and-reclamation)). Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. The prune and that deletion skip rows the other holds, so neither waits on the other. A pin's age is its writer's clock against the leader's, so keep node clocks within a small fraction of the retention. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys, settled operations and expired blob pins, and clears old `onDelete` read sets. The event log's rows are bounded on insert instead. Expired idempotency keys and operations are deleted 1000 at a time, at most a million per table per tick; a larger backlog drains over later ticks. |
+| `RESTACT_PG_RETENTION_SECS` | 3600 | Age after which settled idempotency keys and async operations are pruned. Also the age after which the stored read set of an `onDelete` event is cleared (see [PostgreSQL active-active](#postgresql-active-active)). Also the age after which a blob pin expires: it must exceed your longest invocation's wall time, or binary commits in long trees answer `503`; pins older than this are dropped by the leader's prune, and their unreferenced binary values are deleted (see [Binary values](#binary-values-and-reclamation)). Creating an operation also deletes the owner's settled operations past its newest 1024, whatever their age. The prune and that deletion skip rows the other holds, so neither waits on the other. A pin's age is its writer's clock against the leader's, so keep node clocks within a small fraction of the retention. |
 | `RESTACT_PG_RESYNC_INTERVAL_SECS` | 60 | How often a node reconciles its verb registry with the stored deployments and policies (1 to 86400; no off switch). Bounds how long a lost notification can leave a stale verb or policy. |
-| `RESTACT_PG_EVENT_LOG_MAX_BYTES` | 67108864 | Most bytes the event log holds. Every publish drops the oldest events until the new one fits, so the bound holds at every instant. Boot refuses a value below the largest event a verb can publish, and junk, `0` or a value above `i64::MAX`. |
+| `RESTACT_PG_EVENT_LOG_MAX_BYTES` | 67108864 | Most bytes the event log holds, counting the stored read set of an `onDelete`. Every publish drops the oldest events until the new one fits, so the bound holds at every instant. Boot refuses a value below the largest event a verb can publish, and junk, `0` or a value above `i64::MAX`. |
 | `RESTACT_PG_EVENT_LOG_CAP` | 10000 | Most recent events kept for SSE replay, across all topics. A hard row cap checked at every insert beside the byte bound, with the same refusals at boot. |
 
 All of them are listed under [Clustering](../configuration.md#clustering--horizontal-scaling-postgresql).
@@ -95,11 +99,11 @@ With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behin
 - A schedule fires once cluster-wide, and another node takes over if the firing node dies.
 - Idempotency keys and asynchronous operations (`202` plus a poll URL) work from any node.
 - Binary values are reclaimed by database triggers (migration `0014_blob_refs.sql`). The tables `blob_refs` (a reference count and a code mark per blob) and `blob_pins` (bytes written but not yet committed, per node and invocation) are kept by the database in the same transaction as the object write, so a node running an older version cannot cause a blob to be deleted while an object still names it. The reclaim counters do not count a blob freed by a trigger. A pin left by a node that died is dropped after `RESTACT_PG_RETENTION_SECS`, and the leader deletes the blobs it kept. There is no boot scan on PostgreSQL.
-- Server-sent events and subscriptions are delivered through the database. The event log is bounded in bytes and rows at every insert (migration `0010_event_log_bounds.sql` adds the ledger and the per-topic trim marks). A subscriber whose cursor points at trimmed events gets a `gap` event, as does one that resumes across a `POST /admin/reset`. Set both bounds to the same values on every node, since each publish applies its own node's. Subscription delivery is claimed through one cursor per subscription (migration `0011_subscription_cursors.sql`), so that state is bounded by the number of live subscriptions and nothing prunes it. A subscription is delivered or skipped at most once per event, in order, across the cluster; once any node has decided an event, no node delivers an earlier one for that subscription. An event published before the subscription was registered is never delivered, and a node attempts only events published after it connected, so a restart delivers nothing published before it. Delivery is live-only: an event that no live node attempts is not delivered later.
+- Server-sent events and subscriptions are delivered through the database. An `onDelete` row also stores the read policy its object had when it was deleted (the `pre_delete_read` column, migration `0016_event_log_pre_delete_read.sql`): matcher names and the subjects they resolve to, never object content. Every node decides who may receive the event from that column, with no store read. The leader's prune tick sets it to null after `RESTACT_PG_RETENTION_SECS`, keeping the row, and a node that drains the row after that withholds the event. A backup taken inside the window carries the recent values. The event log is bounded in bytes and rows at every insert (migration `0010_event_log_bounds.sql` adds the ledger and the per-topic trim marks). A subscriber whose cursor points at trimmed events gets a `gap` event, as does one that resumes across a `POST /admin/reset`. Set both bounds to the same values on every node, since each publish applies its own node's. Subscription delivery is claimed through one cursor per subscription (migration `0011_subscription_cursors.sql`), so that state is bounded by the number of live subscriptions and nothing prunes it. A subscription is delivered or skipped at most once per event, in order, across the cluster; once any node has decided an event, no node delivers an earlier one for that subscription. An event published before the subscription was registered is never delivered, and a node attempts only events published after it connected, so a restart delivers nothing published before it. Delivery is live-only: an event that no live node attempts is not delivered later.
 
 Every node needs the same `RESTACT_OBJECT_BINDING`. The verb critical section, the held refresh and `reown`'s anchor lock assume it, and a mixed cluster takes different locks for one write. Every node must also register the same native verbs (this matters to embedders that add their own). `POST /admin/reset` is not atomic across nodes, and a management write on any node (the resetting one included) can land between its clear and its wipe: stop the other nodes, make sure no management write is in flight, reset on one, then restart ([details](../http-api.md#operator-clean-reset-post-adminreset)).
 
-Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel and call quotas are shared through the database. The storage quota (`RESTACT_QUOTA_STORAGE_BYTES`) and the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
+Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel, call, object-count and storage quotas are shared through the database. Only the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
 Behavior when the database misbehaves:
 
@@ -136,7 +140,7 @@ Details of process isolation:
 | Variable | Default | What it bounds |
 |---|---|---|
 | `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`. |
-| `RESTACT_QUOTA_STORAGE_BYTES` | unset | Total binary-value bytes per tenant. A `PUT` over the cap gets `429` before anything is written. |
+| `RESTACT_QUOTA_STORAGE_BYTES` | unset | Bytes of binary values one owner holds. A `PUT` that would leave the owner over the cap gets `429` with no `Retry-After`; overwrites, deletes and reclaims give bytes back and a write that does not raise the total is never refused. On PostgreSQL the tally is the cluster's, in the `bytes` column of `object_counts`; see [recounting the tally](#recount-the-owner-tally). |
 | `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
 | `RESTACT_QUOTA_OBJECTS` | unset | Objects one owner holds. A creation over the cap gets `429` with no `Retry-After`; updates and deletes are never refused. On PostgreSQL the count is the cluster's and lives in the `object_counts` table, which the boot migrations create. A filesystem host rebuilds it at every start. |
 | `RESTACT_QUOTA_VERBS` | unset | Deployed verbs one owner holds (stored deployment records). A write that creates a record over the cap gets `429` with no `Retry-After`; replaces, rollbacks, policy and props writes on an existing record, and deletes are never refused. Boot deploys are never refused but count toward `anonymous`. The cap is soft: concurrent creates can overshoot it. |
@@ -147,6 +151,31 @@ Details of process isolation:
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
 
 A verb that exceeds its own limit fails with `429` (fuel), `504` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
+
+### Recount the owner tally
+
+On PostgreSQL the per-owner object count and stored bytes live in `object_counts`. During a rolling
+upgrade an older node writes rows without moving the bytes, so the tally can drift, and nodes that
+old do not enforce the storage cap. Once every node is current, rebuild it from the rows (writers
+wait on the lock; run it in one transaction):
+
+```sql
+BEGIN;
+LOCK TABLE object_attrs IN ACCESS SHARE MODE;
+LOCK TABLE object_counts IN EXCLUSIVE MODE;
+DELETE FROM object_counts;
+INSERT INTO object_counts (owner, n, bytes)
+SELECT attrs->>'$owner', count(*),
+       COALESCE(sum(CASE WHEN jsonb_typeof(attrs->'$blob') = 'string'
+                          AND (attrs->>'$blob-size') ~ '^[0-9]{1,18}$'
+                         THEN (attrs->>'$blob-size')::bigint ELSE 0 END), 0)
+FROM object_attrs
+WHERE jsonb_typeof(attrs->'$owner') = 'string'
+GROUP BY 1;
+COMMIT;
+```
+
+A filesystem host rebuilds the tally at every start.
 
 ## Backup and restore
 
@@ -317,6 +346,8 @@ The server skips a verb's secret slot when the slot lies under its secrets mount
 **Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. The change goes live when a server next starts on the directory and loads the records. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
 
 **PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock. Under a coupled object binding the command locks each anchor object, so it serializes with a delete of that object on a running node; it cannot know a server's binding, so every node must share `RESTACT_OBJECT_BINDING`. A reown on another node can leave a window the command does not cover. Run `--dry-run` again afterwards: it selects nothing when the move held. A stopped cluster has no such windows.
+
+A moved object's event replay starts after the move, as with the HTTP route. On PostgreSQL the command records the cluster's event sequence; on a filesystem store it records the position of the durable event log in the directory, if there is one, and nothing otherwise, since a boot that finds no log keeps no earlier event. A log that is present but unreadable stops the move. A durable boot that follows a boot without `RESTACT_DURABLE_EVENTS` keeps the log's earlier events away from any object whose authority changed in between.
 
 Stdout has one line per moved item, verbs first and then objects, and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. Stderr carries a note naming the secrets mount in effect and, for a real move, the audit line `warning: admin reown by 'restactd:reown': ...`. Moved objects are stamped in their provenance with the subject `restactd:reown` and no actor. A verb's record does not record the move.
 

@@ -245,15 +245,20 @@ pub(crate) async fn invoke_op(
 }
 
 /// RAII claim on an in-flight Idempotency-Key (M4). Inserting `Pending` reserves the
-/// key for single-flight; this guard guarantees the claim is RELEASED if the request
-/// future is dropped before completion (request timeout or client disconnect) — the
-/// success/error arms of `invoke_action` run only if the await returns, so without
-/// the guard a dropped request would wedge every retry of that key at `409` forever.
-/// On success the caller marks it `committed` so the `Done` entry is left in place.
+/// key for single-flight; this guard releases it unless the run committed a result.
+/// It lives in the blocking closure, not the request future: a dropped request
+/// (timeout, disconnect) does not stop the verb, so releasing then would let a retry
+/// run the side effect a second time. The closure's end settles the key either way.
 struct IdemClaim {
     state: Arc<AppState>,
     ck: String,
     committed: bool,
+}
+
+impl IdemClaim {
+    fn disarm(&mut self) {
+        self.committed = true;
+    }
 }
 
 impl Drop for IdemClaim {
@@ -266,6 +271,26 @@ impl Drop for IdemClaim {
         // distinction lives inside the `SharedState` impl.
         self.state.shared.idem_release(&self.ck);
     }
+}
+
+/// Longest accepted Idempotency-Key value, in bytes: the key is stored and keyed per request, so an
+/// unbounded one would let a caller grow the claim table and its storage keys without limit.
+pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
+
+/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap. Measured on the raw
+/// header bytes (before any UTF-8/ASCII check) so no value escapes it; a non-ASCII key within the cap is
+/// ignored.
+pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option<String>, Box<Response>> {
+    let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
+    if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
+            route,
+        )));
+    }
+    Ok(v.to_str().ok().map(String::from))
 }
 
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
@@ -320,17 +345,32 @@ pub(crate) async fn invoke_action(
                 route,
             )
         }
+        IdemOutcome::Saturated => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many in-flight idempotent requests; retry later".to_string(),
+                route,
+            )
+        }
+        IdemOutcome::PrincipalSaturated => {
+            return problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota",
+                "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
+                route,
+            )
+        }
         IdemOutcome::Claimed => {}
     }
-    // Hold the claim across the await so a dropped request future (timeout /
-    // disconnect) releases it on Drop, not just the explicit error arms below (M4).
+    // The claim moves into the blocking closure, so it outlives a dropped request for as
+    // long as the verb runs.
     let mut claim = IdemClaim {
         state: state.clone(),
-        ck: ck.clone(),
+        ck,
         committed: false,
     };
     let input = body.to_vec();
-    let st = state.clone();
     let route2 = route.to_string();
     let reqctx = std::sync::Arc::new(crate::request::RequestContext::new("POST", headers));
     let reqctx2 = reqctx.clone();
@@ -343,14 +383,21 @@ pub(crate) async fn invoke_action(
     };
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
-        crate::request::with_request(reqctx2, || {
+        let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    st.exec
+                    claim.state.exec
                         .invoke(&route2, Some(VerbKind::Action), &principal, input)
                 })
             })
-        })
+        });
+        // A failed run leaves `committed` false, so the drop releases the key and a
+        // retry can run (no result was recorded).
+        if let Ok(bytes) = &res {
+            claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
+            claim.disarm();
+        }
+        res
     })
     .await;
     #[cfg(test)]
@@ -358,8 +405,6 @@ pub(crate) async fn invoke_action(
     let chosen = response_media_type(&reqctx);
     match result {
         Ok(Ok(bytes)) => {
-            state.shared.idem_commit(&ck, encode_replay(chosen.as_deref(), &bytes));
-            claim.committed = true;
             produced_response_with_read_set(
                 state,
                 bytes,
@@ -367,8 +412,6 @@ pub(crate) async fn invoke_action(
                 Some((&reqctx, &requesting_principal)),
             )
         }
-        // The side effect did not complete; the guard's Drop releases the claim so a
-        // retry can run (the action is replayable since nothing was committed).
         Ok(Err(e)) => invoke_error_to_problem(route, e),
         Err(join) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -469,10 +512,7 @@ pub(crate) fn start_async(
     );
 
     let status_url = format!("/operations/{id}");
-    let mut resp = json_response(
-        StatusCode::ACCEPTED,
-        serde_json::json!({ "callId": id, "statusUrl": status_url }),
-    );
+    let mut resp = json_response(StatusCode::ACCEPTED, operation_json(&id, &OperationView::default()));
     if let Ok(v) = HeaderValue::from_str(&status_url) {
         resp.headers_mut().insert(LOCATION, v);
     }
@@ -493,8 +533,8 @@ pub(crate) fn operation_json(id: &str, op: &OperationView) -> serde_json::Value 
 /// List the caller's asynchronous operations (ADR-0049): owner-scoped (the
 /// `/operations/{id}` rule — other tenants' work is invisible, not 403),
 /// oldest-first. No pagination: the store bounds the operations it keeps
-/// (`MAX_OPERATIONS` in flight, the oldest settled ones evicted; host-wide in
-/// process, per owner on PostgreSQL), so a response
+/// (`MAX_OPERATIONS` in flight; in process the oldest settled operation of the
+/// owner holding the most is evicted, on PostgreSQL the oldest of the same owner), so a response
 /// without a page token is the complete list (the ADR records why AIP-158 is
 /// deliberately omitted). A store failure answers `503` `unavailable`, never an
 /// empty list.

@@ -61,11 +61,19 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 }
 
 /// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
-/// `/openapi.json` and the `/mcp` facet's `list_verbs`.
+/// `/openapi.json` and the `/mcp` facet's `list_verbs`. A verb that requires a token this server
+/// does not advertise is left out, the same predicate that answers it `501` (ADR-0161 D3).
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
-    state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
+    let advertised = state.exec.advertised_features();
+    state
+        .exec
+        .descriptors()
+        .into_iter()
+        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
+        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .collect()
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -467,6 +475,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // nothing and boots unchanged; the allowlist without the mount never boots.
     if state.egress.is_some() {
         features.push("mediated-egress");
+    }
+    // HTTP-shaped verbs (ADR-0161 D1): advertised exactly when the switch is on, from the field
+    // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
+    if state.http_verbs.is_some() {
+        features.push(crate::http_verb::TOKEN_HANDLERS);
     }
     // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
     // independent of `mediated-egress` — a host that links `llm` but

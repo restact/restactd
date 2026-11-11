@@ -9,7 +9,9 @@ summary: >-
 ---
 # ADR-0158 — Event replay stops at an authorization change (restactd#1278)
 
-Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. From the design for restactd#1278. He approved the behaviour on 2026-11-10
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floor applies to an HTTP frame's events, which wait for the commit.
+
+Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). From the design for restactd#1278. He approved the behaviour on 2026-11-10
 (stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
@@ -101,8 +103,30 @@ write.
 - **PostgreSQL.** The epoch is a constant. The sequence never restarts, because the clean reset
   truncates without `RESTART IDENTITY`.
 
-The host ignores a mark from another epoch. Every event retained now was published in the current
-epoch, so after the boot that started it, and so after that change.
+A mark of the current epoch withholds up to its own `seq`. A mark of another epoch cannot be placed
+among the current seqs, so it withholds every event retained from before this boot: up to the
+high-water the bus resumed at boot, `boot_seq`. A durable boot can follow a
+boot without the log, which changes an object's authority in an epoch of its own and then resumes the
+old epoch over the old events; the foreign mark must keep those events away from the readers the change
+added.
+
+- **Durable bus.** `boot_seq` is the log's largest `seq`. The rule cannot tell a mark made during a
+  suspension from one made before the epoch began, so any object whose latest authorization mark is of
+  another epoch loses replay of the events retained before boot, at every restart, until its next
+  authorization change. That covers every mark made before `RESTACT_DURABLE_EVENTS` was first enabled
+  and before the log was last lost. Replay of events published after the boot is unaffected. The cost
+  fails safe, and is the price of a rule that holds however an epoch changes.
+- **Non-durable bus.** `boot_seq` is 0 and nothing earlier is retained.
+- **PostgreSQL.** `event_log` keeps every boot's events, so the rule is not free there: the bus returns
+  `u64::MAX` for a constant-epoch transport, and a foreign mark withholds everything. No store is marked
+  outside the constant epoch (the server wires the transport before any write, a worker captures,
+  reown reads the sequence, and backups carry marks with their events), so the case arises only from a
+  hand-edited record, and then it fails closed.
+
+The alternative is for a foreign mark to withhold nothing, which has no cost but is correct only while an
+epoch never resumes over events older than a change made outside it. That needs a serving boot without
+durable events to delete `@events/log`, a boot that adopts an epoch only with its log from one read, and
+no worker or command ever writing the record.
 
 Marks are recorded whether or not events are enabled. A durable log written before
 `RESTACT_DISABLE_EVENTS` was set can still be replayed once events are back on.
@@ -110,7 +134,7 @@ Marks are recorded whether or not events are enabled. A durable log written befo
 ### D3. Where the mark lives
 
 The mark is a reserved attribute, `$replay-floor`, holding the string `"<epoch>:<seq>"`. It sits on
-the object whose `$policy` or `$owner` changed and is written by the same `put_attrs` as the change.
+the object whose `$policy`, `$owner` or `prop:`-read property changed (D11) and is written by the same `put_attrs` as the change.
 That makes it atomic with the change on every store, the same way `$provenance` is (ADR-0109 D10):
 one map rewrite on Mem and Fs, one row on PostgreSQL.
 
@@ -121,16 +145,16 @@ Like every `$` name, it never appears in:
 
 A client write that names it is refused `400`, and a verb's `set`, `set-at` or `remove` refuses it.
 It is outside the ETag basis, which names only `$owner`, `$policy` and the blob reference (ADR-0148 D1),
-and a mark only changes alongside one of those.
+and a mark only changes alongside one of those or a `prop:` property.
 
-Two code paths write it:
+Three code paths write it:
 
 - the data-plane `PUT` or `PATCH` that changes `$policy` (a `null` removal included);
 - `move_object_owner` (`host/src/reown.rs`), the one owner write, for both the online and offline
-  reown.
+  reown;
+- any commit that changes a `prop:`-read property (D11): the data plane, the verb commits and the secrets mount.
 
-Both run in the server process that owns the bus. A verb cannot write a `$` name, so an isolation
-worker never records a mark.
+A verb cannot write a `$` name; a worker's `prop:` commit stores `pending:<parent epoch>`, not a mark (D11).
 
 **Offline reown** has no running bus, so it takes the mark from the store:
 
@@ -148,13 +172,25 @@ there is never addressable as an object, listed or counted, just like `@shared/`
   and before the store delete. This happens whatever `RESTACT_POLICY_INHERITANCE` says, so turning
   inheritance on later still finds the tombstone.
 - **Failure.** If the key cannot be written, the `DELETE` is refused `503` and nothing is deleted,
-  which is ADR-0143 D3's rule.
+  which is ADR-0143 D3's rule. The key is written right after the `onDelete` boundary and before the
+  cascade, a secrets purge or any other removal, so a later failure leaves a tombstone over a live anchor.
+  That only withholds more history, which is safe.
 - **Re-creating the path does not remove it.** A re-created object without a policy no longer governs
   anything, but the tombstone still records when its descendants changed hands.
-- **Sweep.** A tombstone is removed once it can no longer withhold anything: its epoch is not current,
-  or every event at or below its `seq` has left retention (on PostgreSQL the ledger's `trimmed_to` has
-  passed it; in process the bus's oldest retained `seq` is above it). The sweep runs at boot and
-  hourly.
+- **Sweep.** A tombstone at a path withholds only events on that path or below it, so it is removed once no
+  such event that it withholds is retained anywhere a current or later boot can serve one. Those places are
+  this bus's rings, the durable `@events/log` record whatever epoch it records (a later durable boot resumes
+  it even after a boot that kept no log), and on PostgreSQL the retained `event_log` rows. An event is one the
+  tombstone withholds when it is of the tombstone's epoch at or below its `seq`, or of any other epoch, whose
+  seqs cannot be compared (D2). The sweep only reads `@events/log`; a record or log that cannot be read or
+  parsed keeps every tombstone. It runs at boot and hourly on every serving parent, whether or not events
+  are served, and reads the tombstones through a paginated prefix query, never a listing of every object.
+  With events off nothing this boot publishes keeps a tombstone, so it goes at the next sweep unless the durable
+  log record, at most 256 events, holds one under its path. On
+  PostgreSQL replay is served only from `event_log`, so the check is one indexed range lookup on the topic per
+  tombstone; this node's rings are counted too, which only keeps a tombstone longer. The sweep gathers the
+  retained events after reading each page of tombstones, so a tombstone written while it runs is judged
+  against a set that already holds the events it withholds.
 - **Unmarked policies** never govern descendants, so deleting one changes no one's authority and
   leaves nothing.
 
@@ -246,7 +282,7 @@ PostgreSQL behave alike. Only where the high-water mark is read differs (D2).
 
 The in-process and isolation backends also behave alike:
 
-- every mark writer runs in the parent;
+- every mark writer runs in the parent, except a worker's `pending` stamp, which the parent replaces (D11);
 - the floor is computed in the parent;
 - the republish check runs in the parent.
 
@@ -258,10 +294,12 @@ A `prop:` matcher in the object's own `$policy.read` makes a property's value pa
 committed write that changes such a property is an authorization change under D1 and records a mark.
 
 - **In-process:** the write records the mark in the same `put_attrs`, like a `$policy` write.
-- **Isolation:** a worker cannot read the parent's counter, so its commit stores the mark as `pending`.
-  The floor treats `pending` as above every retained event, and the parent replaces it with the real
-  mark after the run.
-- **Order:** this is built as its own task after D1-D6, and stackumi/restact#112 names it.
+- **Isolation:** a worker cannot read the parent's counter, so its commit stores `pending:<epoch>`, the
+  parent's epoch (sent with the request), and reports the paths it stamped. A mark that does not parse is
+  above every event, as `pending` of the current epoch is; of another epoch it withholds the boot's history
+  (D2). On the default bus a crash costs one boot; under a durable or PostgreSQL epoch a stale one holds until
+  the next real mark. After the run and its republished events, the parent replaces exactly the reported
+  paths by compare-and-set under the object's lock, never over a newer real mark, with events disabled too.
 
 ## Threat model
 
@@ -275,7 +313,12 @@ committed write that changes such a property is an authorization change under D1
   govern that object's replay. A floor only reaches the object and the subtree that inherits from it,
   so no one can cut replay outside what they govern.
 - **Tombstone growth.** Each tombstone costs creating a marked anchor, which counts against the object
-  quota, and deleting it. D4's sweep keeps them only while events they could withhold are retained.
+  quota, and deleting it. D4's sweep keeps one only while an event under its path that it withholds is
+  retained. With events off nothing this boot publishes keeps a tombstone, so it goes at the next sweep unless
+  the durable log record, at most 256 events, holds one under its path. With events on, the deletion
+  publishes `onDelete` on its own path. After a sweep, each remaining tombstone withholds a retained event at
+  or under its path, so the ring and log budgets, times the path depth, bound them. Between sweeps they are
+  bounded by the deletions since the last one.
 - **Lowering a floor.** Nothing can. Marks only move forward within an epoch, and only a
   maintainer-run restore can bring back older ones.
 - **Object values** cannot write a mark directly. A write to a property a `prop:` matcher reads moves

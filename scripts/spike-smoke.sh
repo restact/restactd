@@ -486,8 +486,15 @@ check_body "anon key re-executes -> beta" "beta" -X POST -H 'Idempotency-Key: K1
 
 say "Asynchronous operations (F-4: Prefer: respond-async; AIP-151)"
 check_code "async invoke -> 202"     202    -X POST -H 'Prefer: respond-async' --data-binary 'echo x' "$B/v1/demo:run"
-LOC="$(curl -gs -o /dev/null -D - -X POST -H 'Prefer: respond-async' --data-binary 'echo polled' "$B/v1/demo:run" | tr -d '\r' | awk -F': ' 'tolower($1)=="location"{print $2}')"
+ASYNC_RESP="$(curl -gs -D - -X POST -H 'Prefer: respond-async' --data-binary 'echo polled' "$B/v1/demo:run" | tr -d '\r')"
+LOC="$(printf '%s\n' "$ASYNC_RESP" | awk -F': ' 'tolower($1)=="location"{print $2}')"
 [ -n "$LOC" ] && ok "202 carries Location: $LOC" || bad "no Location header"
+# The 202 body is the operation resource in its first state.
+ASYNC_BODY="$(printf '%s\n' "$ASYNC_RESP" | awk 'f{print} /^$/{f=1}')"
+ASYNC_SHAPE="$(printf '%s' "$ASYNC_BODY" | python3 -c "import sys,json
+d=json.load(sys.stdin)
+print('ok' if d=={'name':'operations/'+sys.argv[1].rpartition('/')[2],'done':False} else 'bad:'+json.dumps(d))" "$LOC" 2>&1)"
+[ "$ASYNC_SHAPE" = ok ] && ok "202 body is the operation resource {name,done:false}" || bad "202 body shape: $ASYNC_SHAPE"
 done_body=""
 for _ in $(seq 1 50); do
   done_body="$(curl -gs "$B$LOC")"
@@ -852,6 +859,19 @@ for V in "dots750dep/..:go" "dots750dep/.:go" "dots750dep/../{id}:go" "@shared:p
 done
 check_code "management GET /v1/dots750dep/..:go/code -> 400" 400 --path-as-is "$B/v1/dots750dep/..:go/code"
 check_code "invoke on an @ object path -> 400" 400 -X POST "$B/v1/dots750dep/@x:go"
+
+# An object path is at most 1024 bytes (the bound of an event topic): one byte over is a 400
+# invalid-input naming the cap on every method, exactly 1024 is created and deleted.
+say "An object path over 1024 bytes is refused"
+pcap() { local n="$1" p="pathcap" i; for ((i = ${#p}; i + 64 <= n; i += 64)); do p="$p/$(printf 'y%.0s' $(seq 1 63))"; done; while [ ${#p} -lt "$n" ]; do p="${p}x"; done; printf '%s' "$p"; }
+PC_OVER="$(pcap 1025)"; PC_AT="$(pcap 1024)"
+check_code "PUT a 1025-byte path -> 400" 400 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_OVER"
+check_body "PUT a 1025-byte path is invalid-input naming the cap" "1024" -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_OVER"
+check_code "GET a 1025-byte path -> 400" 400 "$B/v1/$PC_OVER"
+check_code "DELETE a 1025-byte path -> 400" 400 -X DELETE "$B/v1/$PC_OVER"
+check_code "PATCH a 1025-byte path -> 400" 400 -X PATCH -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_OVER"
+check_code "control: PUT a 1024-byte path -> 201" 201 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$PC_AT"
+check_code "control: DELETE a 1024-byte path -> 204" 204 -X DELETE "$B/v1/$PC_AT"
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm

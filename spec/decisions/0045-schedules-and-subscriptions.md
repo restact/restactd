@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0045 — Schedules and topic subscriptions as registered resources
 
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): with `RESTACT_DISABLE_EVENTS` set, a delete still records its onDelete boundary when the filesystem durable log or PostgreSQL keeps the event history.
+
 ## Context
 
 [ADR-0014] fixed the model for server-initiated invocation and reserved the resource shapes

@@ -46,14 +46,10 @@ pub(crate) fn if_match_satisfied(
     }
 }
 
-/// The pre-write quota check for a blob write: the call quota, then the storage cap for `bytes`.
-/// Shared by the data plane and the embedder's `RouteExecutor` so both refuse alike.
-pub(crate) fn blob_put_quota_hit(
-    exec: &dyn crate::executors::Executor,
-    tenant: &str,
-    bytes: u64,
-) -> Option<crate::quota::QuotaHit> {
-    exec.quota_exceeded(tenant).or_else(|| exec.quota_storage_exceeded(tenant, bytes))
+/// The pre-write call-quota check for the embedder's `RouteExecutor` blob write. The stored-bytes
+/// cap is the store's, judged under the object lock (ADR-0152).
+pub(crate) fn blob_put_quota_hit(exec: &dyn crate::executors::Executor, tenant: &str) -> Option<crate::quota::QuotaHit> {
+    exec.quota_exceeded(tenant)
 }
 
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
@@ -102,8 +98,12 @@ pub(crate) fn data_plane_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     // ADR-0109 D12: the delegation paths are reserved on every server, so no
@@ -286,17 +286,13 @@ pub(crate) fn data_plane_op(
             }
             if is_binary {
                 let tenant = principal.label();
-                let n = body.len() as u64;
-                // Two quota dimensions (review Sec-H2): the fuel/calls quota (as a JSON
-                // PUT) AND the dedicated per-tenant STORAGE-bytes quota
-                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0053). A blob lives off the
-                // size-capped attribute map, so without a storage dimension a loop of
-                // media PUTs is unmetered storage / denial-of-wallet. Storage is checked
-                // BEFORE the write so an over-cap PUT is refused, not rolled back.
-                if let Some(hit) = blob_put_quota_hit(&*state.exec, tenant, n) {
+                // The fuel/calls quota as for a JSON PUT. The stored-bytes quota
+                // (`RESTACT_QUOTA_STORAGE_BYTES`, ADR-0152) is the store's, checked under the
+                // object lock in the write itself.
+                if let Some(hit) = state.exec.quota_exceeded(tenant) {
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
-                // `object_put_blob_origin` debits the stored bytes itself, before the lifecycle reaction.
+                // The store charges the stored bytes to the row's owner under the object lock (ADR-0152).
                 let ct = content_type.clone().unwrap_or_default();
                 return match state.exec.object_put_blob_origin(
                     object_path,
@@ -649,8 +645,12 @@ pub(crate) fn meta_op(
         return problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "object path is empty or uses the reserved '@' namespace".into(),
-            object_path,
+            if object_path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
+            "",
         );
     }
     match facet {

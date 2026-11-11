@@ -13,6 +13,8 @@ sources:
   - path: host/src/cron.rs
   - path: host/src/registrations.rs
   - path: host/src/egress.rs
+  - path: host/src/events.rs
+  - path: host/src/replay_floor.rs
   - path: host/src/http_util.rs
   - path: host/src/principal_inflight.rs
   - path: host/src/site.rs
@@ -37,12 +39,28 @@ before authentication. Handlers are split per concern over the shared `AppState`
   operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
 - `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane. A `get`/`list` accessor deploy or policy write carries a `Restact-Warning` advisory when its `execute` is narrower than the read it fronts (ADR-0149); the check is `Executor::accessor_read_advisory`.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
-  dispatch, lifecycle hooks under registrant authority. A binary `PUT` runs the same lifecycle reaction as a JSON `PUT` (ADR-0157). Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
+  dispatch, lifecycle hooks under registrant authority (an `onDelete` hook's read check decides on the read set captured under the delete lock and carried with the event, never a later walk of the anchors, ADR-0159). A binary `PUT` runs the same lifecycle reaction as a JSON `PUT` (ADR-0157). Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
 - `cron.rs` — parses five-field UTC cron expressions and computes the next fire time (not yet used by schedules).
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops, which claim a firing and hand it to a shared pool (one in flight per owner, four host-wide, round-robin between owners).
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.
+
+- `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `lib.rs`) and the authorization floor
+  of replay (ADR-0158). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
+  high-water)`, in the same write, as does a committed change to a property the object's own `$policy.read` names with
+  `prop:` (`ReadProps` compares the values around the write). An isolation worker stores `pending:<parent epoch>` and
+  reports the paths; `mark_seq` reads that mark as above every event, or as the boot's history when it is of another
+  epoch. The parent swaps it for a real mark after the run, by compare-and-set under the object's lock; a subscribe
+  replays only events after the cursor and after the highest floor on the object and the ancestors its governance walk
+  reads (`Executor::replay_floor`, which shares `nearest_marked_anchor`'s walk and its fail-closed rules). Deleting a
+  marked anchor writes a tombstone key (`@replay-floor/<path>`) in the delete's critical section; the floor also reads
+  the tombstone at every path the walk crosses, and `replay_floor::spawn_sweeper` removes a tombstone once no retained
+  event at or under its path is one it withholds, in the rings, the durable `@events/log` record whatever its epoch, or
+  the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one
+  `replay_start` function takes every floor as a term. Live delivery asks one function, `EventBus::live_floor_refusal`,
+  from the exact and subtree SSE streams and the subscription loop: it drops an event below the topic's deletion floor
+  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

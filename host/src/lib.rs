@@ -43,6 +43,7 @@ pub(crate) use executors::Executor;
 mod admin;
 mod admin_reown;
 mod reown;
+mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
@@ -99,6 +100,8 @@ mod preconditions;
 mod principal_inflight;
 #[cfg(test)]
 mod principal_inflight_http_tests;
+#[cfg(test)]
+mod idem_claim_tests;
 #[cfg(test)]
 mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -202,6 +205,12 @@ mod admin_reown_tests;
 #[cfg(test)]
 mod reown_tests;
 #[cfg(test)]
+mod replay_floor_tests;
+#[cfg(test)]
+mod replay_floor_prop_tests;
+#[cfg(test)]
+mod replay_floor_bus_tests;
+#[cfg(test)]
 mod multi_node_mem_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;
@@ -263,6 +272,9 @@ mod put_create_tests;
 mod cron_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// The object path cap (1024 bytes) on every route and store.
+#[cfg(test)]
+mod path_cap_tests;
 /// restactd#863: U+0000 is refused on every write surface, on every store.
 #[cfg(test)]
 mod nul_refusal_tests;
@@ -276,6 +288,9 @@ mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
+/// restactd#183: the per-owner storage residency quota at the data plane and the embedding API.
+#[cfg(test)]
+mod storage_quota_tests;
 /// restactd#722: reclaiming data blobs that no object references any more (store level).
 #[cfg(test)]
 mod blob_gc_tests;
@@ -302,6 +317,10 @@ mod strict_deploy_params_1153_tests;
 // The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
 #[cfg(test)]
 mod http_verb_deploy_tests;
+
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+mod http_verb_off_switch_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
@@ -387,7 +406,7 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
@@ -487,14 +506,14 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
 /// that path is unchanged.
-fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>) -> Backends {
+fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Backends {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
         if let Err(e) = pg::resync_interval() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
         }
-        match pg::connect_with_object_cap(url, object_cap) {
+        match pg::connect_with_caps(url, object_cap, storage_cap) {
             Ok(b) => {
                 println!("store: postgresql (durable, active-active capable)");
                 let transport = b.event_transport; // Arc<PgEventTransport>
@@ -539,7 +558,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match FsStore::open_with_object_cap(dir, object_cap) {
+        Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
             Ok(s) => {
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
@@ -562,7 +581,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
         },
         None => {
             println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist");
-            Arc::new(MemStore::with_object_cap(object_cap))
+            Arc::new(MemStore::with_caps(object_cap, storage_cap))
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
@@ -769,8 +788,9 @@ fn select_fs_coordinator(
 /// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
-/// for a public read). The in-flight slot is billed to the request's caller; the quotas
-/// (calls, fuel, blob storage) are billed to the `&Principal` a method is given. To charge
+/// for a public read). The in-flight slot is billed to the request's caller; the call and
+/// fuel quotas are billed to the `&Principal` a method is given; stored blob bytes are charged by
+/// the store to the row's `$owner` (ADR-0152). To charge
 /// the request's caller, pass [`RouteContext::caller`].
 #[derive(Clone)]
 pub struct RouteExecutor {
@@ -797,7 +817,11 @@ fn check_addressable(path: &str) -> Result<(), InvocationError> {
     } else {
         Err(InvocationError {
             code: "invalid-input".into(),
-            message: "object path is empty or uses the reserved '@' namespace".into(),
+            message: if path.len() > MAX_OBJECT_PATH_BYTES {
+                path_cap_detail()
+            } else {
+                "object path is empty or uses the reserved '@' namespace".into()
+            },
         })
     }
 }
@@ -878,8 +902,9 @@ impl RouteExecutor {
         self.inner.object_get_blob_checked(path, principal).map_err(route_error)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
-    /// `principal` pays one call and the stored bytes against its `RESTACT_QUOTA_STORAGE_BYTES`,
-    /// as a data-plane blob `PUT` does; an over-cap write is refused `quota` and stores nothing.
+    /// `principal` pays one call; the stored bytes are charged to the row's `$owner` against
+    /// `RESTACT_QUOTA_STORAGE_BYTES` (ADR-0152), as a data-plane blob `PUT` does. An over-cap write
+    /// is refused `quota` and stores nothing.
     /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
     /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
     /// is stored as `application/octet-stream`.
@@ -892,10 +917,10 @@ impl RouteExecutor {
     ) -> Result<bool, InvocationError> {
         check_addressable(path)?;
         let _admitted = self.admit()?;
-        // Same call and storage pre-check and the same debits as the data plane's blob PUT,
-        // charged to the passed principal; a request origin carries no creation exemption.
+        // The same call pre-check as the data plane's blob PUT, billed to the passed principal; the
+        // store charges the bytes to the row's owner. A request origin carries no creation exemption.
         let tenant = principal.label();
-        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant, bytes.len() as u64) {
+        if let Some(hit) = data_plane::blob_put_quota_hit(&*self.inner, tenant) {
             return Err(route_error(wasm_exec::InvokeError::Quota(hit)));
         }
         let created = self
@@ -1728,6 +1753,14 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    // The per-owner stored-bytes cap (ADR-0152 D5): a set-but-unusable value refuses boot too.
+    let storage_cap = match quota::storage_cap_from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // The per-owner deployed-verb cap: a set-but-unusable value refuses boot too.
     let verb_cap = match quota::verb_cap_from_env() {
         Ok(c) => c,
@@ -1750,7 +1783,7 @@ async fn serve(
         event_transport,
         listeners,
         data_dir_lock,
-    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap);
+    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap, storage_cap);
     // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
     // directory locked until the runtime is gone.
     lock_out.clone_from(&data_dir_lock);
@@ -1825,7 +1858,7 @@ async fn serve(
     // One startup line echoing the resolved quota posture + a warning on an
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
-    quotas.log_config();
+    quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
     // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
@@ -1907,7 +1940,9 @@ async fn serve(
     let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
         Ok(c) => c,
         Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            // The release gate's refusal is already a whole `fatal:` line.
+            let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
             std::process::exit(1);
         }
     };
@@ -2384,6 +2419,9 @@ async fn serve(
     if state.events_enabled {
         registrations::spawn_subscription_loop(state.clone());
     }
+    // Replay-floor tombstones that can no longer withhold anything (ADR-0158 D4): swept at boot, then hourly.
+    // Whether or not events are served, since a delete writes one either way.
+    replay_floor::spawn_sweeper(state.store.clone(), state.event_bus.clone(), state.coordinator.clone());
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
     // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
@@ -3670,6 +3708,7 @@ fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
     object_cap: Option<u64>,
+    storage_cap: Option<u64>,
     wasi_limits: wasi_limits::WasiLimits,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
@@ -3677,7 +3716,7 @@ fn build_worker_executor(
         .ok()
         .filter(|s| !s.is_empty())
     {
-        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap)?;
+        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
@@ -3686,7 +3725,7 @@ fn build_worker_executor(
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap, storage_cap)?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
@@ -3748,7 +3787,14 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
     // (`off` or a number), so a worker without a usable value is a broken spawn.
-    let object_cap = quota::object_cap_for_worker(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+    let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::anyhow!(m)
+        })?;
+
+    // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
+    let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
             anyhow::anyhow!(m)
@@ -3787,7 +3833,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if !req.blob_scope.is_empty() {
             store::set_worker_blob_scope(&req.blob_scope);
         }
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, wasi_limits)?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
@@ -3801,6 +3847,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // SSE bus — the worker's own bus is ephemeral (ADR-0039).
         let bus = exec.event_bus();
         bus.start_capture();
+        bus.set_parent_epoch(req.replay_epoch.clone());
         let principal = Principal {
             subject: req.principal,
             scopes: req.scopes,
@@ -3825,6 +3872,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
+        let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
@@ -3846,6 +3894,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 detail: None,
                 consumed_fuel,
                 events,
+                pending_marks,
                 outcome: None,
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
@@ -3865,6 +3914,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     detail: Some(detail),
                     consumed_fuel,
                     events,
+                    pending_marks,
                     outcome: Some(outcome),
                     hook_usage,
                     unlinkable,
@@ -4705,8 +4755,21 @@ fn sse_subscribe(
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
-    let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
-    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    let crate::events::LiveSubscription { replay, rx, missed, head: snapshot_head } = state.event_bus.subscribe_live(topic, after);
+    // ADR-0158 D6: nothing published before the latest authorization change on this topic is replayed. The
+    // ADR-0156 deletion floor is already applied inside the bus snapshot, under its lock, so the replay
+    // starts after max(cursor, deletion floor, authorization floor) (ADR-0158 D8). Read after the bus
+    // snapshot, so a change racing the subscribe can only withhold more.
+    let floor = match state.exec.replay_floor(topic) {
+        Ok(f) => f,
+        Err(_) => return data_plane::store_fault_problem(topic),
+    };
+    let start_seq = crate::replay_floor::replay_start(after, &[floor]);
+    // A resume the floor cut is told so, without a count: the number cannot be split at the floor, and it
+    // must not include events the subscriber may not have. A cursorless subscribe has nothing to repair.
+    let floor_withheld = after > 0 && start_seq > after && (missed > 0 || replay.iter().any(|e| e.seq <= start_seq));
+    let replay: Vec<crate::events::Event> = replay.into_iter().filter(|e| e.seq > start_seq).collect();
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered non-delete event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
     let gate_exec = state.exec.clone();
@@ -4716,10 +4779,7 @@ fn sse_subscribe(
         gate_host_topic
             // The gap the bus signals itself says nothing about any object, so no read gate applies.
             || (ev.name == "gap" && ev.seq == 0)
-            || matches!(
-                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
-                Ok(()) | Err("no-pre-delete-snapshot")
-            )
+            || crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber).is_ok()
     };
     // A resume whose cursor predates the oldest retained event is told how many events the ring
     // evicted, ahead of the replay.
@@ -4727,10 +4787,10 @@ fn sse_subscribe(
     // to an earlier incarnation, which replay never includes, so no gap is reported (restact#983).
     let held_boundary = crate::events::has_incarnation_boundary(&replay);
     let start = crate::events::current_incarnation_start(&replay);
-    let gap_frame = (missed > 0 && !held_boundary).then(|| {
+    let gap_frame = ((floor_withheld || missed > 0) && !held_boundary).then(|| {
         Ok(axum::response::sse::Event::default()
             .event("gap")
-            .data(gap_data(missed)))
+            .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
     let replay_stream = tokio_stream::iter(
         // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
@@ -4750,13 +4810,19 @@ fn sse_subscribe(
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
-    // events. Host topics have no backing object and were decided at open. A topic-self
-    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
-    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
-    // today's behavior for its own object's deletion (orchestrator decision; recorded
-    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    // events. Host topics have no backing object and were decided at open. A topic's own
+    // `onDelete` is gated like any other: on the read set it carries (ADR-0159), and one
+    // that carries none is withheld.
+    let live_bus = state.event_bus.clone();
+    // Whether an event past the snapshot head has arrived: before that, a lag count can include rows the
+    // replay already delivered, cut or counted, so it cannot be told as a number (ADR-0156 D6).
+    let mut past_head = false;
     let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
         Ok(ev) => {
+            if live_bus.live_floor_refusal(&ev, snapshot_head).is_some() {
+                return None;
+            }
+            past_head |= ev.seq > snapshot_head;
             if !sse_admits(&ev) {
                 return None;
             }
@@ -4767,9 +4833,10 @@ fn sse_subscribe(
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
             telemetry::facade::record_events_dropped(n);
+            let count = if snapshot_head > 0 && !past_head { u64::MAX } else { n };
             Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
-                .data(gap_data(n))))
+                .data(gap_data(count))))
         }
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -4780,13 +4847,19 @@ fn sse_subscribe(
     type SseItem = Result<axum::response::sse::Event, std::convert::Infallible>;
     let subtree_live: std::pin::Pin<Box<dyn futures_util::Stream<Item = SseItem> + Send>> =
         if subtree_scope && !crate::wasm_exec::is_host_topic(topic) {
-            let subtree_rx = state.event_bus.subscribe_subtree(topic);
+            let (subtree_rx, subtree_head) = state.event_bus.subscribe_subtree_live(topic);
+            let subtree_bus = state.event_bus.clone();
+            let mut subtree_past_head = false;
             let exec = state.exec.clone();
             let subscriber = principal.clone();
             Box::pin(
                 tokio_stream::wrappers::BroadcastStream::new(subtree_rx).filter_map(
                     move |r| match r {
                         Ok(ev) => {
+                            if subtree_bus.live_floor_refusal(&ev, subtree_head).is_some() {
+                                return None;
+                            }
+                            subtree_past_head |= ev.seq > subtree_head;
                             // Per-delivery read-gate (ADR-0083's SUPPRESSED disclosure
                             // rule): checked against the WRITTEN descendant path
                             // (`ev.topic`), never against the subscribed anchor —
@@ -4806,9 +4879,10 @@ fn sse_subscribe(
                         }
                         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
                             telemetry::facade::record_events_dropped(n);
+                            let count = if subtree_head > 0 && !subtree_past_head { u64::MAX } else { n };
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
-                                .data(gap_data(n))))
+                                .data(gap_data(count))))
                         }
                     },
                 ),
@@ -4910,6 +4984,9 @@ async fn handle_v1_inner(
             "object path has a '.' or '..' segment".into(),
             "",
         );
+    }
+    if obj_part.len() > MAX_OBJECT_PATH_BYTES {
+        return problem(StatusCode::BAD_REQUEST, "invalid-input", path_cap_detail(), "");
     }
     if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
         return problem(
@@ -5144,10 +5221,13 @@ async fn handle_v1_inner(
                                     .await
                             }
                             VerbKind::Action => {
-                                let idem = headers
-                                    .get("idempotency-key")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(String::from);
+                                let idem = match invoke::idempotency_key(&headers, &route) {
+                                    Ok(k) => k,
+                                    Err(resp) => {
+                                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                                        return *resp;
+                                    }
+                                };
                                 invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
@@ -5155,7 +5235,7 @@ async fn handle_v1_inner(
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                         // Returning HERE (an accessor served the CRUD request) means the
                         // data-plane mutation path (`data_plane_op` below, which fires
-                        // `on_object_write`/`on_object_delete`) is bypassed, so the HTTP
+                        // `publish_write_event`/`fire_write_hook`/`on_object_delete`) is bypassed, so the HTTP
                         // request itself fires no lifecycle hook (ADR-0039). Hooks DO
                         // fire on an accessor's own `object.set`/`set-at` writes; the
                         // hook→write→hook recursion is bounded by `MAX_HOOK_DEPTH`.
@@ -5412,6 +5492,14 @@ async fn handle_v1_inner(
                 {
                     return precondition_refused(&format!("/v1/{route}"), &route);
                 }
+                // The cap is a validity check on the header, so it holds in async mode too.
+                let idem = match invoke::idempotency_key(&headers, &route) {
+                    Ok(k) => k,
+                    Err(resp) => {
+                        log_invocation_access("POST", &route, principal.label(), resp.status());
+                        return *resp;
+                    }
+                };
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")
@@ -5434,11 +5522,6 @@ async fn handle_v1_inner(
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
-                // F-3: Idempotency-Key replays a prior successful result.
-                let idem = headers
-                    .get("idempotency-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
                 let who = principal.label().to_string();
                 let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("POST", &route, &who, resp.status());

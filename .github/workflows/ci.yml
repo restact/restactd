@@ -303,6 +303,8 @@ jobs:
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
+      - name: the release gate holds (no release profile sets debug-assertions; WIT is not taggable while unfinished)
+        run: make check-release-gate
       - name: image scripts contract static check
         run: make image-check-test
       # Node only, about a second: a host change that moves an arrow regenerates the DSL (`make c4-gen`) in the same PR.
@@ -494,6 +496,7 @@ jobs:
             examples/summarize-sdk -> target
             examples/clock-probe-sdk -> target
             examples/obj-probe-sdk -> target
+            examples/bytes-sdk -> target
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'
@@ -679,6 +682,7 @@ jobs:
           workspaces: |
             . -> target
             examples/js-runner -> target
+            examples/obj-probe -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
       # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
@@ -719,7 +723,9 @@ jobs:
         # `pg::webhook_replay_tests` is the webhook replay guard on PostgreSQL; each test makes its own scratch database.
         # `pg::blob_gc_tests` is the orphaned-blob reclaim on PostgreSQL (restactd#722); without the URL it SKIPs.
         # `pg::test_support::tests` is the PG test connection budget itself; a filter ending in `::` would end the YAML scalar.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests
+        # `process_exec::tests::pg_` is the isolation republish's database check (stub worker, so the URL is not inherited by a real one).
+        # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -728,6 +734,16 @@ jobs:
           tool: cargo-component@0.21.1
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
+      # `binary_reaction_tests` needs the obj-probe verb and the JS runner; both are built in this job
+      # and required, so a missing artifact fails the step instead of skipping every test.
+      - name: Build obj-probe (for the binary reaction tests)
+        run: cd examples/obj-probe && cargo component build --release
+      - name: binary reaction tests against PostgreSQL (JS and obj-probe required)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_DEMO=1 cargo test -p restactd --features postgres --lib -- binary_reaction_tests
       # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
       # the URL is named; REQUIRE_PG turns a missing database into a failure. The process-isolation
       # tests run here too: their parent uses a data dir, so its worker ignores the URL. They are the
@@ -738,7 +754,8 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable
+        # hook_gate_carried: the onDelete hook gate decides on the carried read set (ADR-0159 D4).
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable hook_gate_carried
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

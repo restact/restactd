@@ -19,6 +19,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
                     egress = component "egress" "The mediated outbound call (feature mediated-egress)." "Rust module" "Component"
+                    events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
                     invoke = component "invoke" "Verb invocation, idempotency, and asynchronous operations." "Rust module" "Component"
                     lib = component "lib" "REST:ACT reference host." "Rust module" "Component"
@@ -26,6 +27,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     object_list = component "object_list" "The object-listing endpoint (GET /v1) and its query refinement." "Rust module" "Component"
                     principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
+                    replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                 }
                 group "Execution engine" {
@@ -64,7 +66,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
-                    events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
                     http_verb = component "http_verb" "HTTP-shaped verbs and webhook verification: the switches, the request-header ceiling and the deployment declaration." "Rust module" "Component"
@@ -199,6 +200,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_cli_coordinator = restactd.host.cli -> restactd.host.coordinator "uses" "" "Minor"
         r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses"
         r_cli_egress = restactd.host.cli -> restactd.host.egress "uses" "" "Minor"
+        r_cli_events = restactd.host.cli -> restactd.host.events "uses" "" "Minor"
         r_cli_executors = restactd.host.cli -> restactd.host.executors "uses" "" "Minor"
         r_cli_pg = restactd.host.cli -> restactd.host.pg "uses" "" "Minor"
         r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
@@ -328,8 +330,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_reown_coordinator = restactd.host.reown -> restactd.host.coordinator "uses" "" "Minor"
         r_reown_egress = restactd.host.reown -> restactd.host.egress "uses" "" "Minor"
         r_reown_executors = restactd.host.reown -> restactd.host.executors "uses" "" "Minor"
+        r_reown_replay_floor = restactd.host.reown -> restactd.host.replay_floor "uses" "" "Minor"
         r_reown_store = restactd.host.reown -> restactd.host.store "uses" "" "Minor"
         r_reown_wasm_exec = restactd.host.reown -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_replay_floor_events = restactd.host.replay_floor -> restactd.host.events "uses" "" "Minor"
+        r_replay_floor_store = restactd.host.replay_floor -> restactd.host.store "uses" "" "Minor"
         r_request_sync = restactd.host.request -> restactd.host.sync "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
@@ -348,6 +353,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
         r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
+        r_wasm_exec_app_state = restactd.host.wasm_exec -> restactd.host.app_state "uses" "" "Minor"
         r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses" "" "Minor"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
@@ -489,36 +495,60 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude "relationship.tag==Minor"
             autoLayout tb
         }
-        component restactd.host "HostHttpSurface" {
+        component restactd.host "HostHttpSurface1" {
             include restactd.host.app_state
-            include restactd.host.auth
             include restactd.host.cron
             include restactd.host.data_plane
             include restactd.host.egress
+            include restactd.host.events
             include restactd.host.http_util
             include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.llm
+            include restactd.host.registrations
+            include restactd.host.wasm_exec
+            exclude r_data_plane_lib
+            exclude r_http_util_wasm_exec
+            exclude r_invoke_lib
+            exclude r_lib_app_state
+            exclude r_lib_data_plane
+            exclude r_lib_egress
+            exclude r_lib_events
+            exclude r_lib_invoke
+            exclude r_llm_wasm_exec
+            exclude r_registrations_http_util
+            exclude r_registrations_invoke
+            exclude r_wasm_exec_app_state
+            autoLayout tb
+        }
+        component restactd.host "HostHttpSurface2" {
+            include restactd.host.app_state
+            include restactd.host.auth
+            include restactd.host.http_util
+            include restactd.host.lib
             include restactd.host.management
             include restactd.host.object_list
             include restactd.host.principal_inflight
             include restactd.host.registrations
+            include restactd.host.replay_floor
             include restactd.host.site
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
-            exclude r_egress_auth
-            exclude r_egress_store
             exclude r_http_util_wasm_exec
+            exclude r_lib_app_state
             exclude r_lib_store
-            exclude r_llm_auth
-            exclude r_llm_wasm_exec
+            exclude r_principal_inflight_app_state
             exclude r_principal_inflight_auth
             exclude r_registrations_auth
+            exclude r_registrations_http_util
             exclude r_registrations_telemetry
+            exclude r_replay_floor_store
+            exclude r_site_app_state
+            exclude r_site_http_util
             exclude r_telemetry_auth
-            exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
+            exclude r_wasm_exec_app_state
             exclude r_wasm_exec_auth
             exclude r_wasm_exec_management
             autoLayout tb
@@ -620,7 +650,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
             include restactd.host.delegation
-            include restactd.host.events
+            include restactd.host.grants
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -632,12 +662,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
-            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
-            include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.http_verb
             include restactd.host.install_layout
@@ -649,12 +677,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
-            include restactd.host.store
+            include restactd.host.provenance
             include restactd.host.wasm_exec
-            exclude r_egress_store
             exclude r_llm_wasm_exec
             exclude r_mcp_facet_wasm_exec
-            exclude r_page_token_store
             exclude r_wasm_exec_page_token
             autoLayout tb
         }
@@ -662,7 +688,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.reown
             include restactd.host.request

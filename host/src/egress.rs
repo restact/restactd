@@ -1393,7 +1393,7 @@ fn dispatch(
     };
     crate::telemetry::facade::record_egress_connector(&span, &prepared.connector);
     // D6: the caller's own egress quota, checked BEFORE the call and counting
-    // it (`+1` on `egress_calls`) — the `quota_storage_exceeded` precedent, so
+    // it (`+1` on `egress_calls`), so
     // an over-cap call is refused rather than performed and then billed.
     if let Some(hit) = state.exec.quota_egress_exceeded(principal.label()) {
         // The reserved `quota` code (429), not `unavailable`: a caller over its
@@ -2776,7 +2776,7 @@ fn caller_data_placeholder(req: &MediatedRequest) -> Option<&'static str> {
 /// that would make it something other than one object path (a verb separator, a
 /// query/fragment, a percent-escape, a backslash, or any control character)?
 pub(crate) fn valid_object_path(p: &str) -> bool {
-    if p.is_empty() || p.starts_with('/') || p.ends_with('/') {
+    if p.is_empty() || p.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES || p.starts_with('/') || p.ends_with('/') {
         return false;
     }
     if p.bytes()

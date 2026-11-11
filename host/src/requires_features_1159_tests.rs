@@ -48,7 +48,10 @@ fn comp_b() -> Vec<u8> {
 }
 
 fn auth_state(store: Arc<dyn Store>) -> Arc<AppState> {
-    build(store, Cfg::default())
+    let st = build(store, Cfg::default());
+    // Boot publishes the advertised set to the executor; discovery and invocation both read it.
+    crate::discovery::refresh_advertised_features(&st);
+    st
 }
 
 async fn deploy(st: &Arc<AppState>, tok: &str, query: &str) -> R {

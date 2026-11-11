@@ -118,7 +118,7 @@ Unset keeps the default; an empty value is an error.
 
 ### Server
 
-- `RESTACT_MCP_HOST_URL`: the server to bridge. When neither this nor `RESTACT_MCP_HOSTS` is set,
+- `RESTACT_MCP_HOST_URL`: the server to bridge; a base URL, which may carry a path prefix. When neither this nor `RESTACT_MCP_HOSTS` is set,
   the URL comes from the selected `restact` context (`--context`, `--url`), and so does the token
   unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. With
   no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.
@@ -201,8 +201,10 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
   refused.
   Unset leaves both tools out. Point it at a dedicated directory, not `$HOME`: `put_blob` reads any
   regular file under it and `get_blob` can replace one.
-- `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves. Default
-  26214400 (25 MiB).
+- `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves, and the
+  largest success body `get_object`, `resources/read` and `invoke_verb` (or a verb's own tool)
+  return inline. A longer body is refused with an error that names this variable (an object read also
+  points at `get_blob`), and the read stops at the cap. Default 26214400 (25 MiB).
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
   larger source is an error, never truncated.
 - `RESTACT_MCP_REQUEST_TIMEOUT_SECS`: the timeout for each request to the server. Default 30.

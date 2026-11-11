@@ -518,6 +518,8 @@ impl WasmtimeExecutor {
             http,
             stamp: stamp_ctx,
         } = opts;
+        // The server stamps the tokens the shape implies; a deployer cannot remove them (ADR-0161 D4).
+        let requires = crate::http_verb::stamped(&requires, http.as_ref());
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
@@ -603,6 +605,7 @@ impl WasmtimeExecutor {
         rec.apply_history(prior_rec.as_ref(), deployed_by);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+        crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         // We linked the component to validate it; warm the lazy pre-cache with the result so
@@ -828,6 +831,8 @@ impl WasmtimeExecutor {
             http,
             stamp: stamp_ctx,
         } = opts;
+        // The server stamps the tokens the shape implies; a deployer cannot remove them (ADR-0161 D4).
+        let requires = crate::http_verb::stamped(&requires, http.as_ref());
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
@@ -920,6 +925,7 @@ impl WasmtimeExecutor {
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
+        crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         let (object_path, verb) = split_route(route);

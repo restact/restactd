@@ -1,8 +1,9 @@
 # Async operations (feature `async-operations`)
 
 A long-running invocation returns **`202 Accepted`** with
-`Location: /operations/{id}` instead of a body. The operation resource is
-AIP-151-shaped:
+`Location: /operations/{id}` and the operation resource in its first state as the body
+(`{"name":"operations/{id}","done":false}`). Under a server's path prefix the `Location` value carries it,
+`/restact/operations/{id}`; resolve it, don't join it to the base. The operation resource is AIP-151-shaped:
 
 ```sh
 curl -gsS "$BASE/operations/$ID"
@@ -33,12 +34,19 @@ curl -gsS -X POST --data-binary 'input' -H "Idempotency-Key: pay-42" \
   -H "Authorization: Bearer $TOKEN" "$BASE/v1/billing:charge"
 ```
 
+- The key is at most **255 bytes** (bytes, not characters); a longer one is `400` `invalid-input`
+  and nothing runs.
 - A replay with the same key returns the **original** result — safe against
   network flakes and duplicated agents.
 - A repeat while the first request is still running → `409`; once it has
-  finished, a repeat replays its result whatever the body.
+  finished, a repeat replays its result whatever the body. A request whose
+  client timed out or disconnected keeps its key until its verb ends: `409`
+  meanwhile, then a replay.
+- `503` `unavailable` while the whole server's table of in-flight keys is full;
+  `429` `quota` (`Retry-After: 1`) while one caller holds its share of it.
+  Retry with backoff.
 - Keys are honored **only for authenticated callers** (all anonymous callers
-  share one identity, so their keys are ignored).
+  share one identity, so their keys, within the cap, are ignored).
 - Combine with async: the replay of a 202-producing action returns the same
   operation.
 

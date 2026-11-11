@@ -311,6 +311,19 @@ async fn mcp_invoke(st: &Arc<AppState>, route: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_facet_answers_an_over_cap_route_like_http() {
+    let st = crate::http_tests::with_mcp_enabled(crate::http_tests::fresh_state());
+    let route = format!("{}:v", "z".repeat(crate::wasm_exec::MAX_OBJECT_PATH_BYTES + 1));
+    let http = call(&st, "POST", &format!("/v1/{route}"), None, "").await;
+    let m = mcp_invoke(&st, &route).await;
+    assert_eq!(m["result"]["isError"], true, "{m}");
+    assert_eq!(http.status, StatusCode::BAD_REQUEST, "{}", http.text);
+    assert_eq!(m["result"]["structuredContent"]["status"], 400, "{m}");
+    assert_eq!(m["result"]["structuredContent"]["restact_code"], "invalid-input", "{m}");
+    assert_eq!(m["result"]["structuredContent"]["detail"], http.json["detail"], "{m}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn vnd_the_mcp_facet_answers_like_http() {
     let st = crate::http_tests::with_mcp_enabled(crate::http_tests::fresh_state());
     let http = call(&st, "POST", "/v1/nope:nope", None, "").await;

@@ -278,9 +278,11 @@ impl WasmtimeExecutor {
             // SSE replay survives a restart. Off by default — events are ephemeral
             // push notifications and per-publish persistence is write-heavy.
             event_bus: Arc::new(
-                if std::env::var("RESTACT_DURABLE_EVENTS")
-                    .map(|v| v == "1" || v == "true")
-                    .unwrap_or(false)
+                // A worker or a command never opens the durable log: only the serving parent writes its record.
+                if role == StoreRole::Server
+                    && std::env::var("RESTACT_DURABLE_EVENTS")
+                        .map(|v| v == "1" || v == "true")
+                        .unwrap_or(false)
                 {
                     crate::events::EventBus::with_store(store.clone())
                 } else {
@@ -813,7 +815,8 @@ impl WasmtimeExecutor {
                 source_sha256: rec.source_sha256.clone(),
                 produces: rec.produces.clone(),
                 description: rec.description.clone(),
-                requires: rec.requires.clone(),
+                // The union of the stored tokens and the shape's, so a record written without the stamp is refused too.
+                requires: crate::http_verb::stamped(&rec.requires, rec.http.as_ref()),
                 schemas: crate::registry::VerbSchemas { input: rec.input_schema.clone().map(Into::into), output: rec.output_schema.clone().map(Into::into) },
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,

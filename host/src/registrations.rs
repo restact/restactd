@@ -285,7 +285,11 @@ fn validate_target(
         return Err(Box::new(problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            "the target's object path is not addressable".into(),
+            if target_obj.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                crate::wasm_exec::path_cap_detail()
+            } else {
+                "the target's object path is not addressable".into()
+            },
             noun,
         )));
     }
@@ -542,7 +546,11 @@ async fn create_registration(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    format!("'{t}' is not an addressable topic (object path)"),
+                    if t.len() > crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                        crate::wasm_exec::path_cap_detail()
+                    } else {
+                        format!("'{t}' is not an addressable topic (object path)")
+                    },
                     noun,
                 )
             }
@@ -1354,28 +1362,24 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
 /// ADR-0110 D3: the ONE read gate for an event delivered to a principal, shared
 /// by `deliver_event` (the verb-subscription gate) and the subtree SSE branch so
 /// the two cannot drift. `Ok(())` admits. `Err(reason)` is the closed skip-reason
-/// set `not-readable` | `no-pre-delete-snapshot`. Object topics only — host
+/// set `not-readable` | `no-pre-delete-snapshot` (a delivery path adds `pre-delete`,
+/// see [`delivery_gate_refusal`]). Object topics only — host
 /// topics (`@host/…`) have no backing object and are decided by the caller.
 ///
-/// An `onDelete` is gated against the host's PRE-DELETE snapshot (the object is
-/// already gone), failing closed when none is carried (a guest-published
-/// `onDelete`, or a PostgreSQL-transported one) and when the snapshot is empty.
+/// An `onDelete` is gated on the read set the host computed under the delete lock (ADR-0159), with no
+/// store read: the object is already gone, and a live anchor walk could land on a later, wider policy.
+/// It fails closed when no set is carried (a guest-published `onDelete`, or a column cleared by
+/// retention) and when the set admits no one.
 pub(crate) fn event_read_gate(
     exec: &dyn crate::executors::Executor,
     ev: &crate::events::Event,
     principal: &crate::auth::Principal,
 ) -> Result<(), &'static str> {
     if ev.name == "onDelete" {
-        return match ev.delete_pre_attrs.as_deref() {
+        return match ev.pre_delete_read.as_deref() {
             None => Err("no-pre-delete-snapshot"),
-            Some(attrs) if attrs.is_empty() => Err("not-readable"),
-            Some(attrs) => {
-                if exec.object_readable_from_snapshot(&ev.topic, attrs, principal) {
-                    Ok(())
-                } else {
-                    Err("not-readable")
-                }
-            }
+            Some(set) if set.admits(principal) => Ok(()),
+            Some(_) => Err("not-readable"),
         };
     }
     if exec.object_directly_readable(&ev.topic, principal) {
@@ -1385,12 +1389,16 @@ pub(crate) fn event_read_gate(
     }
 }
 
-/// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table).
+/// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table). The pre-delete check comes
+/// first: the event belongs to a deleted incarnation whatever the registrant may read (ADR-0156 D7).
 fn delivery_gate_refusal(
     state: &Arc<AppState>,
     rec: &RegistrationRecord,
     ev: &crate::events::Event,
 ) -> Option<&'static str> {
+    if let Some(reason) = state.event_bus.live_floor_refusal(ev, 0) {
+        return Some(reason);
+    }
     let registrant = registrant_principal(&rec.owner);
     if is_host_topic(&ev.topic) {
         if state.auth_configured() && registrant.is_anonymous() {
@@ -1420,6 +1428,13 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             .collect()
     };
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
+    // The shared log's answer, only with a transport (PostgreSQL), where this node's bus may not have seen a
+    // peer's delete yet: one read per event, only when a subscription matches and this node's own floor did
+    // not already decide.
+    let log_pre_delete = ev.seq > 0
+        && !matches.is_empty()
+        && state.event_bus.live_floor_refusal(ev, 0).is_none()
+        && state.event_bus.deleted_after_in_log(&ev.topic, ev.seq);
     // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
     // subscriptions on a topic delayed every tenant's deliveries on the node.
@@ -1432,6 +1447,10 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         // cross-node claim, the quota and the payload — against the registrant
         // (attenuated, subject-only) and current store state. A refusal is a
         // final skip: no invocation, no quota, no min-gap trace, no retry.
+        if log_pre_delete {
+            pending.push((rec, Err("pre-delete")));
+            continue;
+        }
         if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
             // The skip takes the same claim a delivery takes, so a pair already
             // decided is never delivered later by a peer.

@@ -656,7 +656,7 @@ fn fs_opening_the_store_leaves_the_log_and_a_tmp_alone() {
     std::fs::write(&tmp, vec![0x22u8; 45]).unwrap();
     drop(crate::store::FsStore::open(&root).unwrap());
     drop(crate::store::FsStore::open_with_object_cap(&root, Some(10)).unwrap());
-    drop(crate::store::FsStore::open_for_worker(&root, None).unwrap());
+    drop(crate::store::FsStore::open_for_worker(&root, None, None).unwrap());
     assert_eq!(std::fs::read(&log).unwrap(), vec![0x11u8; 123], "the log is as it was");
     assert_eq!(std::fs::read(&tmp).unwrap(), vec![0x22u8; 45], "the tmp is as it was");
 }

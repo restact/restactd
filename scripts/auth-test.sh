@@ -645,7 +645,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
   local l; l="$(curl -gs "$B/operations" | tr -d ' \n')"
   [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous GET /operations is empty" || bad "[$lbl] anonymous GET /operations wanted empty, got '$l'"
   # alice's real operation is the realistic leak target.
-  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)"
+  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)"
   [ -n "$opid" ] && ok "[$lbl] alice's respond-async still yields an operation ($opid)" || bad "[$lbl] alice's respond-async yielded no operation id"
   code "[$lbl] alice polls her op" 200 "${AH[@]}" "$B/operations/$opid"
   body "[$lbl] alice lists her op" "$opid" "${AH[@]}" "$B/operations"

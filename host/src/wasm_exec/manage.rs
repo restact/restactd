@@ -513,6 +513,7 @@ impl WasmtimeExecutor {
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
             &crate::store::StampCtx { via, rollback_of: None },
         );
+        crate::http_verb::stamp_record(&mut rec);
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
@@ -698,11 +699,6 @@ impl WasmtimeExecutor {
     /// Debit a tenant's quota by `fuel` compute units (and one invocation).
     pub fn quota_debit(&self, principal: &str, fuel: u64) {
         self.ctx.quotas.debit(principal, fuel);
-    }
-
-    /// Would storing `additional` blob bytes exceed `principal`'s storage quota?
-    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
     }
 
     /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
