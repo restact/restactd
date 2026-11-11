@@ -320,7 +320,7 @@ async fn an_async_start_settles_with_the_refusal_when_the_switch_is_off() {
         let off = open(p.store.clone(), false);
         let r = send(&off, "POST", &format!("/v1/{}", p.action), &p.tok, "application/json", b"{}".to_vec(), &[("prefer", "respond-async")]).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "[{}] {}", be.name, r.text);
-        let id = r.json["callId"].as_str().expect("callId").to_string();
+        let id = r.json["name"].as_str().and_then(|n| n.strip_prefix("operations/")).expect("name").to_string();
         let mut done = Value::Null;
         for _ in 0..300 {
             let o = send(&off, "GET", &format!("/operations/{id}"), &p.tok, "application/json", Vec::new(), &[]).await;
