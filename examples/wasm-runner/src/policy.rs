@@ -4,9 +4,9 @@
 //! holds this copy and restactd's to the same verdicts.
 use wasmparser::{Encoding, Parser, Payload};
 
-use crate::codes::{err, forbidden, invalid_with, Failure, INVALID_COMPONENT};
+use crate::codes::{forbidden, invalid_with, Failure};
 #[cfg(test)]
-use crate::codes::DISALLOWED_IMPORT;
+use crate::codes::{DISALLOWED_IMPORT, INVALID_COMPONENT};
 
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] =
     &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
@@ -40,7 +40,7 @@ pub fn walk(bytes: &[u8]) -> Result<Walk, Failure> {
         match payload.map_err(bad)? {
             Payload::Version { encoding, .. } => {
                 if first && encoding != Encoding::Component {
-                    return Err(err(INVALID_COMPONENT, "not a component"));
+                    return Err(invalid_with(PARSE_FAILED, "attempted to parse a wasm module with a component parser"));
                 }
                 first = false;
             }
@@ -189,4 +189,3 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?} in {:?}", e.message);
     }
 }
-
