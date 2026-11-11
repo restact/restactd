@@ -115,10 +115,16 @@ fn an_unknown_member_or_version_of_a_host_interface_is_refused_naming_the_instan
         let msg = both_refuse(label, &fixtures::verb_component(import), "disallowed-import");
         assert!(msg.contains(instance), "{label}: the message does not name {instance}: {msg}");
     }
-    // The control: the same shape with the members the host does have links.
-    both_accept("host with its real member", &fixtures::verb_component(
-        r#"(import "rest-act:plugin/host@0.1.0" (instance (export "log" (func (param "level" string) (param "message" string)))))"#,
-    ));
+    // The control: the same shape with the member the host does have, `log` taking its log-level enum.
+    both_accept(
+        "host with its real member",
+        &fixtures::verb_component(
+            r#"(import "rest-act:plugin/host@0.1.0" (instance
+                 (type $l (enum "trace" "debug" "info" "warn" "error"))
+                 (export "log-level" (type $ll (eq $l)))
+                 (export "log" (func (param "level" $ll) (param "message" string)))))"#,
+        ),
+    );
 }
 
 /// The inner WASI shim is typed in the runtime and compiler builds only once the WASI work lands, so
