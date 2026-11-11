@@ -313,6 +313,10 @@ mod http_verb_deploy_tests;
 #[cfg(test)]
 mod http_verb_off_switch_tests;
 
+// Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
+#[cfg(test)]
+mod http_verb_discovery_tests;
+
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
 mod requires_features_1159_tests;
