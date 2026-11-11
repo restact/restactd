@@ -19,6 +19,8 @@ DATA_VOL   ?= restact-data
 CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
+WR_MANIFEST := examples/wasm-runner/Cargo.toml
+WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
@@ -53,6 +55,23 @@ build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-
 .PHONY: build-py-runner
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
 	./scripts/build-py-runner.sh
+
+.PHONY: build-wasm-runner
+build-wasm-runner: ## Build the wasm-runner pair (compiler + runtime components, ADR-0162) into examples/wasm-runner/target/wasm-runner/
+	./scripts/build-wasm-runner.sh
+
+.PHONY: test-wasm-runner
+test-wasm-runner: build-wasm-runner ## wasm-runner: native unit tests under both feature sets, then the harness against the built pair
+	cargo test --locked --manifest-path $(WR_MANIFEST)
+	cargo test --locked --manifest-path $(WR_MANIFEST) --no-default-features
+	cargo test --locked --manifest-path $(WR_HARNESS_MANIFEST)
+
+.PHONY: clippy-wasm-runner
+clippy-wasm-runner: ## Clippy (warnings are errors) on the wasm-runner, native and wasm32-wasip2, both feature sets
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --all-targets -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --all-targets --no-default-features -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --lib --target wasm32-wasip2 -- -D warnings
+	cargo clippy --locked --manifest-path $(WR_MANIFEST) --lib --target wasm32-wasip2 --no-default-features -- -D warnings
 
 .PHONY: build-runners
 build-runners: build-js-runner build-py-runner ## Build both scripting-tier runners
@@ -150,6 +169,7 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny --manifest-path $(PY_MANIFEST) --target wasm32-wasip2 --config deny.toml check
 	cargo deny --manifest-path $(PY_MANIFEST) --target x86_64-unknown-linux-gnu --config deny.toml check
 	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
+	cargo deny --manifest-path $(WR_MANIFEST) --target wasm32-wasip2 --config deny.toml check
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
@@ -373,6 +393,10 @@ STATIC_GATES += check-c4
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
+
+# Separate prerequisite lines keep the long `ci:` and `clippy-guests` recipes untouched.
+clippy-guests: clippy-wasm-runner
+ci: test-wasm-runner
 
 .PHONY: ci
 ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg

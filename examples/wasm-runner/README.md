@@ -1,0 +1,27 @@
+# wasm-runner
+
+The trusted runner for compiled Wasm verbs (ADR-0162). One crate builds two components:
+
+| Build | Cargo features | Frame mode | Does |
+|---|---|---|---|
+| compiler | default (`compiler`, Cranelift) | `0x02` VALIDATE | Checks the imports, compiles the component to a Pulley artifact, returns an envelope. |
+| runtime | `--no-default-features` | `0x01` RUN | Hash-checks the artifact, deserializes it, and runs the verb under fuel and memory limits. |
+
+Each build answers `internal` ("unsupported frame mode") to the other's mode.
+
+## Build and test
+
+```sh
+make build-wasm-runner     # examples/wasm-runner/target/wasm-runner/{wasm_compiler,wasm_runner}.wasm
+make test-wasm-runner      # native unit tests under both feature sets, then the harness
+make clippy-wasm-runner
+```
+
+`wasm-runner.json` holds the engine settings, limits, frame constants and feature lists. Unit tests
+fail when the code and the file disagree, and the harness reads the same file.
+
+## Where the unsafe is
+
+`unsafe_code` is denied crate-wide, with two file-level allows: `src/artifact.rs` (the one
+`Component::deserialize`, after the artifact's sha256 matches the frame's) and `src/platform.rs`
+(the custom-platform C API and the component export glue). `make check-unsafe` holds that count.
