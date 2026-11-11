@@ -593,10 +593,10 @@ impl WasmtimeExecutor {
     ///
     /// **Fail-closed (SEC-2):** the cascade is NOT an authority escalation. Before
     /// removing anything it verifies `principal` may delete EVERY anchored definition
-    /// — the same `write` authority a direct `DELETE :verb/code` requires — and
-    /// refuses the whole delete (`Forbidden`) if any verb is not the caller's to
-    /// remove. So an object owner cannot cascade away a foreign-owned verb that the
-    /// per-verb policy would otherwise protect. The check + the cascade + the data
+    /// — the same `manage` (owner-only) authority a direct `DELETE :verb/code`
+    /// requires (ADR-0060 D3) — and refuses the whole delete (`Forbidden`) if any
+    /// verb is not the caller's to remove. So an object owner cannot cascade away a
+    /// verb they do not own. The check + the cascade + the data
     /// delete all run under the object's per-key lock, so the decision can't race a
     /// concurrent mutation (SEC-6 / TOCTOU). A deploy of a definition anchored at this
     /// object, under a coupled object-binding mode, takes the same object lock
@@ -751,7 +751,7 @@ impl WasmtimeExecutor {
                         }
                         return Err(InvokeError::Forbidden(format!(
                             "object '{object_path}' carries a verb ('{route}') you may not manage, so you may not remove it; \
-                             delete or reassign it before deleting the object"
+                             its owner must remove it before the object can be deleted"
                         )));
                     }
                 }

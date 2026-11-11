@@ -156,4 +156,4 @@ before this node has loaded it. Detail: [ADR-0118](0118-ancestor-claims-and-verb
 The fail-closed precheck asks for `manage` on each anchored definition, the owner-only authority
 [ADR-0060](0060-verb-redeploy-write-acl.md) D3 puts on a direct `DELETE :verb/code`. Asking for `write`
 let a `write` grantee of a verb remove it by deleting the object, which direct removal refuses. The
-text above that says `write` was wrong.
+design point above is corrected to `manage`.
