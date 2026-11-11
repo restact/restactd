@@ -5097,6 +5097,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
             limits: Limits::default(),
@@ -5660,6 +5661,7 @@ mod tests {
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -8132,6 +8134,12 @@ mod tests {
         fail_ondelete: bool,
     }
     impl crate::events::EventTransport for BoundaryProbe {
+        fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
+            false
+        }
         fn publish(&self, topic: &str, name: &str, _data: &str, _read: Option<&crate::policy::PreDeleteRead>) -> u64 {
             let existed = !crate::store::Store::get_attrs(&*self.store, topic).expect("probe read").is_empty();
             let mut seen = self.seen.lock().unwrap();
@@ -8406,6 +8414,12 @@ mod tests {
     /// A transport that records nothing (seq 0 for every publish).
     struct FailingTransport;
     impl crate::events::EventTransport for FailingTransport {
+        fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
+            false
+        }
         fn publish(&self, _t: &str, _n: &str, _d: &str, _r: Option<&crate::policy::PreDeleteRead>) -> u64 {
             0
         }
@@ -9098,6 +9112,7 @@ mod tests {
 
     fn r2i1_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),

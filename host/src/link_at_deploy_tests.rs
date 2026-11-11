@@ -154,6 +154,7 @@ fn unlinkable() -> Vec<(&'static str, Vec<u8>, &'static str)> {
 
 pub(crate) fn opts(kind: VerbKind, grant_compose: bool, grant_data: bool) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind,
         limits: Limits::default(),
         allowed_calls: HashSet::new(),

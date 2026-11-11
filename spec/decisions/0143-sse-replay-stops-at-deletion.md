@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0143 — SSE replay stops at a deletion (restactd#983)
 
-Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a durable filesystem bus can fail, so its deletion boundary fails closed too (D3); replay and the `gap` count stop at a per-topic deletion floor (D1 to D5), and live delivery, subscriptions and the isolation republish will stop at it (D6 to D8, pending), closing the Residual risk below except what ADR-0156 keeps.
+Amended by [ADR-0156](0156-deletion-floor-beyond-replay.md): a durable filesystem bus can fail, so its deletion boundary fails closed too (D3); replay and the `gap` count stop at a per-topic deletion floor (D1 to D5), and live delivery, subscriptions and the isolation republish stop at it too (D6 to D8), closing the Residual risk below except what ADR-0156 keeps.
 
 Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): replay also stops at an authorization change, and a cursor resume that loses events to it gets a gap without `missed`.
 

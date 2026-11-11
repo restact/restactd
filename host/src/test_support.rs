@@ -265,6 +265,12 @@ impl crate::events::EventTransport for OrderProbe {
     fn replay_mark(&self) -> Option<(String, u64)> {
         Some(("test".to_string(), 0))
     }
+    fn deleted_since(&self, _topics: &[String], _mark: u64) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn deleted_after(&self, _topic: &str, _seq: u64) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

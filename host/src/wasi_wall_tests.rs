@@ -234,6 +234,7 @@ fn instant_poll() -> Vec<u8> {
 
 pub(crate) fn wait_opts() -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 300, ..Limits::default() },
         allowed_calls: Default::default(),

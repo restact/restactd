@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0153 — /mcp facet results follow the declared media type, or the content when none is declared
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's facet result carries `_meta["restact/http-response"]`.
+
 **Status.** Proposed 2026-11-05. **Origin.** restactd#1142, from the review of #1098. **Feature token:** none.
 The normative wording is open as stackumi/restact#91.
 

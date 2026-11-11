@@ -61,11 +61,19 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 }
 
 /// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
-/// `/openapi.json` and the `/mcp` facet's `list_verbs`.
+/// `/openapi.json` and the `/mcp` facet's `list_verbs`. A verb that requires a token this server
+/// does not advertise is left out, the same predicate that answers it `501` (ADR-0161 D3).
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
-    state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
+    let advertised = state.exec.advertised_features();
+    state
+        .exec
+        .descriptors()
+        .into_iter()
+        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
+        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .collect()
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -468,6 +476,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.egress.is_some() {
         features.push("mediated-egress");
     }
+    // HTTP-shaped verbs (ADR-0161 D1): advertised exactly when the switch is on, from the field
+    // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
+    if state.http_verbs.is_some() {
+        features.push(crate::http_verb::TOKEN_HANDLERS);
+    }
     // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
     // independent of `mediated-egress` — a host that links `llm` but
     // registers no embedder route still advertises `llm-connector`, and a
@@ -861,6 +874,7 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
@@ -995,6 +1009,7 @@ mod tests {
 
     fn llm_deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: crate::wasm_exec::VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: Default::default(),
@@ -1097,6 +1112,7 @@ mod tests {
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,

@@ -39,6 +39,7 @@ const RECURSE: &str = r#"(component
 
 fn opts(kind: VerbKind) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind,
         limits: Limits::default(),
         allowed_calls: HashSet::new(),
