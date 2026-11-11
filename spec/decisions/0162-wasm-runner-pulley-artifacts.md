@@ -1,19 +1,21 @@
 ---
-status: proposed
+status: accepted
 summary: >-
   The wasm-runner ships as two wasm32-wasip2 components in the runners tarball: a compiler that checks
   imports and compiles to a pulley32 artifact, and a runner that deserializes only after the artifact's
-  sha256 matches the run header. The outer component boundary is the security boundary. No WIT,
-  schema, registry or feature-token change.
+  sha256 matches the run header, on every run. Pulley (Tier 2) is accepted: the host-bounded outer
+  component is the security boundary. No WIT, schema, registry or feature-token change.
 ---
 # ADR-0162 — The wasm-runner: Pulley artifacts compiled at deploy, and the host contract (restactd#1262)
 
-**Status.** Proposed 2026-11-10. **Feature token:** none; restactd serves nothing new. **Driven by:**
-restactd#1262 and the spike in restactd#1257; stackumi/restact-js#27, which runs uploaded components
-through the pinned runner; Chris Byrd's ruling of 2026-11-10 that this ships before the public
-release and that the `unsafe` deserialize gets a security review. **Amends:** none. It applies the
-order of ADR-0119 (verify, then deserialize) and its counted-allow guard, ADR-0024's runner frame and
-ADR-0147's runner-code rule, without changing them.
+**Status.** Accepted 2026-11-11; proposed 2026-11-10. Nathan Byrd's answers for restact-js on
+restactd#1262, posted 2026-11-11, decided M1 and Q1 to Q5 (see Questions decided). **Feature
+token:** none; restactd serves nothing new. **Driven by:** restactd#1262 and the spike in
+restactd#1257; stackumi/restact-js#27, which runs uploaded components through the pinned runner;
+Chris Byrd's ruling of 2026-11-10 that this ships before the public release and that the `unsafe`
+deserialize gets a security review. **Amends:** none. It applies the order of ADR-0119 (verify, then
+deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
+without changing them.
 
 ## Context
 
@@ -28,6 +30,10 @@ Wasmtime did not produce under a compatible engine. The draft already says a ser
 precompiled artifact only if it produced the artifact and verifies its integrity before use, and must
 never run one a client supplied. Pulley is a Tier-2 Wasmtime feature: Wasmtime counts only Tier-1 bugs
 as security vulnerabilities.
+
+A JavaScript host also cannot cap a wasm instance's linear memory from outside, and an in-process
+driver cannot preempt one. Only a worker pool with a deadline, or a platform CPU limit such as
+workerd's, can stop a runaway instance.
 
 ## Decisions
 
@@ -44,14 +50,25 @@ as security vulnerabilities.
   sets, the engine config, the frame versions, the limit ceilings and the runner codes) ship only in
   the `restactd-runners` tarball, under `share/restactd/runners/wasm-runner/`. They are built in their
   own stage of `release/build.Dockerfile` from the pinned Rust image.
+- `SHA256SUMS` lists `wasm-runner.json`, `wasm_compiler.wasm` and `wasm_runner.wasm` by bare file
+  name, in that (byte) order. `sha256sum -c` then passes wherever the directory is vendored, and the
+  sha256 of `SHA256SUMS` pins all three files at once.
+- The two wasm file names are fixed. jco names the core modules it generates after them, so a rename
+  breaks every consumer.
 - restactd does not load the wasm-runner. Its own Wasm verbs keep running natively.
 
 **D2 — The frame.** The ADR-0024 outer frame is unchanged.
 
-- VALIDATE: the script is the component. The result is an envelope: a version byte, the artifact's
+- VALIDATE: the script is the component. The result is one buffer: a version byte, the artifact's
   sha256, the component's top-level import names, then the artifact.
+  - Each import name is the full interface name as the component declares it, version included (for
+    example `wasi:random/random@0.2.6`), in declaration order. A host with no component parser takes
+    its grants from this list (H8).
 - RUN: the script is a versioned header (the expected sha256, fuel, and memory bytes), then the
   artifact. The input follows the frame as the verb's input.
+- The two frames share nothing. The envelope carries the hash, the import list and the artifact
+  together, and the run header carries everything a RUN needs. A host may compile in another isolate
+  or process, or at another time, and nothing in either frame may assume otherwise.
 - A malformed header, or a fuel or memory value outside `[1, 100,000,000,000]` or
   `[64 KiB, 512 MiB]`, answers `internal`.
 
@@ -82,6 +99,10 @@ as security vulnerabilities.
     it.
   - `platform.rs`: the custom-platform C API.
 - `scripts/check-unsafe.sh` counts both allows and the deserialize call.
+- The hash runs on every RUN, next to the deserialize, on the runner's own copy of the bytes. It
+  runs outside inner fuel, so the host's CPU deadline is what covers it.
+- There is no verified cache and no flag to skip the hash. A fresh instance per RUN (H4) cannot
+  remember a result, and a skip flag would let a host reach the deserialize unverified.
 - An integrity failure answers `internal` "artifact integrity check failed". A Wasmtime compatibility
   refusal answers `internal` "artifact incompatible with this runner". No new error code.
 
@@ -111,24 +132,31 @@ as security vulnerabilities.
 
 - H1 MUST keep the uploaded component as the source of truth, and MUST NOT accept an artifact from a
   client, an import, a backup or a restore. A restore drops the artifact cache.
-- H2 MUST key cached artifacts on (component sha256, compiler sha256, runner sha256), and record the
-  artifact's sha256 with the verb, written only from the paired compiler's VALIDATE result.
+- H2 MUST key cached artifacts on the component's sha256 and on a value that fixes both builds:
+  their two sha256s, or the sha256 of the release's `SHA256SUMS`. It records the artifact's sha256
+  with the verb, written only from the paired compiler's VALIDATE result.
 - H3 MUST pass that recorded hash as the run header's expected hash, never a hash computed from the
   bytes being loaded. It MAY also verify the hash before sending the frame.
 - H4 MUST use a fresh runner instance for each RUN and a fresh compiler instance for each VALIDATE,
   never shared across invocations or principals.
 - H5 MUST bind the runner's imports by the verb's recorded grants, run every forwarded call as the
   caller, and deny a withheld capability at its own boundary, as for an interpreted verb.
-- H6 MUST bound the compiler and runner instances with its own CPU deadline and memory cap, and
-  SHOULD set inner fuel below its CPU deadline, using the published calibration.
+- H6 MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its
+  own deadline or the platform's CPU limit), and with a component size cap taken from the published
+  calibration where it cannot. It SHOULD set inner fuel below its CPU deadline, using the published
+  calibration. Untrusted Wasm verbs belong on a host that can preempt.
 - H7 SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame
   as attested by the runner, and pass every other code through its own reserved-code gate.
 - H8 MUST derive grants from the VALIDATE import list after its own state checks.
-- H9 MUST pin both components by sha256 from the release, check them at load, and never patch them.
+- H9 MUST pin both components by sha256 from the release, directly or through the sha256 of
+  `SHA256SUMS`, check them at load, and never patch them.
 - H10 On a re-pin, misses the cache and recompiles from the component. A rewrite of the recorded hash
   that is conditional on the component hash is idempotent, because compiles are deterministic.
 - H11 MUST build the header only from its configuration and the verb record.
-- H12 SHOULD refuse a component above its own size cap before VALIDATE.
+- H12 SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the
+  published compile peaks and its own memory budget.
+- H13 SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves
+  the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
 
 **D9 — Version policy.** The wasm-runner's Wasmtime moves in lockstep with the host's. A static
 release test fails when they differ. A Wasmtime bump re-releases both files, which invalidates every
@@ -137,27 +165,89 @@ cached artifact; consumers recompile on re-pin.
 **D10 — Determinism is a tested property.** Fresh compiler instances with different random seeds and
 clocks must give identical bytes. Cross-host checks belong to consumers.
 
-## Open questions
+**D11 — Pulley is the inner engine.**
 
-Open for maintainer decision; the Decisions above are the recommendations.
+- Pulley is a Wasmtime Tier-2 feature, and Wasmtime issues no advisories for Tier-2 bugs. It is
+  accepted anyway.
+- The draft requires a server to execute the WebAssembly form of a verb, and
+  `restact-conformance --profile core` deploys `demo.wasm` in its setup. Waiting for Tier 1, which
+  has no date, or shipping the tier off by default would leave restact-js unable to pass it.
+- The acceptance rests on H6 as worded. The security boundary is the outer component, held by H4 to
+  H6, and not the inner sandbox.
+- restact-js states the tier and the boundary in its runner README and SECURITY.md.
+- We follow Pulley's tier and its fixes at each Wasmtime bump.
 
-- **M1:** accept Pulley (Wasmtime Tier 2) as the inner engine, or wait for Tier 1, or ship it marked experimental.
-- **Q1 (restact-js):** does it need the import list from VALIDATE, or does it already parse imports?
-- **Q2:** what inner memory ceiling does it plan under the 128 MB isolate?
-- **Q3:** is an in-runner hash of each artifact on every invocation acceptable, or does it want a per-isolate verified cache?
-- **Q4:** are the file names and the subdirectory under `share/restactd/runners/` fine for its `vendor/` pin layout?
-- **Q5:** will it compile in a separate isolate?
+**D12 — Memory, and what bounds it.**
+
+- During a RUN, the runner's linear memory holds:
+  - the frame (header, artifact and input), copied in by the canonical ABI. It lives for the whole
+    RUN, because the input is passed on from it.
+  - Wasmtime's own copy of the artifact. `Component::deserialize` copies the slice into a buffer it
+    owns, rounded up to the 64 KiB page, and keeps it for the component's life (Wasmtime 50.0.1:
+    `src/runtime/component/component.rs:242-244`, `src/engine.rs:945-958`,
+    `src/runtime/vm/mmap_vec.rs:142-149`, `src/runtime/code_memory.rs:23-24`).
+  - the inner linear memory, up to the header's cap. The input is copied into it when the inner
+    `invoke` is called, so that copy counts against the cap.
+  - the Pulley stack, and the engine, store and instance.
+  - the result, copied out of inner memory, and then out again to the host.
+- Linear memory never shrinks, so an instance's peak is the sum of what was live at once. A host that
+  builds the frame in place holds the artifact three times (its frame, the runner's copy, Wasmtime's
+  copy) and the input twice outside the inner memory.
+- The runtime build declares a maximum linear memory of 512 MiB plus the measured overhead, because
+  a host may allow the header's full 512 MiB. A JavaScript host cannot cap an instance from outside,
+  so this maximum and the platform's own limit are what bound an escaped verb.
+- The compiler build declares no maximum. Its peak grows with the component's size, so a host bounds
+  it with the size cap (H6, H12).
+- restact-js plans 32 MiB on workerd and 512 MiB on Node, with 32 MiB as the default (H13).
+
+**D13 — The published calibration.** H6 and H12 depend on numbers, so each release of the pair
+publishes them in `docs/reference/wasm-runner.md`:
+
+- compile time and peak memory against component size, at enough sizes to fit a line, so a host can
+  set its size cap from a memory budget
+- the in-runner hash cost in ms per MiB of artifact, on Node 22 and on workerd
+- inner fuel per second on native Wasmtime, Node 22 and workerd
+- a workerd RUN at 32 MiB inner memory with a 12 MiB input and a 1 MiB component
+
+The linear-memory peaks do not depend on the engine that runs the components. Peak isolate memory on
+Cloudflare's own platform can only be measured there; where it comes from elsewhere, the reference
+says so.
+
+## Questions decided
+
+- **M1, Pulley:** accepted (D11), on the condition of H6's wording.
+- **Q1, the import list:** the runner returns it, as full names with versions as declared (D2).
+- **Q2, the memory ceiling:** 32 MiB by default, as on restactd (H13); the ceiling is the host's
+  (D12).
+- **Q3, the per-run hash:** on every RUN, outside inner fuel, with no cache and no skip flag (D5).
+- **Q4, the layout:** as proposed, with bare names in `SHA256SUMS` and fixed wasm names (D1).
+- **Q5, where VALIDATE runs:** neither frame assumes a shared isolate or instance (D2).
 
 ## Alternatives considered
 
 - **Amend ADR-0119.** Lost: different owner, trust root, engine and boundary, and part of this is a
   contract for other hosts.
+- **Wait for Pulley to reach Tier 1.** Lost: there is no date, and restact-js would ship with no Wasm
+  tier and fail the conformance core profile.
+- **Ship the tier off by default, or marked experimental.** Lost: a default deployment fails the same
+  profile, and the boundary is the same either way.
+- **A host memory cap on both instances** (the proposed H6). Lost: a JavaScript host cannot cap a
+  wasm instance's linear memory from outside. The runner's declared maximum, the size cap and the
+  platform's limit take its place.
 - **An HMAC-sealed artifact with a host key in the frame.** Self-authenticating in a cache, and it
   needs no record rewrite at re-pin. Lost: it brings a secret into a guest, Workers would need key
   management, and determinism already makes re-pin rewrites cheap and idempotent.
 - **A hash check by the host only.** Lost: restact-js cannot hash synchronously in its in-process
   child (WebCrypto is async), and a host that skips the check would reach the `unsafe` directly. A
   host may still check as well.
+- **A per-isolate verified cache, or a header flag that skips the hash.** Lost: a fresh instance per
+  RUN cannot hold a cache, and a skip flag lets a host reach the deserialize unverified.
+- **Deserialize in place (`Component::deserialize_raw`).** It saves one copy of the artifact. Lost:
+  it adds a second `unsafe` precondition that the hash does not cover (the bytes must outlive the
+  component and never change), and the guard refuses it.
+- **Import names with versions stripped.** Lost: a host without a parser could not recover the
+  declared names, and H8 needs them.
+- **`SHA256SUMS` with directory paths.** Lost: `sha256sum -c` fails in a vendored copy.
 - **Artifacts from restactd's native engine (`host/cwasm`).** Impossible: its Cargo features (`gc`,
   `async`) and target make artifacts that Pulley32 runners refuse, and native code cannot run in a
   JavaScript host.
@@ -183,6 +273,8 @@ Open for maintainer decision; the Decisions above are the recommendations.
 - The runners tarball grows by about 6 MB. The release build gains a Docker stage, two
   link-time-optimized Wasmtime builds.
 - Every Wasmtime bump re-releases the pair, and consumers re-pin and recompile.
+- A consumer that pins the sha256 of `SHA256SUMS` re-pins when `wasm-runner.json` alone changes.
+- Each release of the pair carries a calibration (D13).
 - CI gains the wasm-runner's clippy, unit and harness tests, gated on changed paths and run nightly.
 - A new host interface in `HOST_INTERFACES` cannot land until the vector says whether the
   wasm-runner forwards it.
@@ -203,16 +295,26 @@ Host-side and channel-neutral for restactd:
 - **Pulley is Tier 2.** Wasmtime will not issue advisories for Pulley bugs. A Cranelift or Pulley bug
   that escapes the inner sandbox controls one runner instance, bounded by H4 to H6. We follow
   Pulley's tier and its fixes at each Wasmtime bump.
+- **A host that cannot preempt.** An escaped verb runs until the platform stops it: workerd's CPU
+  limit, or nothing on an in-process driver (Deno, Bun, or Node without a worker pool). The size cap
+  bounds the compile, not an escaped run. That is why untrusted Wasm verbs belong on a host that can
+  preempt.
+- **No outside memory cap on a JavaScript host.** The runner's declared maximum bounds an escaped
+  verb, and on workerd the isolate's own limit is lower and stops it first.
 - **The custom platform's memory functions.** They must use matching layouts. They are reviewed and
-  exercised by the tests.
+  exercised by the tests. Wasmtime's read-only freeze of its artifact copy is also a no-op there;
+  Wasmtime treats that freeze as defense in depth (`src/runtime/code_memory.rs:443-448`).
 - **An escaped inner verb can forge runner codes**, and use CPU up to the host's outer limit.
-- **Hashing an artifact costs time on every invocation**, measured and published.
+- **Hashing costs time on every RUN**, outside inner fuel. The published cost per MiB lets a host size
+  its deadline.
 - **The import vector catches only listed names.** A new host interface is forced into it.
 
 ## References
 
-- restactd#1262, restactd#1257, stackumi/restact-js#27, stackumi/restact-js#2 (its ADR 0002)
+- restactd#1262, restactd#1257, restactd#1238, stackumi/restact-js#27, stackumi/restact-js#2 (its
+  ADR 0002), restact-js ADR 0003
 - ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)
+- Wasmtime 50.0.1 source: `Component::deserialize` and `Engine::load_code_bytes`
 - `docs/reference/wasm-runner.md`
