@@ -282,7 +282,7 @@ pub(crate) fn tools_for(
         out.push(
             read_tool(
                 GET_OPERATION,
-                "Reads an async operation's status (GET /operations/<id>), e.g. the `callId` (or the last segment of `statusUrl`) from a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
+                "Reads an async operation's status (GET /operations/<id>), e.g. the last segment of the `name` (`operations/<id>`) in a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
                 props(&[("id", string("The operation id."))]),
                 &["id"],
                 multi_host,

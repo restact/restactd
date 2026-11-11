@@ -149,7 +149,7 @@ paths:
           description: Accepted for asynchronous execution.
           headers:
             Location:
-              description: URL of the operation resource (mirrors statusUrl).
+              description: URL of the operation resource (the operation named in the body).
               schema: { type: string, format: uri-reference }
           content:
             application/json:
@@ -389,11 +389,11 @@ components:
   schemas:
     RestactAsyncAccepted:
       type: object
-      required: [callId, statusUrl]
+      required: [name, done]
       properties:
-        callId: { type: string }
-        statusUrl: { type: string, format: uri-reference }
-        estimatedDurationSeconds: { type: number, minimum: 0 }
+        name: { type: string }
+        done: { const: false }
+        metadata: { type: object }
     RestactObjectPolicy:
       type: object
       description: >-

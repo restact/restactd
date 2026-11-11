@@ -81,6 +81,7 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod http_verb;
 mod install_layout;
 mod invoke;
 mod runner_pin;
@@ -308,6 +309,14 @@ mod core_rules_1092_tests;
 // #1153: an unrecognised deploy parameter is refused 400 invalid-input.
 #[cfg(test)]
 mod strict_deploy_params_1153_tests;
+
+// The HTTP-verb switches, the ceiling, the deployment record and the deploy parameters.
+#[cfg(test)]
+mod http_verb_deploy_tests;
+
+// The stamped `requires`, the off switch and the boot lines.
+#[cfg(test)]
+mod http_verb_off_switch_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
@@ -1907,6 +1916,16 @@ async fn serve(
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
+    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
+        Ok(c) => c,
+        Err(e) => {
+            // The release gate's refusal is already a whole `fatal:` line.
+            let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            std::process::exit(1);
+        }
+    };
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -2320,6 +2339,7 @@ async fn serve(
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
         egress,
+        http_verbs,
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before

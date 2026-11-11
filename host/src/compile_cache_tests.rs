@@ -58,6 +58,7 @@ fn wc_bytes() -> Option<Vec<u8>> {
 
 fn opts() -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits::default(),
         allowed_calls: HashSet::new(),
