@@ -531,6 +531,7 @@ impl ProcessExecutor {
         // Taken before the worker exists: a topic deleted after this point may be one the worker wrote to
         // before or after the delete, and only the parent can tell its republish apart (ADR-0156 D8).
         let spawn_mark = self.inner.event_bus().deletion_mark();
+        let floor_mark = self.inner.event_bus().dispatch_mark();
         let mut cmd = self.worker_command();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -767,7 +768,7 @@ impl ProcessExecutor {
                     continue;
                 }
                 let floor_moved = match self.inner.replay_floor_marked(topic) {
-                    Ok(f) => f.is_some_and(|f| f >= spawn_mark),
+                    Ok(f) => f.is_some_and(|f| f >= floor_mark),
                     Err(_) => true,
                 };
                 if floor_moved {

@@ -1214,6 +1214,17 @@ impl EventBus {
         self.seq.load(Ordering::SeqCst).max(self.head.load(Ordering::SeqCst))
     }
 
+    /// The seq a worker's run is dated against for the authorization floor (ADR-0158 D7): a floor at or above
+    /// it was stamped after the dispatch. In-process the counter moves past every earlier stamp first, so a
+    /// change committed just before the dispatch, with no event since, reads as below it; with a transport the
+    /// cluster's own high-water is read, where that case reads as above (a gap, never a leak).
+    pub fn dispatch_mark(&self) -> u64 {
+        if self.transport.get().is_none() && !self.is_capturing() {
+            return self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        self.replay_mark().map_or_else(|| self.deletion_mark(), |m| m.1)
+    }
+
     /// Raise the locally known head, so a node that starts on a long log does not read its history as new.
     #[cfg(feature = "postgres")]
     pub fn note_head(&self, seq: u64) {
