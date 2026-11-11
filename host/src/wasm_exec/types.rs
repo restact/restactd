@@ -253,6 +253,39 @@ pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
 /// Cap, in characters, on the whole `invalid-component` problem `detail` (lead included).
 pub const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
 
+/// The longest import name a `DisallowedImport` rendering quotes.
+pub(crate) const DISALLOWED_IMPORT_NAME_CAP: usize = 256;
+
+/// Text an upload controls, made safe to quote in a problem detail or a log line: invisible
+/// formatting characters (bidi controls, zero-width characters, tags) are dropped, control
+/// characters and the line and paragraph separators become a space, runs of spaces collapse,
+/// and the result is cut on a character boundary with an ellipsis to at most `budget` chars.
+pub(crate) fn clean_untrusted_text(raw: &str, budget: usize) -> String {
+    let mut text = String::new();
+    for c in raw.chars() {
+        if crate::auth::is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
+            continue;
+        }
+        let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
+        if c == ' ' && text.ends_with(' ') {
+            continue;
+        }
+        text.push(c);
+    }
+    if text.chars().count() > budget {
+        let mut cut: String = text.chars().take(budget.saturating_sub(1)).collect();
+        cut.push('\u{2026}');
+        cut
+    } else {
+        text
+    }
+}
+
+/// An import name as quoted in a `disallowed-import` detail, cleaned by [`clean_untrusted_text`].
+pub(crate) fn clean_import_name(name: &str) -> String {
+    clean_untrusted_text(name, DISALLOWED_IMPORT_NAME_CAP)
+}
+
 impl DeployError {
     /// An `InvalidComponent` built from a wasmtime parse or validation error, so the refusal
     /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
@@ -267,26 +300,9 @@ impl DeployError {
     /// error) and the verb-world check at deploy.
     pub(crate) fn invalid_component(context: &str, e: &dyn std::fmt::Display) -> Self {
         // `{:#}` renders the whole chain on both anyhow and wasmtime errors.
-        let mut text = String::new();
-        for c in format!("{e:#}").chars() {
-            if crate::auth::is_format_char(c) || matches!(c as u32, 0x2060..=0x206F | 0xE0000..=0xE007F) {
-                continue;
-            }
-            let c = if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c };
-            if c == ' ' && text.ends_with(' ') {
-                continue;
-            }
-            text.push(c);
-        }
         let budget = INVALID_COMPONENT_DETAIL_CAP
             .saturating_sub(INVALID_COMPONENT_LEAD.chars().count() + context.chars().count());
-        let body = if text.chars().count() > budget {
-            let mut cut: String = text.chars().take(budget.saturating_sub(1)).collect();
-            cut.push('\u{2026}');
-            cut
-        } else {
-            text
-        };
+        let body = clean_untrusted_text(&format!("{e:#}"), budget);
         DeployError::InvalidComponent(format!("{context}{body}"))
     }
 }
@@ -295,7 +311,7 @@ impl std::fmt::Display for DeployError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeployError::InvalidComponent(m) => write!(f, "invalid component: {m}"),
-            DeployError::DisallowedImport(i) => write!(f, "disallowed import: {i}"),
+            DeployError::DisallowedImport(i) => write!(f, "disallowed import: {}", clean_import_name(i)),
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
             DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),

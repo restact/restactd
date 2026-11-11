@@ -1624,7 +1624,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
             StatusCode::FORBIDDEN,
             "disallowed-import",
-            format!("module imports forbidden interface '{bad}'"),
+            format!("module imports forbidden interface '{}'", crate::wasm_exec::clean_import_name(&bad)),
             &p.verb,
         ),
         Err(GateOrDeploy::Deploy(DeployError::Io(e))) => {
@@ -2176,7 +2176,7 @@ fn property_op_locked(
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
                     StatusCode::FORBIDDEN,
                     "disallowed-import",
-                    format!("module imports forbidden interface '{b}'"),
+                    format!("module imports forbidden interface '{}'", crate::wasm_exec::clean_import_name(&b)),
                     route,
                 ),
                 Some(Err(DeployError::Io(e))) => {
@@ -2506,7 +2506,7 @@ fn property_op_locked(
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
                     StatusCode::FORBIDDEN,
                     "disallowed-import",
-                    format!("module imports forbidden interface '{b}'"),
+                    format!("module imports forbidden interface '{}'", crate::wasm_exec::clean_import_name(&b)),
                     route,
                 ),
                 Some(Err(DeployError::Io(e))) => store_error_problem("roll back", &e, route),
