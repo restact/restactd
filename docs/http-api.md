@@ -8,6 +8,8 @@ document, `/openapi.json` and `/operations` at the root, `/mcp` when `RESTACT_MC
 operator routes under `/admin` when their variables are set, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
 curated in-repo documentation.
 
+> **Base URL.** Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty). Append a path to the base as text, and resolve `Location` (the one on a `202` too) and `service.openapi` against the URL of the request that returned them.
+
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
 > `-g` (globoff) or URL-encode them as `%7Bid%7D`, or curl mangles the path.
 
@@ -608,7 +610,7 @@ learn it from `OPTIONS` (the `Allow` header) and the discovery manifest, never b
 
 ## Discovery
 
-Clients never assume a feature; they ask. Every path in this reference is relative to the server's base URL, which may carry a path prefix (restactd's is empty): append a path to the base as text, and resolve `Location` and `service.openapi` against the URL of the request that returned them.
+Clients never assume a feature; they ask.
 
 ```sh
 GET /.well-known/restact          # the discovery manifest

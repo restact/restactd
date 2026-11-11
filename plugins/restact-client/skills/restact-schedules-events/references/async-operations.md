@@ -1,7 +1,8 @@
 # Async operations (feature `async-operations`)
 
 A long-running invocation returns **`202 Accepted`** with
-`Location: /operations/{id}` instead of a body. The operation resource is
+`Location: /operations/{id}` instead of a body (under a server's path prefix the
+value carries it, `/restact/operations/{id}`; resolve it, don't join it to the base). The operation resource is
 AIP-151-shaped:
 
 ```sh

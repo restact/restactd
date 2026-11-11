@@ -2,9 +2,12 @@
 # watch-operation.sh — poll a REST:ACT async operation until it settles.
 #
 #   watch-operation.sh <base-url> <operation> [options]
-#     <operation>        an id, `/operations/<id>` path, or full URL
-#                        (i.e. whatever the 202 Location header gave you)
-#     --token <t>        bearer token (default: $RESTACT_TOKEN if set)
+#     <operation>        the 202 Location header exactly as received (a path such as
+#                        /restact/operations/<id> already carries the server's prefix, or a
+#                        full URL), or a bare operation id
+#     <base-url>         the server's base URL; it may carry a path prefix
+#     --token <t>        bearer token (default: $RESTACT_TOKEN if set); sent only to the
+#                        base URL's own origin
 #     --timeout <secs>   give up after this long (default 120)
 #     --interval <secs>  poll interval (default 2)
 #
@@ -29,15 +32,24 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# A Location is a URI reference: resolve it against the request URL (RFC 3986 section 5),
+# not by joining text. A path starting with / replaces the path of the base, so the prefix
+# is the server's to write; an absolute URL is used as given.
+origin_of() { printf '%s\n' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://[^/?\#]*).*#\1#' | tr 'A-Z' 'a-z'; }
+BASE_ORIGIN="$(origin_of "$BASE")"
 case "$OP" in
   http://*|https://*) URL="$OP" ;;
-  /operations/*) URL="$BASE$OP" ;;
+  //*) URL="${BASE%%://*}:$OP" ;;
+  /*) URL="$BASE_ORIGIN$OP" ;;
   operations/*) URL="$BASE/$OP" ;;
   *) URL="$BASE/operations/$OP" ;;
 esac
 
 ARGS=(-gsS --max-time 30)
-[ -n "$TOKEN" ] && ARGS+=(-H "Authorization: Bearer $TOKEN")
+# The token goes only to the server it was issued for, never to another origin a Location names.
+if [ -n "$TOKEN" ] && [ "$(origin_of "$URL")" = "$BASE_ORIGIN" ]; then
+  ARGS+=(-H "Authorization: Bearer $TOKEN")
+fi
 
 deadline=$(($(date +%s) + TIMEOUT))
 while :; do

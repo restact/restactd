@@ -4,6 +4,9 @@ Distilled from the reference host's `docs/http-api.md`. Everything here is
 feature-gated: confirm the relevant token in `service.features` (see
 `discovery.md`) before relying on an endpoint.
 
+Every path here is relative to the base URL you were given, which may carry a path
+prefix. Append it as text; resolve `Location` and `service.openapi` against the request URL.
+
 All API routes live under `/v1`. Always pass `curl -g` (globoff) when a route
 contains literal `{id}` braces, or percent-encode them (`%7Bid%7D`).
 
@@ -111,8 +114,6 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501`.
 
 ## Discovery & health
-
-Every path in this sheet is relative to the base URL you were given, which may carry a path prefix. Append it as text; resolve `Location` and `service.openapi` against the request URL.
 
 | What | Request |
 |---|---|

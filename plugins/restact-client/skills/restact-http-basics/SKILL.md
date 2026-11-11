@@ -116,7 +116,7 @@ Non-negotiables:
 - Invocation **resolves up the path**: invoking `docs/42:ping` searches
   `docs/42`, then `docs`, then the root — first match runs, bound to `docs/42`.
 - A `202` response is an async operation: poll the `Location` header
-  (`/operations/{id}`) — `../restact-schedules-events/scripts/watch-operation.sh`
+  (a reference, resolved against the base URL) — `../restact-schedules-events/scripts/watch-operation.sh`
   does this.
 - Verb output `Content-Type` is whatever the verb declared as `produces`.
 
