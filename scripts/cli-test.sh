@@ -314,9 +314,13 @@ def disc_doc():
         feats.append("verb-http-handler")
         doc["service"]["httpVerbs"] = {"requestHeaders": ["x-delivery-id", "x-event-type"]}
         recv, feed = fn("hooks:recv", "action"), fn("hooks:feed", "function")
-        recv["verb"]["httpVerb"] = {"requestHeaders": ["x-event-type", "x-delivery-id"], "produces": ["text/plain"], "redirects": "none"}
+        recv["verb"]["httpVerb"] = {"requestHeaders": ["x-event-type", "x-delivery-id"], "produces": ["text/plain"], "redirects": "same-origin"}
         feed["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["application/json"], "redirects": "same-origin"}
-        doc["verbs"] += [recv, feed]
+        # quiet admits no redirect; form declares the two fields the CLI also sets itself.
+        quiet, form = fn("hooks:quiet", "action"), fn("hooks:form", "action")
+        quiet["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["text/plain"], "redirects": "none"}
+        form["verb"]["httpVerb"] = {"requestHeaders": ["content-type", "accept", "idempotency-key"], "produces": ["text/plain"], "redirects": "none"}
+        doc["verbs"] += [recv, feed, quiet, form]
     return doc
 def resp_spec():
     # $CTRL.resp: STATUS<TAB>CONTENT-TYPE<TAB>LOCATION<TAB>BODY for the next verb calls; a content type of "-"
@@ -342,7 +346,8 @@ def read_body(h):
 def record(h, port, body):
     u = urlsplit(h.path)
     rec = {"port": port, "method": h.command, "path": u.path, "query": parse_qs(u.query, keep_blank_values=True),
-           "headers": {k.lower(): v for k, v in h.headers.items()}, "len": len(body),
+           "headers": {k.lower(): v for k, v in h.headers.items()},
+           "hn": {k.lower(): sum(1 for x, _ in h.headers.items() if x.lower() == k.lower()) for k in h.headers.keys()}, "len": len(body),
            "sha": hashlib.sha256(body).hexdigest(), "body": base64.b64encode(body).decode()}
     with lock:
         with open(rlog, "a") as f:
@@ -1135,6 +1140,7 @@ r = recs[0] if op == "first" else recs[-1]
 if field == "path": v = r["path"]
 elif field.startswith("q:"): v = (r["query"].get(field[2:]) or [None])[0]
 elif field.startswith("h:"): v = r["headers"].get(field[2:])
+elif field.startswith("hn:"): v = r["hn"].get(field[3:], 0)
 elif field == "body": v = base64.b64decode(r["body"]).decode("utf-8", "replace")
 else: v = r.get(field)
 print("<none>" if v is None else v)' "$RLOG" "$P1" "$@"
@@ -2336,6 +2342,7 @@ cli deploy "$T7/v.js" --verb hooks:recv --http --redirects bogus;               
 cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'not a name';    own_usage "--request-header with a space is refused locally"
 cli deploy "$T7/v.js" --verb hooks:recv --http --request-header $'x-a\r\nx-b: 1'; own_usage "--request-header with a line break is refused locally"
 cli deploy "$T7/v.js" --verb hooks:recv --http --http-produces 'text/csv,text/html'; own_usage "--http-produces takes one media type per flag"
+cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'x-*';            own_usage "--request-header with a '*' is refused locally, as the host does"
 cli deploy "$T7/v.js" --verb hooks:recv --update --http;                         own_usage "--update with --http is refused (an update replaces only the code)"
 unsent "none of the refused deploys sent a module" POST /v1/modules "$n0"
 
@@ -2465,6 +2472,94 @@ unsent "nothing was sent for either refused call (GET)" GET /v1/hooks:feed "$n1"
 cli call hooks:recv --post --input x --header x-event-type=pushed
 rc_is "--post with a declared header on a listed verb" 0
 eq "...the declared header is sent" pushed "$(rlast POST /v1/hooks:recv h:x-event-type)"
+
+say "HTTP verbs: --get/--post gives the same answer with and without --header (a 3xx needs the verb's entry)"
+fdisc http; : > "$RLOG"
+fresp 303 text/plain /v1/jobs/9 ""
+cli call hooks:recv --post --input x
+rc_is "--post: a 303 from an HTTP action" 0
+err_has "--post: the Location is on stderr" /v1/jobs/9
+e1="$ERR"
+cli call hooks:recv --post --input x --header x-event-type=a
+rc_is "--post --header: the same 303" 0
+eq "...with the same stderr" "$e1" "$ERR"
+fresp 302 text/plain /v1/feed/2 ""
+cli call hooks:feed --get
+rc_is "--get: a 302 from an HTTP function" 0
+err_has "--get: the Location is on stderr" /v1/feed/2
+fresp 302 text/plain /v1/x ""
+cli call jobs:run --post --input x
+rc_is "--post: a 302 from a plain verb is not a success" 1
+cli call nosuch:thing --post --input x
+rc_is "--post: a 302 from an unlisted verb is not a success" 1
+fresp 409 text/plain "" "already queued"
+cli call hooks:recv --post --input x
+own_error "--post: the verb's own 409" 409
+e1="$ERR"
+cli call hooks:recv --post --input x --header x-event-type=a
+own_error "--post --header: the verb's own 409" 409
+eq "...with the same stderr" "$e1" "$ERR"
+fresp 502 text/plain "" "bad gateway"
+d0="$(rcount GET /.well-known/restact)"
+cli call hooks:recv --post --input x
+not_own_error "--post: a 502" 502
+eq "a status no verb can answer reads no discovery document" "$d0" "$(rcount GET /.well-known/restact)"
+fresp_clear
+
+say "HTTP verbs: a 302 is for a function and a 303 for an action, and only where redirects are admitted"
+fresp 302 text/plain /v1/x ""
+cli call hooks:recv --input x
+rc_is "a 302 from an action is not a success" 1
+fresp 303 text/plain /v1/x ""
+cli call hooks:feed
+rc_is "a 303 from a function is not a success" 1
+cli call hooks:quiet --input x
+rc_is "a 303 from a verb with redirects none is not a success" 1
+fresp 302 text/plain /v1/x ""
+cli call hooks:quiet --input x
+rc_is "a 302 from a verb with redirects none is not a success" 1
+fresp_clear
+
+say "HTTP verbs: --json -o FILE carries the Location"
+fresp 303 text/plain /v1/jobs/9 ""
+cli --json call hooks:recv --input x -o "$T7/loc.out"
+rc_is "--json -o on a 303 with a Location" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["location"] == "/v1/jobs/9", d'; then ok "--json -o carries location"; else bad "--json -o: $(printf '%s' "$OUT" | head -c 300)"; fi
+fresp_clear
+
+say "HTTP verbs: each header field goes out once"
+: > "$RLOG"
+cli call hooks:form --input a=1 --header content-type=application/x-www-form-urlencoded
+rc_is "--header content-type with an input" 0
+eq "one Content-Type goes out" 1 "$(rlast POST /v1/hooks:form hn:content-type)"
+eq "...and it is the --header value" application/x-www-form-urlencoded "$(rlast POST /v1/hooks:form h:content-type)"
+cli call nosuch:thing --post --input a=1 --header content-type=application/x-www-form-urlencoded
+eq "an unlisted verb: one Content-Type" 1 "$(rlast POST /v1/nosuch:thing hn:content-type)"
+eq "...the --header value" application/x-www-form-urlencoded "$(rlast POST /v1/nosuch:thing h:content-type)"
+cli call hooks:form --input a=1 --header accept=text/csv
+eq "--header accept alone: one Accept" 1 "$(rlast POST /v1/hooks:form hn:accept)"
+eq "...the --header value" text/csv "$(rlast POST /v1/hooks:form h:accept)"
+n0="$(rcount POST /v1/hooks:form)"
+cli call hooks:form --input a=1 --accept text/plain --header accept=text/csv
+own_usage "--header accept with --accept is refused"
+err_has "...naming --accept" "--accept"
+err_has "...and --header" "--header"
+cli call hooks:form --input a=1 --idempotency-key k1 --header idempotency-key=k2
+own_usage "--header idempotency-key with --idempotency-key is refused"
+cli call nosuch:thing --post --input a=1 --accept text/plain --header Accept=text/csv
+own_usage "the same refusal for an unlisted verb, in any letter case"
+unsent "none of the conflicting calls was sent" POST /v1/hooks:form "$n0"
+
+say "HTTP verbs: the verb's own error body is capped"
+big="$(head -c 5000 /dev/zero | tr '\0' a)"
+fresp 409 text/plain "" "$big"
+cli call hooks:recv --input x
+own_error "a 5000-byte verb error" 409
+err_has "...says it was cut" "(truncated)"
+[ "${#ERR}" -lt 1600 ] && ok "...and stderr holds at most about 1 KiB of it (${#ERR})" || bad "stderr holds ${#ERR} characters"
+cli --json call hooks:recv --input x
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; m=json.loads(sys.stdin.read())["error"]["message"]; assert len(m) < 1600 and "(truncated)" in m, len(m)'; then ok "--json: the message is capped too"; else bad "--json message not capped"; fi
+fresp_clear
 
 say "HTTP verbs: whose error it is (three tests: httpVerb present, one of the kind's statuses, a type in produces)"
 fdisc http; : > "$RLOG"
