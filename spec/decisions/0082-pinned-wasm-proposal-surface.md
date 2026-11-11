@@ -1,11 +1,10 @@
 ---
 status: accepted
 summary: >-
-  The engine config pins six wasm proposals off (gc, function-references, exception-handling,
-  wide-arithmetic, component-model-async, threads) and GC support off; an upload using one is refused
-  invalid-component (400). An upload that would compile more than RESTACT_MAX_COMPONENT_FUNCTIONS units
-  (functions, function types, two per canonical entry) is refused before it is compiled. New proposals
-  enter by an ADR plus a config flip, never by a wasmtime dependency bump.
+  The engine pins six wasm proposals off (gc, function-references, exception-handling, wide-arithmetic,
+  component-model-async, threads) plus GC support; an upload using one is refused invalid-component
+  (400), as is one compiling more than RESTACT_MAX_COMPONENT_FUNCTIONS units. New proposals enter by an
+  ADR plus a config flip, never a dependency bump.
 ---
 # ADR-0082 — The accepted wasm proposal surface is pinned, not inherited
 
