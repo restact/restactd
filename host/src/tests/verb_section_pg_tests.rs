@@ -8,7 +8,7 @@
 //! `pg_vcr_strict_management_write_waits_for_its_anchor`, which hold the key from a raw session.
 //! Components are runner-free WAT, so this runs before the JS runner is built.
 //! Skips without `RESTACT_DATABASE_URL`; fails under `RESTACT_TEST_REQUIRE_PG`.
-// The feature gate lives here so lib.rs can declare the module with the exact `#[cfg(test)]` the
+// The feature gate lives here so `tests.rs` can declare the module with the exact `#[cfg(test)]` the
 // ADR-0100 B.6 print-allowlist guard recognizes as test code.
 #![cfg(feature = "postgres")]
 

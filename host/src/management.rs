@@ -1692,7 +1692,7 @@ pub(crate) fn property_op(
     // the source) is charged to the caller when it ends, whatever the outcome (restact#541).
     let _debit = ValidationDebit::begin(&state.exec, principal.label());
     // ADR-0100 review B1: resolve the route's registered PATTERN — never
-    // `route` itself, which is the caller's CONCRETE path (`lib.rs`'s
+    // `route` itself, which is the caller's CONCRETE path (`server/dispatch.rs`'s
     // `handle_v1` builds it as `format!("{obj}:{verb}")` from the raw URL) —
     // before the op runs. A DELETE :code that succeeds makes a post-op
     // `verb_info` lookup return `None`, so the resolution must happen here,
@@ -2156,7 +2156,7 @@ fn property_op_locked(
             // otherwise repeated `PUT :verb/code` is an unmetered denial-of-wallet /
             // disk-exhaustion channel parallel to `POST /v1/modules`.
             // The in-flight wasm permit for this validation is held by the caller
-            // (`lib.rs`, taken before the verb lock like POST /v1/modules).
+            // (`server/dispatch.rs`, taken before the verb lock like POST /v1/modules).
             let put_result = if is_wasm {
                 state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
             } else {

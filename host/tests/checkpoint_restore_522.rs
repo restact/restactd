@@ -5,7 +5,7 @@
 //! Cases 9 to 17 continue data_dir_lock_508.rs's 1 to 8:
 //! 9 offline round trip, 10 live checkpoint, 11 restore against a running host, 12 corrupt
 //! snapshots, 13 usage refusals, 14 interrupted restore, 15 PostgreSQL. Case 16 (store.rs unit
-//! tests) is `src/store_checkpoint_tests.rs`; case 17 (print allowlist) is
+//! tests) is `src/tests/store_checkpoint_tests.rs`; case 17 (print allowlist) is
 //! `adr0100_b6_c7b_print_allowlist.rs`.
 //!
 //! Every refusal test first runs a passing control, so a refusal here is a refusal of the input

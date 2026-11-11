@@ -1042,7 +1042,7 @@ impl EventBus {
         // subscribe/unsubscribe on a topic that stays quiet. The gauge is
         // instead kept current at subscribe/unsubscribe time —
         // `telemetry::facade::note_subscriber_connect`/`SubscriberGuard`,
-        // called from `lib.rs`'s `sse_subscribe`.
+        // called from `sse.rs`'s `sse_subscribe`.
         crate::telemetry::facade::record_events_published(crate::telemetry::facade::topic_class(&ev.topic));
         // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
         // lagging/absent receiver is fine (send just returns Err).
@@ -1052,7 +1052,7 @@ impl EventBus {
         // the lossy tap: no silent-loss mode, bounded cost, zero cost while nothing
         // has opted in). `ev` keeps its OWN seq/topic — the descendant's — so a
         // subtree subscriber tells "T itself" from "a descendant of T" via the
-        // (already-normative) payload `object` field; the render layer (`lib.rs`)
+        // (already-normative) payload `object` field; the render layer (`sse.rs`)
         // is what omits `id:` on these frames, never this layer. Only walk ancestors
         // that ALREADY have a `Topic` entry (someone has subscribed there, exact or
         // subtree) — a write under a path nobody has ever touched costs one HashMap

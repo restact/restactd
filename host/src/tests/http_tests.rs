@@ -228,7 +228,7 @@ pub(crate) fn with_regs(
 /// AND the underlying `WasmtimeExecutor`'s own `ExecCtx.egress` (the
 /// `disallowed-import` upload gate for a component declaring `llm`,
 /// `wasm_exec::deploy`) — production wires the identical `Arc<EgressConfig>`
-/// into both at boot (`lib.rs`'s `serve()`, `set_egress_config` alongside the
+/// into both at boot (`server/serve.rs`'s `serve()`, `set_egress_config` alongside the
 /// `AppState` construction), so a test state built any other way (e.g.
 /// `with_egress(fresh_state(), cfg)` alone, which only reaches the
 /// `AppState` half) can silently disagree with itself about whether `llm`
@@ -3063,7 +3063,7 @@ async fn native_shadow_requires_native_write_acl() {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     // A stock native, anonymous-owned — mirrors `sys:objects`'s real registration
-    // (`RESTACT_DEMO_NATIVE=1`, lib.rs) without needing a full process bootstrap.
+    // (`RESTACT_DEMO_NATIVE=1`, `demo.rs`) without needing a full process bootstrap.
     exec.register_native_verb(
         "sys:objects",
         crate::wasm_exec::NativeVerbSpec::new(
@@ -4603,7 +4603,7 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
     );
 }
 
-/// HS256 state whose `AppState` shares the executor's event bus, as `lib.rs` wires it: `mk_state` gives
+/// HS256 state whose `AppState` shares the executor's event bus, as `server/serve.rs` wires it: `mk_state` gives
 /// `AppState` a separate bus, so the data plane's lifecycle auto-publish would never reach the SSE ring.
 fn auth_state_shared_bus() -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
@@ -5076,7 +5076,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// deliberately builds its OWN `event_bus` (`mk_state_bound` above, "this
 /// in-process helper just needs a bus to satisfy the struct"), separate from the
 /// `WasmtimeExecutor`'s internal bus that a real write's `publish_write_event`/
-/// `on_object_delete` publish to. In PRODUCTION (`lib.rs`'s `run()`) they are the
+/// `on_object_delete` publish to. In PRODUCTION (`server/serve.rs`'s `serve()`) they are the
 /// SAME `Arc` (`let event_bus = wexec.event_bus(); … event_bus,` on `AppState`) —
 /// every pre-existing SSE test in this file (`sse_delivers_replay_and_honors_
 /// last_event_id`, `sse_subscribe_is_acl_gated_per_principal_and_uncacheable`)
@@ -5086,7 +5086,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 /// SSE connection) is exercised by the black-box conformance suite, not this fast
 /// in-process harness. What IS exercised for real here: the object tree + policy
 /// state (via genuine `PUT`/`DELETE`, so `state.exec`'s read-gate resolves against
-/// real store data) and the full `lib.rs` SSE delivery/gating/id-omission wiring
+/// real store data) and the full `sse.rs` SSE delivery/gating/id-omission wiring
 /// this task adds. The separate, lower-level test
 /// `wasm_exec::data::tests::object_delete_threads_the_pre_delete_read_set_into_the_published_ondelete_event`
 /// proves the OTHER half: that a real `object_delete` call captures and threads
@@ -8064,9 +8064,9 @@ async fn custom_routes_map_results_skip_bad_methods_and_catch_panics() {
 // the implemented D1-D7 behavior.
 //
 // `HostBuilder::with_builtin_site()`/`builtin_site()` and the internal
-// `build_router_with(state, custom_routes, builtin_site)` (lib.rs, next to
+// `build_router_with(state, custom_routes, builtin_site)` (`server/router.rs`, next to
 // `build_router`) implement the switch: `build_router_with` mounts the site
-// only when `builtin_site` is `true` — see its doc comment in lib.rs.
+// only when `builtin_site` is `true` — see its doc comment in `server/router.rs`.
 // Consequently:
 //   - tests that assert the site-off default pin that a fresh host mounts
 //     neither the site nor `repo_doc`;
@@ -19176,7 +19176,7 @@ fn rg_state_full(
     }
     // Production wires ONE bus into both the executor (lifecycle auto-publish)
     // and `AppState`; `mk_state` gives `AppState` a separate one, so a test that
-    // taps the bus (D4/D5) must share the executor's, exactly as `lib.rs` does.
+    // taps the bus (D4/D5) must share the executor's, exactly as `server/serve.rs` does.
     let bus = exec.event_bus();
     let mut st = mk_state(
         Arc::new(exec),
@@ -22589,7 +22589,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
 // The server executor never re-keys, merges or drops stored rows: it names what
 // it found and leaves the store as it was.
 
-/// The production server boot: `with_backends(.., StoreRole::Server)` (lib.rs `serve`).
+/// The production server boot: `with_backends(.., StoreRole::Server)` (`server/serve.rs`).
 fn r5_server_exec(store: Arc<dyn crate::store::Store>) -> anyhow::Result<WasmtimeExecutor> {
     let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
     let quotas = Arc::new(crate::quota::Quotas::from_env());

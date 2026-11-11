@@ -16,7 +16,7 @@
 //!
 //! Integration tests include this with `#[path = "../src/tests/require_artifact.rs"] mod
 //! require_artifact;`; the lib's unit tests reach it as `crate::tests::require_artifact` (declared in
-//! `lib.rs` under `#[cfg(test)]`, which also keeps the print-allowlist scanner off it).
+//! `tests.rs` under `#[cfg(test)]`, which also keeps the print-allowlist scanner off it).
 #![allow(dead_code)]
 
 #[derive(Clone, Copy, Debug)]

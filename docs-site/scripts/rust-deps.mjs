@@ -271,6 +271,9 @@ export function scanCrate({ srcDir, libName, mapModule }) {
     const from = mapModule(f.mod);
     if (from == null) continue;
     const imports = new Map(); // local name -> module, for later bare occurrences
+    // Inline nestings that glob-import the crate root: a bare `auth::f()` there names a root module.
+    const rootGlobs = f.ev.filter((e) => e.k === 'use' && e.leaves.some((l) => l.glob && l.path.length === 1 && l.path[0] === 'crate')).map((e) => e.inline);
+    const underRootGlob = (inline) => rootGlobs.some((g) => g.every((s, i) => inline[i] === s));
     const add = (m, declared) => {
       const to = mapModule(m);
       if (to == null || to === from) return;
@@ -291,7 +294,11 @@ export function scanCrate({ srcDir, libName, mapModule }) {
         }
       } else if (e.k === 'path') {
         const imp = imports.get(e.segs[0]);
-        const m = imp ?? (e.segs.length > 1 ? resolve(e.segs, [...f.base, ...e.inline]) : null);
+        let m = imp ?? (e.segs.length > 1 ? resolve(e.segs, [...f.base, ...e.inline]) : null);
+        if (!m && e.segs.length > 1 && underRootGlob(e.inline)) {
+          const r = resolve(['crate', ...e.segs], []);
+          if (r && r.length) m = r;
+        }
         if (m) add(m, false);
       }
     }

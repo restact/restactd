@@ -67,7 +67,7 @@ fail if it does not.
   resolved values and a worker missing one refuses to start.
 - `check-write` is shadowed so the advertised permit equals the stream-write setting; `write-zeroes`,
   `splice` and their blocking forms are held to the same settings as their byte-list siblings.
-- The tests are in `host/src/wasi_alloc_tests.rs`: the random cap at and above the limit (secure and
+- The tests are in `host/src/tests/wasi_alloc_tests.rs`: the random cap at and above the limit (secure and
   insecure), the handle cap below and above it and for component-defined resources, the poll cap
   (including a list of one borrow and nested lists), the output-stream write permit, and both caps
   under process isolation (all six values, and a worker missing one refusing to start). The poll cell fails with the `poll` shadow removed.

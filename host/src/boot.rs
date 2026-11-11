@@ -355,12 +355,12 @@ pub(crate) fn single_bind_address(setting: &str, resolved: &[std::net::SocketAdd
     }
 }
 
-/// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 /// `RESTACT_PG_OP_TIMEOUT_MS`, defaulting to the statement timeout plus five seconds.
 pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
     env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000))
 }
 
+/// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
