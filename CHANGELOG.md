@@ -63,6 +63,13 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 - An `llm` completion made by a verb deployed to run as its owner is gated by, and counted against, the egress quota of the real caller rather than the owner.
 - `restact mcp` returns a successful host body byte-exact, chosen by its media type: JSON is structured content with the body unchanged as text, other UTF-8 text stays text, and anything else is base64 of the exact bytes (an image or audio block, or an embedded blob; `resources/read` returns blob contents). A binary body no longer loses its invalid bytes to U+FFFD inside a `{"$raw": ...}` wrapper, and JSON that repeats a member name is returned as text only.
 
+### Security
+
+- Only an object's owner sets its `$policy`, and no `write` grant admits it. An ownerless object is owned by `anonymous`, and under policy inheritance a governed object takes its anchor's owner. A caller who may read the object and is not the owner gets `403`, and one who may not read it gets `404`.
+- `GET /v1/<object>?meta=policy` answers only the caller who may set the policy, and never an anonymous caller once authentication is configured. Everyone else gets `404`. It no longer answers a caller who merely holds `write`.
+- A caller who may write an object but not read it is sent no `ETag`, and their `If-Match` (a tag list or `*`) is always `412`. Before, `If-Match: *` let such a caller write.
+- A verb's `set-at-if` by a caller who may write but not read the property always fails with `precondition-failed` and never compares `expected`, so it no longer reveals or guesses a stored value. Before, `expected = none` wrote over an existing value, and a final property answered `property-final`.
+
 ### Compatibility
 
 - The `rest-act:plugin@0.1.0` WIT package is frozen from this release. New capabilities arrive as additions to the same package, so a component built against it keeps linking. A breaking change needs a new package version.

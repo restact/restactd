@@ -500,16 +500,15 @@ pub(crate) trait Executor: Send + Sync {
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
     /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
     /// representation (concepts §13), so this is the only way to read it back.
-    /// Gated on **manage authority**: only a principal the object's `write` policy
-    /// admits (the owner, or a delegated `role:`/`scope:`/`sub:` manager who may
-    /// SET `$policy`) may read it. Everyone else — and a non-existent object — get
+    /// Gated on whoever may SET `$policy`: the nearest marked anchor's owner when one
+    /// governs the object (plus the object's own owner when it is itself a marked anchor), else the object's own owner (an ownerless object is owned by
+    /// `anonymous`); no `write` grant admits it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).
     /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
     /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
     /// filled — which under ADR-0062 may come from a governing anchor). The
-    /// manage-authority gate is identical for both, and under inheritance uses the
-    /// effective (possibly inherited) write policy. The third tuple element is the
+    /// gate is identical for both. The third tuple element is the
     /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
     /// policy inheritance is enabled, `None` when the feature is off (so the handler
     /// omits the field and `?meta=policy` output stays byte-identical).
