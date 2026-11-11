@@ -1,0 +1,682 @@
+//! Process environment to running backends: env checks, data-dir lock, coordinator and store selection.
+
+use crate::*;
+
+/// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,
+/// and `RegState` exist (ADR-0050): cross-node event fan-out, deployment-registry
+/// propagation, and registration (schedule/subscription) reconcile. One boxed closure
+/// (it captures the PG transport once) so backend selection stays a single value, not
+/// three parallel spawn handles + Arc clones (review M-F).
+type ListenerSpawner =
+    Box<dyn FnOnce(Arc<events::EventBus>, Arc<dyn Executor>, Arc<registrations::RegState>) + Send>;
+
+/// The selected backends (ADR-0050): they must all AGREE on the same store, so one
+/// function picks them together.
+pub(crate) struct Backends {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) coordinator: Arc<dyn Coordinator>,
+    pub(crate) shared: Arc<dyn SharedState>,
+    pub(crate) quotas: Arc<Quotas>,
+    /// Cross-node event transport (ADR-0050): `Some` on PostgreSQL (set on the
+    /// `EventBus`); `None` in-process (local-only bus).
+    pub(crate) event_transport: Option<Arc<dyn EventTransport>>,
+    /// Spawns this node's PostgreSQL LISTEN loops (events + deployment + registration)
+    /// once the bus / executor / RegState exist — PostgreSQL only, invoked once after
+    /// backend selection + bootstrap.
+    pub(crate) listeners: Option<ListenerSpawner>,
+    /// The one-server-per-directory lock (restact#508, ADR-0125 D1); held for the process's
+    /// life, `None` unless the store is a locked filesystem directory.
+    pub(crate) data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
+}
+
+/// The refusal for `RESTACT_DATABASE_URL` on a binary built without the `postgres` feature
+/// (restact#477), without its `fatal: ` prefix. The server's boot and `restactd checkpoint` and
+/// `restore` all word it this way.
+pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use the `restactd-full` download or the `-full` image, or build with `--features postgres`, or unset RESTACT_DATABASE_URL";
+
+/// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
+/// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
+pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathBuf {
+    env_opt("RESTACT_CHECKPOINT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| match data_dir {
+            Some(dir) => std::path::Path::new(dir).join("snapshots"),
+            None => std::env::temp_dir().join("restact-snapshots"),
+        })
+}
+
+/// Select the durable store + the matching coordinator / shared-state / quota ledger
+/// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
+/// backends over one `PgBackend` (requires the `postgres` feature; a binary built
+/// without it refuses to start, restact#477); else a data dir → durable filesystem; else
+/// in-memory (ephemeral); both with the single-node in-process backends. A bad DB URL is
+/// fatal — silently falling back to a per-node store would split a cluster's state. A data dir that fails to
+/// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
+/// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
+/// asked for durability, and falling back to `MemStore` would silently lose every
+/// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
+/// that path is unchanged.
+pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>, storage_cap: Option<u64>) -> Backends {
+    #[cfg(feature = "postgres")]
+    if let Some(url) = pg_url {
+        if let Err(e) = pg::resync_interval() {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+        match pg::connect_with_caps(url, object_cap, storage_cap) {
+            Ok(b) => {
+                println!("store: postgresql (durable, active-active capable)");
+                let transport = b.event_transport; // Arc<PgEventTransport>
+                let transport_dyn: Arc<dyn EventTransport> = transport.clone();
+                return Backends {
+                    store: b.store,
+                    coordinator: b.coordinator,
+                    shared: b.shared,
+                    quotas: b.quotas,
+                    event_transport: Some(transport_dyn),
+                    listeners: Some(Box::new(move |bus, exec, regs| {
+                        transport.spawn_listener(bus);
+                        transport.spawn_deployment_listener(exec);
+                        transport.spawn_registration_listener(regs);
+                    })),
+                    data_dir_lock: None,
+                };
+            }
+            Err(e) => {
+                tracing::error!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "fatal: cannot connect to RESTACT_DATABASE_URL: {e}"
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    #[cfg(not(feature = "postgres"))]
+    if pg_url.is_some() {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: {NO_POSTGRES_MESSAGE}"
+        );
+        std::process::exit(1);
+    }
+    // Whether the durable store really IS an `FsStore` over `data_dir`. Only that case
+    // can want cross-process locks: a fallback to `MemStore` shares nothing between
+    // processes, so there would be nothing for a file lock to protect.
+    let mut fs_dir: Option<&str> = None;
+    // Decided once, from the parsed environment, and handed to the data-directory lock and the
+    // coordinator alike, so the two cannot disagree about process isolation.
+    let cross_process = env_wants_cross_process_locks(data_dir);
+    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
+    let store: Arc<dyn Store> = match data_dir {
+        Some(dir) => match FsStore::open_with_caps(dir, object_cap, storage_cap) {
+            Ok(s) => {
+                println!("store: filesystem (durable) at {dir}");
+                fs_dir = Some(dir);
+                // The counts are derived: a crash or a killed worker can leave one too high, and
+                // the file may be absent or stale (a restored checkpoint). Rebuild them from the
+                // rows now, while the data-directory lock is held and before anything is served
+                // or bootstrapped. Workers and the offline commands never recount.
+                //
+                // The blob reference counts and code flags are derived the same way and are rebuilt in
+                // the same pass over the rows. The unreferenced blobs are deleted later, once the
+                // bootstrap has registered the runners.
+                if let Err(e) = s.rebuild_derived_state() {
+                    fatal_cannot_open_data_dir(dir, &format_args!("cannot recount the object tally: {e}"));
+                }
+                Arc::new(s)
+            }
+            Err(e) => {
+                fatal_cannot_open_data_dir(dir, &e);
+            }
+        },
+        None => {
+            println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist");
+            Arc::new(MemStore::with_caps(object_cap, storage_cap))
+        }
+    };
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone());
+    // The replay guard's store follows the store type: a file under the data directory on a filesystem
+    // store, memory otherwise (ADR-0161 D21). A bad cap refuses boot.
+    let replay_cfg = match webhook_replay::ReplayConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let clock = Arc::new(webhook_replay::SystemClock);
+    let shared: Arc<dyn SharedState> = match fs_dir {
+        Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
+            Ok(s) => Arc::new(s),
+            Err(e) => fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}")),
+        },
+        None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
+    };
+    let quotas = Arc::new(Quotas::from_env());
+    Backends {
+        store,
+        coordinator,
+        shared,
+        quotas,
+        event_transport: None,
+        listeners: None,
+        data_dir_lock,
+    }
+}
+
+/// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
+/// for the store's own open and for the lock file's.
+fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
+    // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
+    // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
+    // falling back to an ephemeral MemStore would lose every write at
+    // the next restart, which is data loss disguised as a working
+    // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
+    // corrupt format.json, or a corrupt deployments.json/
+    // registrations.json), matching the bad-RESTACT_DATABASE_URL
+    // precedent above and the lock-establishment fatal pair below.
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
+    );
+    std::process::exit(1);
+}
+
+/// Take the one-server-per-directory lock before the store opens (restact#508, ADR-0125 D1).
+/// A lock file that cannot be opened is the same fatal as an unopenable data directory, and a
+/// directory another process holds is fatal. The lock comes before the restore-marker check, so a
+/// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
+/// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
+/// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
+/// standing in `locks` exits through the coordinator's own fatal pair; any other failure to create
+/// it is the cannot-open pair. Parent-only: a worker
+/// never calls this and inherits the descriptor instead.
+fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::DataDirLock>> {
+    let path = std::path::Path::new(dir);
+    let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
+        Ok(datadir_lock::ServerLock::Held(lock)) => Some(lock),
+        Ok(datadir_lock::ServerLock::Unlocked { warning }) => {
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: {warning}");
+            None
+        }
+        // Under process isolation a `locks` directory that cannot be created is the
+        // coordinator's own fatal, in its own words (ADR-0072).
+        // Only a non-directory standing in `locks` goes there; any other failure (a permissions
+        // problem) gets the cannot-open pair and its advice, in both modes.
+        Err(datadir_lock::ServerRefusal::LocksDir(e))
+            if cross_process
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory
+                ) =>
+        {
+            let locks = path.join(coordinator::LOCK_SUBDIR);
+            fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e))
+        }
+        Err(
+            datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e),
+        ) => fatal_cannot_open_data_dir(dir, &e),
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    if datadir_lock::restore_marker_present(path) {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from {}` before starting the server",
+            datadir_lock::one_line(&path.display().to_string()),
+            datadir_lock::RESTORE_MARKER,
+            datadir_lock::interrupted_restore_source(path)
+        );
+        std::process::exit(1);
+    }
+    let lock = held?;
+    if cross_process {
+        lock.inherit_across_exec();
+    }
+    Some(Arc::new(lock))
+}
+
+/// Whether this process coordinates object writes with other processes over `data_dir`, read
+/// from `RESTACT_ISOLATION` and `RESTACT_WORKER` (see [`wants_cross_process_locks`]).
+pub(crate) fn env_wants_cross_process_locks(data_dir: Option<&str>) -> bool {
+    let isolation = std::env::var("RESTACT_ISOLATION").ok();
+    let worker = std::env::var("RESTACT_WORKER").ok();
+    wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), data_dir)
+}
+
+/// The fatal pair for cross-process object-write locks that cannot be established (ADR-0072).
+fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot establish cross-process object-write locks: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
+    );
+    std::process::exit(1);
+}
+
+/// The fatal pair for a missing or invalid `locks/stripe.key` under process isolation; the
+/// remedy is the file's, not the isolation setting (ADR-0072).
+fn fatal_stripe_seed(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cross-process object-write locks need their stripe seed: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one."
+    );
+    std::process::exit(1);
+}
+
+/// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
+/// [`FileLockCoordinator`] when this process shares object writes with other processes
+/// over `fs_dir`, else today's [`InProcessCoordinator`], byte-identical (ADR-0072).
+///
+/// Both selection sites call this — `open_backends` (the parent) and
+/// `build_worker_executor` (the isolation worker) — so the two cannot disagree about which
+/// locks are in force. That symmetry is the whole point: `process_exec.rs` strips
+/// `RESTACT_ISOLATION` from the worker's environment, so keying only on that variable
+/// would put the parent on file locks and every worker on process-local ones — i.e. no
+/// shared lock at all, with no symptom until data is lost.
+///
+/// **A failure to establish the locks is FATAL**, matching the posture `open_backends`
+/// already takes for a bad `RESTACT_DATABASE_URL` ("silently falling back to a per-node
+/// store would split a cluster's state"). Withdrawing the `atomic-conditional` /
+/// `object-cas` discovery tokens instead was considered and rejected: it fixes the
+/// sentence, not the corruption; a worker serves no discovery, so it could not withdraw
+/// anything and would run silently unlocked; and discovery is cached, so a mid-life
+/// degradation is uncommunicable. See ADR-0072.
+///
+/// The PostgreSQL backend never reaches here (`open_backends` returns on that branch, and
+/// `pg_advisory_lock` already spans processes and nodes). Diagnostics go to **stderr**:
+/// this runs on the `RESTACT_WORKER` path too, where stdout carries only the response.
+pub(crate) fn select_fs_coordinator(
+    fs_dir: Option<&str>,
+    wanted: bool,
+    is_worker: bool,
+    store: Arc<dyn Store>,
+) -> Arc<dyn Coordinator> {
+    match (wanted, fs_dir) {
+        (true, Some(dir)) => {
+            let path = std::path::Path::new(dir);
+            // The worker only loads the server's stripe seed; the server creates it, at boot,
+            // before any worker can be spawned.
+            let opened = if is_worker {
+                FileLockCoordinator::open_worker(path, store.clone())
+            } else {
+                FileLockCoordinator::open_server(path, store.clone())
+            };
+            match opened {
+                Ok(c) => {
+                    tracing::info!(
+                        target: telemetry::facade::TARGET_BOOT,
+                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)"
+                    );
+                    Arc::new(c)
+                }
+                Err(e) if coordinator::is_seed_error(&e) => fatal_stripe_seed(&e),
+                Err(e) => fatal_cross_process_locks(&e),
+            }
+        }
+        _ => Arc::new(InProcessCoordinator::new(store)),
+    }
+}
+
+/// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
+/// when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1` it logs the
+/// refusal and returns true; the caller exits.
+pub(crate) fn governed_creation_refused() -> bool {
+    if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
+        return false;
+    }
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#);
+    true
+}
+
+/// The one address `RESTACT_BIND` resolves to, or the refusal text: none, or several (restact#555).
+pub(crate) fn single_bind_address(setting: &str, resolved: &[std::net::SocketAddr]) -> Result<std::net::SocketAddr, String> {
+    match resolved {
+        [one] => Ok(*one),
+        [] => Err(format!("RESTACT_BIND={setting} resolves to no address")),
+        many => Err(format!(
+            "RESTACT_BIND={setting} resolves to {} addresses ({}); use an IP literal such as 127.0.0.1:PORT or [::1]:PORT",
+            many.len(),
+            many.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// Parse a `u64` env var, falling back to `default` if unset or unparseable.
+/// `RESTACT_PG_OP_TIMEOUT_MS`, defaulting to the statement timeout plus five seconds.
+pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
+    env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000))
+}
+
+pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Is the boolean env var `key` truthy (`1`/`true`, case-insensitive)? The single source
+/// of truth for the host's on/off flags, so they all parse identically.
+pub(crate) fn env_bool(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true"
+        })
+        .unwrap_or(false)
+}
+
+/// Is eventing enabled? The SAME flag (`RESTACT_DISABLE_EVENTS`) that suppresses the
+/// discovery `event-subscriptions` token and host auto-publish; when disabled the
+/// SSE endpoint is inert too (M5 — a complete kill-switch).
+pub(crate) fn events_enabled() -> bool {
+    // Boot refuses a value `parse_switch` rejects, so the fallback is never reached on a
+    // serving host; every reader of this switch goes through here.
+    !env_switch("RESTACT_DISABLE_EVENTS").unwrap_or(false)
+}
+
+/// Read an optional string env var, treating unset *or* empty as absent.
+/// restactd#998: every variable whose presence `check_auth_env` or `build_oidc_config` takes as an
+/// intent to configure authentication.
+pub(crate) const AUTH_ENV: [&str; 11] = [
+    "RESTACT_JWT_SECRET",
+    "RESTACT_TRUSTED_IDENTITY_HEADER",
+    "RESTACT_TRUSTED_ROLES_HEADER",
+    "RESTACT_TRUSTED_SCOPES_HEADER",
+    "RESTACT_TRUSTED_GROUPS_HEADER",
+    "RESTACT_OIDC_ISSUER",
+    "RESTACT_OIDC_JWKS_URL",
+    "RESTACT_OIDC_AUDIENCE",
+    "RESTACT_OIDC_JWT_HEADER",
+    "RESTACT_OIDC_SUBJECT_CLAIM",
+    "RESTACT_OIDC_JWKS_TTL_SECS",
+];
+
+pub(crate) fn env_opt(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.is_empty())
+}
+
+/// Assemble the OIDC verifier config (ADR-0026 Phase 2) from `RESTACT_OIDC_*`.
+/// `Ok(None)` (feature off) only when NO `RESTACT_OIDC_*` variable is set at all.
+/// Setting any of them, even to an empty or whitespace value, is an intent to
+/// configure OIDC, so the three required values (issuer, JWKS URL, audience:
+/// audience validation is mandatory and never implied) must then all be
+/// non-blank, the JWKS URL secure, the token header a legal header name, and the
+/// TTL a number. Anything else is an `Err` (the host refuses to boot), never a
+/// host with OIDC silently off. Messages name variables, never their values
+/// (apart from the already-redacted JWKS URL and the offending header name).
+pub(crate) fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
+    const VARS: [&str; 6] = [
+        "RESTACT_OIDC_ISSUER",
+        "RESTACT_OIDC_JWKS_URL",
+        "RESTACT_OIDC_AUDIENCE",
+        "RESTACT_OIDC_JWT_HEADER",
+        "RESTACT_OIDC_SUBJECT_CLAIM",
+        "RESTACT_OIDC_JWKS_TTL_SECS",
+    ];
+    let mut any_set = false;
+    for k in VARS {
+        any_set |= env_set(k)?.is_some();
+    }
+    if !any_set {
+        return Ok(None); // feature off
+    }
+    let nonblank = |k: &str| -> Result<Option<String>, String> {
+        Ok(env_set(k)?.filter(|v| !v.trim().is_empty()))
+    };
+    let issuer = nonblank("RESTACT_OIDC_ISSUER")?;
+    let jwks_url = nonblank("RESTACT_OIDC_JWKS_URL")?;
+    let audience = nonblank("RESTACT_OIDC_AUDIENCE")?;
+    let (Some(issuer), Some(jwks_url), Some(audience)) = (issuer.clone(), jwks_url.clone(), audience.clone())
+    else {
+        let missing: Vec<&str> = [
+            ("RESTACT_OIDC_ISSUER", issuer.is_none()),
+            ("RESTACT_OIDC_JWKS_URL", jwks_url.is_none()),
+            ("RESTACT_OIDC_AUDIENCE", audience.is_none()),
+        ]
+        .iter()
+        .filter(|(_, m)| *m)
+        .map(|(k, _)| *k)
+        .collect();
+        return Err(format!(
+            "need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE, missing {}",
+            missing.join(", ")
+        ));
+    };
+    // The JWKS is the crypto trust root: a plaintext fetch is MITM-able (an
+    // on-path attacker substitutes signing keys and forges any token). Require
+    // HTTPS, except explicit loopback for the dev/test harness.
+    let Some(jwks_url) = secure_jwks_url(&jwks_url) else {
+        // ADR-0100 D10: redact the URL (it may carry userinfo).
+        let shown = crate::telemetry::redact_url(&jwks_url);
+        return Err(format!(
+            "RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root (got '{shown}')"
+        ));
+    };
+    // The token header must be a syntactically valid HTTP header name, or it
+    // would silently never match and leave OIDC inert.
+    let header = nonblank("RESTACT_OIDC_JWT_HEADER")?.unwrap_or_else(oidc::OidcConfig::default_header);
+    if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
+        return Err(format!("RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name"));
+    }
+    let ttl_secs = match env_set("RESTACT_OIDC_JWKS_TTL_SECS")? {
+        None => oidc::DEFAULT_JWKS_TTL_SECS,
+        Some(v) => v
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "RESTACT_OIDC_JWKS_TTL_SECS is not a whole number of seconds".to_string())?,
+    };
+    Ok(Some(oidc::OidcConfig {
+        issuer,
+        jwks_url,
+        audience,
+        header,
+        subject_claim: nonblank("RESTACT_OIDC_SUBJECT_CLAIM")?
+            .unwrap_or_else(oidc::OidcConfig::default_subject_claim),
+        ttl_secs,
+    }))
+}
+
+/// Read an env var that may be set to anything, empty included: `Ok(None)` when
+/// unset, `Err` naming the variable when it is not valid Unicode (restact#415:
+/// `.ok()` would silently read that as unset).
+pub(crate) fn env_set(key: &str) -> Result<Option<String>, String> {
+    match std::env::var(key) {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{key} is not valid Unicode")),
+    }
+}
+
+/// Parse a boolean switch value: `1`/`true`/`on`/`yes` are true and
+/// `0`/`false`/`off`/`no` are false (trimmed, case-insensitive). Anything else,
+/// empty included, is an `Err` naming the variable.
+pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(format!("{key} is not a boolean; use 1/true/on/yes or 0/false/off/no")),
+    }
+}
+
+/// Read a boolean switch env var: unset is false, a bad value is an `Err`.
+pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
+    env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))
+}
+
+/// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
+const HS256_MIN_SECRET_BYTES: usize = 32;
+
+/// restact#415: the shared-secret and trusted-header auth variables, checked as
+/// one unit before any is used. A value that is set but unusable (non-Unicode, or
+/// an empty/blank secret or identity header name) refuses boot, and so does a
+/// roles/scopes/groups header without the identity header that gives it meaning.
+/// Returns the HS256 secret.
+pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
+    const SIBLINGS: [&str; 3] = [
+        "RESTACT_TRUSTED_ROLES_HEADER",
+        "RESTACT_TRUSTED_SCOPES_HEADER",
+        "RESTACT_TRUSTED_GROUPS_HEADER",
+    ];
+    let secret = env_set("RESTACT_JWT_SECRET")?;
+    if secret.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err("RESTACT_JWT_SECRET is set but empty; unset it or give it a value".into());
+    }
+    if let Some(s) = secret.as_deref() {
+        if s.len() < HS256_MIN_SECRET_BYTES {
+            return Err(format!(
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 32`"
+            ));
+        }
+    }
+    let identity = env_set("RESTACT_TRUSTED_IDENTITY_HEADER")?;
+    if identity.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err("RESTACT_TRUSTED_IDENTITY_HEADER is set but blank; unset it or name the header".into());
+    }
+    for k in SIBLINGS {
+        if env_set(k)?.is_some() && identity.is_none() {
+            return Err(format!(
+                "{k} is set without RESTACT_TRUSTED_IDENTITY_HEADER, which gives it meaning; set both or neither"
+            ));
+        }
+    }
+    Ok(secret.map(String::into_bytes))
+}
+
+/// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
+/// only for explicit loopback (so the dev/test harness can serve JWKS locally
+/// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.
+/// This checks the CONFIGURED url only — the first hop. It does not, and
+/// cannot, re-check a URL the JWKS fetch is later redirected to; that is a
+/// separate guard (`oidc.rs`'s agent pins `.redirects(0)` so no such second
+/// hop exists to worry about — see its own doc comment).
+///
+/// Decided entirely by `url::Url::parse`. A hand-written string scan once did
+/// this job and disagreed with `url::Url::parse` on what a URL's *authority* is
+/// whenever the input carried a `#` fragment, a `?` query, or a literal `\`
+/// before an `@`-delimited tail, so `http://evil.invalid#@127.0.0.1/` passed as
+/// loopback-secure while the client dialed `evil.invalid` in the clear (a JWKS
+/// MITM). Using the real parser closes that class for the first hop.
+///
+/// **Why the client dials a canonical string.** ureq 3 dials `http::Uri`'s
+/// host, a different parser from `url::Url` with its own authority-splitting and
+/// host-normalisation rules (`http://127.1/` and `http://0x7f.1/` are loopback
+/// to `url` but unresolved names to `Uri`). So [`secure_jwks_url`] parses the
+/// configured value ONCE with `url::Url` at boot, runs this check on that
+/// value, and returns its `as_str()` serialization; that string is what the
+/// provider dials and what error text is redacted against. The checked host and
+/// the dialed host are then the same by construction, and anything `url` and
+/// `Uri` would disagree on is already normalised away.
+pub(crate) fn secure_jwks_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?; // unparseable → refused (fail-closed)
+    let secure = match parsed.scheme() {
+        "https" => true,
+        "http" => parsed.host().is_some_and(|h| host_is_loopback(&h)),
+        _ => false, // any other scheme (or none) → refused
+    };
+    secure.then(|| parsed.as_str().to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn jwks_url_is_secure(url: &str) -> bool {
+    secure_jwks_url(url).is_some()
+}
+
+/// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so
+/// the ADR-0100 hardening OpenBao plaintext-to-non-loopback WARN
+/// (`secrets.rs`'s `open_openbao_backend`, ADR-0100 D2) shares the
+/// SAME `url::Url`-parsed definition rather than a second hand-rolled scan —
+/// exactly the class of bug (a naive `/`-splitting check reading a smuggled
+/// `#@127.0.0.1` fragment as the host) `jwks_url_is_secure`'s own doc comment
+/// documents for the JWKS case. `url` already normalizes a domain host to
+/// lowercase ASCII, so the literal comparison below is case-insensitive by
+/// construction; a trailing-dot FQDN (`localhost.`) is a DIFFERENT domain
+/// string and is refused here, not inferred as an alias via DNS.
+pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => *d == "localhost",
+        url::Host::Ipv4(addr) => addr.is_loopback(),
+        url::Host::Ipv6(addr) => addr.is_loopback(),
+    }
+}
+
+/// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
+/// opens it, but with the in-process coordinator whatever isolation the environment names (so no
+/// `locks/` directory is created), an in-memory page-token key (the audit mints and checks no page
+/// token, so it never reads `page-token.key` or the `host_keys` row), and no store directory
+/// created. The caller has already checked a filesystem root.
+pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
+    let key = page_token::ephemeral_key()?;
+    let quotas = Arc::new(Quotas::for_worker(None));
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default());
+    }
+    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key, wasi_limits::WasiLimits::default())
+}
+
+/// The auth switches the audit computes from its own environment, through the server's own
+/// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
+/// server would refuse to boot on.
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+    let secret = check_auth_env()?;
+    let oidc = build_oidc_config()?;
+    let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
+    let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
+    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
+    Ok((auth, guard))
+}
+
+/// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes
+/// it, so both read the one definition.
+pub(crate) fn bind_setting() -> String {
+    std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
+}
+
+#[cfg(test)]
+mod bind_address_tests {
+    use super::single_bind_address;
+    use std::net::SocketAddr;
+
+    fn a(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn no_address_is_an_error() {
+        let e = single_bind_address("nowhere.invalid:80", &[]).unwrap_err();
+        assert!(e.contains("RESTACT_BIND") && e.contains("nowhere.invalid:80"), "{e}");
+    }
+
+    #[test]
+    fn one_address_is_bound() {
+        assert_eq!(single_bind_address("localhost:80", &[a("127.0.0.1:80")]).unwrap(), a("127.0.0.1:80"));
+    }
+
+    #[test]
+    fn two_addresses_are_refused_naming_both_and_asking_for_a_literal() {
+        let e = single_bind_address("localhost:80", &[a("127.0.0.1:80"), a("[::1]:80")]).unwrap_err();
+        assert!(e.contains("RESTACT_BIND=localhost:80") && e.contains("2 addresses"), "{e}");
+        assert!(e.contains("127.0.0.1:80") && e.contains("[::1]:80"), "{e}");
+        assert!(e.contains("IP literal"), "{e}");
+    }
+}
