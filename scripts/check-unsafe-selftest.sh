@@ -303,5 +303,125 @@ grep -q 'did not compile .*cwasm' "$work/out.log" || bad "dep_does_not_compile: 
 grep -q 'unclosed delimiter' "$work/out.log" || bad "dep_does_not_compile: the guard must show rustc's 'unclosed delimiter' error"
 if grep -q 'aborting due to' "$work/out.log"; then bad "dep_does_not_compile: an error slot was spent on rustc's 'aborting due to' summary"; fi
 
+# ---- the wasm-runner section: exactly two allows (artifact.rs: the one deserialize; platform.rs:
+# the custom-platform C API), exactly one `deserialize` call, and no `deserialize_file`/`_raw`. The
+# crate directory the guard checks for it comes from CHECK_UNSAFE_WASM_RUNNER_DIR (default
+# examples/wasm-runner). The copies below carry no dependencies, so only the guard's own counting
+# is under test.
+run_guard_wr() { # $1 = wasm-runner crate dir
+  (cd "$ROOT" && CHECK_UNSAFE_WASM_RUNNER_DIR="$1" "$GUARD") >"$work/out.log" 2>&1
+}
+wr_expect_pass() {
+  run_guard_wr "$1" || { bad "$2: the pristine wasm-runner copy must pass, guard said:"; sed 's/^/    /' "$work/out.log" >&2; }
+}
+wr_expect_fail() { # $1 = dir, $2 = label
+  if run_guard_wr "$1"; then bad "wasm-runner: the guard PASSED a variant that must fail ($2)"; else echo "ok (fails as required): wasm-runner $2"; fi
+}
+wr_fresh() { # $1 = variant name; prints the crate dir
+  local d="$work/wr_$1/wasm-runner"
+  mkdir -p "$d/src"
+  cat >"$d/Cargo.toml" <<'TOML'
+[package]
+name = "wasm-runner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[workspace]
+TOML
+  cat >"$d/src/lib.rs" <<'RS'
+mod artifact;
+mod platform;
+RS
+  cat >"$d/src/artifact.rs" <<'RS'
+pub struct Component;
+impl Component {
+    pub unsafe fn deserialize(_bytes: &[u8]) -> Result<Component, ()> {
+        Ok(Component)
+    }
+    pub unsafe fn deserialize_file(_path: &str) -> Result<Component, ()> {
+        Ok(Component)
+    }
+    pub unsafe fn deserialize_raw(_bytes: &[u8]) -> Result<Component, ()> {
+        Ok(Component)
+    }
+}
+
+// SAFETY: the caller has checked the sha256 of `bytes` against the run header.
+#[allow(unsafe_code)]
+pub fn load_artifact(bytes: &[u8]) -> Result<Component, ()> {
+    unsafe { Component::deserialize(bytes) }
+}
+RS
+  cat >"$d/src/platform.rs" <<'RS'
+// SAFETY: the symbol is the custom-platform entry point Wasmtime links against.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn wasmtime_tls_get() -> *mut u8 {
+    core::ptr::null_mut()
+}
+RS
+  echo "$d"
+}
+
+wr_empty="$work/wr_empty"; mkdir -p "$wr_empty"
+wr_expect_fail "$wr_empty" "sentinel: an empty crate directory"
+
+d="$(wr_fresh pristine)"; wr_expect_pass "$d" "pristine wasm-runner copy"
+
+d="$(wr_fresh third_allow)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[allow(unsafe_code)]
+fn third() {
+    let _ = unsafe { core::mem::zeroed::<u8>() };
+}
+RS
+wr_expect_fail "$d" "a third #[allow(unsafe_code)]"
+
+d="$(wr_fresh second_deserialize)"
+cat >>"$d/src/artifact.rs" <<'RS'
+
+// SAFETY: not reached after a hash check.
+#[allow(unsafe_code)]
+pub fn load_again(bytes: &[u8]) -> Result<Component, ()> {
+    unsafe { Component::deserialize(bytes) }
+}
+RS
+wr_expect_fail "$d" "a second Component::deserialize behind its own allow"
+
+d="$(wr_fresh second_deserialize_same_allow)"
+python3 -I - "$d/src/artifact.rs" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+t = t.replace("    unsafe { Component::deserialize(bytes) }\n}", "    let first = unsafe { Component::deserialize(bytes) };\n    let _second = unsafe { Component::deserialize(bytes) };\n    first\n}")
+open(p, "w").write(t)
+PY
+grep -c 'Component::deserialize(bytes)' "$d/src/artifact.rs" | grep -q '^2$' || bad "second_deserialize_same_allow: the mutation did not apply"
+wr_expect_fail "$d" "two deserialize calls under the one allow"
+
+d="$(wr_fresh deserialize_file)"
+sed -i 's/unsafe { Component::deserialize(bytes) }/unsafe { Component::deserialize_file("artifact.bin") }/' "$d/src/artifact.rs"
+grep -q 'deserialize_file("artifact.bin")' "$d/src/artifact.rs" || bad "deserialize_file: the mutation did not apply"
+wr_expect_fail "$d" "Component::deserialize_file"
+
+d="$(wr_fresh deserialize_raw)"
+sed -i 's/unsafe { Component::deserialize(bytes) }/unsafe { Component::deserialize_raw(bytes) }/' "$d/src/artifact.rs"
+grep -q 'deserialize_raw(bytes)' "$d/src/artifact.rs" || bad "deserialize_raw: the mutation did not apply"
+wr_expect_fail "$d" "Component::deserialize_raw"
+
+d="$(wr_fresh allow_dropped)"
+python3 -I - "$d/src/platform.rs" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read().replace("#[allow(unsafe_code)]\n", "")
+open(p, "w").write(t)
+PY
+wr_expect_fail "$d" "platform.rs without its allow (only one allow left)"
+
 [ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
 exit "$fail"

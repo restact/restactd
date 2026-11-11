@@ -327,6 +327,9 @@ mod blob_write_tests;
 mod binary_reaction_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// The wasm-runner's import-policy vector against restactd's own import functions.
+#[cfg(test)]
+mod wasm_runner_policy_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
 #[cfg(test)]
 mod verb_section_pg_tests;

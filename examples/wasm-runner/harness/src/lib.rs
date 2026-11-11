@@ -1,0 +1,23 @@
+//! Native test harness for the wasm-runner component pair.
+//!
+//! - [`artifact`]: where the components are loaded from.
+//! - [`frame`]: the frame and envelope byte layouts.
+//! - [`doubles`]: deterministic stand-ins for the six host interfaces, with a call trace.
+//! - [`pair`]: the compiler and runtime builds, driven one frame at a time.
+//! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.
+//! - [`fixtures`]: the verbs and hand-written components the tests feed in.
+#![allow(clippy::too_many_arguments)]
+
+pub mod artifact;
+pub mod bindings;
+pub mod direct;
+pub mod doubles;
+pub mod engine;
+pub mod fixtures;
+pub mod frame;
+pub mod pair;
+
+pub use doubles::{Doubles, Trace};
+pub use engine::{Env, Inv, Reply};
+pub use frame::{Envelope, RunHeader};
+pub use pair::Pair;

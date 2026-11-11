@@ -1,0 +1,258 @@
+//! Engine configurations, the per-store state and the call helper shared by the outer host (which
+//! runs the runner components) and the direct mode (which runs a verb the way restactd does).
+use std::time::Duration;
+
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use wasmtime::component::{HasSelf, Linker, ResourceTable};
+use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap};
+use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use crate::bindings::{rest_act::plugin, PluginObjectComposeEventLlmPre};
+use crate::doubles::{Doubles, Trace};
+
+/// restactd's engine shape (`wasm_exec/lifecycle.rs`): the component model, fuel and epoch
+/// metering, and the pinned proposal surface of ADR-0082. The pooling allocator is left out; it
+/// changes how memory is reserved, not what a verb can do.
+pub fn restactd_config() -> Config {
+    let mut c = Config::new();
+    c.wasm_component_model(true);
+    c.epoch_interruption(true);
+    c.consume_fuel(true);
+    c.wasm_gc(false);
+    c.wasm_function_references(false);
+    c.wasm_exceptions(false);
+    c.wasm_wide_arithmetic(false);
+    c.wasm_component_model_async(false);
+    c.wasm_threads(false);
+    c.max_wasm_stack(1024 * 1024);
+    c
+}
+
+/// How long a call may run before the harness's own epoch deadline traps it: a runner that ignores
+/// its fuel must fail a test, not hang it.
+fn deadline_secs() -> u64 {
+    std::env::var("WASM_RUNNER_TEST_DEADLINE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(120)
+}
+
+/// An engine that ticks its epoch once a second for as long as the process lives.
+pub fn ticking(engine: Engine) -> Engine {
+    let e = engine.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        e.increment_epoch();
+    });
+    engine
+}
+
+/// The caps one store enforces. `denied` records that the limiter refused a growth, which is how a
+/// trap is told apart from a memory-limit.
+pub struct Caps {
+    pub memory: usize,
+    pub denied: bool,
+}
+
+impl ResourceLimiter for Caps {
+    fn memory_growing(&mut self, _current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
+        if desired > self.memory {
+            self.denied = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    fn table_growing(&mut self, _current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
+        if desired > 100_000 {
+            self.denied = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// What a test chooses about the outer WASI: nothing in it depends on the host's real clocks or
+/// entropy.
+#[derive(Clone, Copy, Debug)]
+pub struct Env {
+    pub seed: u64,
+    pub wall_ns: u64,
+    pub mono_ns: u64,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Self { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000 }
+    }
+}
+
+struct FixedWall(u64, std::sync::atomic::AtomicU64);
+struct FixedMono(u64, std::sync::atomic::AtomicU64);
+
+impl HostWallClock for FixedWall {
+    fn resolution(&self) -> Duration {
+        Duration::from_millis(1)
+    }
+    fn now(&self) -> Duration {
+        // One tick per read, so a guest that waits on the clock still makes progress.
+        let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Duration::from_nanos(self.0 + n * 1_000_000)
+    }
+}
+
+impl HostMonotonicClock for FixedMono {
+    fn resolution(&self) -> u64 {
+        1_000_000
+    }
+    fn now(&self) -> u64 {
+        let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0 + n * 1_000_000
+    }
+}
+
+pub fn wasi_ctx(env: &Env) -> WasiCtx {
+    WasiCtxBuilder::new()
+        .wall_clock(FixedWall(env.wall_ns, Default::default()))
+        .monotonic_clock(FixedMono(env.mono_ns, Default::default()))
+        .secure_random(StdRng::seed_from_u64(env.seed))
+        .insecure_random(StdRng::seed_from_u64(env.seed ^ 0x9e37_79b9))
+        .insecure_random_seed(u128::from(env.seed))
+        .build()
+}
+
+pub struct State {
+    wasi: WasiCtx,
+    table: ResourceTable,
+    pub doubles: Doubles,
+    pub caps: Caps,
+}
+
+impl WasiView for State {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+
+pub fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
+    let mut l = Linker::<State>::new(engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut l)?;
+    plugin::host::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::compose::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::object::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::event::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::identity::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    plugin::llm::add_to_linker::<_, HasSelf<Doubles>>(&mut l, |s: &mut State| &mut s.doubles)?;
+    Ok(l)
+}
+
+/// How a call ended, in the vocabulary the runner and restactd share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inv {
+    pub code: String,
+    pub message: String,
+}
+
+impl Inv {
+    pub fn new(code: &str, message: &str) -> Self {
+        Self { code: code.into(), message: message.into() }
+    }
+}
+
+/// The result of one call plus every interface call it made.
+#[derive(Debug)]
+pub struct Reply {
+    pub result: Result<Vec<u8>, Inv>,
+    pub trace: Trace,
+}
+
+impl Reply {
+    pub fn ok(&self) -> &[u8] {
+        match &self.result {
+            Ok(b) => b,
+            Err(e) => panic!("expected success, got {}: {}", e.code, e.message),
+        }
+    }
+    pub fn err(&self) -> &Inv {
+        match &self.result {
+            Err(e) => e,
+            Ok(b) => panic!("expected an error, got {} bytes: {:?}", b.len(), String::from_utf8_lossy(b)),
+        }
+    }
+}
+
+/// Outer failures that are not the guest's own answer. They get codes no real runner uses, so a
+/// test that expects `trap` cannot pass on one by accident.
+pub const OUTER_TRAP: &str = "harness-outer-trap";
+pub const OUTER_SETUP: &str = "harness-setup";
+
+/// What to map a trap to: `restactd` classification (fuel, limiter, other) when `classify`.
+pub fn invoke(
+    engine: &Engine,
+    component: &wasmtime::component::Component,
+    input: &[u8],
+    env: &Env,
+    doubles: Doubles,
+    memory: usize,
+    fuel: Option<u64>,
+    classify: bool,
+) -> Reply {
+    // The guest stack must fit the thread's: run on one sized for the largest stack tests ask for.
+    let (engine, component, input) = (engine.clone(), component.clone(), input.to_vec());
+    let env = *env;
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || invoke_here(&engine, &component, &input, &env, doubles, memory, fuel, classify))
+        .expect("spawn")
+        .join()
+        .expect("the call thread panicked")
+}
+
+fn invoke_here(
+    engine: &Engine,
+    component: &wasmtime::component::Component,
+    input: &[u8],
+    env: &Env,
+    doubles: Doubles,
+    memory: usize,
+    fuel: Option<u64>,
+    classify: bool,
+) -> Reply {
+    let setup = |m: String| Reply { result: Err(Inv { code: OUTER_SETUP.into(), message: m }), trace: Trace::default() };
+    let linker = match linker(engine) {
+        Ok(l) => l,
+        Err(e) => return setup(format!("{e:#}")),
+    };
+    let mut store = Store::new(
+        engine,
+        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps { memory, denied: false } },
+    );
+    store.limiter(|s| &mut s.caps);
+    store.set_epoch_deadline(deadline_secs());
+    if let Some(f) = fuel {
+        store.set_fuel(f).expect("fuel metering is on");
+    }
+    let pre = linker
+        .instantiate_pre(component)
+        .and_then(PluginObjectComposeEventLlmPre::new);
+    let run = pre.and_then(|pre| {
+        let inst = pre.instantiate(&mut store)?;
+        inst.call_invoke(&mut store, &input.to_vec())
+    });
+    let trace = std::mem::take(&mut store.data_mut().doubles.trace);
+    let result = match run {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(e)) => Err(Inv { code: e.code, message: e.message }),
+        Err(e) if classify => Err(classify_trap(&store, &e)),
+        Err(e) => Err(Inv { code: OUTER_TRAP.into(), message: format!("{e:#}") }),
+    };
+    Reply { result, trace }
+}
+
+fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
+    if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
+        return Inv::new("cpu-budget", "cpu budget exhausted");
+    }
+    if store.data().caps.denied {
+        return Inv::new("memory-limit", "memory limit exceeded");
+    }
+    Inv::new("trap", &format!("{e:#}"))
+}

@@ -1,0 +1,57 @@
+//! "Direct" mode: a verb run natively under restactd's engine shape, with the same doubles. It is
+//! the reference side of every parity test.
+use std::sync::OnceLock;
+
+use wasmtime::component::Component;
+use wasmtime::Engine;
+
+use crate::doubles::Doubles;
+use crate::engine::{self, Env, Inv, Reply};
+use crate::frame::{self, MAX_COMPONENT_BYTES};
+
+/// restactd's import policy (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`). The vector under
+/// `examples/wasm-runner/tests/` is what keeps the runner and restactd themselves in step; this
+/// copy only lets direct mode refuse what restactd refuses.
+const ALLOWED_PREFIXES: &[&str] = &["rest-act:plugin/", "wasi:cli/", "wasi:io/", "wasi:clocks/", "wasi:filesystem/", "wasi:random/"];
+const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+
+pub struct Direct {
+    engine: Engine,
+}
+
+static DIRECT: OnceLock<Direct> = OnceLock::new();
+
+impl Direct {
+    pub fn get() -> &'static Direct {
+        DIRECT.get_or_init(|| {
+            let engine = Engine::new(&engine::restactd_config()).expect("restactd-shaped engine");
+            Direct { engine: engine::ticking(engine) }
+        })
+    }
+
+    /// restactd's deploy checks, in its order: size, compile, import allowlist.
+    pub fn precheck(&self, wasm: &[u8]) -> Result<Component, Inv> {
+        if wasm.len() > MAX_COMPONENT_BYTES {
+            return Err(Inv::new("invalid-component", "component too large"));
+        }
+        let component = Component::new(&self.engine, wasm)
+            .map_err(|e| Inv::new("invalid-component", &format!("{e:#}")))?;
+        for (name, _) in component.component_type().imports(&self.engine) {
+            let iface = name.split('@').next().unwrap_or(name);
+            let allowed = ALLOWED_PREFIXES.iter().any(|p| iface.starts_with(p));
+            let undefined = iface.strip_prefix("rest-act:plugin/").is_some_and(|n| !HOST_INTERFACES.contains(&n));
+            if !allowed || undefined {
+                return Err(Inv::new("disallowed-import", &frame::disallowed_import_message(name)));
+            }
+        }
+        Ok(component)
+    }
+
+    /// Run `wasm` under `fuel` and a `memory`-byte cap. A trap is classified as restactd does.
+    pub fn run(&self, wasm: &[u8], input: &[u8], fuel: u64, memory: u64, doubles: Doubles) -> Reply {
+        match self.precheck(wasm) {
+            Ok(c) => engine::invoke(&self.engine, &c, input, &Env::default(), doubles, memory as usize, Some(fuel), true),
+            Err(e) => Reply { result: Err(e), trace: Default::default() },
+        }
+    }
+}

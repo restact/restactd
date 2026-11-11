@@ -1,0 +1,184 @@
+//! The components the tests feed the runner: the example verbs the repository already builds, the
+//! test-only probe verb, and small hand-written components for cases no compiler would emit.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use crate::frame::Envelope;
+use crate::pair::Pair;
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().expect("repo root")
+}
+
+fn read(path: &Path, how: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| panic!("fixture {} is missing ({e}); {how}", path.display()))
+}
+
+/// Paths as `scripts/release/fixtures-inner.sh` builds them.
+fn example(rel: &str) -> Vec<u8> {
+    read(&repo_root().join(rel), "build it with scripts/build-examples.sh")
+}
+
+pub fn demo() -> Vec<u8> {
+    example("examples/demo/target/wasm32-wasip1/release/demo.wasm")
+}
+pub fn word_count() -> Vec<u8> {
+    example("examples/word-count/target/wasm32-wasip1/release/word_count.wasm")
+}
+/// Imports `wasi:sockets`, so every host refuses it at deploy.
+pub fn netizen() -> Vec<u8> {
+    example("examples/netizen/target/wasm32-wasip2/release/netizen.wasm")
+}
+
+/// The probe verb, built with plain cargo for wasm32-wasip2 on first use.
+pub fn probe() -> Vec<u8> {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    let wasm = BUILT.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/probe");
+        let wasm = dir.join("target/wasm32-wasip2/release/wasm_runner_probe.wasm");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = std::process::Command::new(cargo)
+            .args(["build", "--release", "--locked", "--target", "wasm32-wasip2", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .expect("run cargo");
+        assert!(out.status.success(), "building the probe failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        wasm
+    });
+    read(wasm, "the probe build did not produce it")
+}
+
+pub fn wat(src: &str) -> Vec<u8> {
+    wat::parse_str(src).unwrap_or_else(|e| panic!("fixture WAT is invalid: {e}"))
+}
+
+/// The world's `invoke` export, lifted from a trivial core module that returns an empty `ok`.
+const INVOKE_EXPORT: &str = r#"
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+    (func (export "invoke") (param i32 i32) (result i32) i32.const 0))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))"#;
+
+/// A valid verb component whose imports are `extra` (WAT component fields, normally `(import ...)`).
+pub fn verb_component(extra: &str) -> Vec<u8> {
+    wat(&format!("(component {extra}{INVOKE_EXPORT})"))
+}
+
+/// A valid verb that imports `name` as an empty instance.
+pub fn importing(name: &str) -> Vec<u8> {
+    verb_component(&format!(r#"(import "{name}" (instance))"#))
+}
+
+/// `base` with a custom section appended so the whole is exactly `total` bytes.
+pub fn pad_to(base: &[u8], total: usize) -> Vec<u8> {
+    assert!(total > base.len() + 8);
+    let name = b"pad";
+    for leb_len in 1..=5usize {
+        // section = id (1) + size leb + payload; payload = name len (1) + name + data
+        let payload = total - base.len() - 1 - leb_len;
+        let size = payload;
+        let mut leb = Vec::new();
+        let mut v = size;
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                leb.push(b);
+                break;
+            }
+            leb.push(b | 0x80);
+        }
+        if leb.len() != leb_len {
+            continue;
+        }
+        let mut out = base.to_vec();
+        out.push(0);
+        out.extend_from_slice(&leb);
+        out.push(name.len() as u8);
+        out.extend_from_slice(name);
+        out.resize(total, 0xaa);
+        return out;
+    }
+    unreachable!("a section size needs at most five LEB bytes")
+}
+
+/// Selector byte in the input of [`oob_component`].
+pub mod oob {
+    /// An in-bounds load at the last word of the first page: succeeds.
+    pub const CONTROL: u8 = 0;
+    /// A 4-byte load that straddles the end of the first page.
+    pub const STRADDLE: u8 = 1;
+    /// After `memory.grow`, a 4-byte load that straddles the new end.
+    pub const GROW_STRADDLE: u8 = 2;
+    /// A load whose static offset runs past any memory.
+    pub const LARGE_OFFSET: u8 = 3;
+    /// After `memory.grow`, an in-bounds load at the new last word: succeeds.
+    pub const GROW_CONTROL: u8 = 4;
+    /// A 4-byte load that overruns the end by one byte only.
+    pub const ONE_BYTE_OVER: u8 = 5;
+}
+
+/// A component with no imports whose `invoke` performs the load the first input byte selects, and
+/// returns the loaded word as its answer. A trap means the access was refused; any answer means it
+/// was not. The last word of the first page holds `SECR`.
+pub fn oob_component() -> Vec<u8> {
+    wat(r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (data (i32.const 65532) "SECR")
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+    (func (export "invoke") (param $p i32) (param $len i32) (result i32)
+      (local $sel i32)
+      (local.set $sel (i32.load8_u (local.get $p)))
+      (if (i32.eq (local.get $sel) (i32.const 0))
+        (then (i32.store (i32.const 640) (i32.load (i32.const 65532)))))
+      (if (i32.eq (local.get $sel) (i32.const 1))
+        (then (i32.store (i32.const 640) (i32.load (i32.const 65534)))))
+      (if (i32.eq (local.get $sel) (i32.const 5))
+        (then (i32.store (i32.const 640) (i32.load (i32.const 65533)))))
+      (if (i32.eq (local.get $sel) (i32.const 2))
+        (then
+          (drop (memory.grow (i32.const 1)))
+          (i32.store (i32.const 640) (i32.load (i32.const 131070)))))
+      (if (i32.eq (local.get $sel) (i32.const 4))
+        (then
+          (drop (memory.grow (i32.const 1)))
+          (i32.store (i32.const 640) (i32.load (i32.const 131068)))))
+      (if (i32.eq (local.get $sel) (i32.const 3))
+        (then (i32.store (i32.const 640) (i32.load offset=4294967280 (i32.const 8)))))
+      (i32.store8 (i32.const 512) (i32.const 0))
+      (i32.store (i32.const 516) (i32.const 640))
+      (i32.store (i32.const 520) (i32.const 4))
+      (i32.const 512)))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#)
+}
+
+/// `wasm` compiled by the compiler build, once per distinct component.
+pub fn compiled(wasm: &[u8]) -> Envelope {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Envelope>>> = OnceLock::new();
+    let key = crate::frame::sha256(wasm);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(e) = cache.lock().expect("cache").get(&key) {
+        return e.clone();
+    }
+    let env = Pair::get().validate(wasm).unwrap_or_else(|e| panic!("VALIDATE refused a fixture: {}: {}", e.code, e.message));
+    cache.lock().expect("cache").insert(key, env.clone());
+    env
+}
+
+/// Fuel and memory generous enough for any fixture below the ceilings.
+pub const FUEL: u64 = 10_000_000_000;
+pub const MEMORY: u64 = 64 * 1024 * 1024;

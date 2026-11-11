@@ -1,0 +1,21 @@
+[package]
+name = "wasm-runner-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.88"
+publish = false
+
+# Test-only verb for the wasm-runner harness: one command per host-interface function, plus
+# `forge` (an inner error with a chosen code) and the WASI probes. Built with plain cargo for
+# wasm32-wasip2; the compose and event features select the superset the SDK offers.
+[dependencies]
+restact-sdk = { path = "../../../../../sdk/rust", features = ["compose", "event"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+
+[workspace]
