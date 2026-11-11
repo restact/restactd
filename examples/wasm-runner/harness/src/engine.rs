@@ -94,11 +94,14 @@ pub struct Env {
     pub tick_ns: u64,
     /// What the outer monotonic clock reports as its resolution.
     pub mono_resolution_ns: u64,
+    /// Cut every monotonic-clock subscription to this many ns, as restactd's linker cuts one to
+    /// the frame's wall deadline. The trace still records the duration the guest asked for.
+    pub wait_clamp_ns: Option<u64>,
 }
 
 impl Default for Env {
     fn default() -> Self {
-        Self { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000, tick_ns: 1_000_000, mono_resolution_ns: 1_000_000 }
+        Self { seed: 1, wall_ns: 1_700_000_000_000_000_000, mono_ns: 1_000_000_000, tick_ns: 1_000_000, mono_resolution_ns: 1_000_000, wait_clamp_ns: None }
     }
 }
 
@@ -141,6 +144,7 @@ pub struct State {
     table: ResourceTable,
     pub doubles: Doubles,
     pub caps: Caps,
+    wait_clamp_ns: Option<u64>,
 }
 
 impl WasiView for State {
@@ -179,6 +183,7 @@ fn trace_monotonic_subscribes(l: &mut Linker<State>) -> wasmtime::Result<()> {
         |mut c: StoreContextMut<'_, State>, (ns,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
             let st = c.data_mut();
             st.doubles.trace.0.push(format!("clock.subscribe-duration({ns})"));
+            let ns = st.wait_clamp_ns.map_or(ns, |c| ns.min(c));
             Ok((st.clocks().subscribe_duration(ns)?,))
         },
     )?;
@@ -188,7 +193,9 @@ fn trace_monotonic_subscribes(l: &mut Linker<State>) -> wasmtime::Result<()> {
             let st = c.data_mut();
             st.doubles.trace.0.push(format!("clock.subscribe-instant({when})"));
             let now = st.clocks().now()?;
-            Ok((st.clocks().subscribe_duration(when.saturating_sub(now))?,))
+            let ns = when.saturating_sub(now);
+            let ns = st.wait_clamp_ns.map_or(ns, |c| ns.min(c));
+            Ok((st.clocks().subscribe_duration(ns)?,))
         },
     )?;
     l.allow_shadowing(false);
@@ -277,7 +284,7 @@ fn invoke_here(
     };
     let mut store = Store::new(
         engine,
-        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory) },
+        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory), wait_clamp_ns: env.wait_clamp_ns },
     );
     store.limiter(|s| &mut s.caps);
     store.set_epoch_deadline(deadline_secs());
@@ -321,7 +328,7 @@ pub fn invoke_many(
             };
             let mut store = Store::new(
                 &engine,
-                State { wasi: wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles, caps: Caps::new(memory) },
+                State { wasi: wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles, caps: Caps::new(memory), wait_clamp_ns: None },
             );
             store.limiter(|s| &mut s.caps);
             store.set_epoch_deadline(deadline_secs());

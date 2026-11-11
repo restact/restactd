@@ -152,8 +152,24 @@ fn a_clock_wait_goes_through_the_outer_clock_and_actually_waits() {
 }
 
 #[test]
+fn a_wait_ends_when_the_outer_wait_does() {
+    // The outer clamps a subscription to the host's deadline (100 ms here); the verb asks for 5 s.
+    // A runner that waited on anything but the outer pollable would still sleep the full 5 s.
+    let env = Env { wait_clamp_ns: Some(100_000_000), ..Env::default() };
+    let e = fixtures::compiled(&fixtures::probe());
+    let h = RunHeader { expected_sha256: e.sha256, ..RunHeader::new(&e.artifact, FUEL, MEMORY) };
+    let started = Instant::now();
+    let r = Pair::get().run_in(&h, &e.artifact, b"poll 5000", &env, Doubles::default());
+    assert_eq!(text(&r), "ok");
+    assert_eq!(r.trace.of("clock."), vec!["clock.subscribe-duration(5000000000)"]);
+    assert!(started.elapsed() < Duration::from_secs(3), "the wait outlived the outer wait: {:?}", started.elapsed());
+}
+
+#[test]
 fn a_poll_over_the_list_cap_traps_and_one_under_it_is_served() {
-    assert_eq!(served(&wf::nested_poll(9_000), "poll over 9000 copies of one borrow"), 9_000);
+    // Borrows are not charged against the handle cap, so the list check alone bounds this: the
+    // cap itself is served, one past it is refused.
+    assert_eq!(served(&wf::nested_poll(10_000), "poll over 10000 copies of one borrow"), 10_000);
     refused(&wf::nested_poll(10_001), "poll over 10001 copies of one borrow");
     refused(&wf::nested_poll(1_000_000), "poll over 1,000,000 copies of one borrow");
     assert_eq!(served(&wf::poll_list(9_000), "poll over 9000 own pollables"), 9_000);
@@ -162,10 +178,11 @@ fn a_poll_over_the_list_cap_traps_and_one_under_it_is_served() {
 
 #[test]
 fn live_handles_are_capped_per_store() {
-    let _ = served(&wf::own_resources(9_000), "9000 component-defined handles");
-    refused(&wf::own_resources(10_001), "10001 component-defined handles");
-    let _ = served(&wf::handles(9_000), "9000 stdout handles");
-    refused(&wf::handles(10_001), "10001 stdout handles");
+    // One handle of the store's own counts against the cap: 9,999 are served and 10,000 refused.
+    let _ = served(&wf::own_resources(9_999), "9999 component-defined handles");
+    refused(&wf::own_resources(10_000), "10000 component-defined handles");
+    let _ = served(&wf::handles(9_999), "9999 stdout handles");
+    refused(&wf::handles(10_000), "10000 stdout handles");
 }
 
 #[test]

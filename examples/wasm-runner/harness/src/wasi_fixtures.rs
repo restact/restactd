@@ -1,7 +1,7 @@
 //! Components that drive one WASI import at and past its cap. Each runs `invoke`, ignores its input
 //! and answers four little-endian bytes: the number the cell reports (a length, a result
 //! discriminant or a permit). A refusal is a trap, so a test tells "served" from "refused" by the
-//! answer. The counts mirror restactd's own allocation-cap cells.
+//! answer. The caps are restactd's, and the tests pin the edges its own allocation-cap cells measure.
 /// A verb whose `invoke` runs `body` and returns the 4 bytes at `$out` (`$h`, little endian) as its output.
 pub fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, inst: &str) -> Vec<u8> {
     let src = format!(

@@ -83,11 +83,13 @@ fn identity_roles() {
 #[test]
 fn identity_scopes() {
     same("scopes", "identity.scopes(", plain);
+    same("scopes", "identity.scopes(", || Doubles { scopes: vec![], ..plain() });
 }
 
 #[test]
 fn identity_groups() {
     same("groups", "identity.groups(", plain);
+    same("groups", "identity.groups(", || Doubles { groups: vec![], ..plain() });
 }
 
 #[test]
@@ -268,7 +270,7 @@ fn an_error_message_is_not_trimmed_escaped_or_truncated() {
 }
 
 #[test]
-fn a_runner_code_from_any_forwarded_function_is_honoured_only_for_that_exact_pair() {
+fn a_runner_code_the_double_raised_in_any_forwarded_function_is_honoured_verbatim() {
     // The double raised these codes, so the runner must tell the host's gate they are genuine.
     for (input, call) in FALLIBLE {
         for code in ["cpu-budget", "memory-limit", "trap", "internal"] {

@@ -246,8 +246,33 @@ fn direct_runs_the_probes_wasi_commands() {
 
 #[test]
 fn a_denying_double_answers_every_fallible_call_with_its_error() {
-    let r = Direct::get().run(&fixtures::probe(), b"obj-set k v", FUEL, MEM, Doubles::default().denying("forbidden", "no"));
-    let e = r.err();
-    assert_eq!((e.code.as_str(), e.message.as_str()), ("forbidden", "no"));
-    assert_eq!(r.trace.of("object.set(").len(), 1);
+    let calls = [
+        ("compose other:verb x", "compose.invoke("),
+        ("publish t n d", "event.publish("),
+        ("obj-set k v", "object.set("),
+        ("obj-set-at /p k v", "object.set-at("),
+        ("obj-set-at-if /p k - v", "object.set-at-if("),
+        ("obj-remove k", "object.remove("),
+        ("obj-remove-at /p k", "object.remove-at("),
+        ("obj-set-bytes text/plain b", "object.set-bytes("),
+        ("obj-set-bytes-at /p text/plain b", "object.set-bytes-at("),
+        ("llm conn prompt", "llm.complete("),
+    ];
+    for (input, call) in calls {
+        let d = Doubles::default().denying("forbidden", "no");
+        let r = Direct::get().run(&fixtures::probe(), input.as_bytes(), FUEL, MEM, d);
+        let e = r.err();
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("forbidden", "no"), "{input}");
+        assert_eq!(r.trace.of(call).len(), 1, "{input}");
+    }
+}
+
+#[test]
+fn a_wait_clamp_cuts_the_outer_subscription_and_the_trace_keeps_the_request() {
+    let env = wasm_runner_harness::Env { wait_clamp_ns: Some(100_000_000), ..Default::default() };
+    let started = std::time::Instant::now();
+    let r = Direct::get().run_in(&fixtures::probe(), b"poll 5000", FUEL, MEM, &env, Doubles::default());
+    assert_eq!(r.ok(), b"ok");
+    assert_eq!(r.trace.of("clock."), vec!["clock.subscribe-duration(5000000000)"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }
