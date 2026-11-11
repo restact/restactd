@@ -150,8 +150,6 @@ const REGISTERED_CODES: &[&str] = &[
     "connector-kind-mismatch", "llm-provider-unsupported", "llm-model-not-allowed",
     "llm-request-too-large", "llm-calls-exceeded", "budget-unconfigured", "budget-ungoverned",
     "budget-exhausted", "typed-call-unavailable-under-isolation", "llm-upstream-error",
-    // The HTTP-verbs draft's response code.
-    "invalid-verb-response",
     // Core and connectors codes (restact#1088).
     "unavailable", "internal", "unsupported-language", "payload-too-large", "cancelled",
     "egress-denied", "egress-connector-ungoverned", "egress-not-allowed",
@@ -248,7 +246,6 @@ pub(crate) const CODES: &[(&str, u16, bool)] = &[
     ("budget-exhausted", 429, false),
     ("trap", 500, false),
     ("internal", 500, false),
-    ("invalid-verb-response", 500, false),
     ("invalid-input", 422, true),
     ("application-error", 422, false),
     ("cancelled", 422, false),
