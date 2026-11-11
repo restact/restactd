@@ -19,6 +19,8 @@ struct Entry {
     import: String,
     runner_accepts: bool,
     known_gap: Option<String>,
+    /// Set when the name is not a valid extern name, so restactd refuses it at compile time.
+    restactd_invalid_component: bool,
 }
 
 fn load() -> Vec<Entry> {
@@ -40,6 +42,7 @@ fn parse(text: &str) -> Vec<Entry> {
                 "disallowed-import" => false,
                 other => panic!("unknown runner verdict '{other}'"),
             },
+            restactd_invalid_component: e.get("restactd").and_then(Value::as_str) == Some("invalid-component"),
             known_gap: e.get("known_gap").and_then(Value::as_str).map(str::to_string),
         })
         .collect()
@@ -81,7 +84,7 @@ fn gaps(entries: &[Entry], host_interfaces: &[&str], accepts: &dyn Fn(&str) -> b
 }
 
 fn entry(import: &str, runner_accepts: bool, known_gap: Option<&str>) -> Entry {
-    Entry { import: import.into(), runner_accepts, known_gap: known_gap.map(str::to_string) }
+    Entry { import: import.into(), runner_accepts, known_gap: known_gap.map(str::to_string), restactd_invalid_component: false }
 }
 
 #[test]
@@ -161,16 +164,33 @@ fn parse_reads_the_documented_shape() {
 }
 
 /// The runner words a disallowed import as restactd's deploy refusal does; the vector carries the
-/// template and the management plane must still produce it.
+/// template and every site in the management plane must still produce it.
 #[test]
-fn the_vectors_refusal_text_is_the_one_the_management_plane_sends() {
+fn the_vectors_refusal_text_is_the_one_every_management_site_sends() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/tests/import-policy.json");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let template = doc["refusal_text"].as_str().expect("refusal_text");
-    let as_format = template.replace("{import}", "{bad}");
+    let (head, tail) = template.split_once("{import}").expect("the template names the import");
     let source = include_str!("management.rs");
-    assert!(
-        source.contains(&format!("format!(\"{as_format}\")")),
-        "management.rs no longer words a disallowed import as '{template}'"
-    );
+    let needle = format!("format!(\"{head}{{");
+    let mut sites = 0;
+    for (at, _) in source.match_indices(&needle) {
+        sites += 1;
+        let rest = &source[at + needle.len()..];
+        let (ident, after) = rest.split_once('}').expect("a closing brace");
+        assert!(ident.chars().all(|c| c.is_alphanumeric() || c == '_'), "'{ident}' is not a plain variable");
+        assert!(after.starts_with(&format!("{tail}\")")), "a management.rs site words the refusal differently from '{template}'");
+    }
+    assert!(sites >= 3, "found {sites} management.rs sites for '{template}', there were three");
+}
+
+/// A marked name is refused by restactd, and not by its allowlist.
+#[test]
+fn marked_entries_are_refused_by_restactd_as_invalid_names() {
+    let marked: Vec<_> = load().into_iter().filter(|e| e.restactd_invalid_component).collect();
+    assert!(marked.len() >= 2, "the vector lost its invalid-name entries");
+    for e in marked {
+        assert!(!e.runner_accepts, "{}: the runner must refuse it", e.import);
+        assert!(!restactd_accepts(&e.import), "{}: restactd accepted it", e.import);
+    }
 }

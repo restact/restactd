@@ -111,6 +111,10 @@ fn direct_mode_policy_gives_the_vector_verdict_for_every_entry() {
     for e in doc["entries"].as_array().unwrap() {
         let name = e["import"].as_str().unwrap();
         let ours = d.run(&fixtures::importing(name), b"", FUEL, MEM, Doubles::default());
+        if e.get("restactd").and_then(|v| v.as_str()) == Some("invalid-component") {
+            assert_eq!(ours.err().code, "invalid-component", "{name}: not a valid extern name, so compile refuses it");
+            continue;
+        }
         let accepted = ours.result.is_ok();
         let gap = e.get("known_gap").is_some();
         // A known gap is a name restactd accepts and the runner refuses.
@@ -141,4 +145,12 @@ fn the_probe_answers_each_interface_function_with_the_doubles_values() {
     let cas = run("obj-set-at-if /p n - v");
     assert_eq!(cas.ok(), b"ok");
     assert!(cas.trace.of("object.set-at-if")[0].contains("None"));
+}
+
+#[test]
+fn direct_ranks_a_denied_growth_before_fuel_and_maps_stack_overflow_to_memory_limit() {
+    let d = Direct::get();
+    let small = wasm_runner_harness::frame::MIN_INNER_MEMORY;
+    assert_eq!(d.run(&fixtures::grow_then_loop(), b"", 1_000_000, small, Doubles::default()).err().code, "memory-limit");
+    assert_eq!(d.run(&fixtures::recurse(), b"", FUEL, MEM, Doubles::default()).err().code, "memory-limit");
 }

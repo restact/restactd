@@ -166,6 +166,38 @@ pub fn oob_component() -> Vec<u8> {
     (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#)
 }
 
+/// A verb component around one core `invoke` body (a WAT func with two i32 params returning i32).
+fn core_verb(extra_fields: &str, body: &str) -> Vec<u8> {
+    wat(&format!(
+        r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+    {extra_fields}
+    (func (export "invoke") (param $p i32) (param $len i32) (result i32) {body}))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#
+    ))
+}
+
+/// Grows memory by 1024 pages, ignores the refusal, then loops forever: under a small cap and
+/// small fuel the limiter's denial must outrank the fuel trap.
+pub fn grow_then_loop() -> Vec<u8> {
+    core_verb("", "(drop (memory.grow (i32.const 1024))) (loop $l (br $l)) i32.const 0")
+}
+
+/// Recurses without bound.
+pub fn recurse() -> Vec<u8> {
+    core_verb(
+        "(func $r (param i32) (result i32) (call $r (i32.add (local.get 0) (i32.const 1))))",
+        "(drop (call $r (i32.const 0))) i32.const 0",
+    )
+}
+
 /// `wasm` compiled by the compiler build, once per distinct component.
 pub fn compiled(wasm: &[u8]) -> Envelope {
     static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Envelope>>> = OnceLock::new();

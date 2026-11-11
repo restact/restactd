@@ -477,6 +477,11 @@ sed -i '/SAFETY:/d' "$d/src/artifact.rs"
 grep -q 'SAFETY' "$d/src/artifact.rs" && bad "no_safety_comment: the mutation did not apply"
 wr_expect_fail "$d" "artifact.rs without a SAFETY: comment"
 
+d="$(wr_fresh no_safety_comment_platform)"
+sed -i '/SAFETY:/d' "$d/src/platform.rs"
+grep -q 'SAFETY' "$d/src/platform.rs" && bad "no_safety_comment_platform: the mutation did not apply"
+wr_expect_fail "$d" "platform.rs without a SAFETY: comment"
+
 d="$(wr_fresh platform_allow_dropped)"
 sed -i '/#!\[allow(unsafe_code)\]/d' "$d/src/platform.rs"
 wr_expect_fail "$d" "platform.rs without its allow"

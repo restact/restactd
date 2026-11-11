@@ -71,3 +71,11 @@ fn netizen_is_refused_the_same_way_directly_and_through_the_pair() {
     assert_eq!(d.err().code, "disallowed-import");
     assert_eq!((p.code.as_str(), p.message.as_str()), (d.err().code.as_str(), d.err().message.as_str()));
 }
+
+#[test]
+fn unbounded_recursion_answers_the_same_code_in_both_modes() {
+    let wasm = fixtures::recurse();
+    let (d, p) = (direct(&wasm, "", doubles()), paired(&wasm, "", doubles()));
+    assert_eq!(d.err().code, "memory-limit");
+    assert_eq!(p.result, d.result);
+}

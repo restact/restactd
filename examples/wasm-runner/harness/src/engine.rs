@@ -52,11 +52,13 @@ pub struct Caps {
     pub denied: bool,
     /// Committed bytes across every memory of the store, as restactd's limiter counts them.
     total: usize,
+    /// Elements across every table of the store, held to one cap as restactd does.
+    tables: usize,
 }
 
 impl Caps {
     pub fn new(memory: usize) -> Self {
-        Self { memory, denied: false, total: 0 }
+        Self { memory, denied: false, total: 0, tables: 0 }
     }
 }
 
@@ -70,11 +72,13 @@ impl ResourceLimiter for Caps {
         self.total = total;
         Ok(true)
     }
-    fn table_growing(&mut self, _current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > 100_000 {
+    fn table_growing(&mut self, current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
+        let tables = self.tables.saturating_add(desired.saturating_sub(current));
+        if tables > 100_000 {
             self.denied = true;
             return Ok(false);
         }
+        self.tables = tables;
         Ok(true)
     }
 }
@@ -266,6 +270,10 @@ fn classify_trap(store: &Store<State>, e: &wasmtime::Error) -> Inv {
     }
     if matches!(e.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
         return Inv::new("cpu-budget", "cpu budget exhausted");
+    }
+    // The wasm stack is bounded guest memory, so restactd answers unbounded recursion memory-limit.
+    if matches!(e.downcast_ref::<Trap>(), Some(Trap::StackOverflow)) {
+        return Inv::new("memory-limit", "memory limit exceeded");
     }
     Inv::new("trap", &format!("{e:#}"))
 }

@@ -71,3 +71,15 @@ fn the_cap_applies_to_the_verb_not_to_the_artifact_copy() {
     let h = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, 1_000_000_000, wasm_runner_harness::frame::MIN_INNER_MEMORY) };
     assert_eq!(Pair::get().run(&h, &env.artifact, b"", Doubles::default()).ok(), b"");
 }
+
+#[test]
+fn a_denied_memory_growth_outranks_running_out_of_fuel() {
+    let e = run(&fixtures::grow_then_loop(), "", 1_000_000, wasm_runner_harness::frame::MIN_INNER_MEMORY);
+    assert_eq!(e.err().code, "memory-limit", "{:?}", e.err());
+}
+
+#[test]
+fn unbounded_recursion_answers_memory_limit() {
+    let e = run(&fixtures::recurse(), "", 1_000_000_000, MEMORY);
+    assert_eq!(e.err().code, "memory-limit", "{:?}", e.err());
+}
