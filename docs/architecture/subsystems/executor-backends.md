@@ -76,3 +76,10 @@ class, because a killed worker cannot report what it wrote.
 - **Mem:** a `blob_meta` map under its mutex.
 
 Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+
+**Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
+beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
+file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
+Under process isolation the parent resolves the value once and passes it to every worker; a worker
+without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
+inside the worker, so the check at the call refuses with guest code `quota` before the commit.

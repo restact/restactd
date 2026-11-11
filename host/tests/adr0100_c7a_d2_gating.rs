@@ -193,6 +193,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     let mut cmd = base_command(data.path(), free_port());
     cmd.env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .envs(c7a_host::WASI_CAP_ENV)
         .env("RESTACT_JS_RUNNER_WASM", &runner_s)

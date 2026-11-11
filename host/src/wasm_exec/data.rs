@@ -12,6 +12,32 @@ use crate::policy::Subject;
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
+/// An invocation tree's in-flight binary bytes for one owner at one path (ADR-0152 D3): `net` is
+/// `through - credit`, `staged` is whether the tree already accounts the path's committed blob
+/// (staging it with the charge credited, or having committed it itself), so the base is 0.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Inflight {
+    pub(crate) net: i128,
+    pub(crate) staged: bool,
+}
+
+/// The tree's [`Inflight`] for an owner label; a request outside any tree has none.
+pub(crate) type InflightOf<'a> = &'a dyn Fn(&str) -> Inflight;
+
+pub(crate) fn no_inflight(_: &str) -> Inflight {
+    Inflight::default()
+}
+
+/// The owner a binary write's row has after the write: the stored `$owner`, or the caller on a
+/// create; none for a legacy ownerless row, which is not counted.
+pub(crate) fn blob_row_owner(current: &crate::store::Attrs, principal: &Principal) -> Option<String> {
+    match current.str_of("$owner") {
+        Some(o) => Some(o.to_string()),
+        None if current.is_empty() => Some(principal.label().to_string()),
+        None => None,
+    }
+}
+
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
 /// call is running inside a verb invocation that has a live [`crate::request`]
 /// context. A no-op otherwise — a lifecycle hook / schedule / subscription firing
@@ -122,7 +148,7 @@ impl WasmtimeExecutor {
     /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`]. `pre` is the
     /// data-plane `If-Match` / `If-None-Match` pair, evaluated against the blob's
     /// ETag under the object's write lock after the write authorization gate. Test-only: it
-    /// does not charge the storage quota; production writes go through `object_put_blob_origin`.
+    /// passes the default creation origin; production writes go through `object_put_blob_origin`.
     #[cfg(test)]
     pub fn object_put_blob(
         &self,
@@ -132,12 +158,12 @@ impl WasmtimeExecutor {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST, false)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST)
     }
 
     /// `object_put_blob` with the request's creation-exemption status. The entry for the data
-    /// plane and `RouteExecutor`: the stored bytes are charged to the writer's storage quota before
-    /// the reaction runs.
+    /// plane and `RouteExecutor`: the store charges the stored bytes to the row's `$owner` before
+    /// the reaction runs (ADR-0152).
     pub fn object_put_blob_origin(
         &self,
         path: &str,
@@ -147,7 +173,7 @@ impl WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin, true)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin)
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated. A store fault (503)
@@ -600,7 +626,7 @@ impl WasmtimeExecutor {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        let pre_delete_attrs =
+        let pre_delete_read =
             self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()), &mut |_| Ok(()))?;
         // The onDelete bus event was already recorded inside the lock (restact#983). The lock is
         // released BEFORE firing the onDelete hook (a hook that writes via `object.set` re-acquires
@@ -610,7 +636,7 @@ impl WasmtimeExecutor {
             &self.ctx,
             object_path,
             principal.subject.as_deref(),
-            pre_delete_attrs,
+            pre_delete_read,
         );
         Ok(())
     }
@@ -618,8 +644,8 @@ impl WasmtimeExecutor {
     /// The locked body of [`object_delete`](Self::object_delete): existence, delete
     /// authority, (coupled mode) verb authority, preconditions, `pre_check`, the `onDelete` boundary
     /// (restact#983), `pre_step`, the cascade and the store delete all run
-    /// under one `with_locks`, and the pre-delete attrs snapshot is returned so the
-    /// caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
+    /// under one `with_locks`, and the pre-delete read set (the one the `onDelete` event carries) is
+    /// returned so the caller fires the `onDelete` hook AFTER the lock is released (the mutex is not
     /// reentrant). Every refusal a client can cause (authority, preconditions, `pre_check`) runs BEFORE the
     /// boundary is published, so a refused delete never emits an `onDelete`. `pre_check` is the caller's
     /// extra refusal (the secrets mount's precondition rules). `pre_step` runs once the boundary is
@@ -633,7 +659,7 @@ impl WasmtimeExecutor {
         pre: Option<&crate::Preconditions>,
         pre_check: &mut DeletePreStep<'_>,
         pre_step: &mut DeletePreStep<'_>,
-    ) -> std::result::Result<Arc<crate::store::Attrs>, InvokeError> {
+    ) -> std::result::Result<Arc<crate::policy::PreDeleteRead>, InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
@@ -641,9 +667,9 @@ impl WasmtimeExecutor {
         // the default `$policy.delete` is owner-only (today's behavior), and an owner
         // MAY open it (e.g. `delete:[role:admin]`). A denial does not name the owner
         // (SEC-4); not-found is distinct from forbidden so the HTTP layer maps 404 vs 403.
-        // The pre-delete attrs, captured inside the lock the instant the delete is known to proceed, for
-        // the `onDelete` hook's registrant read check after the lock is released.
-        let mut pre_delete_attrs: Option<Arc<crate::store::Attrs>> = None;
+        // The read set captured inside the lock the instant the delete is known to proceed; the
+        // `onDelete` hook's registrant check decides on it after the lock is released (ADR-0159 D4).
+        let mut carried_read: Option<Arc<crate::policy::PreDeleteRead>> = None;
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
             // restact#205: a store error is a fault (503), never an empty "absent".
             let attrs = self.ctx.store.get_attrs(object_path).map_err(|_| {
@@ -693,10 +719,7 @@ impl WasmtimeExecutor {
             // gates, so a caller who may not delete gets `403` and an absent
             // object `404`, never `400` or `412`.
             let mut pending_pre = pre;
-            // Snapshot NOW: the delete gate above just confirmed this delete
-            // proceeds, and `attrs` is exactly the object's state the instant before
-            // it is removed — the same instant a `GET` would have read.
-            pre_delete_attrs = Some(Arc::new(attrs.clone()));
+            carried_read = Some(read_set.clone());
             if cascade {
                 // The definitions come from the STORE (not this node's registry), so one
                 // another node deployed is removed, and its authority checked, before this
@@ -817,10 +840,8 @@ impl WasmtimeExecutor {
             );
             result
         })?;
-        // `pre_delete_attrs` is always `Some` here (`with_locks` returned `Ok`, which
-        // only happens after the snapshot line above ran) — the `unwrap_or_default`
-        // is defense-in-depth, not an expected branch.
-        Ok(pre_delete_attrs.unwrap_or_default())
+        // Always `Some` once `with_locks` returned `Ok`; the fallback admits nobody, so a hook fails closed.
+        Ok(carried_read.unwrap_or_else(|| Arc::new(crate::policy::PreDeleteRead::deny_all())))
     }
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT` — the
@@ -1050,6 +1071,7 @@ filled: delete and recreate the slot as the anchor owner"
             for k in ["$blob", "$blob-type", "$blob-size"] {
                 fresh.remove(k);
             }
+            let read_props = crate::replay_floor::ReadProps::of(&fresh);
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1079,6 +1101,9 @@ filled: delete and recreate the slot as the anchor owner"
             // (ADR-0158 D1).
             if stamp_policy {
                 self.ctx.stamp_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
+            } else if read_props.changed_in(&fresh) {
+                // So does a member its own `prop:` read matcher names, `version` included (ADR-0158 D11).
+                self.ctx.stamp_prop_replay_floor(object_path, &mut fresh).inspect_err(|_| purge_new())?;
             }
             if let Err(e) = self.ctx.store.put_attrs(object_path, &fresh) {
                 purge_new();
@@ -1148,8 +1173,8 @@ filled: delete and recreate the slot as the anchor owner"
             })
         });
         match result {
-            Ok(snapshot) => {
-                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), snapshot);
+            Ok(read_set) => {
+                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), read_set);
                 crate::secrets::audit("delete", object_path, principal.label(), "ok");
                 Ok(())
             }
@@ -1974,6 +1999,7 @@ impl ExecCtx {
             }
         }
         let policy_before = fresh.get("$policy").cloned();
+        let read_props = crate::replay_floor::ReadProps::of(&fresh);
         for (name, value) in &incoming {
             fresh.insert(name.clone(), value.clone());
         }
@@ -2000,6 +2026,9 @@ impl ExecCtx {
         // creation) moves the object's replay floor, in the same write.
         if fresh.get("$policy") != policy_before.as_ref() {
             self.stamp_replay_floor(object_path, &mut fresh)?;
+        } else if read_props.changed_in(&fresh) {
+            // ADR-0158 D11: so does a change to a property its own `prop:` read matcher names.
+            self.stamp_prop_replay_floor(object_path, &mut fresh)?;
         }
         // ADR-0100 D4: `restact.store.op` wraps the actual store write —
         // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
@@ -2194,6 +2223,7 @@ impl ExecCtx {
     /// data-plane PUT, the embedding API and both verb paths (#227). `buffered` is a verb write
     /// the invocation holds in a buffer; `pending` is the creations it has staged that the
     /// owner's count has not seen.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn blob_write_gate(
         &self,
         path: &str,
@@ -2202,6 +2232,8 @@ impl ExecCtx {
         pre: Option<&crate::Preconditions>,
         buffered: bool,
         pending: u64,
+        blob_len: u64,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
         let caller = principal.label();
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
@@ -2244,7 +2276,7 @@ impl ExecCtx {
                         Some(p) => self.check_http_preconditions(path, principal, empty, p),
                         None => Ok(()),
                     };
-                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending));
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending, Some((blob_len, inflight))));
                 }
                 return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
             }
@@ -2261,14 +2293,56 @@ impl ExecCtx {
         self.connector_birth_check(path, current.is_empty())
     }
 
+    /// The advisory storage check (ADR-0152 D4) for a binary write of `len` bytes over `current`: refuse
+    /// when the row's owner after the write (the stored `$owner`, or the caller on a create; none for a
+    /// legacy ownerless row) would hold more than the cap. `inflight` is the invocation tree's term.
+    pub(crate) fn check_blob_storage(
+        &self,
+        path: &str,
+        principal: &Principal,
+        current: &crate::store::Attrs,
+        len: u64,
+        inflight: InflightOf<'_>,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(owner) = blob_row_owner(current, principal) else { return Ok(()) };
+        let inf = inflight(&owner);
+        // A path whose committed blob the tree already accounts (credited, or written by the tree) has base 0 (ADR-0152 D3).
+        let base = if inf.staged { 0 } else { crate::store::row_charge(current) };
+        self.storage_over_cap(path, &owner, base, len, inf.net)
+    }
+
+    /// `held(o) + inflight + len - replaced > cap` is a `quota` refusal; free without a cap. `inflight` is the
+    /// tree's `through - credit` (negative while it replaces committed bytes).
+    fn storage_over_cap(
+        &self,
+        path: &str,
+        owner: &str,
+        replaced: u64,
+        len: u64,
+        inflight: i128,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(cap) = self.store.storage_cap() else { return Ok(()) };
+        // A call whose rise is not positive is never refused (ADR-0152 D2/D3): an owner over the cap can
+        // always delete, shrink or rewrite at the same size. Superseded bytes are in `inflight`, so a
+        // second rewrite of a staged path is a rise.
+        let rise = inflight + i128::from(len) - i128::from(replaced);
+        if rise <= 0 {
+            return Ok(());
+        }
+        let held = self.store.owner_stored_bytes(owner).map_err(|e| store_fault(path, "read", &e))?;
+        if i128::from(held) + rise > i128::from(cap) {
+            return Err(InvokeError::Quota(crate::quota::QuotaHit::storage()));
+        }
+        Ok(())
+    }
+
     /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
     /// the bytes go to the content-addressed blob store (dedup'd), and the object's
     /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
     /// object size cap and whole-map rewrite apply only to the tiny reference, not the
     /// media. Gated by the object-level write policy (first-writer-owns / `$policy.write`)
     /// under the object's write lock. Size-capped by `RESTACT_MAX_BLOB_BYTES`. Returns
-    /// whether the object was newly created. `debit_storage` charges the bytes to the writer's
-    /// storage quota before the lifecycle reaction.
+    /// whether the object was newly created.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn object_put_blob(
         &self,
@@ -2278,9 +2352,8 @@ impl ExecCtx {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
-        debit_storage: bool,
     ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, debit_storage)
+        self.object_put_blob_pending(path, principal, content_type, bytes, pre, origin, 0, &no_inflight)
     }
 
     /// [`Self::object_put_blob`] for a caller that holds `pending` staged creations the owner's
@@ -2295,10 +2368,9 @@ impl ExecCtx {
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
         pending: u64,
-        debit_storage: bool,
+        inflight: InflightOf<'_>,
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
-        let len = bytes.len() as u64;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
         write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
         let caller = principal.label().to_string();
@@ -2313,9 +2385,11 @@ impl ExecCtx {
                 .map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
             let owner_existing = attrs.str_of("$owner").map(String::from);
-            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending)?;
+            self.blob_write_gate(path, principal, &attrs, pre.as_ref(), false, pending, bytes.len() as u64, inflight)?;
             // The ancestor-creation guard, before the blob lands.
             self.admit_creation_pending(path, principal, created, origin, "blob write", pending)?;
+            // The advisory storage check, after the count and the ancestry probe (ADR-0129 D4's order).
+            self.check_blob_storage(path, principal, &attrs, bytes.len() as u64, inflight)?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
@@ -2344,11 +2418,6 @@ impl ExecCtx {
             );
         }
         written?;
-        // The bytes are charged before the reaction: a hook that writes bytes checks the quota
-        // against a tally that already holds this write.
-        if debit_storage {
-            self.quotas.debit_storage(principal.label(), len);
-        }
         // After the lock and pin are released, as for a JSON write (ADR-0157): a hook may re-enter
         // the object's lock.
         fire_write_hook(self, path, created, principal.subject.as_deref());
@@ -3710,6 +3779,43 @@ impl ExecCtx {
         Ok(())
     }
 
+    /// [`stamp_replay_floor`](Self::stamp_replay_floor) for a commit that changed a property a `prop:` read
+    /// matcher names (ADR-0158 D11). A worker's bus has no counter to read, so its commit stores `pending`,
+    /// which the floor treats as above every retained event, until the parent dates it after the run.
+    pub(crate) fn stamp_prop_replay_floor(&self, object_path: &str, fresh: &mut crate::store::Attrs) -> std::result::Result<(), InvokeError> {
+        if self.event_bus.is_capturing() {
+            fresh.insert(crate::replay_floor::ATTR.to_string(), self.event_bus.pending_mark().into());
+            self.event_bus.note_pending(object_path);
+            return Ok(());
+        }
+        self.stamp_replay_floor(object_path, fresh)
+    }
+
+    /// Replace a worker's `pending` mark on `object_path` with a real one, once the run is over (ADR-0158
+    /// D11). The swap is a compare-and-set under the object's lock: a value that is no longer `pending` (a
+    /// newer authorization change recorded its own mark) is left alone.
+    pub(crate) fn replace_pending_replay_floor(&self, object_path: &str) {
+        if !is_addressable_object_path(object_path) {
+            return;
+        }
+        let r = self.coordinator.with_locks(&[object_path], &mut || {
+            let mut attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+            if !attrs.get(crate::replay_floor::ATTR).and_then(|v| v.as_str()).is_some_and(crate::replay_floor::is_pending) {
+                return Ok(());
+            }
+            self.stamp_replay_floor(object_path, &mut attrs)?;
+            self.store.put_attrs(object_path, &attrs).map_err(|e| store_fault(object_path, "write", &e))
+        });
+        // A fault leaves `pending`, which withholds everything until the next authorization change.
+        if let Err(e) = r {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_EVENTS,
+                "warning: could not replace a pending replay-floor mark on '{}': {e}",
+                crate::egress::escape_field(object_path)
+            );
+        }
+    }
+
     /// Leave the tombstone of a marked anchor about to be deleted (ADR-0158 D4): its descendants' events up to
     /// now were published under authority that is going away, and the path may be re-created. Written before
     /// anything is removed, so a fault refuses the delete; one left by a delete that then fails only withholds
@@ -4008,7 +4114,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false, 0)
+            self.free_path_answer(object_path, principal, incoming, pre, false, 0, None)
         } else {
             err
         }
@@ -4028,7 +4134,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, None, true, pending)
+            self.free_path_answer(object_path, principal, incoming, None, true, pending, None)
         } else {
             err
         }
@@ -4039,6 +4145,7 @@ impl ExecCtx {
     /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
     /// would succeed, so the caller is told only that there is nothing to write). `pending` is the
     /// creations the calling invocation has staged and the owner's count has not seen yet.
+    #[allow(clippy::too_many_arguments)]
     fn free_path_answer(
         &self,
         object_path: &str,
@@ -4047,6 +4154,7 @@ impl ExecCtx {
         pre: FreePre<'_>,
         buffered_mount_birth: bool,
         pending: u64,
+        blob: Option<(u64, InflightOf<'_>)>,
     ) -> InvokeError {
         let empty = BTreeMap::new();
         let has_policy = incoming.contains_key("$policy");
@@ -4082,7 +4190,11 @@ impl ExecCtx {
                 Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
                 // The creation rules end with the owner's count: at the cap, this write would be
                 // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending),
+                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                    // A binary write at a hidden object is charged to the caller, as at an empty path.
+                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
+                    None => Ok(()),
+                }),
             }
         })();
         match decided {
@@ -4540,8 +4652,8 @@ pub(crate) fn store_fault_def_key(path: &str, op: &str, e: &std::io::Error) -> I
 
 fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error) -> InvokeError {
     // The store's count check is the authoritative one: its typed refusal is the owner's cap, not a fault.
-    if crate::store::object_quota_refusal(e).is_some() {
-        return InvokeError::Quota(crate::quota::QuotaHit::objects());
+    if let Some(r) = crate::store::object_quota_refusal(e) {
+        return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
     emit_fault_record_on(
         target,
@@ -4943,6 +5055,9 @@ pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod hook_gate_carried_tests;
 
 #[cfg(test)]
 mod tests {
@@ -9102,6 +9217,41 @@ mod tests {
         assert!(faulty.get_attrs("thing").expect("read").contains_key("$owner"), "the object stays");
     }
 
+    /// The parent's replacement of a worker's `pending` is a compare-and-set: a store already holding a
+    /// newer real mark (another authorization change landed since the worker committed) keeps it, an
+    /// absent mark is not invented, and `pending` becomes a real mark of this bus (ADR-0158 D11).
+    /// Kills: an unconditional overwrite; a replacement that stamps an object that was never pending.
+    #[test]
+    fn replacing_pending_never_overwrites_a_newer_mark() {
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let (epoch, _) = exec.event_bus().replay_mark().expect("an in-process bus has a mark");
+        let mark_of = |path: &str| store.get_attrs(path).expect("read").get(crate::replay_floor::ATTR).and_then(|v| v.as_str().map(String::from));
+        let put = |path: &str, mark: Option<&str>| {
+            let mut a = crate::store::Attrs::new();
+            a.insert("$owner".to_string(), "alice".into());
+            if let Some(m) = mark {
+                a.insert(crate::replay_floor::ATTR.to_string(), m.into());
+            }
+            store.put_attrs(path, &a).expect("seed");
+        };
+        for _ in 0..3 {
+            exec.event_bus().publish("noise", "note", "{}");
+        }
+        let newer = format!("{epoch}:2");
+        put("held", Some(&newer));
+        put("pending", Some("pending"));
+        put("qualified", Some(&format!("pending:{epoch}")));
+        put("none", None);
+        for p in ["held", "pending", "qualified", "none"] {
+            exec.replace_pending_replay_floor(p);
+        }
+        assert_eq!(mark_of("held").as_deref(), Some(newer.as_str()), "a real mark is not replaced");
+        assert_eq!(mark_of("none"), None, "an object with no mark is not stamped");
+        assert_eq!(mark_of("pending"), Some(format!("{epoch}:3")), "pending becomes the bus high-water of this epoch");
+        assert_eq!(mark_of("qualified"), Some(format!("{epoch}:3")), "so does an epoch-qualified pending");
+    }
+
     /// The same for a secrets mount: a tombstone fault refuses the delete before the backend purge, so the
     /// secret survives with its reference. Kills: the tombstone written after the purge.
     #[test]
@@ -11368,7 +11518,7 @@ mod tests {
             None,
             CreateOrigin::VerbFrame,
             0,
-            false,
+            &no_inflight,
         );
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
     }

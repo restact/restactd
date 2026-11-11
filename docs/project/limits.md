@@ -8,7 +8,7 @@ restactd is not a general function-as-a-service platform, a container runtime or
 
 ## One node or several
 
-The memory and filesystem stores belong to a single host process; two nodes must not share a data directory. To run several nodes behind a load balancer, use PostgreSQL. Even then the storage quota and the egress quotas are counted in each process, so with N nodes the effective cap is N times the configured value. Fuel and call quotas are shared through the database.
+The memory and filesystem stores belong to a single host process; two nodes must not share a data directory. To run several nodes behind a load balancer, use PostgreSQL. Even then the egress quotas are counted in each process, so with N nodes the effective cap is N times the configured value. Fuel, call, object-count and storage quotas are shared through the database; during a rolling upgrade the storage tally can drift until it is recounted (see [Storage](../operate/storage.md#recount-the-owner-tally)).
 
 Two other things to plan for with several nodes: every node needs the same authentication settings, and you back up PostgreSQL with the database's own tools, because the checkpoint endpoint and `restactd checkpoint` are refused on PostgreSQL. The memory store writes a checkpoint dump, but only a filesystem checkpoint can be restored.
 

@@ -1708,6 +1708,33 @@ done
 stop_hosts
 
 # ============================================================================
+# Phase R2 (restact#183, ADR-0152): the storage residency cap is cluster-wide. One owner fills the cap on
+# node A, node B refuses a further object, a delete on B frees the bytes, and node A admits again.
+say "Phase R2: storage residency cap across nodes (RESTACT_QUOTA_STORAGE_BYTES=100; restact#183)"
+R2TAG="r2$$x$(date +%s)"
+R2O="Content-Type: application/octet-stream"
+R2F="$(mktemp "${TMPDIR:-/tmp}/postgres-test.XXXXXX")"
+head -c 60 /dev/zero | tr '\0' 'a' > "$R2F"
+r2put() { # r2put <node> <subject> <path> -> status
+  code_of -X PUT -H "Authorization: Bearer $(mint "$2")" -H "$R2O" --data-binary @"$R2F" "$1/v1/$3"
+}
+start_two RESTACT_QUOTA_STORAGE_BYTES=100 || exit 2
+R2U="sq$R2TAG"
+c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 201 ] && ok "R2: node A stores 60 bytes (HTTP $c)" || bad "R2: node A store: HTTP $c"
+c=$(r2put "$A" "$R2U" "$R2TAG/a"); [ "$c" = 204 ] && ok "R2: overwriting the held object on A fits (HTTP $c)" || bad "R2: overwrite on A: HTTP $c"
+r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$R2U")" -H "$R2O" --data-binary @"$R2F" "$B/v1/$R2TAG/b" | tr -d '\r')
+case "$r" in HTTP/*" 429"*) ok "R2: a second object on node B is 429 (the holdings are cluster-wide)";; *) bad "R2: second object on B: $(printf '%s' "$r" | head -1)";; esac
+case "$r" in *'"restact_code":"quota"'*) ok "R2: ... with code quota";; *) bad "R2: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
+case "$r" in *storage*) ok "R2: ... naming storage";; *) bad "R2: ... detail does not name storage";; esac
+printf '%s' "$r" | grep -qi '^retry-after:' && bad "R2: ... a Retry-After" || ok "R2: ... no Retry-After"
+c=$(code_of -H "Authorization: Bearer $(mint "$R2U")" "$A/v1/$R2TAG/b"); [ "$c" = 404 ] && ok "R2: the refused object stored nothing" || bad "R2: the refused object exists (HTTP $c)"
+c=$(code_of -X DELETE -H "Authorization: Bearer $(mint "$R2U")" "$B/v1/$R2TAG/a"); [ "$c" = 204 ] && ok "R2: a delete on node B (HTTP $c)" || bad "R2: delete on B: HTTP $c"
+c=$(r2put "$A" "$R2U" "$R2TAG/b"); [ "$c" = 201 ] && ok "R2: node A admits the freed bytes (HTTP $c)" || bad "R2: store on A after the delete: HTTP $c"
+c=$(r2put "$B" "$R2U" "$R2TAG/c"); [ "$c" = 429 ] && ok "R2: ... and node B now sees them held (HTTP $c)" || bad "R2: store on B at the cap: HTTP $c"
+rm -f "$R2F"
+stop_hosts
+
+# ============================================================================
 # Phase S (restactd#863): U+0000 parity. PostgreSQL's text/jsonb cannot hold U+0000, so the host refuses
 # it on every write surface, before any side effect, as 400 invalid-input (422 through a verb). Before the
 # fix: a data-plane value or a %00 path was a 5xx, a verb's `set` answered 200 and the write was silently
@@ -2117,6 +2144,76 @@ c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"1"}' "$A/v1/$wh")
 n=$(pg_sql "SELECT count(*) FROM object_attrs WHERE object_path IN ('$wl','$wh')")
 [ "$n" = 0 ] && ok "W: no row was stored for an over-cap path" || bad "W: object_attrs holds '$n' row(s) for an over-cap path"
 stop_hosts
+
+# ============================================================================
+# Phase X: a verb management write is decided against the STORED registration, not the node's cached
+# one (restact#204; the create-only race is Phase D). The resync backstop is parked at an hour, so only the
+# code under test can bring a node up to date. A change that reaches the store without a
+# notification (as in the restact#580 Phase P) leaves B stale; the write that follows must still see the store.
+say "Phase X: verb management writes on a stale node read the store (restact#204)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase X: JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase X"; fi
+else
+  truncate_all
+  start_two RESTACT_PG_RESYNC_INTERVAL_SECS=3600 || exit 2
+  x_deploy() { # NODE TOKEN ROUTE BODY [curl args...] -> HTTP status
+    local node="$1" tok="$2" route="$3" body="$4"; shift 4
+    code_of -X POST -H "Authorization: Bearer $tok" -H 'Content-Type: text/javascript' --data-binary "$body" "$@" \
+      "$node/v1/modules?verb=$route&kind=function&lang=text/javascript&$WALL"
+  }
+  x_policy_code() { code_of -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  x_policy_body() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$1/v1/$2/policy"; }
+  x_policy_lists_bob() { x_policy_body "$1" "$2" | grep -q 'sub:bob' && echo yes || echo no; }
+
+  # X/hijack: bob's write grant is revoked in the store with no notification; B still lists it.
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "own:"+i;}' "$A/v1/modules?verb=t204own:echo&kind=function&lang=text/javascript&$WALL"
+  setup_ok "X/hijack setup: deploy t204own:echo on A" || true
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    --data-binary '{"write":["owner","sub:bob"]}' "$A/v1/t204own:echo/policy"
+  setup_ok "X/hijack setup: grant bob write on A" || true
+  if poll_eq yes x_policy_lists_bob "$B" t204own:echo; then
+    ok "X/hijack: B serves the write grant for bob"
+    before=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
+    n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record,'{write}','[\"owner\"]') WHERE route = 't204own:echo'")
+    [ "$n" = "UPDATE 1" ] && ok "X/hijack: bob's grant revoked in the store ($n)" || bad "X/hijack: store edit did not hit one row: '$n'"
+    # No notification was sent, so B has not applied it (this fails loudly if the edit starts to
+    # notify, which would turn the case into a vacuous pass).
+    sleep 1
+    [ "$(x_policy_lists_bob "$B" t204own:echo)" = yes ] && ok "X/hijack: B still lists bob's grant" \
+      || bad "X/hijack: B applied the unnotified revoke; the case proves nothing"
+    c=$(x_deploy "$B" "$BOB" t204own:echo 'function invoke(i){return "bob";}')
+    [ "$c" = 403 ] && ok "X/hijack: bob's deploy on stale B is refused ($c)" || bad "X/hijack: bob's deploy on B: HTTP $c (want 403)"
+    after=$(pg_sql "SELECT record->>'owner' || ' ' || (record->>'sha256') || ' ' || coalesce(record->>'source_sha256','') FROM deployments WHERE route = 't204own:echo'")
+    [ "$after" = "$before" ] && ok "X/hijack: the stored owner, code and source are unchanged ($after)" \
+      || bad "X/hijack: the stored row changed: '$before' -> '$after'"
+  else
+    bad "X/hijack setup: B never served bob's grant (got '$POLL_GOT')"
+  fi
+
+  # X/resurrect: the row is deleted in the store with no notification; B still serves the verb.
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){return "gone:"+i;}' "$A/v1/modules?verb=t204gone:echo&kind=function&lang=text/javascript&$WALL"
+  setup_ok "X/resurrect setup: deploy t204gone:echo on A" || true
+  if poll_eq 200 x_policy_code "$B" t204gone:echo; then
+    ok "X/resurrect: B serves t204gone:echo"
+    n=$(pg_sql "DELETE FROM deployments WHERE route = 't204gone:echo'")
+    [ "$n" = "DELETE 1" ] && ok "X/resurrect: the row deleted in the store ($n)" || bad "X/resurrect: store delete did not hit one row: '$n'"
+    sleep 1
+    c=$(x_policy_code "$B" t204gone:echo)
+    [ "$c" = 200 ] && ok "X/resurrect: B still serves the deleted verb ($c)" \
+      || bad "X/resurrect: B applied the unnotified delete ($c); the case proves nothing"
+    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary '{"execute":"public"}' "$B/v1/t204gone:echo/policy")
+    [ "$c" = 404 ] && ok "X/resurrect: PUT policy on stale B is 404" || bad "X/resurrect: PUT policy on B: HTTP $c (want 404)"
+    cnt=$(pg_sql "SELECT count(*) FROM deployments WHERE route = 't204gone:echo'")
+    [ "$cnt" = 0 ] && ok "X/resurrect: the deleted verb stays deleted" || bad "X/resurrect: $cnt rows for t204gone:echo (want 0)"
+  else
+    bad "X/resurrect setup: B never served t204gone:echo (got '$POLL_GOT')"
+  fi
+  stop_hosts
+fi
 
 # ============================================================================
 say "Results: $PASS passed, $FAIL failed"

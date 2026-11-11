@@ -1516,8 +1516,9 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         let o = go(moved.path(), "bob", "alice", "ws/acme", &["--subtree", "--yes", "--no-secrets", "--json"], CAP);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
-        let counts: BTreeMap<String, u64> =
+        let tallies: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(&std::fs::read(moved.path().join("object-counts.json")).unwrap()).unwrap();
+        let counts: BTreeMap<&str, u64> = tallies.iter().filter_map(|(o, t)| Some((o.as_str(), t["n"].as_u64()?))).collect();
         assert_eq!((counts.get("alice"), counts.get("bob")), (Some(&4), Some(&1)), "{tag} counts after the move: {counts:?}");
         let h = boot(moved.path(), &auth_env(be, CAP));
         assert_eq!(h.put(Some(&mint("alice")), "ws/new-alice"), 429, "{tag} alice is over the cap after the move");

@@ -993,6 +993,7 @@ fn main() {
         }
     };
     let base = std::env::var("RESTACT_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let base = base.trim_end_matches('/').to_string();
     let token = std::env::var("RESTACT_CONFORMANCE_TOKEN").ok().filter(|s| !s.is_empty());
     let have_token = token.is_some();
     let c = Client::new(base.clone(), token);
@@ -2333,7 +2334,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // Generous window: a process-isolation worker loads the store's verbs
             // per request (ADR-0019), so completion can take a few seconds.
             for _ in 0..150 {
-                let op = c.send("GET", &loc, &[], None)?;
+                let op = c.send_ref("GET", &loc, "/v1/conf:run", &[], None)?;
                 if op.body.contains("\"done\":true") {
                     return contains(&op.body, "polled").map(|_| None);
                 }
@@ -2349,7 +2350,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Ok(Some(ASYNC_DECLINED.into()));
             }
             let loc = r.location.ok_or("no Location to cancel")?;
-            let del = c.send("DELETE", &loc, &[], None)?;
+            let del = c.send_ref("DELETE", &loc, "/v1/conf:run", &[], None)?;
             status(&del, 200).map(|_| None)
         });
     }
@@ -3630,7 +3631,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let loc = dv["service"]["openapi"]
             .as_str()
             .ok_or("service.openapi missing from discovery")?;
-        let resp = c.send("GET", loc, &[], None)?;
+        let resp = c.send_ref("GET", loc, "/.well-known/restact", &[], None)?;
         status(&resp, 200)?;
         let doc: serde_json::Value =
             serde_json::from_str(&resp.body).map_err(|e| format!("openapi JSON: {e}"))?;
@@ -4853,11 +4854,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         )?;
         status(&start, 202)?;
         let loc = start.location.ok_or("no Location for async op")?;
-        status(&c.send("GET", &loc, &[("authorization", bh.as_str())], None)?, 404)?;
-        status(&c.send("GET", &loc, &[("authorization", ah.as_str())], None)?, 200)?;
+        status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", bh.as_str())], None)?, 404)?;
+        status(&c.send_ref("GET", &loc, "/v1/conf:run", &[("authorization", ah.as_str())], None)?, 200)?;
         // The LISTING is owner-scoped the same way (ADR-0049): alice's op
         // appears in her /operations and never in bob's.
-        let id = loc.trim_start_matches("/operations/");
+        let id = c
+            .location_id(&loc, "/v1/conf:run")
+            .ok_or_else(|| format!("the Location {loc:?} names no operation id"))?;
+        let id = id.as_str();
         let mine = c.send("GET", "/operations", &[("authorization", ah.as_str())], None)?;
         if mine.status == 404 {
             return Ok(()); // pre-ADR-0049 host: no listing route, nothing to scope

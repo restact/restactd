@@ -27,6 +27,10 @@
 #       unlisted, and it is swept only once no retained event at or under its path remains anywhere a boot
 #       serves from: it survives a restart that retains the events, a boot without the log while the durable
 #       log holds the subtree's events, and a small ring budget over a larger log; it is swept with events off.
+#   (9) a write that changes a property a `prop:` matcher names in the object's own `$policy.read` is an
+#       authorization change (ADR-0158 D11), by data-plane PUT and by a verb (under isolation: the worker's
+#       pending mark replaced by the parent): replay from before is cut with a gap that has no `missed`, and a
+#       restated value or an unnamed property cuts nothing.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -211,6 +215,65 @@ matrix() {
   has "[$p] a verb's set of the mark is refused" REFUSED "$out"
 }
 
+
+# A `prop:team` read gate: bob reads while the object's `team` is bob (ADR-0158 D11).
+teamobj() { printf '{"team":"%s","note":"n0","$policy":{"read":["owner","prop:team"],"write":["owner"],"delete":["owner"]}}' "$1"; }
+
+prop_cases() {
+  local p="$1" t e0 out u
+  say "[$p] (9) a write to a property a prop: matcher reads cuts replay (ADR-0158 D11)"
+  code "[$p] deploy $p/{id}:setteam" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] deploy rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  for u in put verb; do
+    t="$p/pr-$u"
+    code "[$p] $u: alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
+    e0="$(pubid "$AH" "$t" Z0)"; pub "$AH" "$t" Z1-secret >/dev/null
+    if [ "$u" = put ]; then
+      code "[$p] $u: alice sets team=carol" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"carol"}' "$B/v1/$t"
+    else
+      code "[$p] $u: a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/v1/$t:setteam"
+    fi
+    pub "$AH" "$t" Z2-hidden-while-out >/dev/null
+    if [ "$u" = put ]; then
+      code "[$p] $u: alice sets team=bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+    else
+      code "[$p] $u: a verb sets team=bob" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"bob"}' "$B/v1/$t:setteam"
+    fi
+    pub "$AH" "$t" Z3-after >/dev/null
+    out="$(sse "$BH" "$t" "$e0" hdr)"
+    resume "[$p] $u: bob resumes" "$out" Z3-after Z1-secret Z2-hidden-while-out
+  done
+  say "[$p] (9) controls: a restated value and an unnamed property cut nothing"
+  t="$p/pr-ctl"
+  code "[$p] alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
+  e0="$(pubid "$AH" "$t" Y0)"; pub "$AH" "$t" Y1-kept >/dev/null
+  code "[$p] a PUT restating team" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+  code "[$p] a PUT of an unnamed property" 204 -H "$AH" -X PUT -H "$JA" -d '{"note":"n1"}' "$B/v1/$t"
+  code "[$p] a verb restating team" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"bob"}' "$B/v1/$t:setteam"
+  code "[$p] a verb writing an unnamed property" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"note","v":"n2"}' "$B/v1/$t:setteam"
+  pub "$AH" "$t" Y2 >/dev/null
+  out="$(sse "$BH" "$t" "$e0" hdr)"
+  has "[$p] the earlier event still replays" Y1-kept "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a gap after writes that change no matcher input"
+}
+
+# With events off the worker publishes no lifecycle event, but a verb's prop: write must still leave a real
+# mark (ADR-0158 D11): the worker reports what it stamped pending and the parent replaces it.
+prop_events_off_cases() {
+  local p="$1" env="$2" t="$1/pe-off"
+  say "[$p] (9) with events off a verb's prop: write leaves a real mark, never pending"
+  start_host $env RESTACT_DISABLE_EVENTS=1 || return
+  code "[$p] (events off) deploy $p/{id}:setteam" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set(a.k, a.v); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:setteam&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] (events off) alice creates $t with team=bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj bob)" "$B/v1/$t"
+  code "[$p] (events off) a verb sets team=carol" 200 -H "$AH" -X POST -H "$JA" -d '{"k":"team","v":"carol"}' "$B/v1/$t:setteam"
+  on_disk '"pending' && bad "[$p] (events off) a pending mark was left" || ok "[$p] (events off) no pending mark is left"
+}
 
 tombstone_cases() {
   local p="$1" a x e0 u ux out k
@@ -459,13 +522,16 @@ fi
 say "In-process"
 start_host || exit 1
 matrix inproc
+prop_cases inproc
 tombstone_cases inproc
 durable_cases inprocd ""
 
 say "Under process isolation"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
+prop_cases isolation
 tombstone_cases isolation
+prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
 
 say "Results: $PASS passed, $FAIL failed"
