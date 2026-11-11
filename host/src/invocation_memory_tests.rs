@@ -64,6 +64,7 @@ fn verb(n: usize, init_pages: usize, grow_pages: usize) -> Vec<u8> {
 
 fn opts(memory_bytes: usize) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits { memory_bytes, ..Limits::default() },
         allowed_calls: HashSet::new(),

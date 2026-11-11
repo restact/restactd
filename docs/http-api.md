@@ -391,6 +391,14 @@ every path that runs a deployed verb for a caller allowed to execute it: a direc
 lifecycle hook, and a schedule or subscription firing. An asynchronous start is accepted, and its
 operation ends with the same error.
 
+The server adds to `requires` the tokens a verb's declared shape implies, and a deployer cannot
+remove them. The host enforces the merged list on every invocation. The `requires` list a registered
+verb answers with (`:verb/meta`, discovery and `/openapi.json`) shows it, as does a verb deployed or
+rewritten by this host; a record stored by an earlier host is merged when it loads.
+A verb whose required token this host does not advertise is also left out of discovery,
+`/openapi.json` and the `/mcp` facet's `list_verbs`; it comes back when the token is advertised
+again.
+
 `calls` lists at most 256 entries, counted as supplied (non-empty entries, before de-duplication), and each entry is at most `RESTACT_MAX_ROUTE_BYTES` bytes (1024 by default). Over either bound is `400 invalid-input` (`calls exceeds 256 entries (got M)`, `calls entry exceeds N bytes (got M)`), never truncated, and nothing is deployed.
 
 `input_schema` and `output_schema` (feature `verb-schemas`, always advertised) declare the verb's

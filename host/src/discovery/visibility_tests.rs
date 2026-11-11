@@ -66,6 +66,7 @@ fn pol(owner: &str, read: &[&str], execute: &[&str]) -> Policy {
 
 fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits::default(),
         allowed_calls: calls.iter().map(|c| c.to_string()).collect::<HashSet<_>>(),

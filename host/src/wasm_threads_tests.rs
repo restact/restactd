@@ -17,6 +17,7 @@ use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExe
 
 fn opts() -> DeployOptions {
     DeployOptions {
+        http: None,
         kind: VerbKind::Function,
         limits: Limits::default(),
         allowed_calls: HashSet::new(),

@@ -333,6 +333,7 @@ impl WasmtimeExecutor {
     pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
         let (object_path, verb) = split_route(route);
         let dv = DeployedVerb {
+            http: None,
             sha256: format!("native:{route}"),
             kind: spec.kind,
             limits: spec.limits,

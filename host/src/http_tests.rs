@@ -173,6 +173,7 @@ pub(crate) fn mk_state_bound(
         // tests that need it override via `with_egress` before building any
         // router (the `with_mcp_enabled` idiom).
         egress: None,
+        http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
@@ -616,6 +617,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
+        http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
@@ -1175,6 +1177,7 @@ async fn over_long_stored_route_still_reads_and_deletes() {
         &route,
         &component_with_no_imports(),
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: Default::default(),
@@ -8886,6 +8889,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
     let exec = WasmtimeExecutor::new(store).expect("exec");
     let anon = crate::auth::Principal::anonymous();
     let burn_opts = |fuel: u64, calls: &[&str]| DeployOptions {
+        http: None,
         kind: VerbKind::Action,
         limits: Limits {
             fuel,
@@ -12889,6 +12893,7 @@ fn oidc_state() -> Arc<AppState> {
         sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
+        http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
     })
@@ -21760,6 +21765,7 @@ fn c1_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, o
             route,
             C1_HIJACK_SRC.as_bytes(),
             crate::wasm_exec::DeployOptions {
+                http: None,
                 kind,
                 limits: crate::wasm_exec::Limits::default(),
                 allowed_calls: Default::default(),

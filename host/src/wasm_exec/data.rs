@@ -5097,6 +5097,7 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
             limits: Limits::default(),
@@ -5660,6 +5661,7 @@ mod tests {
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -9098,6 +9100,7 @@ mod tests {
 
     fn r2i1_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),

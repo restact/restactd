@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0147 — Only the host attests host codes
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `invalid-verb-response` and `signature-invalid` join the codes a guest cannot raise.
+
 Accepted 2026-11-05 by Chris Byrd on restactd#975, from that review's finding F1. Generalises the
 `delegation-bound`, `verb-unlinkable` and `verb-not-deployed` gates ([ADR-0138](0138-verb-not-deployed-error.md))
 to every reserved code. No `wit/` change: the code stays a string in `invocation-error`.

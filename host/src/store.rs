@@ -131,6 +131,9 @@ pub struct DeploymentRecord {
     // (`wasm_exec/deploy.rs`).
     #[serde(default)]
     pub granted_llm: bool,
+    /// The HTTP-verb declaration (ADR-0161 D4); absent for a verb that is not one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<crate::http_verb::HttpDecl>,
     // Output media type the invocation response carries (e.g. `text/html`);
     // absent → default `application/octet-stream` (ADR-0023).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5840,6 +5843,7 @@ mod tests {
             granted_data: true,
             granted_event: true,
             granted_llm: true,
+            http: None,
             produces: Some("text/html".to_string()),
             description: None,
             requires: Vec::new(),

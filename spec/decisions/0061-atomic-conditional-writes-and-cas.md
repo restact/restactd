@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0061 — Atomic conditional writes (`If-Match`) + a verb-tier per-property compare-and-swap
 
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `set-at-if` is refused in, or beneath, an HTTP verb's frame.
+
 ## Context
 
 Every collection in an application built on the string-only attribute model
