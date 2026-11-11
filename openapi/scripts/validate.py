@@ -81,9 +81,31 @@ def check_example(validator: Draft202012Validator, path: Path) -> bool:
     return False
 
 
+ASYNC_ACCEPTED_CASES = [
+    ("operation resource in its first state", {"name": "operations/op-1-abc", "done": False}, True),
+    ("callId/statusUrl body", {"callId": "op-1-abc", "statusUrl": "/operations/op-1-abc"}, False),
+    ("operation resource carrying callId", {"name": "operations/op-1-abc", "done": False, "callId": "op-1-abc"}, False),
+    ("operation resource carrying statusUrl", {"name": "operations/op-1-abc", "done": False, "statusUrl": "/operations/op-1-abc"}, False),
+    ("missing name", {"done": False}, False),
+]
+
+
+def check_async_accepted(schema: dict) -> bool:
+    """asyncAccepted describes the 202 body as the operation resource in its first state."""
+    v = Draft202012Validator({"$ref": "#/$defs/asyncAccepted", "$defs": schema["$defs"]})
+    ok = True
+    for label, doc, want in ASYNC_ACCEPTED_CASES:
+        got = v.is_valid(doc)
+        if got != want:
+            fail(f"asyncAccepted {label}: valid={got}, want {want}")
+            ok = False
+    return ok
+
+
 def main() -> int:
     schema = json.loads(SCHEMA_PATH.read_text())
     ok = check_schema(schema)
+    ok = check_async_accepted(schema) and ok
     validator = Draft202012Validator(schema)
     examples = sorted(EXAMPLES_DIR.glob("*.openapi.yaml"))
     if not examples:

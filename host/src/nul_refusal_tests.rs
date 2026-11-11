@@ -40,6 +40,7 @@ fn tag() -> String {
 
 struct Raw {
     status: StatusCode,
+    headers: header::HeaderMap,
     bytes: Vec<u8>,
     json: Value,
 }
@@ -63,9 +64,10 @@ async fn rq(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ctyp
     }
     let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body").to_vec();
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    Raw { status, bytes, json }
+    Raw { status, headers, bytes, json }
 }
 
 /// 400 `invalid-input` whose detail names the U+0000 rule and carries no control character.
@@ -651,7 +653,9 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
         let route = format!("/v1/{}:run", f.path("o1"));
         let r = rq(&f.st, "POST", &route, Some(&f.alice), Some("text/plain"), &[("prefer", "respond-async")], "fail a\0b".as_bytes().to_vec()).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "[{n}] start: {}", r.text());
-        let id = r.json["name"].as_str().expect("name").trim_start_matches("operations/").to_string();
+        let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
+        assert_eq!(r.json, serde_json::json!({"name": format!("operations/{id}"), "done": false}), "[{n}] the 202 body is the operation resource");
+        assert_eq!(r.headers.get("location").and_then(|v| v.to_str().ok()), Some(format!("/operations/{id}").as_str()), "[{n}] Location names the same id");
         let mut done = Value::Null;
         for _ in 0..200 {
             let p = rq(&f.st, "GET", &format!("/operations/{id}"), Some(&f.alice), None, &[], vec![]).await;

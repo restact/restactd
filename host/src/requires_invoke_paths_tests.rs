@@ -155,7 +155,7 @@ async fn rq_async_start_settles_with_the_refusal() {
         fx.go(false);
         let r = fx.req("POST", &format!("/v1/{route}"), &[("prefer", "respond-async")], "application/json", "{}").await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
-        let id = r.json["name"].as_str().expect("name").trim_start_matches("operations/").to_string();
+        let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
         let mut done = Value::Null;
         for _ in 0..300 {
             let o = fx.req("GET", &format!("/operations/{id}"), &[], "application/json", "").await;
