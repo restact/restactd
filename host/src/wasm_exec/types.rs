@@ -253,9 +253,6 @@ pub const INVALID_COMPONENT_LEAD: &str = "not a valid WebAssembly component: ";
 /// Cap, in characters, on the whole `invalid-component` problem `detail` (lead included).
 pub const INVALID_COMPONENT_DETAIL_CAP: usize = 512;
 
-/// The longest import name a `DisallowedImport` rendering quotes.
-pub(crate) const DISALLOWED_IMPORT_NAME_CAP: usize = 256;
-
 /// Text an upload controls, made safe to quote in a problem detail or a log line: invisible
 /// formatting characters (bidi controls, zero-width characters, tags) are dropped, control
 /// characters and the line and paragraph separators become a space, runs of spaces collapse,
@@ -281,9 +278,14 @@ pub(crate) fn clean_untrusted_text(raw: &str, budget: usize) -> String {
     }
 }
 
-/// An import name as quoted in a `disallowed-import` detail, cleaned by [`clean_untrusted_text`].
-pub(crate) fn clean_import_name(name: &str) -> String {
-    clean_untrusted_text(name, DISALLOWED_IMPORT_NAME_CAP)
+const FORBIDDEN_INTERFACE_LEAD: &str = "module imports forbidden interface '";
+const DISALLOWED_IMPORT_LEAD: &str = "disallowed import: ";
+
+/// The management detail for a refused import, held to [`INVALID_COMPONENT_DETAIL_CAP`] whole,
+/// lead and closing quote included, as `invalid_component` holds its own.
+pub(crate) fn forbidden_interface_detail(name: &str) -> String {
+    let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(FORBIDDEN_INTERFACE_LEAD.chars().count() + 1);
+    format!("{FORBIDDEN_INTERFACE_LEAD}{}'", clean_untrusted_text(name, budget))
 }
 
 impl DeployError {
@@ -291,13 +293,10 @@ impl DeployError {
     /// names the rejected feature (`exceptions proposal not enabled`). The text is the error
     /// chain. It can quote the upload (an export or import name, the first bytes of a non-wasm
     /// file) and the engine's own limits (a memory ceiling), but never a host path: the
-    /// compiled-component cache reports its own faults separately. Control characters and the
-    /// line and paragraph separators become a space, and runs of spaces collapse to one;
-    /// invisible formatting characters (bidi controls, zero-width characters, tags) are
-    /// dropped. The result is cut on a character boundary, with an ellipsis, so the whole
-    /// problem detail (the management lead plus `context`) stays within
-    /// [`INVALID_COMPONENT_DETAIL_CAP`]. Callers: `compile_code` (a `Component::from_binary`
-    /// error) and the verb-world check at deploy.
+    /// compiled-component cache reports its own faults separately. The chain is cleaned by
+    /// [`clean_untrusted_text`] so the whole problem detail (the management lead plus `context`)
+    /// stays within [`INVALID_COMPONENT_DETAIL_CAP`]. Callers: `compile_code` (a
+    /// `Component::from_binary` error) and the verb-world check at deploy.
     pub(crate) fn invalid_component(context: &str, e: &dyn std::fmt::Display) -> Self {
         // `{:#}` renders the whole chain on both anyhow and wasmtime errors.
         let budget = INVALID_COMPONENT_DETAIL_CAP
@@ -311,7 +310,10 @@ impl std::fmt::Display for DeployError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeployError::InvalidComponent(m) => write!(f, "invalid component: {m}"),
-            DeployError::DisallowedImport(i) => write!(f, "disallowed import: {}", clean_import_name(i)),
+            DeployError::DisallowedImport(i) => {
+                let budget = INVALID_COMPONENT_DETAIL_CAP.saturating_sub(DISALLOWED_IMPORT_LEAD.chars().count());
+                write!(f, "{DISALLOWED_IMPORT_LEAD}{}", clean_untrusted_text(i, budget))
+            },
             DeployError::Io(m) => write!(f, "store error: {m}"),
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
             DeployError::Unavailable(m) => write!(f, "unavailable: {m}"),
@@ -748,7 +750,7 @@ mod tests {
         assert!(m.starts_with("lead: ") && m.contains("end"), "{m:?}");
     }
 
-    /// The text an import-name render keeps of `c`, between two ordinary marker letters.
+    /// The text a render keeps of the character between two ordinary marker letters.
     fn kept_between_markers(rendered: &str) -> String {
         let (Some(a), Some(z)) = (rendered.find('Q'), rendered.rfind('Z')) else {
             return format!("<markers lost: {rendered:?}>");
@@ -803,6 +805,29 @@ mod tests {
             shown.chars().count()
         );
         assert!(!shown.contains('Z'), "the tail of an over-long name is cut");
+    }
+
+    /// The whole management detail, lead and closing quote included, is held to the cap exactly;
+    /// a name that just fits is quoted whole.
+    #[test]
+    fn forbidden_interface_detail_is_bounded_exactly() {
+        let long = forbidden_interface_detail(&"x".repeat(1000));
+        assert_eq!(long.chars().count(), INVALID_COMPONENT_DETAIL_CAP);
+        assert!(long.ends_with("\u{2026}'"), "{long:?}");
+        let room = INVALID_COMPONENT_DETAIL_CAP - FORBIDDEN_INTERFACE_LEAD.chars().count() - 1;
+        let fits = forbidden_interface_detail(&"x".repeat(room));
+        assert_eq!(fits.chars().count(), INVALID_COMPONENT_DETAIL_CAP);
+        assert!(fits.ends_with("x'") && !fits.contains('\u{2026}'), "{fits:?}");
+    }
+
+    #[test]
+    fn disallowed_import_display_is_bounded_exactly() {
+        let shown = DeployError::DisallowedImport("x".repeat(1000)).to_string();
+        let lead = "disallowed import: ".chars().count();
+        assert_eq!(shown.chars().count(), INVALID_COMPONENT_DETAIL_CAP + "disallowed import: ".len() - lead);
+        assert!(shown.ends_with('\u{2026}'), "{shown:?}");
+        let fits = DeployError::DisallowedImport("x".repeat(INVALID_COMPONENT_DETAIL_CAP - lead)).to_string();
+        assert!(fits.ends_with('x') && !fits.contains('\u{2026}'), "{fits:?}");
     }
 
     /// restact#1067 review I2: a cut that lands inside a multi-byte character is still a valid

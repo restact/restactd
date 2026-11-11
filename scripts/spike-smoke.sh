@@ -344,10 +344,12 @@ check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"
 check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 # A component's import name is attacker text and reaches the refusal detail: the detail a client
 # decodes must hold no control, format or line-separator character, and the visible word stays.
-HOSTILE_WAT="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
+# Fixture: the wasm-tools parse of
+#   (component (import "url=<\1b[31m\u{202e}EVIL\0a>" (instance)))
+# embedded base64 so the check needs no toolchain at run time.
 HOSTILE_WASM="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
-printf '%s' '(component (import "url=<\1b[31m\u{202e}EVIL\0a>" (instance)))' > "$HOSTILE_WAT"
-if command -v wasm-tools >/dev/null 2>&1 && wasm-tools parse "$HOSTILE_WAT" -o "$HOSTILE_WASM" 2>/dev/null; then
+printf '%s' "AGFzbQ0AAQAHAwFCAAoYAQATdXJsPTwbWzMxbeKArkVWSUwKPgUA" | base64 -d > "$HOSTILE_WASM"
+{
   HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/v1/modules?verb=evil:ansi&$WALL")"
   HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
   HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
@@ -365,10 +367,8 @@ if 'EVIL' not in detail:
     sys.exit('detail lost the visible name: %r' % detail)
 " && ok "hostile import name: the 403 detail is clean text and still names it" \
   || bad "hostile import name: the 403 detail is not clean text ($HOSTILE_BODY)"
-else
-  bad "hostile import name: wasm-tools is needed to build the fixture"
-fi
-rm -f "$HOSTILE_WAT" "$HOSTILE_WASM"
+}
+rm -f "$HOSTILE_WASM"
 
 say "Routing & method taxonomy (function=GET, action=POST)"
 check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc2&kind=function&$WALL"
