@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 /// caller. `pub(crate)` — `host::discover`'s own failure message
 /// reuses this exact limit for the same reason (a discovery fetch that fails with a
 /// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
-pub(crate) const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
+pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct Problem {

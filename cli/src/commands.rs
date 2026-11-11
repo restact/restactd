@@ -611,12 +611,16 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         std::fs::write(file, &r.body)
             .map_err(|e| CliError::usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
         if cx.json {
-            print_json(&json!({
+            let mut doc = json!({
                 "status": r.status,
                 "contentType": r.content_type,
                 "bytes": r.body.len(),
                 "file": file,
-            }));
+            });
+            if let Some(l) = &r.location {
+                doc["location"] = json!(sanitize_line(l));
+            }
+            print_json(&doc);
         }
         return Ok(());
     }
@@ -699,6 +703,26 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 sanitize_line(name)
             )));
         }
+        let lower = name.to_ascii_lowercase();
+        if [
+            "content-length", "transfer-encoding", "host", "connection", "te", "upgrade", "expect",
+            "trailer",
+        ]
+        .contains(&lower.as_str())
+        {
+            return Err(CliError::usage(format!(
+                "--header cannot set {}; the request framing is restact's",
+                sanitize_line(name)
+            )));
+        }
+        for (flag, set) in [("--accept", &a.accept), ("--idempotency-key", &a.idempotency_key)] {
+            if set.is_some() && lower == flag.trim_start_matches("--") {
+                return Err(CliError::usage(format!(
+                    "--header {} conflicts with {flag}; give it once",
+                    sanitize_line(name)
+                )));
+            }
+        }
         extra_headers.push((name.to_string(), value.to_string()));
     }
     let mut doc: Option<DiscoveryDoc> = None;
@@ -777,12 +801,6 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             }
         }
     }
-    // A redirect is an answer only from a verb that declares itself an HTTP verb; from any other
-    // route it stays a refusal, so a proxy or a hostile host cannot make one look like success.
-    let redirect_ok = doc
-        .as_ref()
-        .and_then(|d| restact::http_verb::find_verb(d, &route_key))
-        .is_some_and(|v| v.http_verb.is_some());
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();
     let body = if let Some(t) = &a.input {
         Some((t.clone().into_bytes(), None))
@@ -804,7 +822,13 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
             None if is_json(&b) => "application/json".to_string(),
             None => "text/plain".to_string(),
         };
-        headers.push(("Content-Type", ct));
+        // A --header content-type replaces the one the input implies; a field goes out once.
+        if !extra_headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push(("Content-Type", ct));
+        }
         b
     });
     let reply = match cx
@@ -816,7 +840,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 headers,
                 extra_headers,
                 body,
-                redirect_ok,
+                redirect_ok: true,
             },
         )
         .await
@@ -824,6 +848,28 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         Ok(r) => r,
         Err(e) => return Err(attribute_answer(cx, doc.as_ref(), &route_key, e).await),
     };
+    if matches!(reply.status, 302 | 303) {
+        // A redirect is the verb's answer only when its entry admits it; from a proxy or a plain
+        // route it is the same refusal as any other 3xx. The entry is read here, not up front, so
+        // the outcome never depends on which flags were given.
+        let fetched;
+        let doc = match doc.as_ref() {
+            Some(d) => Some(d),
+            None => {
+                fetched = read_discovery(cx.client).await.ok();
+                fetched.as_ref()
+            }
+        };
+        let admitted = doc
+            .and_then(|d| restact::http_verb::find_verb(d, &route_key))
+            .is_some_and(|v| restact::http_verb::redirect_admitted(v, reply.status));
+        if !admitted {
+            return Err(crate::client::redirect_error(
+                reply.status,
+                reply.location.as_deref(),
+            ));
+        }
+    }
     if let Some(l) = &reply.location {
         eprintln!("Location: {}", sanitize_line(l));
     }
@@ -841,6 +887,11 @@ async fn attribute_answer(
     let (Some(status), Some((ct, body))) = (e.status, e.answer.take()) else {
         return e;
     };
+    // A status no verb can answer is never its own, so no discovery read is needed to say so.
+    if !restact::http_verb::is_verb_status(status) {
+        e.answer = None;
+        return e;
+    }
     let fetched;
     let doc = match doc {
         Some(d) => Some(d),
@@ -851,7 +902,18 @@ async fn attribute_answer(
     };
     let verb = doc.and_then(|d| restact::http_verb::find_verb(d, route));
     if restact::http_verb::is_verbs_own_error(verb, status, ct.as_deref()) {
-        let text = sanitize_text(String::from_utf8_lossy(&body).trim_end());
+        // Capped like a synthesized problem detail: a verb's body must not flood the terminal.
+        let full = String::from_utf8_lossy(&body);
+        let full = full.trim_end();
+        let mut text: String = full
+            .chars()
+            .take(restact::problem::SYNTHESIZED_DETAIL_LIMIT)
+            .collect();
+        let cut = text.len() < full.len();
+        text = sanitize_text(&text);
+        if cut {
+            text.push_str("... (truncated)");
+        }
         e.message = format!("the verb answered {status}: {text}");
         e.problem = None;
         e.exit = exit::FAILED;
@@ -1115,7 +1177,7 @@ fn is_field_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
         && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+            b.is_ascii_alphanumeric() || b"!#$%&'+-.^_`|~".contains(&b)
         })
 }
 

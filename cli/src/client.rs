@@ -60,6 +60,19 @@ impl CliError {
     }
 }
 
+/// The failure for a 3xx answer the command does not follow.
+pub fn redirect_error(status: u16, location: Option<&str>) -> CliError {
+    let to = location
+        .map(|l| format!(" to {}", sanitize_line(l)))
+        .unwrap_or_default();
+    let mut e = CliError::new(
+        exit::for_http_status(status),
+        format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
+    );
+    e.status = Some(status);
+    e
+}
+
 impl From<anyhow::Error> for CliError {
     fn from(e: anyhow::Error) -> CliError {
         CliError::usage(format!("{e:#}"))
@@ -83,7 +96,8 @@ pub struct Opts {
     /// Caller-named headers (`call --header`), applied after the fixed ones.
     pub extra_headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
-    /// A 302 or 303 that carries a `Location` is an answer, not an error (an HTTP verb's reply).
+    /// Hand back a 302 or 303 that carries a `Location` as a reply, so the caller can decide
+    /// whether the verb that sent it may redirect (an HTTP verb's reply, else an error).
     pub redirect_ok: bool,
 }
 
@@ -316,15 +330,7 @@ impl Client {
             });
         }
         if (300..400).contains(&status) {
-            let to = location
-                .map(|l| format!(" to {}", sanitize_line(&l)))
-                .unwrap_or_default();
-            let mut e = CliError::new(
-                exit::for_http_status(status),
-                format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
-            );
-            e.status = Some(status);
-            return Err(e);
+            return Err(redirect_error(status, location.as_deref()));
         }
         let problem = Problem::from_http(status, content_type.as_deref(), &body);
         // The title is one line; the detail may span lines but is cleaned of bidi and format characters.

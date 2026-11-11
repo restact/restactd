@@ -1,7 +1,7 @@
 //! HTTP-shaped verbs (ADR-0161) in the client core: whose error an HTTP answer is, and the
 //! discovery lookup it needs. The command line and the bridge share it.
 
-use crate::discovery::{DiscoveryDoc, VerbDescriptor};
+use crate::discovery::{DiscoveryDoc, VerbDescriptor, VerbKind};
 use crate::route::{route_matches_template, template_outranks};
 
 /// The statuses at 400 or more a verb may answer, the same for both kinds.
@@ -18,12 +18,30 @@ pub fn is_verbs_own_error(
     let Some(http) = verb.and_then(|v| v.http_verb.as_ref()) else {
         return false;
     };
-    if !VERB_STATUSES.contains(&status) {
+    if !is_verb_status(status) {
         return false;
     }
     let Some(ct) = content_type else { return false };
     let base = media_base(ct);
     !base.is_empty() && http.produces.iter().any(|p| media_base(p) == base)
+}
+
+/// Whether a verb may answer `status` as an error (400 or more).
+pub fn is_verb_status(status: u16) -> bool {
+    VERB_STATUSES.contains(&status)
+}
+
+/// Whether a `302` or `303` is the verb's own answer: a `302` from a function and a `303` from an
+/// action, and only when its `httpVerb` grants redirects (HTTP Verbs draft, Redirects).
+pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
+    let Some(h) = verb.http_verb.as_ref() else { return false };
+    if h.redirects.as_deref().is_none_or(|r| r == "none") {
+        return false;
+    }
+    matches!(
+        (status, verb.kind),
+        (302, VerbKind::Function) | (303, VerbKind::Action)
+    )
 }
 
 fn media_base(ct: &str) -> String {
@@ -42,4 +60,60 @@ pub fn find_verb<'a>(doc: &'a DiscoveryDoc, route: &str) -> Option<&'a VerbDescr
         }
     }
     best.map(|e| &e.verb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn doc(routes: &[(&str, &str)]) -> DiscoveryDoc {
+        let verbs: Vec<_> = routes
+            .iter()
+            .map(|(r, tag)| {
+                json!({"route": r, "verb": {"name": "recv", "kind": "action", "description": tag,
+                    "httpVerb": {"requestHeaders": [], "produces": ["text/plain"], "redirects": "none"}}})
+            })
+            .collect();
+        serde_json::from_value(json!({"verbs": verbs})).unwrap()
+    }
+
+    fn tag(v: Option<&VerbDescriptor>) -> Option<&str> {
+        v.and_then(|v| v.description.as_deref())
+    }
+
+    #[test]
+    fn a_template_matches_a_concrete_id() {
+        let d = doc(&[("hooks/{id}:recv", "template")]);
+        assert_eq!(tag(find_verb(&d, "hooks/7:recv")), Some("template"));
+        assert_eq!(tag(find_verb(&d, "hooks/7:other")), None);
+    }
+
+    #[test]
+    fn a_literal_outranks_a_template_in_any_listing_order() {
+        for routes in [
+            [("hooks/{id}:recv", "template"), ("hooks/special:recv", "literal")],
+            [("hooks/special:recv", "literal"), ("hooks/{id}:recv", "template")],
+        ] {
+            let d = doc(&routes);
+            assert_eq!(tag(find_verb(&d, "hooks/special:recv")), Some("literal"));
+            assert_eq!(tag(find_verb(&d, "hooks/7:recv")), Some("template"));
+        }
+    }
+
+    #[test]
+    fn a_redirect_needs_the_kind_and_the_grant() {
+        let v = |kind: &str, redirects: &str| -> VerbDescriptor {
+            serde_json::from_value(json!({"name": "n", "kind": kind,
+                "httpVerb": {"requestHeaders": [], "produces": [], "redirects": redirects}}))
+            .unwrap()
+        };
+        assert!(redirect_admitted(&v("function", "same-origin"), 302));
+        assert!(redirect_admitted(&v("action", "same-origin"), 303));
+        assert!(!redirect_admitted(&v("action", "same-origin"), 302));
+        assert!(!redirect_admitted(&v("function", "same-origin"), 303));
+        assert!(!redirect_admitted(&v("function", "none"), 302));
+        let plain: VerbDescriptor = serde_json::from_value(json!({"name": "n", "kind": "action"})).unwrap();
+        assert!(!redirect_admitted(&plain, 303));
+    }
 }
