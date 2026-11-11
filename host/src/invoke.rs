@@ -492,10 +492,7 @@ pub(crate) fn start_async(
     );
 
     let status_url = format!("/operations/{id}");
-    let mut resp = json_response(
-        StatusCode::ACCEPTED,
-        serde_json::json!({ "callId": id, "statusUrl": status_url }),
-    );
+    let mut resp = json_response(StatusCode::ACCEPTED, operation_json(&id, &OperationView::default()));
     if let Ok(v) = HeaderValue::from_str(&status_url) {
         resp.headers_mut().insert(LOCATION, v);
     }

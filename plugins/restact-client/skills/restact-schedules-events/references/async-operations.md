@@ -1,8 +1,8 @@
 # Async operations (feature `async-operations`)
 
 A long-running invocation returns **`202 Accepted`** with
-`Location: /operations/{id}` instead of a body. The operation resource is
-AIP-151-shaped:
+`Location: /operations/{id}` and the operation resource in its first state as the body
+(`{"name":"operations/{id}","done":false}`). The operation resource is AIP-151-shaped:
 
 ```sh
 curl -gsS "$BASE/operations/$ID"

@@ -7,6 +7,10 @@ All notable changes to this project are recorded here. The format follows
 
 First public release of restactd, the reference host for the REST:ACT protocol, with the `restact` client, the `restact mcp` bridge, the Rust SDK, the conformance runner and the agent plugins. The project is pre-1.0 and the HTTP surface may still change.
 
+### Changed
+
+- Breaking: an asynchronous invocation's `202` body is the operation resource in its first state, `{"name":"operations/<id>","done":false}`, instead of `{"callId","statusUrl"}`. Take the id from `name` or from the `Location` header, which is unchanged. The `asyncAccepted` schema in the x-restact extension changes to match.
+
 ### Added
 
 - An object path is at most 1024 bytes, the same bound as an event topic. A longer path answers `400 invalid-input` naming the cap on the data plane, `:verb` routes, deploys and a verb's writes. An object already stored at a longer path becomes unreachable: it is no longer listed, read or deletable over HTTP.
