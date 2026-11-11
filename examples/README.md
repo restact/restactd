@@ -26,6 +26,8 @@ bindings` does it without compiling.
 - **[`obj-probe-sdk/`](obj-probe-sdk)** — a test fixture on the SDK's `object` and `event` features (the
   `plugin-object-event` world): bound and foreign reads and writes, the caller's identity, the object's own path and
   `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
+- **[`bytes-sdk/`](bytes-sdk)** — a test fixture on the SDK's `object` feature that reads and writes binary
+  values through `object::get_bytes_at`, `set_bytes` and `set_bytes_at`. `scripts/binary-test.sh` drives it.
 
 ## Object-data capability
 

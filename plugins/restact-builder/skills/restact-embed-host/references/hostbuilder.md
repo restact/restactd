@@ -1,6 +1,6 @@
 # HostBuilder — distilled API reference
 
-Verified against `docs/building-applications.md` and `host/src/lib.rs` /
+Verified against `docs/building-applications.md` and `host/src/lib.rs`, `host/src/custom_routes.rs` /
 `host/src/wasm_exec/native.rs`. This is the embedding surface (ADR-0052 Phase 3). It is a
 0.x API: `NativeVerbSpec`, `RouteContext`, `RouteResponse`, `RouteError` are all
 `#[non_exhaustive]` — construct with the provided constructor, then set fields.
@@ -22,7 +22,7 @@ bootstraps, and serves. `run_default()` is `run(configure_host())`.
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
 `VerbKind`, `Limits`, `Policy`, `PropertyDef`, `Principal`, `PageTokenError`, `QueryObject`, plus
-`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `lib.rs`).
+`RouteContext`, `RouteResponse`, `RouteError`, `RouteHandler` (defined in `custom_routes.rs`).
 (`InvocationError` is a recent addition — on an older checkout without it, write handlers
 as closures so the error type is inferred from the `NativeHandler` alias.)
 

@@ -2,9 +2,12 @@
 # watch-operation.sh — poll a REST:ACT async operation until it settles.
 #
 #   watch-operation.sh <base-url> <operation> [options]
-#     <operation>        an id, `/operations/<id>` path, or full URL
-#                        (i.e. whatever the 202 Location header gave you)
-#     --token <t>        bearer token (default: $RESTACT_TOKEN if set)
+#     <operation>        the 202 Location header exactly as received (a path such as
+#                        /restact/operations/<id> already carries the server's prefix, or a
+#                        full URL), `operations/<id>`, or a bare operation id
+#     <base-url>         the server's base URL; it may carry a path prefix
+#     --token <t>        bearer token (default: $RESTACT_TOKEN if set); sent only to the
+#                        base URL's own origin
 #     --timeout <secs>   give up after this long (default 120)
 #     --interval <secs>  poll interval (default 2)
 #
@@ -29,15 +32,34 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-case "$OP" in
-  http://*|https://*) URL="$OP" ;;
-  /operations/*) URL="$BASE$OP" ;;
-  operations/*) URL="$BASE/$OP" ;;
-  *) URL="$BASE/operations/$OP" ;;
+# The operand is one of four forms; this script never sees the request URL, so it cannot
+# resolve a relative reference (./x, ../x) and refuses one rather than guess:
+#   an absolute URL            used as given
+#   a path starting with /     replaces the path of the base URL (RFC 3986 section 5), so the
+#                              prefix the server wrote is kept and the origin's root is not tried
+#   a bare operation id        <base>/operations/<id>
+#   operations/<id>            joined to the base as text (base-relative by definition)
+origin_of() { printf '%s\n' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://[^/?\#]*).*#\1#' | tr '[:upper:]' '[:lower:]'; }
+case "$BASE" in
+  http://*|https://*) ;;
+  *) echo "error: <base-url> must start with http:// or https:// (got '$BASE')" >&2; exit 3 ;;
 esac
+BASE_ORIGIN="$(origin_of "$BASE")"
+ID_RE='[A-Za-z0-9_~-][A-Za-z0-9._~-]*'
+if [[ "$OP" =~ ^https?:// ]]; then URL="$OP"
+elif [[ "$OP" =~ ^/[^/] ]]; then URL="$BASE_ORIGIN$OP"
+elif [[ "$OP" =~ ^operations/$ID_RE$ ]]; then URL="$BASE/$OP"
+elif [[ "$OP" =~ ^$ID_RE$ ]]; then URL="$BASE/operations/$OP"
+else
+  echo "error: cannot resolve '$OP' without the request URL; pass the absolute Location, or the path from it" >&2
+  exit 3
+fi
 
 ARGS=(-gsS --max-time 30)
-[ -n "$TOKEN" ] && ARGS+=(-H "Authorization: Bearer $TOKEN")
+# The token goes only to the server it was issued for, never to another origin a Location names.
+if [ -n "$TOKEN" ] && [ "$(origin_of "$URL")" = "$BASE_ORIGIN" ]; then
+  ARGS+=(-H "Authorization: Bearer $TOKEN")
+fi
 
 deadline=$(($(date +%s) + TIMEOUT))
 while :; do

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::grants_tests::{backends, token, uniq, SECRET};
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::auth::Principal;
 use crate::wasm_exec::{on_object_delete, registrant_principal, WasmtimeExecutor};
 
@@ -85,7 +85,7 @@ impl Rig {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_policy_inheritance(true);
         let exec = Arc::new(exec);
-        let st = crate::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         let st = Arc::new(st);

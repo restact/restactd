@@ -787,7 +787,7 @@ pub(crate) fn fire_hook(
         return;
     }
     #[cfg(test)]
-    crate::hook_definition_tests::after_lookup();
+    crate::tests::hook_definition_tests::after_lookup();
     let route = format!("{object_path}:{hook}");
     let input = serde_json::to_vec(&payload).unwrap_or_default();
     // MIN-3: restore the depth on drop (incl. a panic during `run_tree`), so a leaked
@@ -5452,7 +5452,7 @@ impl WasmtimeExecutor {
         // root starts with the full capability grant; attenuation narrows it
         // down the tree (E-3).
         #[cfg(test)]
-        crate::hook_definition_tests::after_kind_check();
+        crate::tests::hook_definition_tests::after_kind_check();
         // The response's media type is the RAN definition's, never a later lookup's.
         if let Some(r) = crate::request::current() {
             r.record_ran_produces(dv.produces.clone());
@@ -5507,7 +5507,7 @@ impl WasmtimeExecutor {
             }
         }
         #[cfg(test)]
-        crate::hook_definition_tests::after_kind_check();
+        crate::tests::hook_definition_tests::after_kind_check();
         let result = run_tree(
             &self.ctx,
             route,
@@ -5898,12 +5898,12 @@ mod llm_call_site_tests {
     /// The bind, keep-bound, stop and wake-up core is `test_support::LoopbackServer`
     /// (restact#1033, restact#1054); its `addr` and `handle` read through `Deref`.
     struct CountingListener {
-        server: crate::test_support::LoopbackServer,
+        server: crate::tests::test_support::LoopbackServer,
         count: Arc<AtomicUsize>,
     }
 
     impl std::ops::Deref for CountingListener {
-        type Target = crate::test_support::LoopbackServer;
+        type Target = crate::tests::test_support::LoopbackServer;
         fn deref(&self) -> &Self::Target {
             &self.server
         }
@@ -5913,7 +5913,7 @@ mod llm_call_site_tests {
         fn start() -> Self {
             let count = Arc::new(AtomicUsize::new(0));
             let count_w = count.clone();
-            let server = crate::test_support::LoopbackServer::start("localhost:0", move |incoming| {
+            let server = crate::tests::test_support::LoopbackServer::start("localhost:0", move |incoming| {
                 let Some(mut sock) = incoming.next() else {
                     return;
                 };
@@ -6218,7 +6218,7 @@ mod llm_call_site_tests {
 #[cfg(test)]
 mod script_blob_read_tests {
     use super::*;
-    use crate::fault_store_tests::FaultStore;
+    use crate::tests::fault_store_tests::FaultStore;
     use crate::store::{MemStore, Store};
     use rest_act::plugin::object::Host as _;
 

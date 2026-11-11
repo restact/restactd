@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::link_at_deploy_tests::{opts, verb_component};
+use crate::tests::link_at_deploy_tests::{opts, verb_component};
 use crate::store::{MemStore, Store};
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -80,7 +80,7 @@ fn a_component_importing_response_or_request_is_refused_at_upload_without_the_to
 #[tokio::test]
 async fn http_upload_of_a_component_importing_response_is_403_disallowed_import() {
     host_interfaces_list_request_and_response();
-    let st = crate::http_tests::fresh_state();
+    let st = crate::tests::http_tests::fresh_state();
     for iface in ["response", "request"] {
         let bytes = verb_component(&format!(r#"(import "rest-act:plugin/{iface}@0.1.0" (instance))"#));
         let r = Request::builder()
@@ -224,7 +224,7 @@ fn wit_http_declares_exactly_the_four_approved_worlds() {
 fn a_non_http_script_verb_calling_a_setter_gets_a_sticky_500() {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
-        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return;
     };
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn Store>).expect("executor");

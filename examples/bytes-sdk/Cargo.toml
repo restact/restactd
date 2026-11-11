@@ -1,0 +1,16 @@
+[package]
+name = "bytes-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.88"
+publish = false
+
+# Writes binary values with `restact-sdk`'s `object::set_bytes` / `set_bytes_at`.
+[dependencies]
+restact-sdk = { path = "../../sdk/rust", features = ["object"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]

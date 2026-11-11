@@ -778,14 +778,14 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::http_tests::fresh_state;
+    use crate::tests::http_tests::fresh_state;
 
     /// A state with an HS256 secret configured — the ONLY condition under which
     /// `path-scoped-tokens` (and with it `subTokenTtl`) is advertised.
     fn jwt_state() -> std::sync::Arc<crate::app_state::AppState> {
         let store = std::sync::Arc::new(crate::store::MemStore::new());
         let exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
-        crate::http_tests::mk_state(
+        crate::tests::http_tests::mk_state(
             std::sync::Arc::new(exec),
             Some(b"discovery-schema-test-secret".to_vec()),
             Default::default(),
@@ -830,7 +830,7 @@ mod tests {
             ("HS256 secret (path-scoped-tokens)", jwt_state()),
             (
                 "mediated egress configured",
-                crate::http_tests::fresh_state_egress_configured(),
+                crate::tests::http_tests::fresh_state_egress_configured(),
             ),
         ];
         let mut undeclared: Vec<String> = Vec::new();
@@ -956,7 +956,7 @@ mod tests {
             .method("POST")
             .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
-            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();
         let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
         let status = resp.status();
@@ -1000,7 +1000,7 @@ mod tests {
             crate::egress::EgressBoot::On { config, .. } => config,
             other => panic!("expected the feature to configure, got {other:?}"),
         };
-        let state = crate::http_tests::with_egress(fresh_state(), cfg);
+        let state = crate::tests::http_tests::with_egress(fresh_state(), cfg);
         assert!(
             features(&state).contains(&"mediated-egress".to_string()),
             "a configured host must advertise the token"
@@ -1052,7 +1052,7 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = crate::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+        let wasm = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
 
         // Unconfigured: no token, AND a component declaring `llm` is refused
         // at upload (D8's last sentence) — the same predicate that withholds
@@ -1084,9 +1084,9 @@ mod tests {
 
         // Configured (BOTH halves — AppState.egress discovery reads, and the
         // underlying executor's ExecCtx.egress the upload gate reads;
-        // production wires the same Arc into both, `lib.rs`'s `serve()`):
+        // production wires the same Arc into both, `server/serve.rs`'s `serve()`):
         // the token appears with NO verb deployed yet.
-        let configured = crate::http_tests::fresh_state_egress_configured();
+        let configured = crate::tests::http_tests::fresh_state_egress_configured();
         assert!(
             features(&configured).contains(&"llm-connector".to_string()),
             "a configured host must advertise the token even with no llm-granted verb deployed"
@@ -1157,7 +1157,7 @@ mod tests {
         let llm = "rest-act:plugin/llm".to_string();
         for (host, state) in [
             ("no egress", fresh_state()),
-            ("egress configured", crate::http_tests::fresh_state_egress_configured()),
+            ("egress configured", crate::tests::http_tests::fresh_state_egress_configured()),
         ] {
             for (rendering, granted_d, ungranted_d) in [
                 (

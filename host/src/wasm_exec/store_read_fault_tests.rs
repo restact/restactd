@@ -26,7 +26,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use crate::fault_store_tests::FaultStore;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::policy::{PropAcl, Subject};
 use crate::store::{MemStore, Store};
 use rest_act::plugin::object::{Host as _, ObjectShape};
@@ -689,7 +689,7 @@ fn worker_reports_store_fault_as_503() {
         .unwrap()
         .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(js_runner) = std::fs::read(js) else {
-        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -698,7 +698,7 @@ fn worker_reports_store_fault_as_503() {
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
-    pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+    pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
 
@@ -1016,7 +1016,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
         .unwrap()
         .join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(js_runner) = std::fs::read(js) else {
-        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1025,7 +1025,7 @@ fn worker_reports_inherited_walk_store_fault_as_503() {
     let inner = WasmtimeExecutor::new(store.clone()).unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
-    pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+    pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
     pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
     inproc.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
 

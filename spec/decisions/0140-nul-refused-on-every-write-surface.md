@@ -61,7 +61,7 @@ operation that never settled.
 ## Implementation note
 
 The U+0000 check on `PUT :policy`, `PUT :props` and `POST :rollback` bodies runs in
-`host/src/lib.rs` beside the duplicate-member check, before any lookup, so a missing verb and a
+`host/src/server/dispatch.rs` beside the duplicate-member check, before any lookup, so a missing verb and a
 bad body answer alike.
 
 ## Alternatives considered
