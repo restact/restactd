@@ -2,7 +2,7 @@
 
 Targets as in Phase 1: ADR-0161 at 6ea50f59
 (`.claude/worktrees/fix-975/spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md`) and
-`.superpowers/sdd/release-coord/975-plan.md`. Code citations are `origin/main` unless marked.
+`plan.md`. Code citations are `origin/main` unless marked.
 
 ## Responses
 

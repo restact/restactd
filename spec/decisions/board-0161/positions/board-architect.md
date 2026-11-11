@@ -2,7 +2,7 @@
 
 Code citations are to `origin/main` at `a4f01255` (host/src), unless they name a worktree. The local
 checkout's line numbers are older. ADR = `.claude/worktrees/fix-975/spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md`;
-plan = `.superpowers/sdd/release-coord/975-plan.md`; draft = `restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md`.
+plan = `plan.md`; draft = `restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md`.
 
 ## Verdict summary
 

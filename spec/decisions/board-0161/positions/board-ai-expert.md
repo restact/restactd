@@ -3,8 +3,8 @@
 Path shorthand used below:
 - **ADR** = `.claude/worktrees/fix-975/spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md`
 - **DRAFT** = `restact-specs-wt/975-http-verbs/draft-byrd-restact-http-verbs-00.md` (PR #90)
-- **PLAN** = `.superpowers/sdd/release-coord/975-plan.md`
-- **CR** = `.superpowers/sdd/release-coord/975-critical-review.md`
+- **PLAN** = `plan.md`
+- **CR** = `critical-review.md`
 - Code paths are relative to the main checkout unless marked `975-t3/` (the T3 worktree).
 
 ## Verdict summary
