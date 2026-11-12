@@ -98,7 +98,7 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
         &[
             SitePin {
                 file: "src/server/listen.rs",
-                fragment: "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connections in the last 10s, {open} open",
+                fragment: "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connection(s) since the last report, {open} open",
                 level: "warn",
                 target: "TARGET_CONNECTIONS",
                 args: "",

@@ -9,6 +9,9 @@
 # Guards that hold before and after the change: B9 (the head limit must not fall below the largest
 # servable deploy) and B10 (graceful shutdown already delivers an in-flight request).
 set -u
+# relay is the last stage of every cell pipeline; without lastpipe it runs in a subshell and its
+# ok/bad calls never reach the tally or the exit code.
+shopt -s lastpipe
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
@@ -54,6 +57,13 @@ relay() {
   done
 }
 
+# Run one python cell; a cell that dies (traceback, bad arguments) is a failure too.
+cell() {
+  python3 "$CELLS" "$@" 2>&1 | relay
+  local rc=${PIPESTATUS[0]}
+  [ "$rc" -eq 0 ] || bad "cell $1 exited $rc"
+}
+
 cat >"$CELLS" <<'PY'
 import os, resource, select, signal, socket, sys, time, json, urllib.parse, urllib.request
 
@@ -66,6 +76,14 @@ H = "127.0.0.1"
 out = lambda k, m: print(f"{k} {m}", flush=True)
 ok = lambda m: out("OK", m)
 bad = lambda m: out("BAD", m)
+
+def over_cap(port):
+    """Connect to a full listener. The server resets at accept, so the reset can land before
+    connect() returns: that is a refusal too. Returns (source port, socket or None)."""
+    s = socket.socket(); s.bind((H, 0)); sp = s.getsockname()[1]
+    try: s.connect((H, port))
+    except OSError: s.close(); return sp, None
+    return sp, s
 
 def conn(port, rcvbuf=None):
     s = socket.socket()
@@ -129,7 +147,9 @@ def send_tolerant(s, data):
 
 def refused(port, bound=10):
     """A connection that is reset or closed with no HTTP bytes inside `bound` seconds."""
-    s = conn(port); send_tolerant(s, head("/healthz", "Connection: close\r\n", port=port))
+    _, s = over_cap(port)
+    if s is None: return True
+    send_tolerant(s, head("/healthz", "Connection: close\r\n", port=port))
     seen, closed, _ = recv_all_until_closed(s, bound); s.close()
     return closed and b"HTTP/" not in seen
 
@@ -150,6 +170,14 @@ def cell_hold(port, n):
     print("READY", flush=True)
     time.sleep(120)
 
+def ninth(port, ports):
+    """One connection over a full cap: (bytes seen, closed). A reset at connect is closed with no bytes."""
+    sp, s = over_cap(port); ports.append(sp)
+    if s is None: return b"", True
+    send_tolerant(s, head("/healthz", port=port))
+    seen, closed, _ = recv_all_until_closed(s, 10); s.close()
+    return seen, closed
+
 def cell_A(port, pport, srcports):
     hold = []
     def open_n(n):
@@ -162,8 +190,7 @@ def cell_A(port, pport, srcports):
         hold.clear()
     ports = []
     open_n(8)
-    s9 = conn(port); ports.append(s9.getsockname()[1]); send_tolerant(s9, head("/healthz", port=port))
-    seen, closed, _ = recv_all_until_closed(s9, 10); s9.close()
+    seen, closed = ninth(port, ports)
     if closed and b"HTTP/" not in seen: ok("A1 the ninth connection is reset with no HTTP bytes")
     else: bad(f"A1 the ninth connection was not refused (closed={closed}, saw {seen[:40]!r})")
     hold[0].sendall(head("/healthz", port=port)); st, _ = read_response(hold[0])
@@ -183,16 +210,14 @@ def cell_A(port, pport, srcports):
         for i in range(50):
             if not (healthz(port) or "").startswith("HTTP/1.1 200"): leaked = f"sequential request {i} failed"; break
     if leaked is None:
-        open_n(8); s9 = conn(port); ports.append(s9.getsockname()[1]); send_tolerant(s9, head("/healthz", port=port))
-        seen, closed, _ = recv_all_until_closed(s9, 10); s9.close()
+        open_n(8); seen, closed = ninth(port, ports)
         if not (closed and b"HTTP/" not in seen): leaked = "after the rounds the ninth connection was served"
         close_all()
     ok("A4 no permit leaks over 20 open/close rounds") if leaked is None else bad(f"A4 {leaked}")
     # A5: a keep-alive connection that completed a request is counted too.
     wait_healthy(port, 20)
     open_n(7); k = conn(port); k.sendall(head("/healthz", port=port)); read_response(k); hold.append(k)
-    s9 = conn(port); ports.append(s9.getsockname()[1]); send_tolerant(s9, head("/healthz", port=port))
-    seen, closed, _ = recv_all_until_closed(s9, 10); s9.close(); close_all()
+    seen, closed = ninth(port, ports); close_all()
     ok("A5 an idle keep-alive connection counts toward the cap") if closed and b"HTTP/" not in seen else bad("A5 the ninth connection was served with seven holders plus a keep-alive one")
     # A6: a burst of refusals, for the log throttle; the client ports go out for the log check.
     wait_healthy(port, 20)
@@ -201,7 +226,9 @@ def cell_A(port, pport, srcports):
     open_n(8); burst = []
     t0 = time.monotonic()
     for _ in range(20):
-        s = conn(port); burst.append(s.getsockname()[1]); s.close(); time.sleep(0.05)
+        sp, s = over_cap(port); burst.append(sp)
+        if s is not None: s.close()
+        time.sleep(0.05)
     open(srcports, "a").write("\n".join(map(str, burst)) + "\n")
     print("BURST-END", flush=True)
     close_all()
@@ -420,10 +447,13 @@ boot_a() {
   local before after
   python3 "$CELLS" A "$PORT" "$PPORT" "$SRC" 2>&1 | { while IFS= read -r l; do
       case "$l" in BURST-START) before="$(grep -c 'connection cap reached' "$LOG")";; BURST-END) after="$(grep -c 'connection cap reached' "$LOG")";; *) echo "$l";; esac
-    done; echo "BURST ${before:-0} ${after:-0}" >"$SRC.burst"; } | relay
+    done; echo "BURST ${before:-unseen} ${after:-unseen}" >"$SRC.burst"; } | relay
+  local arc=${PIPESTATUS[0]}
+  [ "$arc" -eq 0 ] || bad "cell A exited $arc"
   local lines; lines="$(grep -c 'connection cap reached' "$LOG")"
   [ "$lines" -ge 1 ] && ok "A6 the log has a 'connection cap reached' line ($lines in all)" || bad "A6 no 'connection cap reached' line in the log"
   read -r _ b4 af <"$SRC.burst"
+  if [ "$b4" = unseen ] || [ "$af" = unseen ]; then bad "A6 the burst did not run to its end"; af=0; b4=0; fi
   [ "$((af - b4))" -le 3 ] && ok "A6 a burst of 20 refusals logged at most 3 lines ($((af - b4)))" || bad "A6 a burst of 20 refusals logged $((af - b4)) lines (a throttle of one per 10 s allows at most 3)"
   local leaked=0 p
   while read -r p; do
@@ -439,7 +469,7 @@ boot_a() {
   held_healthcheck "A8 healthcheck against the main port fails while the cap is full" nonzero -- RESTACT_BIND="$B"
   held_healthcheck "A9 healthcheck on the probe listener passes while the cap is full" 0 -- RESTACT_BIND="$B" RESTACT_PROBE_BIND="127.0.0.1:$PPORT"
   HC_ARGS=--ready held_healthcheck "A9 healthcheck --ready on the probe listener passes while the cap is full" 0 -- RESTACT_BIND="$B" RESTACT_PROBE_BIND="127.0.0.1:$PPORT"
-  python3 "$CELLS" probe "$PORT" "$PPORT" 2>&1 | relay
+  cell probe "$PORT" "$PPORT"
 }
 
 boot_b() {
@@ -448,9 +478,9 @@ boot_b() {
   start_host RESTACT_MAX_CONNECTIONS=64 RESTACT_HEADER_READ_TIMEOUT_MS=2000 RESTACT_SEND_TIMEOUT_MS=2000 \
     RESTACT_MAX_BLOB_BYTES=41943040 "$@" || return
   local c
-  for c in B1 B2 B3 B4 B5 B6 B7 B8; do python3 "$CELLS" "$c" "$PORT" 2>&1 | relay; done
-  python3 "$CELLS" B9 "$PORT" "$DEMO" 2>&1 | relay
-  python3 "$CELLS" B10 "$PORT" "$HOST" 2>&1 | relay
+  for c in B1 B2 B3 B4 B5 B6 B7 B8; do cell "$c" "$PORT"; done
+  cell B9 "$PORT" "$DEMO"
+  cell B10 "$PORT" "$HOST"
   local waited=0
   while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 200 ]; do sleep 0.1; waited=$((waited+1)); done
   if kill -0 "$HOST" 2>/dev/null; then bad "B10 the host did not exit within 20 s of SIGTERM"
@@ -517,7 +547,6 @@ if [ -r /proc/self/limits ]; then
   { [ "$soft" = unlimited ] || [ "${soft:-0}" -ge 2048 ] 2>/dev/null; } && ok "soft open-file limit raised from 256 to $soft" || bad "soft open-file limit is $soft, wanted at least 2048"
   [ "$hard" = "$hard0" ] && ok "the hard limit is unchanged ($hard)" || bad "the hard limit changed from $hard0 to $hard"
   grep -qiE 'open.?files?|nofile|RLIMIT' "$LOG" && ok "the boot log has the raise line" || bad "no open-file raise line in the boot log"
-  stop_host
   stop_host; test_host_kill_port
   RESTACT_DATA_DIR="$DATA" bash -c 'ulimit -Sn 256; ulimit -Hn 512; exec "$0"' "$BIN" >"$LOG" 2>&1 &
   HOST=$!
@@ -548,7 +577,7 @@ else
     grep -qiE "warning:.*$var" "$LOG" && ok "boot warns that $var is off" || bad "no off warning for $var"
   done
   grep -qiE 'raise|raising|open.?files' "$LOG" && bad "the open-file limit was raised although the cap is off" || ok "no open-file raise with the cap off"
-  python3 "$CELLS" C "$PORT" 2>&1 | relay
+  cell C "$PORT"
   stop_host
 fi
 

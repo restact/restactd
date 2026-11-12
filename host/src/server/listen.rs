@@ -529,7 +529,7 @@ pub(crate) async fn serve_with_limits(
                         let open = stats.open();
                         tracing::warn!(
                             target: crate::telemetry::facade::TARGET_CONNECTIONS,
-                            "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connections in the last 10s, {open} open"
+                            "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connection(s) since the last report, {open} open"
                         );
                     }
                     continue;

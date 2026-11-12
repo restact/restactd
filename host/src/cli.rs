@@ -188,10 +188,10 @@ enum TokenCmd {
 
 /// The address to probe: `RESTACT_PROBE_BIND` when it names one, else `RESTACT_BIND`. The probe
 /// listener sits outside the connection cap, so a full main listener cannot fail the check.
-fn healthcheck_target() -> String {
+fn healthcheck_target() -> (&'static str, String) {
     match std::env::var("RESTACT_PROBE_BIND") {
-        Ok(v) if !v.trim().is_empty() && v.trim() != "off" => v.trim().to_string(),
-        _ => crate::bind_setting(),
+        Ok(v) if !v.trim().is_empty() && v.trim() != "off" => ("RESTACT_PROBE_BIND", v.trim().to_string()),
+        _ => ("RESTACT_BIND", crate::bind_setting()),
     }
 }
 
@@ -199,7 +199,8 @@ fn healthcheck_target() -> String {
 fn run_healthcheck(ready: bool, timeout: Option<String>) -> std::process::ExitCode {
     let result = match timeout.as_deref().map(|t| duration::parse("--timeout", t)).transpose() {
         Ok(t) => {
-            healthcheck::run(&healthcheck_target(), ready, t.unwrap_or(std::time::Duration::from_secs(3)))
+            let (var, bind) = healthcheck_target();
+            healthcheck::run(var, &bind, ready, t.unwrap_or(std::time::Duration::from_secs(3)))
         }
         Err(msg) => Err(healthcheck::Failure { code: 2, msg }),
     };
