@@ -65,7 +65,8 @@ fn lex(text: &str) -> Vec<Tok> {
         } else if ch == '\'' {
             // A char literal closes within a few characters; otherwise it is a lifetime tick.
             if c.get(i + 1) == Some(&'\\') {
-                i += 2;
+                // Start past the escaped character, so `'\''` closes on its own second quote.
+                i += 3;
                 while i < c.len() && c[i] != '\'' {
                     i += 1;
                 }
@@ -114,19 +115,21 @@ fn raw_or_byte_string_start(c: &[char], i: usize) -> Option<(usize, bool, usize)
 #[derive(Debug)]
 enum Decl {
     /// `mod name;`, with its `#[path]` value and the inline modules it sits in.
-    File { name: String, path: Option<String>, inline: Vec<String> },
+    File { name: String, path: Option<String>, alts: Vec<String>, inline: Vec<String> },
     /// `include!("lit")` with the inline modules it sits in.
     Include { path: String, inline: Vec<String> },
 }
 
-/// The `path = "..."` carried by an attribute body, plain or inside `cfg_attr(...)`.
-fn attr_path(body: &[Tok]) -> Option<String> {
-    let head = body.first()?;
-    if *head != Tok::Ident("path".into()) && *head != Tok::Ident("cfg_attr".into()) {
-        return None;
-    }
+/// The `path = "..."` carried by an attribute body: `(false, p)` for `#[path = p]`, `(true, p)` for one
+/// inside `cfg_attr(...)`, which applies only when its predicate holds.
+fn attr_path(body: &[Tok]) -> Option<(bool, String)> {
+    let conditional = match body.first()? {
+        Tok::Ident(h) if h == "path" => false,
+        Tok::Ident(h) if h == "cfg_attr" => true,
+        _ => return None,
+    };
     body.windows(3).find_map(|w| match w {
-        [Tok::Ident(p), Tok::Punct('='), Tok::Str(s)] if p == "path" => Some(s.clone()),
+        [Tok::Ident(p), Tok::Punct('='), Tok::Str(s)] if p == "path" => Some((conditional, s.clone())),
         _ => None,
     })
 }
@@ -153,7 +156,7 @@ fn skip_group(toks: &[Tok], mut i: usize) -> usize {
 /// Declarations at item level. Every other `{}` body (fns, impls, `macro_rules!`) is skipped whole; an inline
 /// `mod x { ... }` is entered, because a file module inside it resolves under `x/`.
 fn scan(toks: &[Tok], i: &mut usize, inline: &mut Vec<String>, out: &mut Vec<Decl>) {
-    let mut path: Option<String> = None;
+    let (mut path, mut alts): (Option<String>, Vec<String>) = (None, Vec::new());
     while *i < toks.len() {
         match &toks[*i] {
             Tok::Punct('}') => return,
@@ -164,8 +167,11 @@ fn scan(toks: &[Tok], i: &mut usize, inline: &mut Vec<String>, out: &mut Vec<Dec
                 }
                 if toks.get(j) == Some(&Tok::Punct('[')) {
                     let end = skip_group(toks, j);
-                    if let Some(p) = attr_path(&toks[j + 1..end.saturating_sub(1)]) {
-                        path = Some(p);
+                    // An attribute left unclosed at end of file has no body.
+                    match attr_path(toks.get(j + 1..end.saturating_sub(1)).unwrap_or(&[])) {
+                        Some((false, p)) => path = Some(p),
+                        Some((true, p)) => alts.push(p),
+                        None => {}
                     }
                     *i = end;
                     continue;
@@ -175,7 +181,7 @@ fn scan(toks: &[Tok], i: &mut usize, inline: &mut Vec<String>, out: &mut Vec<Dec
                 if let (Some(Tok::Ident(name)), Some(next)) = (toks.get(*i + 1), toks.get(*i + 2)) {
                     match next {
                         Tok::Punct(';') => {
-                            out.push(Decl::File { name: name.clone(), path: path.take(), inline: inline.clone() });
+                            out.push(Decl::File { name: name.clone(), path: path.take(), alts: std::mem::take(&mut alts), inline: inline.clone() });
                             *i += 3;
                             continue;
                         }
@@ -201,10 +207,14 @@ fn scan(toks: &[Tok], i: &mut usize, inline: &mut Vec<String>, out: &mut Vec<Dec
                 *i = skip_group(toks, *i);
                 if braces {
                     path = None;
+                    alts.clear();
                 }
                 continue;
             }
-            Tok::Punct(';') => path = None,
+            Tok::Punct(';') => {
+                path = None;
+                alts.clear();
+            }
             _ => {}
         }
         *i += 1;
@@ -224,7 +234,7 @@ fn decls_of(file: &Path, reached: &mut BTreeSet<PathBuf>) -> Vec<Decl> {
                 if let Some(t) = target.filter(|t| reached.insert(t.clone())) {
                     for inner in decls_of(&t, reached) {
                         out.push(match inner {
-                            Decl::File { name, path, inline: more } => Decl::File { name, path, inline: [inline.clone(), more].concat() },
+                            Decl::File { name, path, alts, inline: more } => Decl::File { name, path, alts, inline: [inline.clone(), more].concat() },
                             Decl::Include { path, inline: more } => Decl::Include { path, inline: [inline.clone(), more].concat() },
                         });
                     }
@@ -244,23 +254,26 @@ fn walk(file: &Path, dir: &Path, reached: &mut BTreeSet<PathBuf>, unresolved: &m
         return;
     }
     for d in decls_of(&file, reached) {
-        let Decl::File { name, path, inline } = d else { continue };
+        let Decl::File { name, path, alts, inline } = d else { continue };
         let under_inline = inline.iter().fold(dir.to_path_buf(), |p, s| p.join(s));
-        let found = match &path {
-            Some(p) => {
-                // `#[path]` is relative to the declaring file's directory, or to the inline module's directory inside one.
-                let base = if inline.is_empty() { file.parent().map(Path::to_path_buf).unwrap_or_default() } else { under_inline.clone() };
-                Some(base.join(p)).filter(|f| f.is_file()).map(|f| (f.parent().map(Path::to_path_buf).unwrap_or_default(), f))
-            }
-            // `name.rs` and `name/mod.rs` both resolve their own children under `name/`.
-            None => [(under_inline.join(&name), under_inline.join(format!("{name}.rs"))), (under_inline.join(&name), under_inline.join(&name).join("mod.rs"))]
-                .into_iter()
-                .find(|(_, f)| f.is_file()),
+        // `#[path]` is relative to the declaring file's directory, or to the inline module's directory inside one.
+        let base = if inline.is_empty() { file.parent().map(Path::to_path_buf).unwrap_or_default() } else { under_inline.clone() };
+        let via_path = |p: &String| Some(base.join(p)).filter(|f| f.is_file()).map(|f| (f.parent().map(Path::to_path_buf).unwrap_or_default(), f));
+        // `name.rs` and `name/mod.rs` both resolve their own children under `name/`.
+        let by_name = || {
+            [under_inline.join(format!("{name}.rs")), under_inline.join(&name).join("mod.rs")].into_iter().find(|f| f.is_file()).map(|f| (under_inline.join(&name), f))
         };
-        match found {
-            Some((child_dir, f)) => walk(&f, &child_dir, reached, unresolved, strict),
-            None if strict => unresolved.push((file.clone(), name)),
-            None => {}
+        // A `cfg_attr` path applies only under its predicate, so the default file stays a candidate too.
+        let mut found: Vec<(PathBuf, PathBuf)> = alts.iter().filter_map(via_path).collect();
+        found.extend(match &path {
+            Some(p) => via_path(p),
+            None => by_name(),
+        });
+        if found.is_empty() && strict {
+            unresolved.push((file.clone(), name));
+        }
+        for (child_dir, f) in found {
+            walk(&f, &child_dir, reached, unresolved, strict);
         }
     }
 }
@@ -361,7 +374,12 @@ pub fn self_check() -> std::io::Result<()> {
          include!(\"inc.rs\");\n\
          /* /* nested */\nmod ghost_comment;\n*/\n\
          const S: &str = \"\nmod ghost_string;\n\";\n\
-         macro_rules! m { () => { mod ghost_macro; }; }\n",
+         macro_rules! m { () => { mod ghost_macro; }; }\n\
+         const R: &str = r#\"x\" mod ghost_raw; \"#;\n\
+         fn q(c: char) -> bool { matches!(c, '\\''|'\"') }\n\
+         const E: [char; 2] = ['\\'','\"'];\n\
+         mod after_quote;\n\
+         #[cfg_attr(unix, path = \"u.rs\")]\n#[cfg_attr(windows, path = \"w.rs\")]\nmod sys;\n",
     )?;
     write("a/a.rs", "mod b;\nmod inl { #[path = \"x.rs\"] mod y; }\n")?;
     write("a/a/b.rs", "")?;
@@ -370,16 +388,16 @@ pub fn self_check() -> std::io::Result<()> {
     write("a/tests/t1.rs", "")?;
     write("a/tests/t2.rs", "#[path = \"t3.rs\"]\nmod t3_renamed;\n")?;
     write("a/tests/t3.rs", "")?;
-    for f in ["plain/mod.rs", "vis.rs", "type.rs", "p1.rs", "p2.rs", "outer/inner.rs", "same_line.rs", "cfg_attr_target.rs", "fromincl.rs", "bin/multi/m.rs"] {
+    for f in ["plain/mod.rs", "vis.rs", "type.rs", "p1.rs", "p2.rs", "outer/inner.rs", "same_line.rs", "cfg_attr_target.rs", "cfgattr.rs", "after_quote.rs", "u.rs", "w.rs", "fromincl.rs", "bin/multi/m.rs"] {
         write(&format!("a/{f}"), "")?;
     }
     write("a/imp/store_impl.rs", "pub mod helpers;\n")?;
     write("a/imp/helpers.rs", "")?;
     write("a/inc.rs", "mod fromincl;\n")?;
-    write("a/bin/tool.rs", "mod toolmod;\n")?;
-    write("a/bin/toolmod.rs", "")?;
+    write("a/bin/tool.rs", "mod inner_bin;\n")?;
+    write("a/bin/inner_bin/mod.rs", "")?;
     write("a/bin/multi/main.rs", "mod m;\n")?;
-    for f in ["orphan.rs", "a/orphan_nested.rs", "ghost_comment.rs", "ghost_string.rs", "ghost_macro.rs", "ghost_in_fn.rs", "tests/t4.rs", "bin/multi/extra.rs", "bin/deep/inner.rs"] {
+    for f in ["orphan.rs", "a/orphan_nested.rs", "ghost_comment.rs", "ghost_string.rs", "ghost_macro.rs", "ghost_raw.rs", "ghost_in_fn.rs", "tests/t4.rs", "bin/multi/extra.rs", "bin/deep/inner.rs"] {
         write(&format!("a/{f}"), "")?;
     }
     let got = orphans(&base.join("a"), &[]);
@@ -390,6 +408,7 @@ pub fn self_check() -> std::io::Result<()> {
         "ghost_comment.rs",
         "ghost_in_fn.rs",
         "ghost_macro.rs",
+        "ghost_raw.rs",
         "ghost_string.rs",
         "orphan.rs",
         "tests/t4.rs",
@@ -399,7 +418,12 @@ pub fn self_check() -> std::io::Result<()> {
     write("b/src/via_test.rs", "mod child;\n")?;
     write("b/src/child.rs", "")?;
     write("b/tests/foo.rs", "mod support;\n")?;
-    write("b/tests/support.rs", "#[path = \"../src/via_test.rs\"]\nmod v;\n")?;
+    write("b/tests/support/mod.rs", "#[path = \"../../src/via_test.rs\"]\nmod v;\n")?;
+    // Tree C: an attribute left unclosed at the end of a file must not panic the scan.
+    write("c/lib.rs", "mod u;\n")?;
+    write("c/u.rs", "mod w;\n#[")?;
+    write("c/u/w.rs", "")?;
+    let unclosed = orphans(&base.join("c"), &[]);
     let without_roots = orphans(&base.join("b/src"), &[]);
     let with_roots = orphans(&base.join("b/src"), &integration_roots(&base.join("b/tests")));
     let _ = std::fs::remove_dir_all(&base);
@@ -410,5 +434,6 @@ pub fn self_check() -> std::io::Result<()> {
     assert!(without_roots.iter().any(|p| p.contains("child.rs") || p.contains("via_test.rs")), "an integration-only file must be flagged without extra roots: {without_roots:#?}");
     assert_eq!(with_roots.len(), 1, "only the missing file is left with extra roots: {with_roots:#?}");
     assert!(with_roots[0].starts_with("lib.rs: `mod gone;` names no file"), "{with_roots:#?}");
+    assert!(unclosed.is_empty(), "{unclosed:#?}");
     Ok(())
 }
