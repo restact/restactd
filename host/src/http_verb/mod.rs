@@ -90,6 +90,16 @@ pub(crate) enum Redirects {
     ListedOrigins,
 }
 
+impl Redirects {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Redirects::None => "none",
+            Redirects::SameOrigin => "same-origin",
+            Redirects::ListedOrigins => "listed-origins",
+        }
+    }
+}
+
 /// What a deployment declares about its HTTP shape (ADR-0161 D4). Webhook verification adds
 /// `verify` later.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

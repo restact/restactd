@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- The host bounds connections: it caps open connections, resets a connection over the cap before reading it, closes a connection that is slow to send a request head or idle past `RESTACT_HEADER_READ_TIMEOUT_MS` (75 seconds), resets a client that stops reading a response, limits a request head to 128 KiB and 100 header fields, and can serve `/healthz` and `/readyz` on a separate loopback listener (`RESTACT_PROBE_BIND`). The `restact` client and the bridge keep idle pooled connections 50 seconds, and explain a bare `414` or `431` as a limit of the server or a proxy in front of it.
 - The JavaScript runner reads one WASI environment value, `RESTACT_JS_MAX_TICKS`, so an embedder without wasm fuel can lower its interrupt-tick cap. It can only lower the built-in cap; a larger value is clamped, and a malformed value or `0` fails every frame with `internal`. restactd gives guests an empty environment, so it never applies there.
 - `restact deploy` and the bridge's `deploy_verb` refuse a request target over 65,534 bytes before sending it, and name the limit and the largest field, instead of failing with a transport error or a bare `414`.
 - `Subject`, `PropScope` and `PropAcl` are re-exported at the crate root, so the types of `Policy`'s and `PropertyDef`'s public fields can be named and their values built.

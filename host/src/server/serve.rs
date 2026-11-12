@@ -1,5 +1,6 @@
 //! The serve loop: boot wiring, listeners, background tasks and graceful shutdown.
 
+use crate::server::listen;
 use crate::*;
 
 /// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
@@ -693,8 +694,17 @@ pub(crate) async fn serve(
             tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_BODY_BYTES is off; buffered request bodies are bounded only by RESTACT_MAX_INFLIGHT and RESTACT_REQUEST_TIMEOUT_MS, and by nothing when either is 0");
         }
     }
+    let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
+    // before the listener binds.
+    let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
+        0 => 0,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -769,6 +779,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         principal_inflight: Arc::new(principal_inflight),
         body_budget,
+        ready_ping: Default::default(),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -851,6 +862,12 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
+    // Both read before `state` moves: the slot step classifies under the router's own delegation
+    // answer, and the shares take the budget the state holds.
+    let grants_live = grants::delegation_live(&state);
+    let slot_state = state.clone();
+    log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
+    let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -863,7 +880,9 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers) {
+    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers);
+    let cors_on = cors.is_some();
+    let app = if let Some(cors) = cors {
         app.layer(cors)
     } else {
         app
@@ -957,7 +976,11 @@ pub(crate) async fn serve(
         app
     };
     let app = if max_inflight > 0 {
-        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
+        app.layer(server::inflight::layer(
+            slot_state,
+            server::inflight::InflightLimits { permits: max_inflight, anonymous: anonymous_slots, cors: cors_on },
+            grants_live,
+        ))
     } else {
         app
     };
@@ -1000,6 +1023,19 @@ pub(crate) async fn serve(
     // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
     // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // A bind failure refuses to start, like the main bind. Bound before serving so a taken port is
+    // found at boot.
+    let probe_listener = match probe_addr {
+        Some(a) => match tokio::net::TcpListener::bind(a).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let line = format!("RESTACT_PROBE_BIND {a} could not be bound: {e}; refusing to start");
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+                return Err(BootError::refused(line));
+            }
+        },
+        None => None,
+    };
     // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
     // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
     // (`restactd audit ancestry`) lists the pairs.
@@ -1025,25 +1061,41 @@ pub(crate) async fn serve(
     // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
     // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
     let stopping_lock = data_dir_lock.clone();
-    // Connect info: the delegation token endpoints rate-limit per source address
-    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    axum::serve(
+    // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
+    // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let main_loop = listen::serve_with_limits(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        app,
+        conn_limits,
+        Arc::new(listen::ConnStats::default()),
+        listen::when_stopped(stop_tx.subscribe()),
+    );
+    let probe_loop = match (probe_listener, probe_app) {
+        (Some(l), Some(app)) => Some(listen::serve_with_limits(
+            l,
+            app,
+            listen::probe_limits(),
+            Arc::new(listen::ConnStats::default()),
+            listen::when_stopped(stop_tx.subscribe()),
+        )),
+        _ => None,
+    };
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
-        .await?;
+    .await;
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
-    Ok(())
+    match ended.faulted {
+        Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
+        None => Ok(()),
+    }
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
@@ -1071,4 +1123,26 @@ async fn shutdown_signal() {
         target: telemetry::facade::TARGET_LIFECYCLE,
         "shutdown signal received; draining in-flight requests"
     );
+}
+
+/// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
+fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {
+    let line = if !authenticated {
+        "anonymous shares: inactive (no authentication configured)".to_string()
+    } else {
+        let requests = match (slots, permits) {
+            (_, 0) => "inactive".to_string(),
+            (Some(n), p) => format!("{n} of {p} requests"),
+            (None, _) => "off".to_string(),
+        };
+        let bytes = match budget {
+            None => "inactive".to_string(),
+            Some(b) => match b.share_cap() {
+                Some(n) => format!("{n} of {} request-body bytes", b.cap()),
+                None => "off".to_string(),
+            },
+        };
+        format!("anonymous shares: {requests}; {bytes}")
+    };
+    tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
 }

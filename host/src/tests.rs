@@ -1,9 +1,24 @@
 //! The host's unit-test modules. Declared here so the crate root holds production code only.
 
+/// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
+#[cfg(test)]
+pub(crate) mod listen_hyper_cap_tests;
+/// The owned accept loop's bounds.
+#[cfg(test)]
+pub(crate) mod listen_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_http_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_tests;
+/// ADR-0170: the anonymous shares of the body budget and the in-flight permits.
+#[cfg(test)]
+pub(crate) mod body_share_classify_tests;
+#[cfg(test)]
+pub(crate) mod body_share_http_tests;
+#[cfg(test)]
+pub(crate) mod inflight_share_tests;
+#[cfg(test)]
+pub(crate) mod oidc_refresh_tests;
 #[cfg(test)]
 pub(crate) mod limit_env_tests;
 #[cfg(test)]
@@ -205,6 +220,10 @@ pub(crate) mod http_verb_py_tests;
 // An HTTP verb fired by a hook, schedule or subscription, or dispatched as an accessor (ADR-0161 D15).
 #[cfg(test)]
 pub(crate) mod http_verb_entries_tests;
+
+// Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
+#[cfg(test)]
+pub(crate) mod http_verb_discovery_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
