@@ -1,5 +1,6 @@
 //! `http-probe`: a test verb for the HTTP verb frame (ADR-0161). Its input is a JSON array of ops,
-//! run in order; the payload it returns is the text the `body` and `compose` ops append.
+//! run in order, or `{"ops": [...]}` for a caller that can only send an object (the MCP facet's
+//! `invoke_verb`); the payload it returns is the text the `body` and `compose` ops append.
 //!
 //!   {"op":"set-status","value":<u16>}                  -> response.set-status
 //!   {"op":"set-header","name":..,"value":..}           -> response.set-header
@@ -50,7 +51,15 @@ fn note(out: &mut Vec<u8>, code: &str, message: &str) {
 
 impl Guest for Component {
     fn invoke(input: Payload) -> Result<Payload, InvocationError> {
-        let ops: Vec<Value> = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+        let parsed: Value = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+        let ops: Vec<Value> = match parsed {
+            Value::Object(mut o) => match o.remove("ops") {
+                Some(Value::Array(a)) => a,
+                _ => return Err(err("invalid-input", "an object input needs an `ops` array")),
+            },
+            Value::Array(a) => a,
+            _ => return Err(err("invalid-input", "not a JSON array of ops")),
+        };
         let mut out: Vec<u8> = Vec::new();
         for op in &ops {
             match text(op, "op")? {
