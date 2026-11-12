@@ -30,7 +30,7 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 | Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
-| Long-running | → `202` + `Location: /operations/{id}` | see async below |
+| Long-running | → `202` + `Location: /operations/{id}` | see async below. An HTTP verb's own `202` is not this operation |
 
 Output `Content-Type` is the verb's declared `produces` (default
 `application/octet-stream`). A function whose `produces` is
@@ -38,6 +38,33 @@ Output `Content-Type` is the verb's declared `produces` (default
 `presentation-verbs`, ADR-0056): its output is a declarative UI document a
 catalog-aware client renders; such verbs carry `role: "view"` in their
 discovery descriptor.
+
+## HTTP verbs (feature `verb-http-handler`)
+
+A verb deployed with `http=true` answers with a status, header fields and content type of its own
+(`restact-publish-verbs` has the deploy options and the `handle` contract).
+
+- **Status.** A function: `200 204 400 403 404 409 410 415 422`, and `302` with a `redirects` grant. An action
+  also `201 202`, and `303`. Any other status the verb sets (`1xx`, `401`, `407`, `408`, `429`, `5xx`, `304`,
+  `412`) is `500 invalid-verb-response`. An accessor's name narrows the table (`201` from `create`; `204` from
+  `create/update/set/delete`; never `302`/`303`).
+- **Header fields.** It sets only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
+  `no-store`/`must-revalidate` only), `Content-Language`, `Location`; it reads only the request headers it
+  declared in `request_headers`.
+- **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
+  to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
+- **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared
+  header names; `ETag`/`If-None-Match`/`If-Match` apply to a `200` only. An action answers `no-store`;
+  `Prefer: respond-async` is ignored. With an `Idempotency-Key` the whole stored response replays, below `400`
+  only; the claim key ignores the method, so `PUT` and `PATCH` reaching one `:update` accessor share a replay.
+- **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
+  A composed HTTP verb answering `400` or more fails its caller with the `invalid-input`/`forbidden`/`not-found`/
+  `conflict` code the status names.
+- **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
+  `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN".
+- **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `produces`, `redirects`); `/openapi.json`
+  lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
+  header on `302`/`303`.
 
 ## Data plane (feature `data-plane`)
 
@@ -73,6 +100,7 @@ POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime
      [&description=<text>][&input_schema=<json>][&output_schema=<json>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
      [&exec=public|owner]
      [&object=deny][&compose=deny][&event=deny][&llm=deny]
+     [&http=true][&request_headers=a,b][&http_produces=<mime>,…][&redirects=none|same-origin|listed-origins]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```
