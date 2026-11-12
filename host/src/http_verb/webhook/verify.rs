@@ -37,7 +37,6 @@ pub(crate) struct Refused {
     /// The audit reason (draft, "Failures and audit").
     pub(crate) reason: &'static str,
     /// `owner` or `host`, on a `guard-full` refusal.
-    #[allow(dead_code)] // the audit line names it
     pub(crate) scope: Option<&'static str>,
     /// Step 5's `503` carries `Retry-After: 1`.
     pub(crate) retry_after: bool,
@@ -316,17 +315,47 @@ pub(crate) fn guard_full(scope: FullScope) -> Refused {
 
 /// The audit counter's name (draft, "Audit"): `scheme`, `outcome` and `reason`, and no route, whose
 /// values an attacker chooses without bound.
-#[allow(dead_code)] // read by the audit path
 pub(crate) const DELIVERIES_COUNTER: &str = concat!("restact", ".webhook.deliveries");
+/// Audit lines of steps 1 to 4 that the limiter withheld.
+pub(crate) const AUDIT_DROPPED_COUNTER: &str = concat!("restact", ".webhook.audit.dropped");
 
-#[allow(dead_code)] // read by the audit path
 pub(crate) fn delivery_labels(scheme: &str, outcome: &str, reason: &str) -> [(&'static str, String); 3] {
     [("scheme", scheme.to_string()), ("outcome", outcome.to_string()), ("reason", reason.to_string())]
 }
 
+/// The reasons a sender can trigger for free (steps 1 to 4); their lines are rate-limited.
+fn is_free_reason(reason: &str) -> bool {
+    matches!(reason, "too-large" | "wrong-route" | "missing-header" | "malformed-header" | "stale-timestamp" | "future-timestamp")
+}
+
+/// Lines per reason per window for steps 1 to 4: enough to see a pattern, too few to fill a log.
+const AUDIT_LINES_PER_WINDOW: u32 = 20;
+const AUDIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The limiter a host starts with.
+pub(crate) fn default_audit_limiter() -> AuditLimiter {
+    AuditLimiter::new(AUDIT_LINES_PER_WINDOW, AUDIT_WINDOW, Arc::new(crate::quota::InstantClock))
+}
+
+/// Count a delivery's outcome, and write its audit line unless the limiter withholds it. The line names
+/// the reason, the scheme and the route; never the signature, the key, its length or the content.
+pub(crate) fn record(limiter: &AuditLimiter, route: &str, scheme: &str, outcome: &str, reason: &str, scope: Option<&str>) {
+    crate::telemetry::metrics::add_counter(DELIVERIES_COUNTER, 1, &delivery_labels(scheme, outcome, reason));
+    if outcome == "accepted" {
+        return;
+    }
+    if is_free_reason(reason) && !limiter.admit(reason) {
+        return;
+    }
+    let route = crate::egress::escape_field(route);
+    match scope {
+        Some(scope) => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: reason={reason} scheme={scheme} route={route} scope={scope}"),
+        None => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: reason={reason} scheme={scheme} route={route}"),
+    }
+}
+
 /// A per-reason window on the audit lines that anyone can trigger for free (steps 1 to 4); the lines
 /// past the window are counted, not written.
-#[allow(dead_code)] // read by the audit path
 pub(crate) struct AuditLimiter {
     max: u32,
     window: Duration,
@@ -335,7 +364,12 @@ pub(crate) struct AuditLimiter {
     dropped: AtomicU64,
 }
 
-#[allow(dead_code)] // read by the audit path
+impl std::fmt::Debug for AuditLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLimiter").field("max", &self.max).field("dropped", &self.dropped()).finish()
+    }
+}
+
 impl AuditLimiter {
     pub(crate) fn new(max_per_window: u32, window: Duration, clock: Arc<dyn QuotaClock>) -> Self {
         Self { max: max_per_window, window, clock, seen: Mutex::new(HashMap::new()), dropped: AtomicU64::new(0) }
@@ -354,9 +388,11 @@ impl AuditLimiter {
             return true;
         }
         self.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::telemetry::metrics::add_counter(AUDIT_DROPPED_COUNTER, 1, &[("reason", reason.to_string())]);
         false
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }

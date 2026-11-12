@@ -174,6 +174,8 @@ pub(crate) struct WebhookConfig {
     pub(crate) max_body_bytes: usize,
     /// Step 6's blocking-thread bound, shared by every delivery on this node.
     pub(crate) mac: webhook::verify::MacGate,
+    /// Limits the audit lines a sender can trigger for free (steps 1 to 4).
+    pub(crate) audit: webhook::verify::AuditLimiter,
 }
 
 impl Default for WebhookConfig {
@@ -185,7 +187,7 @@ impl Default for WebhookConfig {
 impl WebhookConfig {
     fn new(max_body_bytes: usize) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self { max_body_bytes, mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)) }
+        Self { max_body_bytes, mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)), audit: webhook::verify::default_audit_limiter() }
     }
 }
 

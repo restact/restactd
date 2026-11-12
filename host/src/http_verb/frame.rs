@@ -141,7 +141,6 @@ impl HttpEntry {
     }
 
     /// Whether the parent verified this delivery.
-    #[allow(dead_code)] // read by the entry gate
     pub(crate) fn verified(&self) -> bool {
         self.verified
     }

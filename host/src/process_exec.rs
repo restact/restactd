@@ -84,6 +84,9 @@ pub struct WireRequest {
     pub http_entry: Option<WireHttpEntry>,
 }
 
+/// The only value of `WireHttpEntry.mark` the worker honours.
+pub(crate) const VERIFIED_MARK: &str = "verified";
+
 /// The explicit hand-over for an HTTP entry (ADR-0161 D13): the worker takes these from here, never
 /// from its environment, and the parent never reads them back from a reply.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,7 +94,8 @@ pub struct WireHttpEntry {
     pub method: String,
     /// The kind of entry: `http` for a route request, `accessor` for an accessor a data-plane request dispatched to.
     pub kind: String,
-    /// The verified webhook mark. Reserved; the parent sends none until webhook verification fills it.
+    /// The verified webhook mark ([`VERIFIED_MARK`]), set only by the parent after a delivery passed every
+    /// verify step; the worker's entry gate reads it from here and nowhere else (ADR-0161 D18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
     /// The account the entry bills instead of the caller's own, so the worker rebuilds the same typed account.
@@ -223,7 +227,7 @@ impl HttpRun {
             wire: WireHttpEntry {
                 method: entry.method().to_string(),
                 kind: entry.wire_kind().to_string(),
-                mark: None,
+                mark: entry.verified().then(|| VERIFIED_MARK.to_string()),
                 cost_account: entry.account().cloned(),
                 pin: pinned.map(|p| p.digest),
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),

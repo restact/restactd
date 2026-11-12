@@ -119,9 +119,12 @@ release() { api PUT "/v1/$1" -d '{"release":"1"}' >/dev/null; }
 
 RUN='function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
 GATED='function handle(i){ var n = Number(obj.get("n") || "0"); if (String(obj.get("ok")) !== "1") { return {status: 422, body: "not yet"}; } obj.set("n", String(n + 1)); return {status: 200, body: "ran:" + (n + 1)}; }'
-# A verb that spins until its bound object holds release=1 (the cell writes it over the data plane), then commits like
-# RUN. The spin is bounded by the deploy's wall_ms (30 s); every cell releases it within a few seconds.
-SLOW='function handle(i){ for (;;) { if (String(obj.get("release")) === "1") break; } var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
+# A verb that spins until its own object holds release=1 (the cell writes it over the data plane), then commits like
+# RUN. It reads the property live with getAt: a bound get is served from the invocation's snapshot. The spin is bounded by the deploy's wall_ms (30 s); every cell releases it within a few seconds.
+# The spin must outlast the overlapping request on fuel as well as on the wall clock, or it dies with 429 cpu-budget
+# first; 1e11 is bounded by wall_ms, and the cell releases it within seconds.
+SPIN_FUEL='&fuel=100000000000'
+SLOW='function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
 
 start_host() { # start_host <iso: ''|process> [KEY=VAL...]
   local iso="$1"; shift
@@ -167,8 +170,10 @@ main_cells() { # main_cells <label> <iso>
   chk "[$p] ... and still one write" "$(count pc)" 1
 
   say "[$p] a delivery while the first is in flight is 409"
-  route fl github "$SLOW" || return 1
+  route fl github "$SLOW" "$SPIN_FUEL" || return 1
+  api PUT /v1/fl -d '{"release":"0"}' >/dev/null
   nb; local flbody="$BF"
+  rm -f "$RUN_DIR/first.status" "$RUN_DIR/first.body"   # the other executor mode's cell left them
   ( ghdl fl:recv "$flbody"; printf '%s' "$RS" > "$RUN_DIR/first.status"; cp "$RBF" "$RUN_DIR/first.body" ) &
   local p1=$!
   sleep 2
@@ -195,7 +200,8 @@ main_cells() { # main_cells <label> <iso>
   chk "[$p] one write" "$(count rl)" 1
 
   say "[$p] a disconnect mid-run changes nothing"
-  route dc github "$SLOW" || return 1
+  route dc github "$SLOW" "$SPIN_FUEL" || return 1
+  api PUT /v1/dc -d '{"release":"0"}' >/dev/null
   nb; local dcbody="$BF"
   curl -gs --max-time 2 -o /dev/null -X POST -H 'Content-Type: application/json' --data-binary @"$dcbody" \
     -H "x-hub-signature-256: $(gh_sig "$KEY" "$dcbody")" -H 'x-github-event: push' "$B/v1/dc:recv" >/dev/null 2>&1
@@ -247,7 +253,10 @@ main_cells() { # main_cells <label> <iso>
     names="$names s5$c"
   done
   nb; ghdl s5nolisting:recv "$BF" >/dev/null
-  put_secret s5nolisting "$KEY"                                         # the listing member is gone
+  # A mount PUT with a `value` merges its other members (a rotation keeps the listing); a PUT without one is an
+  # ordinary object write (ADR-0087 R1), where a null member removes the property.
+  r="$(api PUT /v1/ws/1/secrets/s5nolisting -d '{"verifiers":null}')"
+  case "$(status_of "$r")" in 2??) ;; *) bad "setup: removing the listing: $r";; esac
   put_secret s5revoked "$KEY" '[]'
   put_secret s5otherroute "$KEY" "$(verifiers some/other:route alice)"
   put_secret s5otherowner "$KEY" "$(verifiers s5otherowner:recv mallory)"
@@ -261,7 +270,8 @@ main_cells() { # main_cells <label> <iso>
     has "[$p] step 5, $c: unavailable" '"restact_code":"unavailable"' "$RB"
     case "$RH" in *'retry-after: 1'*) ok "[$p] step 5, $c: Retry-After: 1";; *) bad "[$p] step 5, $c: no Retry-After: 1 in: $RH";; esac
     if [ "$RS" != 503 ]; then bad "[$p] step 5, $c: byte-identity is checked on 503 answers only"; elif [ -z "$first" ]; then first="$RB"; else chk "[$p] step 5, $c: byte-identical to the first 503" "$RB" "$first"; fi
-    chk "[$p] step 5, $c: the verb did not run" "$(count "s5$c")" 0
+    local ran=0; [ "$c" = nolisting ] && ran=1   # its one run is the warm-up delivery made while it was still listed
+    chk "[$p] step 5, $c: the verb did not run" "$(count "s5$c")" "$ran"
   done
   route s5ok github "$RUN" && { nb; ghdl s5ok:recv "$BF"; chk "[$p] control: an intact route runs" "$RS" 200; }
 

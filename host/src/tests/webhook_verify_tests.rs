@@ -965,6 +965,9 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let sub_obj = sub_route.split(':').next().unwrap().to_string();
         plain(st, "alice", &sub_route, "action", RUN.replace("handle", "invoke").as_str(), "").await;
         let topic = uniq("t21topic");
+        // A subscription's topic must exist and be readable (ADR-0110 D2).
+        let t = send(st, "PUT", &format!("/v1/{topic}"), Some(&alice), "application/json", json_bytes(&json!({"k": "v"})), &[]).await;
+        assert!(t.status.is_success(), "setup: the topic object: {} {}", t.status, t.text);
         let c = send(st, "POST", "/v1/subscriptions", Some(&alice), "application/json", json_bytes(&json!({"topic": topic, "target": sub_route})), &[]).await;
         assert_eq!(c.status, StatusCode::CREATED, "[{be:?}] {}", c.text);
         let ev = |seq: u64| crate::events::Event { seq, topic: topic.clone(), name: "say".into(), data: "hi".into(), ..Default::default() };
@@ -974,6 +977,8 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let reference = put_ref(st, "alice", KEY, Some(&format!("[{}]", entry(&sub_route, "alice")))).await;
         deploy_gated(st, "alice", &sub_route, &reference, "github", RUN, "").await;
         let topic2 = uniq("t21topic2");
+        let t = send(st, "PUT", &format!("/v1/{topic2}"), Some(&alice), "application/json", json_bytes(&json!({"k": "v"})), &[]).await;
+        assert!(t.status.is_success(), "setup: the second topic object: {} {}", t.status, t.text);
         let c = send(st, "POST", "/v1/subscriptions", Some(&alice), "application/json", json_bytes(&json!({"topic": topic2, "target": sub_route})), &[]).await;
         assert_eq!(c.status, StatusCode::CREATED, "[{be:?}] {}", c.text);
         let ev2 = crate::events::Event { seq: 2, topic: topic2, name: "say".into(), data: "hi".into(), ..Default::default() };

@@ -166,6 +166,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                             if let Some(a) = &h.cost_account {
                                 entry = entry.with_account(a.clone());
                             }
+                            if h.mark.as_deref() == Some(process_exec::VERIFIED_MARK) {
+                                entry = entry.with_verified();
+                            }
                             let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
                             (r, f, p, http, false)
                         }

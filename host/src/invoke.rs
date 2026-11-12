@@ -697,9 +697,25 @@ async fn run_http_verb(
         });
         if let Some(w) = webhook.as_mut() {
             // Accepted on a commit and on an outcome that may have committed; released on any refusal or error.
+            let cfg = st.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref());
+            let record = |outcome: &str, reason: &str| {
+                if let Some(cfg) = cfg {
+                    crate::http_verb::webhook::verify::record(&cfg.audit, &route2, &w.scheme, outcome, reason, None);
+                }
+            };
             match &res {
-                Ok(o) if o.status < 400 => w.guard.accept(),
-                Err(_) if reqctx2.unknown_outcome() => w.guard.accept(),
+                Ok(o) if o.status < 400 => {
+                    record("accepted", "none");
+                    w.guard.accept();
+                }
+                Err(_) if reqctx2.unknown_outcome() => {
+                    record("unknown", "none");
+                    w.guard.accept();
+                }
+                Err(InvokeError::Quota(_)) => {
+                    record("refused", "quota");
+                    w.guard.release();
+                }
                 _ => w.guard.release(),
             }
         }
@@ -846,6 +862,8 @@ impl Drop for ReplayGuard {
 /// A delivery that passed steps 1 to 8: its claim and its owner's account slot.
 struct WebhookRun {
     guard: ReplayGuard,
+    /// The scheme's name, for the audit line and the counter.
+    scheme: String,
     slot: Option<crate::principal_inflight::Slot>,
     account: crate::http_verb::webhook::account::CostAccount,
 }
@@ -892,8 +910,18 @@ async fn webhook_pipeline(
 ) -> Result<WebhookRun, Box<Response>> {
     use crate::http_verb::webhook::verify as v;
     use crate::webhook_replay::WebhookClaim;
-    let refuse = |r: v::Refused| Box::new(refusal_response(route, &r));
-    let (Some(cfg), Some(cache)) = (state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref()), state.webhook_keys.as_ref()) else {
+    let cfg = state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref());
+    // One place records every refusal: the counter, and the audit line unless the limiter withholds it.
+    let audit = |reason: &str, scope: Option<&str>| {
+        if let Some(cfg) = cfg {
+            v::record(&cfg.audit, route, &decl.scheme, "refused", reason, scope);
+        }
+    };
+    let refuse = |r: v::Refused| {
+        audit(r.reason, r.scope);
+        Box::new(refusal_response(route, &r))
+    };
+    let (Some(cfg), Some(cache)) = (cfg, state.webhook_keys.as_ref()) else {
         return Err(refuse(v::unavailable("secret-unavailable")));
     };
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
@@ -925,17 +953,24 @@ async fn webhook_pipeline(
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
     let token = match state.shared.webhook_claim(&id, &tag, v::retention(&parsed)) {
         WebhookClaim::Claimed(t) => t,
-        WebhookClaim::Accepted => return Err(Box::new(accepted_replay_response())),
-        WebhookClaim::InFlight => return Err(Box::new(in_flight_response(route))),
+        WebhookClaim::Accepted => {
+            audit("replay", None);
+            return Err(Box::new(accepted_replay_response()));
+        }
+        WebhookClaim::InFlight => {
+            audit("in-flight", None);
+            return Err(Box::new(in_flight_response(route)));
+        }
         WebhookClaim::Full(scope) => return Err(refuse(v::guard_full(scope))),
     };
     let guard = ReplayGuard { state: state.clone(), id, token, settled: false };
     // Step 8: the owner's webhook account; a refusal drops the guard, which releases the claim.
     let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
     let slot = state.principal_inflight.try_slot_account(&account).map_err(|()| {
+        audit("quota", None);
         Box::new(problem(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries in flight".to_string(), route))
     })?;
-    Ok(WebhookRun { guard, slot, account })
+    Ok(WebhookRun { guard, scheme: decl.scheme.clone(), slot, account })
 }
 
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the

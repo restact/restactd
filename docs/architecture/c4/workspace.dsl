@@ -264,7 +264,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_http_verb_http_util = restactd.host.http_verb -> restactd.host.http_util "uses" "" "Minor"
         r_http_verb_management = restactd.host.http_verb -> restactd.host.management "uses" "" "Minor"
         r_http_verb_principal_inflight = restactd.host.http_verb -> restactd.host.principal_inflight "uses" "" "Minor"
-        r_http_verb_quota = restactd.host.http_verb -> restactd.host.quota "uses" "" "Minor"
+        r_http_verb_quota = restactd.host.http_verb -> restactd.host.quota "uses"
         r_http_verb_request = restactd.host.http_verb -> restactd.host.request "uses" "" "Minor"
         r_http_verb_secrets = restactd.host.http_verb -> restactd.host.secrets "uses"
         r_http_verb_sync = restactd.host.http_verb -> restactd.host.sync "uses" "" "Minor"
@@ -631,7 +631,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_quota
             exclude r_executors_registry
             exclude r_executors_store
-            exclude r_http_verb_quota
             exclude r_policy_auth
             exclude r_process_exec_auth
             exclude r_process_exec_executors
@@ -735,6 +734,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.main
             include restactd.host.mcp_facet
+            include restactd.host.quota
             include restactd.host.secrets
             include restactd.host.store
             include restactd.host.wasm_exec
@@ -743,6 +743,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_llm_wasm_exec
             exclude r_mcp_facet_invoke
             exclude r_mcp_facet_wasm_exec
+            exclude r_quota_http_verb
+            exclude r_quota_wasm_exec
             exclude r_secrets_store
             autoLayout tb
         }
@@ -759,7 +761,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.runner_pin
             include restactd.host.secrets
             include restactd.host.wasm_exec
-            exclude r_http_verb_quota
             exclude r_http_verb_request
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
