@@ -308,7 +308,10 @@ async fn an_sse_replay_larger_than_the_budget_runs_alone_in_an_empty_budget_and_
     let resp = call(&st, sse_req(after)).await;
     assert_eq!(resp.status(), StatusCode::OK, "a replay larger than the budget runs alone in an empty one");
     let mut body = resp.into_body();
-    let mut seen = 0;
+    let mut seen = next_frame(&mut body).await.matches("event: say").count();
+    assert_eq!(b.used_bytes(), CAP, "an oversize replay holds the whole budget while what is left exceeds it");
+    seen += next_frame(&mut body).await.matches("event: say").count();
+    assert_eq!(b.used_bytes(), 244 * KIB, "the shares match the four 61 KiB events still unformatted");
     while seen < 6 {
         seen += next_frame(&mut body).await.matches("event: say").count();
     }
@@ -325,7 +328,7 @@ async fn a_head_event_stream_request_is_never_charged_or_refused() {
     let mut req = sse_req(first.seq - 1);
     *req.method_mut() = axum::http::Method::HEAD;
     let r = call(&st, req).await;
-    assert_ne!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "a HEAD takes no replay charge");
+    assert_eq!(r.status(), StatusCode::OK, "a HEAD takes no replay charge and is served");
     drop(r);
     assert_eq!(b.used_bytes(), CAP, "only the test's own fill is held");
     drop(held);
@@ -358,7 +361,7 @@ async fn a_large_blob_on_the_fs_store_is_charged_like_any_other() {
 
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_large_blob_on_postgres_is_charged_like_any_other() {
+async fn pg_a_large_blob_is_charged_like_any_other() {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
         assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
         eprintln!("SKIP postgres leg of response_budget_http_tests: RESTACT_DATABASE_URL unset");

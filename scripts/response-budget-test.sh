@@ -184,7 +184,7 @@ readers() {
     [ "$(cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c -E '^(HOLDING|BODY)')" -ge "$n" ] && return 0
     sleep 0.2
   done
-  bad "only $(cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c '^STATUS') of $n readers got a response head"
+  bad "only $(cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c -E '^(HOLDING|BODY)') of $n readers were holding a body or had read a refusal"
 }
 count_status() { cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c "^STATUS HTTP/1.1 $1"; }
 

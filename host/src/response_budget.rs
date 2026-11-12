@@ -68,7 +68,8 @@ impl ResponseBudget {
 pub(crate) struct Charge(Option<OwnedSemaphorePermit>);
 
 impl Charge {
-    /// Moves `bytes` (rounded up to a KiB, at most what remains) out into a charge of its own.
+    /// Moves `bytes` (rounded up to a KiB, at most what remains) out into a charge of its own. `None` for zero
+    /// bytes or when nothing remains.
     pub(crate) fn take(&mut self, bytes: usize) -> Option<Charge> {
         let permit = self.0.as_mut()?;
         let left = permit.num_permits();

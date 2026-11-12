@@ -365,8 +365,8 @@ pub(crate) fn sse_subscribe(
             .event("gap")
             .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
-    // A HEAD sends no body, so it is never charged. The ring's retained events are charged now, with room or not at all (ADR-0169 D6), and each event's
-    // share returns as it is formatted, one per poll, instead of the whole replay being formatted up front.
+    // A HEAD sends no body, so it is never charged. The ring's retained events are charged now, with room or not
+    // at all (ADR-0169 D6), and each event's share returns as it is formatted, one per poll, instead of the whole replay being formatted up front.
     // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of an
     // earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already made the
     // read decision for every other event on this topic, and gating each retained event would multiply
@@ -377,7 +377,12 @@ pub(crate) fn sse_subscribe(
     if let Some(budget) = state.response_budget.as_ref().filter(|_| !replay.is_empty() && !is_head) {
         let total: usize = replay.iter().map(|ev| crate::events::event_bytes(ev).next_multiple_of(1024)).sum();
         match budget.try_charge(total) {
-            Some(mut charge) => shares.extend(replay.iter().map(|ev| charge.take(crate::events::event_bytes(ev)))),
+            // Shares go out from the end, so an oversize replay's uncharged events are the first formatted and the
+            // whole budget stays held until the rest fits in it.
+            Some(mut charge) => {
+                shares.extend(replay.iter().rev().map(|ev| charge.take(crate::events::event_bytes(ev))));
+                shares.reverse();
+            }
             None => return crate::http_util::response_budget_full_problem(),
         }
     }
