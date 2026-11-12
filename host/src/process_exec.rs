@@ -90,10 +90,10 @@ pub struct WireHttpEntry {
     pub method: String,
     /// The kind of entry; `http` for an ordinary request.
     pub kind: String,
-    /// The verified webhook mark, for an entry that carries one. Reserved for the webhook mark.
+    /// The verified webhook mark. Reserved; the parent sends none until webhook verification fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
-    /// The account the entry bills instead of the caller's own. Reserved for the cost account.
+    /// The account the entry bills instead of the caller's own. Reserved; the parent sends none until a webhook entry bills a named account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_account: Option<String>,
     /// SHA-256 of the whole resolved deployment record (see [`deployment_pin`]); absent when the

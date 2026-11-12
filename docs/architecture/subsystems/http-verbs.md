@@ -145,8 +145,8 @@ the debit are the ones `invoke` makes; the account only changes the quota key. `
 frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the operator's listed redirect origins, the verified mark and the cost account (reserved for
-the webhook mark and for the cost account) and the pin, the SHA-256 of the whole resolved
+kind, the operator's listed redirect origins, the verified webhook mark and the cost account (both
+reserved: the parent sends none until webhook verification fills them) and the pin, the SHA-256 of the whole resolved
 `DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
 from its environment. Before any guest code it computes the pin over the record its own store
 resolves; on a difference it runs and commits nothing and answers `superseded`, which the parent
