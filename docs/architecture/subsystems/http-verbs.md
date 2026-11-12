@@ -7,6 +7,8 @@ sources:
   - path: host/src/http_verb/verify_deploy.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
+  - path: host/src/discovery.rs
+  - path: host/src/openapi_doc.rs
   - path: host/src/management.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/manage.rs
@@ -99,6 +101,14 @@ registry's `requires` is always the union, which the one `requires` check in `in
 every path when `verb-http-handler` is not advertised. Discovery advertises the token exactly when
 `http_verbs` is `Some`, and `visible_descriptors` leaves out a verb whose `requires` holds an
 unadvertised token, which hides it from discovery, `/openapi.json` and `list_verbs`.
+
+Discovery and OpenAPI render the declaration (`discovery.rs`, `openapi_doc.rs`). `service.httpVerbs.requestHeaders`
+is the ceiling, sorted and with any denied name filtered out. A verb's descriptor carries `httpVerb`
+(`requestHeaders`, `produces` with the verb's own type first, `redirects`), lists `request` and `response`
+in `interfaces`, and reports the `-http-handler` world extending its base world (`plugin`,
+`plugin-object`, `plugin-object-compose-event`); any other base is reported unchanged. An OpenAPI
+operation lists the statuses its kind and redirect grant admit (`302` for a function, `303` for an
+action) and each declared request header as an optional header parameter.
 
 Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, `WEBHOOK_VERIFICATION_READY`), both
 false, and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is

@@ -89,6 +89,16 @@ pub(crate) enum Redirects {
     ListedOrigins,
 }
 
+impl Redirects {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Redirects::None => "none",
+            Redirects::SameOrigin => "same-origin",
+            Redirects::ListedOrigins => "listed-origins",
+        }
+    }
+}
+
 /// The signature gate of a webhook receiver (ADR-0161 D4, D22).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VerifyDecl {
