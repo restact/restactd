@@ -18,6 +18,9 @@
 #                 body cut with 408 and its permits returned
 #   audit         `webhook-audit:` lines carry the reason and never the signature or the key
 #   rotation      a key rotated through the mount verifies at once, and the old key no longer does
+#   durable       an accepted delivery is still a replay after a restart, and after a checkpoint and restore
+#   quota         the boot line names the webhook account's default cap; a receiver past a lowered
+#                 RESTACT_QUOTA_CALLS is 429 naming the account while the owner's own call is admitted
 #   boot          the switch over an in-memory store refuses to start
 #
 # A verify-gated verb answers 501 (unsupported-feature) unless the host advertises the webhook-verification
@@ -126,13 +129,18 @@ GATED='function handle(i){ var n = Number(obj.get("n") || "0"); if (String(obj.g
 SPIN_FUEL='&fuel=100000000000'
 SLOW='function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
 
-start_host() { # start_host <iso: ''|process> [KEY=VAL...]
+start_host() { # start_host <iso: ''|process> [KEY=VAL...]: a fresh data directory
   local iso="$1"; shift
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-webhook.XXXXXX")"
   mkdir -p "$DATA/sec"; chmod 700 "$DATA/sec"; SECFILE="$DATA/sec/secrets.json"; printf '{}' > "$SECFILE"; chmod 600 "$SECFILE"
   mkdir "$DATA/store"
+  launch_host "$iso" "$@"
+}
+restart_host() { stop_host; launch_host "$@"; }   # restart_host <iso> [KEY=VAL...]: the same store and secrets
+launch_host() {
+  local iso="$1"; shift
   local isoenv=(); [ -n "$iso" ] && isoenv=(RESTACT_ISOLATION=process)
   env RESTACT_JWT_SECRET="$JWT_SECRET" RESTACT_DATA_DIR="$DATA/store" RESTACT_EXAMPLES=0 \
       RESTACT_SECRETS_URL="file:$SECFILE" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
@@ -375,6 +383,74 @@ limit_cells() { # limit_cells <label> <iso>
   stop_host
 }
 
+# ---- the replay log across a restart, and across a checkpoint and restore (Fs) -----------------------------
+durable_cells() { # durable_cells <label> <iso>
+  local p="$1" iso="$2" snap out rc
+  start_host "$iso" || return 1
+
+  say "[$p] an accepted delivery is still a replay after a restart"
+  route rs github "$RUN" || return 1
+  nb; local rsbody="$BF"
+  ghdl rs:recv "$rsbody"; expect_status "[$p] the delivery runs" 200
+  chk "[$p] one write" "$(count rs)" 1
+  restart_host "$iso" || return 1
+  ghdl rs:recv "$rsbody"
+  expect_status "[$p] the same delivery after the restart" 200
+  replay_hdr && ok "[$p] ... is answered as a replay" || bad "[$p] a restart forgot the accepted delivery (no Restact-Webhook-Replay: 1 in: $RH)"
+  chk "[$p] ... and the verb did not run again" "$(count rs)" 1
+
+  say "[$p] a delivery accepted before a checkpoint is still a replay after a restore"
+  route ck github "$RUN" || return 1
+  nb; local ckbody="$BF"
+  ghdl ck:recv "$ckbody"; expect_status "[$p] the delivery runs" 200
+  stop_host
+  out="$DATA/snapshot"
+  RESTACT_DATA_DIR="$DATA/store" ./target/debug/restactd checkpoint --out "$out" >"$RUN_DIR/ckpt.out" 2>"$RUN_DIR/ckpt.err"; rc=$?
+  chk "[$p] an offline checkpoint exits 0" "$rc" 0
+  snap="$(cat "$RUN_DIR/ckpt.out")"
+  [ -s "$out/webhook-replay.log" ] && ok "[$p] the snapshot carries webhook-replay.log" || bad "[$p] no webhook-replay.log in the snapshot $out"
+  rm -f "$DATA/store/webhook-replay.log"   # the loss the restore must repair
+  RESTACT_DATA_DIR="$DATA/store" ./target/debug/restactd restore --from "${snap:-$out}" >"$RUN_DIR/restore.out" 2>"$RUN_DIR/restore.err"; rc=$?
+  chk "[$p] the restore exits 0" "$rc" 0
+  restart_host "$iso" || return 1
+  ghdl ck:recv "$ckbody"
+  expect_status "[$p] the same delivery after the restore" 200
+  replay_hdr && ok "[$p] ... is answered as a replay" || bad "[$p] a restore lost the accepted delivery (no Restact-Webhook-Replay: 1 in: $RH)"
+  chk "[$p] ... and the verb did not run again" "$(count ck)" 1
+  stop_host
+}
+
+# ---- the webhook account's default cap (ADR-0161 D20) ------------------------------------------------------
+quota_cells() { # quota_cells <label> <iso>
+  local p="$1" iso="$2" r line
+  start_host "$iso" || return 1
+  say "[$p] with no RESTACT_QUOTA_* set the boot line names the webhook account's default"
+  line="$(grep -F 'quota:' "$LOG" | head -1)"
+  has "[$p] the boot line has the quota posture" 'quota:' "$line"
+  has "[$p] ... the default calls" 'calls=65536 (default)' "$line"
+  has "[$p] ... the default fuel" 'fuel=13107200000000 (default)' "$line"
+  has "[$p] ... the default window" 'window=86400s (default)' "$line"
+  stop_host
+
+  say "[$p] a receiver past a lowered cap is 429 naming the owner's webhook account; the owner's own call is admitted"
+  # The setup calls are the owner's own, so they run before the cap is lowered; a restart resets the tallies.
+  start_host "$iso" || return 1
+  route qa github "$RUN" || return 1
+  r="$(curl -gs --max-time 30 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ return "mine"; }' "$B/v1/modules?verb=qown:fn&kind=function&lang=text/javascript")"
+  chk "[$p] setup: the owner's plain verb deploys" "$(status_of "$r")" 201
+  restart_host "$iso" RESTACT_QUOTA_CALLS=2 || return 1
+  nb; ghdl qa:recv "$BF"; expect_status "[$p] the first delivery is admitted" 200
+  nb; ghdl qa:recv "$BF"; expect_status "[$p] the second delivery is admitted" 200
+  nb; ghdl qa:recv "$BF"
+  expect_status "[$p] the third delivery is past the cap" 429
+  has "[$p] ... naming the owner's webhook account" "the owner's webhook account" "$RB"
+  r="$(api GET /v1/qown:fn)"
+  chk "[$p] the owner's own call is admitted (the account is not the principal's tally)" "$(status_of "$r")" 200
+  chk "[$p] the refused delivery did not run" "$(count qa)" 2
+  stop_host
+}
+
 # ---- boot: the switch over an in-memory store -------------------------------------------------------------
 boot_cell() {
   say "Boot: the switch refuses an in-memory store"
@@ -393,9 +469,13 @@ boot_cell
 say "Backend: in-process"
 main_cells inproc ''
 limit_cells inproc ''
+durable_cells inproc ''
+quota_cells inproc ''
 say "Backend: process isolation"
 main_cells iso process
 limit_cells iso process
+durable_cells iso process
+quota_cells iso process
 
 printf '\n\033[1;34m==>\033[0m Results: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
