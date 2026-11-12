@@ -40,6 +40,7 @@ A|persistence|./scripts/persistence-test.sh
 A|governed-creation|./scripts/governed-creation-test.sh
 A|policy-inheritance|./scripts/policy-inheritance-test.sh
 A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
+A|sdk-http-world|./scripts/sdk-http-world-test.sh
 A|http-verb-edge|./scripts/http-verb-edge-test.sh
 
 # --- lane B: spinners and many host boots -------------------------------------------------------
@@ -54,6 +55,7 @@ B|auth|./scripts/auth-test.sh
 B|egress|./scripts/egress-test.sh
 B|oidc|./scripts/oidc-test.sh
 B|release-gate|./scripts/release-gate-test.sh
+B|http-sdk|./scripts/http-sdk-test.sh
 B|http-verbs|./scripts/http-verbs-test.sh
 
 # --- lane C: the restact CLI, the mcp bridge, Python --------------------------------------------
