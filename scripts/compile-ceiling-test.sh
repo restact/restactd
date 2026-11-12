@@ -198,7 +198,8 @@ deadline_row() {
 queue_rows() {
   say "queue${ISO:+ (isolation)}: HS256, per-principal queues"
   AUTH=1; local i pids=() out
-  start_host qa RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "queue host did not boot"; return; }
+  # A request timeout of 300 s makes the wait window 290 s, so every queued compile (about 12 s each, six at most) starts inside it.
+  start_host qa RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=300000 || { bad "queue host did not boot"; return; }
   for i in 1 2 3 4; do ( dep "$(shape live_16k_64k $((10+i)))" "qx$i:run" alice >"$RUN_DIR/q.x$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
   local n429=0; for i in 1 2 3 4; do [ "$(st "$(cat "$RUN_DIR/q.x$i")")" = 429 ] && n429=$((n429+1)); done
   [ "$n429" -eq 0 ] && ok "one principal's 4 concurrent compiles: none 429 (they queue)" || bad "$n429 of 4 concurrent deploys from one principal got 429"
@@ -265,10 +266,13 @@ charge_rows() {
   local xp=()
   for i in 1 2 3; do ( dep "$(shape live_16k_64k $((80+i)))" "cx$i:run" xavier "" >/dev/null 2>&1 ) & xp+=($!); done
   sleep 1
-  local ok503=0
-  for i in 1 2 3 4 5 6; do r=$(dep "$(shape honest "$((90+i))")" "cy$i:run" yolanda 30); [ "$(st "$r")" = 503 ] && ok503=$((ok503+1)); done
+  # Concurrent, so every wait (deadline 12 s minus CPU 10 s = 2 s) ends while xavier's first compile still holds the slot.
+  local ok503=0 yp=()
+  for i in 1 2 3 4 5 6; do ( dep "$(shape honest "$((90+i))")" "cy$i:run" yolanda 30 >"$RUN_DIR/q.y$i" ) & yp+=($!); done
+  wait "${yp[@]}"
+  for i in 1 2 3 4 5 6; do [ "$(st "$(cat "$RUN_DIR/q.y$i")")" = 503 ] && ok503=$((ok503+1)); done
   [ "$ok503" -eq 6 ] && ok "yolanda's 6 deploys behind xavier's slot each answered 503 (more than her quota allows)" || bad "$ok503 of 6 contended deploys answered 503"
-  kill "${xp[@]}" 2>/dev/null; wait "${xp[@]}" 2>/dev/null; pkill -P $$ curl 2>/dev/null
+  for i in "${xp[@]}"; do pkill -P "$i" curl 2>/dev/null; done; wait "${xp[@]}" 2>/dev/null
   no_child_within 3 || bad "xavier's children outlived his curls"
   r=$(dep "$(shape honest 99)" cy7:run yolanda 30)
   case "$(st "$r")" in 201|400) ok "once xavier stops, yolanda's deploy is not refused 429 or 503: contention was free";; *) bad "yolanda's deploy after the contention answered $r";; esac
@@ -276,16 +280,24 @@ charge_rows() {
 
 # ----------------------------------------------------------------------------------- core dumps
 core_rows() {
-  say "core dumps: a compile child is not dumpable"
+  say "core dumps${ISO:+ (isolation)}: a compile child is not dumpable"
   AUTH=0
   start_host cd RESTACT_COMPILE_CPU_SECONDS=30 || { bad "core host did not boot"; return; }
   ( dep "$(shape live_16k_64k 3)" cd:run "" 20 >/dev/null 2>&1 ) &
-  local p="" t=0; while [ -z "$p" ] && [ $t -lt 100 ]; do p=$(pgrep -P "$HOST" | head -1); sleep 0.1; t=$((t+1)); done
+  local dp=$! p="" t=0; while [ -z "$p" ] && [ $t -lt 100 ]; do p=$(pgrep -P "$HOST" | head -1); sleep 0.1; t=$((t+1)); done
   if [ -z "$p" ]; then bad "no compile child appeared to inspect"; else
-    [ "$(stat -c %u "/proc/$p" 2>/dev/null)" = 0 ] && ok "the compile child's /proc entry is root's: it is not dumpable" || bad "the compile child is dumpable (its /proc entry is the host user's)"
-    [ "$(awk '/^Core/ {print}' "/proc/$p/limits" 2>/dev/null | awk '{print $4}')" = 1 ] && ok "its core limit is 1" || bad "the compile child's RLIMIT_CORE is not 1"
+    # The child sets its limits and drops dumpable right after the exec, so retry for up to 10 s; a child that never does fails.
+    # A not-dumpable process's /proc/<pid>/environ is root's; the pid directory itself stays the user's whatever the flag.
+    local own="" lim=""
+    for t in $(seq 1 100); do
+      own=$(stat -c %u "/proc/$p/environ" 2>/dev/null); lim=$(awk '/^Max core file size/ {print $5}' "/proc/$p/limits" 2>/dev/null)
+      [ "$own" = 0 ] && [ "$lim" = 1 ] && break
+      sleep 0.1
+    done
+    [ "$own" = 0 ] && ok "the compile child's /proc/<pid>/environ is root's: it is not dumpable" || bad "the compile child is dumpable (its /proc/<pid>/environ is owned by uid ${own:-?})"
+    [ "$lim" = 1 ] && ok "its core limit is 1" || bad "the compile child's RLIMIT_CORE is '${lim:-?}', not 1"
   fi
-  kill %1 2>/dev/null; wait 2>/dev/null
+  pkill -P "$dp" curl 2>/dev/null; wait "$dp" 2>/dev/null
   no_core "compile child"
   if command -v coredumpctl >/dev/null 2>&1; then
     [ "$(coredumpctl list --no-pager 2>/dev/null | grep -c restactd)" -le "$COREDUMPS_BEFORE" ] && ok "coredumpctl shows nothing new for restactd" || bad "coredumpctl shows a new restactd dump"
@@ -340,9 +352,9 @@ for ISO in "" process; do
   deadline_row
   queue_rows
   charge_rows
+  core_rows
 done
 ISO=
-core_rows
 probe_rows
 isolation_row
 if [ -n "${RESTACT_DATABASE_URL:-}" ]; then
