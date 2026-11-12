@@ -63,6 +63,9 @@ mod lifecycle;
 pub(crate) use lifecycle::refresh_failure_detail;
 pub use lifecycle::StoreRole;
 mod manage;
+// The policy has no caller until the cache is moved onto it.
+#[allow(dead_code)]
+mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
 // unused; they become live API once the crate is consumed as a library (Phase 3) and
@@ -6663,6 +6666,9 @@ mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
 mod http_world_tests;
+
+#[cfg(test)]
+mod pre_cache_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {
