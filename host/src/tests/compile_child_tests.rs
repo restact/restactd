@@ -589,8 +589,9 @@ mod probe_real_child {
 
     #[test]
     fn compile_child_loose_probe_proves_the_setup_order_and_the_fingerprint() {
+        let exe = child_exe();
         let start = Instant::now();
-        let r = probe(&child_exe(), ProbeMode::Loose).expect("the loose probe answers");
+        let r = probe(&exe, ProbeMode::Loose).expect("the loose probe answers");
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert!(r.reserve_ok && r.main_thread_ok && r.second_thread_ok, "all three allocation paths succeed: {r:?}");
         // oom_score_adj is written before dumpable drops to 0; reading both back from one child pins that order.
@@ -603,8 +604,9 @@ mod probe_real_child {
 
     #[test]
     fn compile_child_tight_probe_fails_every_allocation_path() {
+        let exe = child_exe();
         let start = Instant::now();
-        let r = probe(&child_exe(), ProbeMode::Tight).expect("the tight probe answers");
+        let r = probe(&exe, ProbeMode::Tight).expect("the tight probe answers");
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert!(!r.reserve_ok && !r.main_thread_ok && !r.second_thread_ok, "RLIMIT_DATA must refuse all three: {r:?}");
         assert_eq!(r.dumpable, 0);
