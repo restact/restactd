@@ -667,6 +667,15 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
+    /// The `POST /v1/modules` URL with `params` as its query, built once so the length check
+    /// and the request use the same bytes.
+    fn module_url(&self, params: &[(String, String)]) -> anyhow::Result<reqwest::Url> {
+        Ok(reqwest::Url::parse_with_params(
+            &format!("{}/v1/modules", self.base_url),
+            params,
+        )?)
+    }
+
     /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
     /// carries every declaration the caller (or a redeploy's rebuilt descriptor) names.
     /// `params` must include `verb`, `kind` and `lang`.
@@ -677,11 +686,10 @@ impl HostClient {
         source: &str,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
+        let url = self.module_url(params)?;
         let request = self
             .client
-            .post(&url)
-            .query(params)
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
@@ -1154,6 +1162,20 @@ impl HostCall<'_> {
         self.host
             .post_module(route, kind, language, source, calls, produces, &self.ctx())
             .await
+    }
+
+    /// The refusal for a deploy whose `POST /v1/modules` request would exceed the request-target
+    /// limit; it measures the same URL `post_module_params` sends.
+    pub fn check_module_target(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<(), crate::cmdargs::TargetTooLong> {
+        let Ok(url) = self.host.module_url(params) else {
+            return Ok(());
+        };
+        let full = url.as_str();
+        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
+        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
     }
 
     pub async fn post_module_params(
