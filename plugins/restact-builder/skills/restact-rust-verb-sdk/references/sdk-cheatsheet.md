@@ -19,7 +19,7 @@ restact-sdk = { path = "…/sdk/rust", features = ["compose"] }   # pick the min
 | `compose,event` | `plugin-object-compose-event` | all |
 | `http` | `plugin-http-handler` | `log`, `request`, `response` |
 | `http` with `object` | `plugin-object-http-handler` | + `object`, `identity` |
-| `http` with `compose` or `event` | `plugin-object-compose-event-http-handler` | the superset + `request`, `response` |
+| `http` with `compose` or `event` | `plugin-object-compose-event-http-handler` | `log`, `compose`, `object`, `identity`, `event` + `request`, `response` (no `llm`) |
 
 World selection is exact only when the verb crate is a **leaf** in its feature graph. Cargo
 unifies features across a build, so a transitive dep that enables `compose` widens this

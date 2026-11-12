@@ -572,7 +572,7 @@ restact deploy make.js --verb 'demo:make' --kind action --exec public \
   --http --request-header accept-language --http-produces text/plain
 ```
 
-The same deploy over HTTP is `POST /v1/modules?verb=demo:make&kind=action&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
+The same deploy over HTTP is `POST /v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
 A code replacement and a rollback keep the declaration; a profile deployment states it again.
 
 ### Read the request
@@ -587,8 +587,7 @@ The request body is the verb's input, as for any verb. Two more reads exist, in 
   `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
   join; a value with a byte other than visible ASCII, space or tab is `400`. Values are trimmed.
 
-If the host's ceiling is later narrowed below a stored verb's declaration, the verb answers `501` naming the
-field until it is redeployed.
+If the host's ceiling is later narrowed below a stored verb's declaration, the verb answers `501` until it is redeployed, naming the field unless the host now denies it.
 
 ### Shape the response
 
@@ -598,7 +597,7 @@ is checked again when the verb returns.
 | Setter | Rules |
 |---|---|
 | `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
-| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`, each once, in visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
+| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`; a repeat call for a name replaces the earlier value. Values are visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
 | `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type. |
 
 Whole-response rules:
@@ -607,8 +606,8 @@ Whole-response rules:
   has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
   `Prefer: respond-async` is ignored for an HTTP verb.)
 - A `Location` is a path (`/v1/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
-  origin the operator listed (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`). The host re-parses it, resolves it against
-  the request and sends the value it checked, never your text. A path that resolves to another host, such as
+  origin the operator listed (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`). The host re-parses it, sends the normalized
+  form it checked, never your text. A path that resolves to another host, such as
   `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
   than 2048 bytes is too. `same-origin` admits only a path.
 - A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
@@ -628,7 +627,7 @@ A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` 
 
 Any other key (for example `statusCode`) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
 the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
-`handle` called, and `request` and `response` are available in both modes. The globals are `request.method()`,
+`handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call `request.header` or a setter; elsewhere a setter fails the call `500` `invalid-verb-response`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
 `sdk/python/restact.pyi`. `handle` runs synchronously: do not make it `async`.
@@ -641,11 +640,13 @@ function handle(input) {
   if (input === "") {
     return { status: 422, headers: { "content-type": "text/plain" }, body: "send the note text" };
   }
-  obj.set("note", input);
+  const n = (obj.get("count") || 0) + 1;                  // numbers each note
+  obj.set("count", n);
+  obj.setAt("demo/notes/" + n, "text", input);            // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none
   return {
     status: 201,
-    headers: { "location": "/v1/demo", "content-type": "text/plain" },
+    headers: { "location": "/v1/demo/notes/" + n, "content-type": "text/plain" },
     body: lang === null ? "created" : "created (" + lang + ")",
   };
 }
@@ -656,7 +657,7 @@ curl -gX PUT -H 'Content-Type: application/json' -d '{}' localhost:8080/v1/demo 
 curl -gX POST -H 'Content-Type: text/javascript' --data-binary @make.js \
   'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain'
 curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/v1/demo:make
-# HTTP/1.1 201 Created, Location: /v1/demo, Cache-Control: no-store, body "created (en)"
+# HTTP/1.1 201 Created, Location: /v1/demo/notes/1, Cache-Control: no-store, body "created (en)"
 ```
 
 ### Python example: a function with a `404`
@@ -679,7 +680,7 @@ With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `
 `request::header(name)` (`Result<Option<String>, Error>`), `response::set_status(u16)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
 HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
-`plugin-object-http-handler`; anything with `compose` or `event` is the superset). `examples/http-sdk/` is
+`plugin-object-http-handler`; anything with `compose` or `event` is `plugin-object-compose-event-http-handler`). `examples/http-sdk/` is
 the working crate:
 
 ```rust
@@ -709,12 +710,12 @@ component that imports the setters is refused without `http=true`.
 ### Other components
 
 Without the SDK, build against the smallest of the four `*-http-handler` worlds in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
-`plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and the superset), with generated
+`plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and `plugin-object-compose-event-llm-http-handler`), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
 `request::method()` (a `String`), `request::header(name)` and the three setters `response::set_status(status)`,
 `response::set_header(name, value)` and `response::set_content_type(value)`, each returning
-`Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the world that extends your base
-world.
+`Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the HTTP world that extends `plugin`, `plugin-object` or
+`plugin-object-compose-event`; any other world is reported as built.
 
 ### Accessor verbs
 
@@ -729,11 +730,11 @@ must be `none`). A status of `400` or more discards the commit, so the object st
 - A function answers `Cache-Control: private, no-cache`, plus `no-store` or `must-revalidate` if you set them, and
   `Vary: Authorization` followed by the header names you declared. A verb's own directive is never proof that its
   response does not depend on the caller.
-- An `ETag` is sent only for a `200`, and `If-None-Match` and `If-Match` are evaluated only then: the tag covers
+- A function's `ETag` is sent only for a `200`, and `If-None-Match` and `If-Match` are evaluated only then: the tag covers
   the content type, language, disposition and body.
 - An action answers `Cache-Control: no-store`. With an `Idempotency-Key` the stored response is replayed whole
   (status, header fields, content type and body), but only a response below `400` is stored; an error releases the
-  key. See [Idempotency](http-api.md#idempotency).
+  key, except an unknown outcome under process isolation, whose retry answers `409`. See [Idempotency](http-api.md#idempotency).
 
 ### Composition, hooks and schedules
 

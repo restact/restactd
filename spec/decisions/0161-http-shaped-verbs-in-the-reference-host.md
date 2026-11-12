@@ -219,7 +219,8 @@ Several of the draft's rules meet the engine as it stands:
 - **D8 — Per-frame state with explicit provenance.**
   - **The frame state.** `HostState` gains `http: Option<HttpFrame>`. It holds the request the frame
     sees and its response state: status, header fields, content type and the first refusal.
-  - **The entry.** An `HttpEntry` has one of three kinds. The `:verb` arm of `lib.rs` builds a route
+  - **The entry.** An `HttpEntry` has one of three kinds. `invoke::route_entry`, called from the `:verb` arm of
+    `server/dispatch.rs`, builds a route
     entry from the method, the raw `HeaderMap`, the verified mark and the cost account. Accessor dispatch
     builds an accessor entry and the MCP facet a facet entry; both carry the method and no request header
     fields. The entry passes by value to a new `Executor::invoke_http`. *(Amended 2026-11-12.)*
@@ -230,7 +231,7 @@ Several of the draft's rules meet the engine as it stands:
     in place of reading the thread-local when the call stack is empty. Every other frame, including
     a hook started inside the call, sees the synthetic request: no header fields, and `GET` or
     `POST` by kind, or the data-plane method for a dispatched accessor. An accessor or facet entry is
-    itself a root, so its frame sees that synthetic request. The `request.rs`
+    itself a root, so its frame sees that synthetic request. *(Amended 2026-11-12.)* The `request.rs`
     thread-local stays only for the collectors that span the tree (the read set, the `produces`
     the root ran).
   - **One content-type channel.** `HttpFrame` holds an HTTP verb's response state.

@@ -30,16 +30,20 @@ Deployed with `http=true`, a script defines `handle(input)` (synchronous, never 
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  obj.set("note", input);
-  return { status: 201, headers: { location: "/v1/demo", "content-type": "text/plain" },
-           body: "created (" + request.header("accept-language") + ")" };   // null when absent
+  const n = (obj.get("count") || 0) + 1;
+  obj.set("count", n);
+  obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
+  const lang = request.header("accept-language");        // null when the request has none
+  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" },
+           body: lang === null ? "created" : "created (" + lang + ")" };
 }
+// deploy: an action on `demo` with http=true, request_headers=accept-language, http_produces=text/plain
 ```
 
 | Member | Meaning |
 |---|---|
 | `status` | integer; absent keeps what `response.setStatus(n)` set |
-| `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control`, `Content-Language`, `Location`; at most 8192 bytes together) |
+| `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control` (a function only: `no-store`, `must-revalidate`), `Content-Language`, `Location`; at most 8192 bytes together) |
 | `body` | what `invoke` may return |
 
 Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.

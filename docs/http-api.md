@@ -100,7 +100,7 @@ shows how to write one. What a client sees:
   serialization it checked.
 - **Caching.** A function answers `Cache-Control: private, no-cache` (plus the verb's `no-store` or
   `must-revalidate`) and `Vary: Authorization` with the declared request header names. An `ETag`, `If-None-Match`
-  and `If-Match` apply to a `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
+  and `If-Match` apply to a function's `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
 - **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
   A composed HTTP verb that answers `400` or more fails the caller with the `invalid-input`, `forbidden`,
   `not-found` or `conflict` code its status names.

@@ -54,7 +54,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
 - **`Location`.** Only with `201`, `302`, `303` (the last two require it); a path, or an absolute `https` URL
   to an origin the operator listed. Resolve it against the request URL; a client never auto-follows.
 - **Caching.** A function answers `Cache-Control: private, no-cache` and `Vary: Authorization` plus its declared
-  header names; `ETag`/`If-None-Match`/`If-Match` apply to a `200` only. An action answers `no-store`;
+  header names; a function's `ETag`/`If-None-Match`/`If-Match` apply to a `200` only. An action answers `no-store`;
   `Prefer: respond-async` is ignored. With an `Idempotency-Key` the whole stored response replays, below `400`
   only; the claim key ignores the method, so `PUT` and `PATCH` reaching one `:update` accessor share a replay.
 - **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.

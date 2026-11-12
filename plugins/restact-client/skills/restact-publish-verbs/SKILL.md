@@ -25,8 +25,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > segment is refused, never encoded. `deploy_verb` also takes `runs_as`
 > (`owner` or `caller`; offered only with `RESTACT_MCP_ALLOW_VERB_ADMIN`) and, on a
 > host advertising `verb-http-handler`, `http`, `request_headers`, `http_produces`
-> and `redirects` for an HTTP verb (own status, `Location`, header fields). An
-> options-only redeploy carries the HTTP declaration over; `http: false` drops it.
+> and `redirects` for an HTTP verb (own status, `Location`, header fields). A
+> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it.
 > An HTTP verb's tool result is `{status, location?, body?}`: read what it returned
 > at `structuredContent.body`; a status of 400 or more is a tool error. The
 > `restact-mcp:guide/authoring` resource has an HTTP section. The HTTP workflow

@@ -85,8 +85,8 @@ anything). Without it a verb answers `200` with its output.
 
 - **Entry point.** A JavaScript or Python verb defines `handle(input)` instead of
   `invoke(input)` and returns `{status?, headers?, body?}`. `headers` is an object of
-  names to strings; only `Content-Type`, `Content-Disposition`, `Cache-Control`,
-  `Content-Language` and `Location` are accepted. `body` is whatever `invoke` may return.
+  names to strings; only `Content-Type`, `Content-Disposition`, `Cache-Control` (a
+  function only: `no-store`, `must-revalidate`), `Content-Language` and `Location` are accepted. `body` is whatever `invoke` may return.
   Any other key, or a refused status or header, is `500 invalid-verb-response`.
 - **Statuses.** A function (GET) may answer `200`, `204`, `400`, `403`, `404`, `409`,
   `410`, `415` and `422`; an action also `201` and `202`. `302` (function) or `303`
@@ -102,17 +102,20 @@ anything). Without it a verb answers `200` with its output.
   the verb returned at `structuredContent.body`. A status of `400` or more is a tool
   error with the same shape, opening "the verb answered NNN". A redirect is reported,
   never followed.
-- **Redeploying** with only options keeps the HTTP declaration; `http: false` drops it.
+- **Redeploying** keeps the HTTP declaration, with or without other options; `http: false` drops it.
 
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  obj.set("note", input);
-  return { status: 201, headers: { location: "/v1/demo", "content-type": "text/plain" }, body: "created" };
+  const n = (obj.get("count") || 0) + 1;            // numbers each note
+  obj.set("count", n);
+  obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
+  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
 }
 ```
 
-Deploy that as an action on `demo` with `http: true` and `http_produces: ["text/plain"]`.
+Deploy that as an action on `demo` with `http: true` and `http_produces: ["text/plain"]`; the `201` names the
+child it created in `Location`.
 
 ## Verb-name grammar
 
