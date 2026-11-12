@@ -244,11 +244,11 @@ pub(crate) async fn invoke_op(
     }
 }
 
-/// RAII claim on an in-flight Idempotency-Key (M4). Inserting `Pending` reserves the
-/// key for single-flight; this guard releases it unless the run committed a result.
-/// It lives in the blocking closure, not the request future: a dropped request
-/// (timeout, disconnect) does not stop the verb, so releasing then would let a retry
-/// run the side effect a second time. The closure's end settles the key either way.
+/// RAII claim on an in-flight Idempotency-Key. Inserting `Pending` reserves the key for
+/// single-flight; this guard releases it unless the run committed a result. The run that
+/// executes the action owns it, not the request future: a dropped request (timeout,
+/// disconnect) does not stop the verb, so releasing then would let a retry run the side
+/// effect a second time. The end of that run settles the key either way.
 struct IdemClaim {
     state: Arc<AppState>,
     ck: String,
@@ -277,20 +277,83 @@ impl Drop for IdemClaim {
 /// unbounded one would let a caller grow the claim table and its storage keys without limit.
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 
-/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap. Measured on the raw
-/// header bytes (before any UTF-8/ASCII check) so no value escapes it; a non-ASCII key within the cap is
-/// ignored.
+/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap, is not printable
+/// ASCII, or is repeated, so no key is silently dropped and the action run unprotected. Measured on
+/// the raw header bytes, before any UTF-8 check.
 pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option<String>, Box<Response>> {
-    let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
-    if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
-        return Err(Box::new(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
-            route,
-        )));
+    let refuse = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, route));
+    let mut fields = headers.get_all("idempotency-key").iter();
+    let Some(v) = fields.next() else { return Ok(None) };
+    // Several field lines combine into a list, which is not one key; reading only the first would
+    // drop the rest unseen.
+    if fields.next().is_some() {
+        return Err(refuse("the Idempotency-Key header must appear once".to_string()));
     }
-    Ok(v.to_str().ok().map(String::from))
+    if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(refuse(format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes")));
+    }
+    let not_printable = || refuse("the Idempotency-Key header must be printable ASCII".to_string());
+    if !v.as_bytes().iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return Err(not_printable());
+    }
+    v.to_str().map(|k| Some(k.to_string())).map_err(|_| not_printable())
+}
+
+/// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
+/// replayed result, an in-flight repeat or a full claim table. The entry is scoped to the route so a
+/// key reused against another verb re-executes (ADR-0022). The claim is atomic inside the
+/// `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two
+/// concurrent requests with one key cannot both execute the side effect.
+fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str) -> Result<IdemClaim, Box<Response>> {
+    let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
+    match state.shared.idem_claim(&ck) {
+        IdemOutcome::Replay(stored) => Err(Box::new(replay_response(state, route, stored))),
+        IdemOutcome::InProgress => Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("a request with Idempotency-Key '{key}' is already in progress"),
+            route,
+        ))),
+        IdemOutcome::Saturated => Err(Box::new(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "too many in-flight idempotent requests; retry later".to_string(),
+            route,
+        ))),
+        IdemOutcome::PrincipalSaturated => Err(Box::new(problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota",
+            "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
+            route,
+        ))),
+        IdemOutcome::Claimed => Ok(IdemClaim { state: state.clone(), ck, committed: false }),
+    }
+}
+
+/// The response for a stored idempotent result: the original synchronous output, or the original
+/// `202` of an asynchronous start. An unreadable record is a 500, never served as data.
+fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>) -> Response {
+    if let Some((location, body)) = decode_async_replay(&stored) {
+        let mut resp = Response::new(Body::from(body));
+        *resp.status_mut() = StatusCode::ACCEPTED;
+        resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Ok(v) = HeaderValue::from_str(&location) {
+            resp.headers_mut().insert(LOCATION, v);
+        }
+        return resp;
+    }
+    match decode_replay(stored) {
+        Some((ct, bytes)) => produced_response_with_read_set(state, bytes, ct, None),
+        None => {
+            tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the stored result for this Idempotency-Key is unreadable".to_string(),
+                route,
+            )
+        }
+    }
 }
 
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
@@ -312,63 +375,11 @@ pub(crate) async fn invoke_action(
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
         return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor).await;
     };
-    // Scope the cache entry to (principal, route, key), not just (principal,
-    // key): a key reused against a *different* route then re-executes instead of
-    // replaying an unrelated verb's result (SEC-M1). A repeat on the same route
-    // replays per the idempotency contract, regardless of body.
-    let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
-    // M4 single-flight: replay a completed result, refuse a concurrent in-flight
-    // one (409), or CLAIM the key before dispatch — so two concurrent requests with
-    // the same key can't both execute the side effect (the double-submit the header
-    // exists to prevent). The claim is atomic inside the `SharedState` impl (under a
-    // lock in-process; an `INSERT … ON CONFLICT` cross-node on PostgreSQL).
-    match state.shared.idem_claim(&ck) {
-        IdemOutcome::Replay(stored) => {
-            return match decode_replay(stored) {
-                Some((ct, bytes)) => produced_response_with_read_set(state, bytes, ct, None),
-                None => {
-                    tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-                    problem(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal",
-                        "the stored result for this Idempotency-Key is unreadable".to_string(),
-                        route,
-                    )
-                }
-            };
-        }
-        IdemOutcome::InProgress => {
-            return problem(
-                StatusCode::CONFLICT,
-                "conflict",
-                format!("a request with Idempotency-Key '{key}' is already in progress"),
-                route,
-            )
-        }
-        IdemOutcome::Saturated => {
-            return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "too many in-flight idempotent requests; retry later".to_string(),
-                route,
-            )
-        }
-        IdemOutcome::PrincipalSaturated => {
-            return problem(
-                StatusCode::TOO_MANY_REQUESTS,
-                "quota",
-                "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
-                route,
-            )
-        }
-        IdemOutcome::Claimed => {}
-    }
-    // The claim moves into the blocking closure, so it outlives a dropped request for as
-    // long as the verb runs.
-    let mut claim = IdemClaim {
-        state: state.clone(),
-        ck,
-        committed: false,
+    // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
+    // verb runs.
+    let mut claim = match idem_gate(state, route, &principal, &key) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
     };
     let input = body.to_vec();
     let route2 = route.to_string();
@@ -431,7 +442,17 @@ pub(crate) fn start_async(
     body: Bytes,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    idem: Option<String>,
 ) -> Response {
+    // The key is claimed before anything is registered, and the guard releases it on every refusal
+    // below, so a retry after a quota or saturation refusal is not stuck behind a pending claim.
+    let mut claim = match idem.filter(|_| !principal.is_anonymous()) {
+        Some(key) => match idem_gate(state, route, &principal, &key) {
+            Ok(c) => Some(c),
+            Err(resp) => return *resp,
+        },
+        None => None,
+    };
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
     // surfacing the refusal on poll. The actual fuel is debited by the executor.
@@ -515,9 +536,17 @@ pub(crate) fn start_async(
     );
 
     let status_url = format!("/operations/{id}");
-    let mut resp = json_response(StatusCode::ACCEPTED, operation_json(&id, &OperationView::default()));
+    // One serialization feeds the response and the stored record, so a replay is identical.
+    let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
+    let mut resp = Response::new(Body::from(body.clone()));
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(v) = HeaderValue::from_str(&status_url) {
         resp.headers_mut().insert(LOCATION, v);
+    }
+    if let Some(mut c) = claim.take() {
+        c.state.shared.idem_commit(&c.ck, encode_async_replay(&status_url, &body));
+        c.disarm();
     }
     resp
 }
@@ -694,6 +723,30 @@ fn encode_replay(chosen: Option<&str>, bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(ct);
     out.extend_from_slice(bytes);
     out
+}
+
+/// Marks a stored asynchronous start; as a sync record's length it exceeds any real record, so the
+/// two formats cannot be confused.
+const ASYNC_REPLAY_MAGIC: [u8; 4] = [0xff; 4];
+
+/// A stored asynchronous start: the magic, a 4-byte big-endian `Location` length, the `Location`,
+/// then the accepted `202` body.
+fn encode_async_replay(location: &str, body: &[u8]) -> Vec<u8> {
+    let loc = location.as_bytes();
+    let mut out = Vec::with_capacity(8 + loc.len() + body.len());
+    out.extend_from_slice(&ASYNC_REPLAY_MAGIC);
+    out.extend_from_slice(&u32::try_from(loc.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(loc);
+    out.extend_from_slice(body);
+    out
+}
+
+/// `None` for a record that is not an asynchronous start (or is cut short).
+fn decode_async_replay(stored: &[u8]) -> Option<(String, Vec<u8>)> {
+    let rest = stored.strip_prefix(&ASYNC_REPLAY_MAGIC)?;
+    let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    let loc = rest.get(4..4usize.checked_add(n)?)?;
+    Some((std::str::from_utf8(loc).ok()?.to_string(), rest[4 + n..].to_vec()))
 }
 
 /// Split a stored idempotent result back into its media type and bytes; `None` when the record
