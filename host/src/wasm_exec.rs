@@ -6741,6 +6741,9 @@ mod invoke_http_tests;
 mod http_response_tests;
 
 #[cfg(test)]
+pub(crate) mod http_commit_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 
