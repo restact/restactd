@@ -202,7 +202,6 @@ impl Rig {
         st.secrets_backend = Some(wrapped);
         st.webhook_keys = Some(cache);
         st.mcp_enabled = o.mcp;
-        st.delegation_enabled = true;
         st.http_verbs = config_from_values(&EnvValues { handlers: Some("1"), webhook: Some("1"), secrets_mount: true, ..Default::default() }).expect("the switches parse");
         assert!(st.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()), "setup: webhook verification is offered");
         let st = Arc::new(st);
@@ -592,6 +591,10 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
 /// Plan: "a 422 from the verb releases the claim, so a redelivery runs".
 #[tokio::test(flavor = "multi_thread")]
 async fn a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
     for be in BOTH {
         let Some(rig) = Rig::open(Opts::new(be)) else { return };
         let g = gated(&rig.st, "alice", "github", RUN_422, "").await;
@@ -603,6 +606,9 @@ async fn a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs() {
             assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be:?}] attempt {attempt}: the verb ran and answered 422, not a replay: {}", r.text);
             assert!(r.header("restact-webhook-replay").is_none(), "[{be:?}] attempt {attempt}");
             assert_eq!(rig.held("alice"), 0, "[{be:?}] attempt {attempt}: the claim was released");
+            let want = format!("webhook-audit: outcome=released scheme=github route={}", g.route);
+            let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
+            assert_eq!(lines.iter().filter(|l| **l == want).count(), attempt, "[{be:?}] attempt {attempt}: one released line per run: {lines:?}");
         }
     }
 }
@@ -1016,7 +1022,7 @@ async fn the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fi
     let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(lines[0], "webhook-audit: reason=mismatch scheme=github route=a\\x20b\\x0ac\\x5cd", "{}", lines[0]);
-    assert!(!lines[0].contains(' ') || lines[0].matches(' ').count() == 3, "the escaped route adds no field: {}", lines[0]);
+    assert_eq!(lines[0].matches(' ').count(), 3, "the escaped route adds no field: {}", lines[0]);
     assert_eq!(lines[1], "webhook-audit: outcome=unknown scheme=github route=r");
     assert_eq!(lines[2], "webhook-audit: outcome=released scheme=github route=r");
 }
@@ -1035,6 +1041,12 @@ async fn a_signed_delivery_with_a_repeated_idempotency_key_runs() {
         let r = send(&rig.st, "POST", &path_of(&g.route), None, "application/json", body.to_vec(), &hdrs).await;
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
         assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
+        // Control: the skip is only for a verify-gated route, so a plain action refuses the same repeated key.
+        let ctl = format!("{}:ctl", uniq("t21i"));
+        plain(&rig.st, "alice", &ctl, "action", r#"function invoke(i){ return "plain-ran"; }"#, "").await;
+        let r = send(&rig.st, "POST", &path_of(&ctl), Some(&token("alice")), "application/json", b"{}".to_vec(), &[("idempotency-key".into(), "k1".into()), ("idempotency-key".into(), "k2".into())]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{be:?}] {}", r.text);
+        assert_eq!(r.code(), "invalid-input", "[{be:?}] {}", r.text);
     }
 }
 

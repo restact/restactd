@@ -717,7 +717,8 @@ async fn run_http_verb(
                     record("refused", "quota");
                     w.guard.release();
                 }
-                // The verb's own failure or a status of 400 or more: no draft reason fits, so the outcome stands alone.
+                // The verb's own failure, a status of 400 or more, or a host refusal (the pin's `Superseded` 503, a `requires`
+                // refusal, `Unavailable`): no draft reason fits, so the outcome stands alone.
                 _ => {
                     record("released", "none");
                     w.guard.release();
