@@ -331,6 +331,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_quota_sync = restactd.host.quota -> restactd.host.sync "uses" "" "Minor"
         r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses"
         r_registrations_auth = restactd.host.registrations -> restactd.host.auth "uses" "" "Minor"
+        r_registrations_coordinator = restactd.host.registrations -> restactd.host.coordinator "uses" "" "Minor"
         r_registrations_http_util = restactd.host.registrations -> restactd.host.http_util "uses" "" "Minor"
         r_registrations_invoke = restactd.host.registrations -> restactd.host.invoke "uses" "" "Minor"
         r_registrations_policy = restactd.host.registrations -> restactd.host.policy "uses" "" "Minor"
