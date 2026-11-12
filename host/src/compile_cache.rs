@@ -160,6 +160,14 @@ impl CompileCacheConfig {
         self
     }
 
+    /// Test seam: a cap for a config built through `from_parent`, which has no cap to take from a
+    /// parent until the worker wire carries one (ADR-0172 D5).
+    #[cfg(test)]
+    pub fn with_max_bytes(mut self, n: u64) -> Self {
+        self.max_bytes = n;
+        self
+    }
+
     #[cfg(test)]
     pub fn root(&self) -> &Path {
         &self.root
@@ -413,6 +421,13 @@ pub struct CompileCacheStats {
     /// fingerprint directory, an I/O error, or the entry cap). Counted once per entry path, like
     /// the warning.
     pub refused_writes: u64,
+    /// Passes the bound ran (ADR-0172 D4).
+    pub passes: u64,
+    /// Entries a pass deleted, and their rounded bytes.
+    pub evicted: u64,
+    pub evicted_bytes: u64,
+    /// Dead in-flight files a reservation or a pass deleted.
+    pub reclaimed: u64,
 }
 
 /// An executor's live cache: the config, the engine's fingerprint, counters and the warn-once set.
@@ -424,6 +439,8 @@ pub struct CompileCache {
     rejected: AtomicU64,
     refused_writes: AtomicU64,
     warned: Mutex<HashSet<PathBuf>>,
+    #[cfg(test)]
+    bound_seams: BoundSeams,
 }
 
 impl CompileCache {
@@ -436,6 +453,8 @@ impl CompileCache {
             rejected: AtomicU64::new(0),
             refused_writes: AtomicU64::new(0),
             warned: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            bound_seams: BoundSeams::default(),
         }
     }
 
@@ -454,7 +473,23 @@ impl CompileCache {
             misses: self.misses.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
             refused_writes: self.refused_writes.load(Ordering::Relaxed),
+            passes: self.bound_seams.passes.load(Ordering::Relaxed),
+            evicted: self.bound_seams.evicted.load(Ordering::Relaxed),
+            evicted_bytes: self.bound_seams.evicted_bytes.load(Ordering::Relaxed),
+            reclaimed: self.bound_seams.reclaimed.load(Ordering::Relaxed),
         }
+    }
+
+    /// The test hooks and counters of the runtime bound (ADR-0172 D9).
+    #[cfg(test)]
+    pub(crate) fn bound_seams(&self) -> &BoundSeams {
+        &self.bound_seams
+    }
+
+    /// Skipped writes by reason: the key is the reason's wording (ADR-0172 D8), the value a count.
+    #[cfg(test)]
+    pub(crate) fn skipped_by_reason(&self) -> std::collections::BTreeMap<String, u64> {
+        self.bound_seams.skipped.lock_safe().clone()
     }
 
     /// Write `sealed` as the entry `hex` unless it is over the entry cap; a refusal is logged and counted.
@@ -967,6 +1002,119 @@ fn deploy_hit_pause() {
 fn deploy_hit_pause() {}
 
 // ------------------------------------------------------------------------------- test seams
+
+/// Where the bound's write path can be made to fail (ADR-0172 D9).
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum FailPoint {
+    /// The write of the reserved total.
+    ReservationWrite,
+    /// The write of the entry's bytes into the in-flight file.
+    InflightWrite,
+    /// The rename of the in-flight file into place.
+    Renameat,
+    /// The `statat` of the entry whose 64-hex name is given.
+    StatEntry(String),
+    /// Any `flock` on `bound`.
+    Flock,
+}
+
+/// What `on_locked` receives: the directory's sum and the stored total.
+#[cfg(test)]
+type LockedHook = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+/// Test-only hooks and counters for the runtime bound (ADR-0172 D9). The protocol reads these at the
+/// point each names; outside tests none of this exists.
+#[cfg(test)]
+#[derive(Default)]
+#[allow(dead_code)] // the call sites arrive with the protocol
+pub(crate) struct BoundSeams {
+    on_locked: Mutex<Option<LockedHook>>,
+    budget: Mutex<Option<Duration>>,
+    pause: Mutex<Option<Arc<StageGate>>>,
+    abandon: AtomicU64,
+    abandoned: AtomicU64,
+    forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
+    fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
+    pub(crate) passes: AtomicU64,
+    pub(crate) evicted: AtomicU64,
+    pub(crate) evicted_bytes: AtomicU64,
+    pub(crate) reclaimed: AtomicU64,
+    pub(crate) skipped: Mutex<std::collections::BTreeMap<String, u64>>,
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // the call sites arrive with the protocol
+impl BoundSeams {
+    /// Called under the bound lock at the end of the reserve step and again before the rename, with
+    /// the directory's sum (entries rounded to 4 KiB, in-flight files at their current size) and the
+    /// stored total (`None` when it reads as unknown).
+    pub(crate) fn on_locked(&self, f: impl Fn(u64, Option<u64>) + Send + Sync + 'static) {
+        *self.on_locked.lock_safe() = Some(Arc::new(f));
+    }
+
+    pub(crate) fn locked_hook(&self) -> Option<LockedHook> {
+        self.on_locked.lock_safe().clone()
+    }
+
+    /// Replaces every lock-wait budget (a call path's 250 ms, a deploy's 2 s) with `d`.
+    pub(crate) fn set_budget(&self, d: Duration) {
+        *self.budget.lock_safe() = Some(d);
+    }
+
+    pub(crate) fn budget(&self) -> Option<Duration> {
+        *self.budget.lock_safe()
+    }
+
+    /// A parking point between the reserve and the bulk write: the writer calls `pass()` on `gate`
+    /// there with no bound lock held.
+    pub(crate) fn set_pause(&self, gate: Arc<StageGate>) {
+        *self.pause.lock_safe() = Some(gate);
+    }
+
+    pub(crate) fn pause(&self) -> Option<Arc<StageGate>> {
+        self.pause.lock_safe().clone()
+    }
+
+    /// The next `n` writes that reach the pause point close their in-flight file's descriptor without
+    /// unlinking it and stop, as a writer that died there would.
+    pub(crate) fn abandon_writes(&self, n: u64) {
+        self.abandon.store(n, Ordering::SeqCst);
+    }
+
+    /// True once per armed abandon; counted.
+    pub(crate) fn take_abandon(&self) -> bool {
+        let took = self.abandon.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        if took {
+            self.abandoned.fetch_add(1, Ordering::SeqCst);
+        }
+        took
+    }
+
+    pub(crate) fn abandoned(&self) -> u64 {
+        self.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// Fail `point` with `errno` every time it is reached.
+    pub(crate) fn force(&self, point: FailPoint, errno: i32) {
+        self.forced.lock_safe().insert(point, errno);
+    }
+
+    /// The forced errno at `point`, counting the hit.
+    pub(crate) fn forced_errno(&self, point: &FailPoint) -> Option<i32> {
+        let e = self.forced.lock_safe().get(point).copied();
+        if e.is_some() {
+            *self.fired.lock_safe().entry(point.clone()).or_insert(0) += 1;
+        }
+        e
+    }
+
+    /// How many times a forced failure at `point` was hit; a cell asserts this so a renamed call site
+    /// breaks it loudly instead of leaving it vacuous.
+    pub(crate) fn fired(&self, point: &FailPoint) -> u64 {
+        self.fired.lock_safe().get(point).copied().unwrap_or(0)
+    }
+}
 
 /// Where a deploy test parks the deploy path.
 #[cfg(test)]
