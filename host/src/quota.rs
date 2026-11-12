@@ -420,11 +420,6 @@ impl Quotas {
         self.egress_usage(&account.quota_key())
     }
 
-    /// Test seam: the blob bytes written on this node since boot and billed to `account`.
-    #[cfg(test)]
-    pub(crate) fn account_storage_bytes(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> u64 {
-        todo!("Quotas::account_storage_bytes")
-    }
 
     /// The ledger of a process-isolation worker: no caps, no tally, but its hooks are gated on
     /// the parent's `allowance` and their usage is recorded for the parent

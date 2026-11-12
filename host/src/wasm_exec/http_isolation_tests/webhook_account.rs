@@ -1,6 +1,6 @@
 //! The webhook account over the stored probe (ADR-0161 D20), on both backends: what a delivery's writes bill.
-//! The account pays for the call tree's blob bytes; a reaction its writes fire bills its registrant, so a hook
-//! the owner registered bills the owner's own account and a third party's bills the third party. Cells marked (a).
+//! Blob bytes stay with the object's `$owner` (ADR-0152); a reaction its writes fire bills its registrant, so a
+//! hook the owner registered bills the owner's own account and a third party's bills the third party. Cells marked (a).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -20,7 +20,7 @@ fn bound(r: &Rig) -> (String, String, String) {
     let (route, object) = (format!("{t}/main:run"), format!("{t}/main"));
     let mut a = Attrs::new();
     a.insert("value".into(), json!("v0"));
-    a.insert("$policy".into(), json!({"read": ["public"], "write": ["owner"]}));
+    a.insert("$policy".into(), json!(r#"{"read":["public"],"write":["owner"]}"#));
     r.exec.object_put(&object, &who("alice"), a, None).unwrap_or_else(|e| panic!("seed {object}: {e:?}"));
     r.put(&route, "action", Some(&decl()), &[]);
     (route, object, format!("{t}/mk"))
@@ -79,10 +79,10 @@ fn a_hook_the_owner_registered_bills_the_owners_own_account() {
     }
 }
 
-/// (a) With a storage cap set, a delivery that writes a blob debits the account's blob bytes and leaves the
-/// owner's and `anonymous`'s tallies unchanged.
+/// (a) With a storage cap set, a blob a delivery writes is held against the object's `$owner` (ADR-0152), as
+/// the object count is: the webhook account holds no storage.
 #[test]
-fn a_blob_a_delivery_writes_is_billed_to_the_account_under_a_storage_cap() {
+fn a_blob_a_delivery_writes_is_held_by_the_objects_owner_not_the_account() {
     for be in backends() {
         let r = tuned(be, Some(10_000));
         let (route, object, _) = bound(&r);
@@ -92,8 +92,9 @@ fn a_blob_a_delivery_writes_is_billed_to_the_account_under_a_storage_cap() {
         assert_eq!(o.status, 200, "[{be:?}]");
         let stored = r.store.get_attrs(&object).unwrap_or_default();
         assert!(stored.contains_key("$blob"), "[{be:?}] control: the blob was stored: {stored:?}");
-        assert_eq!(r.quotas.account_storage_bytes(&webhook()), 40, "[{be:?}] the account pays for the bytes");
-        assert_eq!(r.quotas.account_storage_bytes(&principal("alice")), 0, "[{be:?}] the owner's tally is unchanged");
-        assert_eq!(r.quotas.account_storage_bytes(&principal("anonymous")), 0, "[{be:?}] anonymous's tally is unchanged");
+        let held = |owner: &str| r.store.owner_stored_bytes(owner).unwrap_or_else(|e| panic!("[{be:?}] {owner}: {e}"));
+        assert_eq!(held("alice"), 40, "[{be:?}] the object's owner holds the bytes");
+        assert_eq!(held(&webhook().quota_key()), 0, "[{be:?}] the webhook account holds no storage");
+        assert_eq!(held("anonymous"), 0, "[{be:?}] anonymous holds none of it");
     }
 }
