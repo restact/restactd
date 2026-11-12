@@ -171,7 +171,7 @@ impl std::fmt::Display for TargetTooLong {
             if self.with_origin { " including the host address" } else { "" },
         )?;
         if let Some((name, len)) = &self.field {
-            write!(f, "; the largest field is {name} ({len} bytes encoded)")?;
+            write!(f, "; the largest field is {name} ({len} bytes once encoded)")?;
         }
         write!(f, ". Nothing was sent.")
     }
@@ -184,10 +184,19 @@ pub fn check_request_target(path_and_query: &str) -> Result<(), TargetTooLong> {
     check_target(0, path_and_query)
 }
 
+/// `base` as the HTTP client serializes it (default port dropped, host in punycode), without a
+/// trailing slash, so the origin is measured as sent.
+pub fn wire_origin(base: &str) -> String {
+    reqwest::Url::parse(base).map_or_else(
+        |_| base.trim_end_matches('/').to_string(),
+        |u| u.as_str().trim_end_matches('/').to_string(),
+    )
+}
+
 /// [`check_request_target`] for a request to `origin` (`http://host:port`): the HTTP client counts
 /// the origin in the same limit, so a target that fits the server can still be unsendable.
 pub fn check_request_url(origin: &str, path_and_query: &str) -> Result<(), TargetTooLong> {
-    check_target(origin.len(), path_and_query)
+    check_target(wire_origin(origin).len(), path_and_query)
 }
 
 fn check_target(origin_len: usize, target: &str) -> Result<(), TargetTooLong> {
@@ -198,7 +207,10 @@ fn check_target(origin_len: usize, target: &str) -> Result<(), TargetTooLong> {
     let field = target.split_once('?').and_then(|(_, q)| {
         q.split('&')
             .max_by_key(|p| p.len())
-            .map(|p| (p.split('=').next().unwrap_or(p).to_string(), p.len()))
+            .map(|p| {
+                let (name, value) = p.split_once('=').unwrap_or((p, ""));
+                (name.to_string(), value.len())
+            })
     });
     Err(TargetTooLong { len, field, with_origin: origin_len > 0 })
 }

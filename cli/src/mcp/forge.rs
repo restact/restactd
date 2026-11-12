@@ -3320,6 +3320,30 @@ mod m9_deploy_tests {
         assert_refused_naming_field(&result, &host);
     }
 
+    /// `~` is three bytes on the wire and a space one (`%20` or `+`), whatever a different
+    /// encoder would say: the check measures the bytes that are sent.
+    #[tokio::test]
+    async fn a_tilde_heavy_schema_is_refused_by_what_goes_on_the_wire() {
+        let host = host_for(schema_world(World::absent())).await;
+        let schema = json!({"p": "~".repeat(22_000)});
+        let (result, _) = deploy(&host, json!({"input_schema": schema})).await;
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        let text = all_text(&result);
+        assert!(text.contains("65534") && text.contains("input_schema"), "{text}");
+        assert!(module_posts(&host).is_empty(), "{:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn a_space_heavy_schema_that_fits_on_the_wire_is_sent() {
+        let host = host_for(schema_world(World::absent())).await;
+        let schema = json!({"p": " ".repeat(25_000)});
+        let (result, _) = deploy(&host, json!({"input_schema": schema})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 1, "{:?}", host.requests());
+        assert!(posts[0].path.len() + host.url.len() <= 65_534);
+    }
+
     #[tokio::test]
     async fn the_largest_sendable_target_goes_out_and_counts_the_encoded_length() {
         let (result, host) = deploy_target_at(|origin| 65_534 - origin).await;
