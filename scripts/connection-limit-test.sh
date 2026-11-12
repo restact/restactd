@@ -519,7 +519,7 @@ if [ -r /proc/self/limits ]; then
   grep -qiE 'open.?files?|nofile|RLIMIT' "$LOG" && ok "the boot log has the raise line" || bad "no open-file raise line in the boot log"
   stop_host
   stop_host; test_host_kill_port
-  RESTACT_DATA_DIR="$DATA" bash -c 'ulimit -Hn 512; ulimit -Sn 256; exec "$0"' "$BIN" >"$LOG" 2>&1 &
+  RESTACT_DATA_DIR="$DATA" bash -c 'ulimit -Sn 256; ulimit -Hn 512; exec "$0"' "$BIN" >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 300); do curl -sf "http://$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   read -r soft hard <<<"$(limits_of "$HOST")"
