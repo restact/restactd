@@ -970,6 +970,9 @@ pub(crate) async fn serve(
     } else {
         app
     };
+    // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
+    // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
+    let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.

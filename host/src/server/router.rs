@@ -13,6 +13,8 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
         .route("/readyz", probe_routes(get(readyz)))
         .with_state(state)
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
+        // ADR-0165 D11: outermost, as in `serve()`.
+        .layer(axum::middleware::from_fn(crate::unread_body::layer))
 }
 
 /// Build the application router and bind the shared state. Extracted from `main`
@@ -349,8 +351,6 @@ pub(crate) fn build_router_rooted(
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        // ADR-0165: outermost, so the Host and cross-origin refusals announce the close too.
-        .layer(axum::middleware::from_fn(crate::unread_body::layer))
         .with_state(state)
 }
 

@@ -34,6 +34,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
+                    unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
                 }
                 group "Execution engine" {
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
@@ -98,7 +99,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
                     telemetry = component "telemetry" "The tracing foundation and the OTLP exporter." "Rust module" "Component"
-                    unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
                     wasi_limits = component "wasi_limits" "The guest-driven allocation caps (WASI random, live handles, poll lists, stream writes) and the table-element cap, as…" "Rust module" "Component"
                 }
             }
@@ -555,6 +555,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.site
             include restactd.host.sse
             include restactd.host.store
+            include restactd.host.unread_body
             include restactd.host.wasm_exec
             exclude r_lib_app_state
             exclude r_lib_store
@@ -710,7 +711,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.sub_tokens
             include restactd.host.sync
             include restactd.host.telemetry
-            include restactd.host.unread_body
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
             exclude r_pg_sync

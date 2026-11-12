@@ -16,7 +16,7 @@ const WAIT: Duration = Duration::from_secs(5);
 async fn host() -> (SocketAddr, Arc<Notify>) {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
-    let app = crate::build_router(st, Vec::new());
+    let app = crate::build_router(st, Vec::new()).layer(axum::middleware::from_fn(crate::unread_body::layer));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
@@ -113,8 +113,7 @@ async fn post_to_an_unrouted_path_leaves_the_connection_reusable_or_announces_cl
     assert_honest("POST /nonexistent/x", "HTTP/1.1 404", &first, second);
 }
 
-/// The bound a drain must keep: a client that declares a large body and never sends it gets its
-/// answer without the server waiting for the body, and the connection is not left reusable.
+/// A declared but unsent body is answered at once, and the connection ends and says so.
 #[tokio::test]
 async fn a_declared_but_unsent_large_body_is_answered_at_once_and_the_connection_is_not_held_open() {
     let (addr, stop) = host().await;
@@ -134,8 +133,7 @@ async fn a_declared_but_unsent_large_body_is_answered_at_once_and_the_connection
     stop.notify_one();
 }
 
-/// The fix must not close every connection: a body the handler read to the end keeps its connection
-/// and its response carries no `Connection: close`.
+/// A body the handler read to the end keeps its connection, with no `Connection: close`.
 #[tokio::test]
 async fn an_accepted_put_whose_body_was_read_keeps_the_connection_and_does_not_announce_close() {
     let (addr, stop) = host().await;
@@ -150,5 +148,75 @@ async fn an_accepted_put_whose_body_was_read_keeps_the_connection_and_does_not_a
     s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
     let second = read_response(&mut s).await;
     assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    stop.notify_one();
+}
+
+/// Sends `head`, then `after_head` once the response head has arrived; returns the first response.
+async fn answer_with(addr: SocketAddr, head: &str, after_head: &[u8]) -> (TcpStream, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(head.as_bytes()).await.unwrap();
+    let first = read_response(&mut s).await;
+    let _ = s.write_all(after_head).await;
+    (s, first)
+}
+
+/// The Host guard refuses before any body is read, so its 403 must announce the close; the layer
+/// has to sit outside the guards for this to hold.
+#[tokio::test]
+async fn a_forged_host_with_a_body_is_refused_and_announces_close() {
+    let (addr, stop) = host().await;
+    let head = "POST /v1/ctl:act HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n";
+    let (_s, first) = answer_with(addr, head, br#"{"a":1}"#).await;
+    assert!(first.starts_with("HTTP/1.1 403"), "{first}");
+    assert!(announces_close(&first), "{first}");
+    stop.notify_one();
+}
+
+/// A chunked body read to the end ends at `Poll::Ready(None)`, not at a declared length.
+#[tokio::test]
+async fn a_chunked_put_whose_body_was_read_keeps_the_connection() {
+    let (addr, stop) = host().await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"PUT /v1/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n")
+        .await
+        .unwrap();
+    let first = read_response(&mut s).await;
+    assert!(first.starts_with("HTTP/1.1 2"), "{first}");
+    assert!(!announces_close(&first), "{first}");
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    let second = read_response(&mut s).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    stop.notify_one();
+}
+
+/// A refusal that never sends `100 Continue` leaves a body the client may still send, so it ends the connection.
+#[tokio::test]
+async fn a_405_to_an_expect_continue_request_announces_close() {
+    let (addr, stop) = host().await;
+    let head = "PUT /v1/schedules/abc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n";
+    let (_s, first) = answer_with(addr, head, b"").await;
+    assert!(first.starts_with("HTTP/1.1 405"), "{first}");
+    assert!(announces_close(&first), "{first}");
+    stop.notify_one();
+}
+
+/// The probe listener's router has its own handlers, so it carries the layer itself.
+#[tokio::test]
+async fn a_post_with_a_body_to_the_probe_router_announces_close() {
+    let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let app = crate::server::router::build_probe_router(st, Duration::from_secs(5));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(Notify::new());
+    let stop2 = stop.clone();
+    let limits = ConnLimits { max_connections: Some(64), header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES };
+    tokio::spawn(async move {
+        serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await }).await;
+    });
+    let head = "POST /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\n";
+    let (_s, first) = answer_with(addr, head, br#"{"a":1}"#).await;
+    assert!(first.starts_with("HTTP/1.1 405"), "{first}");
+    assert!(announces_close(&first), "{first}");
     stop.notify_one();
 }
