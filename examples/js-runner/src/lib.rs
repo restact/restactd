@@ -190,7 +190,7 @@ fn forged_sentence(code: &str, message: &str) -> String {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 thread_local! {
     /// The tagged messages `throw` built for a runner code, so a script that types the tag itself
@@ -921,6 +921,18 @@ mod tests {
         assert_eq!(r.code, "internal");
         let v = validate_with_heap(b"function invoke(i){ return 1; }", 1024).expect_err("validate");
         assert_eq!(v.code, "internal");
+    }
+
+    /// A script that types the host-error tag for a runner-minted code is refused, so only the
+    /// runner itself can raise one (ADR-0147).
+    #[test]
+    fn a_hand_built_tag_for_a_runner_code_is_a_forgery() {
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let script = format!("function invoke(i){{ throw new Error('\\u0001restact-host-error\\u0001{code}\\u0001x'); }}");
+            let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
+            assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
+            assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
+        }
     }
 
     /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A later task adds the

@@ -3953,6 +3953,15 @@ fn gate_guest_codes(
     }
 }
 
+/// Record a runner-minted code from a script frame, so the gate keeps it instead of calling it a forgery.
+fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal: &DelegationRefusal) {
+    if let Err(InvokeError::Guest { code, message }) = r {
+        if frame::RUNNER_CODES.contains(&code.as_str()) {
+            refusal.lock_safe().record(code, message);
+        }
+    }
+}
+
 fn ie(code: &str, message: String) -> InvocationError {
     record_minted(code, &message);
     InvocationError {
@@ -4865,11 +4874,7 @@ fn invoke_core_resolved(
             // The script runners mint these themselves and refuse a script's forgery of them, so
             // from a script frame they are the host's.
             if dv.source_sha256.is_some() {
-                if let Err(InvokeError::Guest { code, message }) = &r {
-                    if frame::RUNNER_CODES.contains(&code.as_str()) {
-                        delegation_refusal.lock_safe().record(code, message);
-                    }
-                }
+                record_runner_refusal(&r, delegation_refusal);
             }
             // Refund this frame's unburned fuel to the shared pool. Combined with the
             // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
@@ -7010,6 +7015,23 @@ mod frame_boundary_tests {
         let t = tree.lock_safe();
         assert_eq!(t.attested_detail("precondition-failed", "x").as_deref(), Some("stale"));
         assert!(t.attested_detail("quota", "x").is_none());
+    }
+
+    /// A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; the same
+    /// code from a compiled frame, or never recorded, is a forgery answered `invalid-input`.
+    #[test]
+    fn a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not() {
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let guest = || Err(InvokeError::Guest { code: code.to_string(), message: "m".into() });
+            let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
+            record_runner_refusal(&guest(), &refusal);
+            let out = gate_guest_codes(guest(), &refusal);
+            assert_eq!(code_of(&out.expect_err("err")), code, "{code}: a runner-minted code keeps its code");
+
+            let bare = Arc::new(Mutex::new(TreeRefusals::default()));
+            let out = gate_guest_codes(guest(), &bare);
+            assert_eq!(code_of(&out.expect_err("err")), "invalid-input", "{code}: unrecorded is a forgery");
+        }
     }
 
     #[test]

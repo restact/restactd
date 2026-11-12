@@ -164,7 +164,7 @@ fn host_exc(code: &str, message: &str) -> MontyException {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 thread_local! {
     /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
@@ -1147,6 +1147,18 @@ mod tests {
             let e = <Component as Guest>::invoke(payload).expect_err(label);
             assert_eq!(e.code, "internal", "{label}");
             assert!(!e.message.is_empty(), "{label}: the message names the fault");
+        }
+    }
+
+    /// A script that types the host-error tag for a runner-minted code is refused, so only the
+    /// runner itself can raise one (ADR-0147).
+    #[test]
+    fn a_hand_built_tag_for_a_runner_code_is_a_forgery() {
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let script = format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}\\x01x')\n");
+            let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
+            assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
+            assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
         }
     }
 

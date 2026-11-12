@@ -35,7 +35,7 @@ pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
 /// Codes the script runners mint themselves and refuse a script's hand-built tag for; the host
 /// trusts them from a script frame. Both runners declare the same list; a unit test pins them.
-pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
+pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 /// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
 /// `source_sha256`), `None` for a compiled or native verb.
@@ -256,7 +256,7 @@ mod tests {
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
         // By value: the copies can agree on a list that has lost a code, and a lost code turns a
         // runner's own fault into a 422.
-        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal"]);
+        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response"]);
         let codes = format!(
             "const RUNNER_CODES: &[&str] = &[{}];",
             RUNNER_CODES.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")
