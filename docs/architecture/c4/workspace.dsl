@@ -357,6 +357,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
+        r_server_boot_error = restactd.host.server -> restactd.host.boot_error "uses"
         r_server_compile_child = restactd.host.server -> restactd.host.compile_child "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
         r_server_telemetry = restactd.host.server -> restactd.host.telemetry "uses"
@@ -494,6 +495,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostComponents" {
             include restactd.host.ancestry_guard
             include restactd.host.app_state
+            include restactd.host.boot_error
             include restactd.host.budget
             include restactd.host.cli
             include restactd.host.compile_cache
@@ -528,6 +530,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.http_util
             include restactd.host.llm
             include restactd.host.registrations
+            include restactd.host.server
             include restactd.host.wasm_exec
             exclude r_http_util_wasm_exec
             exclude r_llm_wasm_exec
@@ -700,6 +703,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport4" {
+            include restactd.host.boot_error
             include restactd.host.pg
             include restactd.host.process_exec
             include restactd.host.secrets
@@ -714,6 +718,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasm_exec
             exclude r_pg_shared_state
             exclude r_pg_wasm_exec
+            exclude r_secrets_boot_error
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_sync

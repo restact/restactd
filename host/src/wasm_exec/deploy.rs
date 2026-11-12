@@ -288,9 +288,9 @@ enum ReplaceKind {
     NoPlan,
     /// A rollback the plan found no component for. A component target compiles nothing at the commit.
     Unplanned,
-    /// The stored code the plan named was gone once the slot was held. The commit re-checks the history and
-    /// the blob and compiles nothing.
-    Recheck,
+    /// The stored code the plan named (this sha256) was gone once the slot was held. The commit re-checks the
+    /// history and the blob and compiles nothing.
+    Recheck { sha256: String },
 }
 
 /// The answer for a write whose carried result does not fit the verb as the commit finds it. The retry
@@ -319,8 +319,16 @@ impl PreparedReplace {
     }
 
     /// The plan's stored code was gone at the grant; the commit decides what that means.
-    pub(crate) fn recheck() -> Self {
-        PreparedReplace(ReplaceKind::Recheck)
+    pub(crate) fn recheck(sha256: String) -> Self {
+        PreparedReplace(ReplaceKind::Recheck { sha256 })
+    }
+
+    /// The sha256 of the stored code whose bytes were gone at the plan's grant, for a re-check hint.
+    pub(crate) fn recheck_sha256(&self) -> Option<&str> {
+        match &self.0 {
+            ReplaceKind::Recheck { sha256 } => Some(sha256),
+            _ => None,
+        }
     }
 }
 
@@ -406,7 +414,7 @@ impl WasmtimeExecutor {
                 }
                 self.prepare_wasm_with(route, bytes, opts, Some(outcome?))
             }
-            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck)) if want_wasm => {
+            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck { .. })) if want_wasm => {
                 Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()))
             }
             _ => self.prepare_deploy(route, bytes, want_wasm, opts),

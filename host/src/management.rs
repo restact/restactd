@@ -2009,7 +2009,7 @@ pub(crate) async fn plan_property_write(
             crate::compile_cache::sched::AdmissionKind::QueueFull => DeployError::QueueFull(a.detail),
             _ => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
         })),
-        Resolved::Gone => Some(PreparedReplace::recheck()),
+        Resolved::Gone => Some(PreparedReplace::recheck(sha.clone())),
         Resolved::Skip | Resolved::Free(_) => Some(PreparedReplace::no_plan()),
         Resolved::Source => None,
     }

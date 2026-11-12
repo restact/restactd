@@ -1050,7 +1050,18 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             return Err(BootError::refused(e));
         }
     };
-    let exe = child_exe.unwrap_or_else(ChildConfig::current_exe);
+    // A named binary is resolved once, so the probe and every spawn run the file the probe checked.
+    let exe = match child_exe {
+        Some(p) => match std::fs::canonicalize(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                let text = format!("HostBuilder::compile_child_exe {}: {e}", p.display());
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
+        None => ChildConfig::current_exe(),
+    };
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();
     let platform = boot::Platform::current();

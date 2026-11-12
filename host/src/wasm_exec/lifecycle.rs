@@ -865,7 +865,9 @@ impl WasmtimeExecutor {
             mode @ crate::compile_child::CompileMode::Child(_) => {
                 let mode = mode
                     .with_count_limit(Some(self.ctx.max_component_functions))
-                    .with_parallel(self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed));
+                    .with_parallel(
+                        self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
+                    );
                 crate::compile_cache::load_component_with(&mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
                     .map_err(deploy_error_of)?
             }

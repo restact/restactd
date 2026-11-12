@@ -317,11 +317,6 @@ pub(crate) trait Executor: Send + Sync {
         None
     }
 
-    /// The flag that lets a compile child use all its threads, for the boot and reseed budget (ADR-0164 D3).
-    fn compile_parallel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        None
-    }
-
     /// The stored code a policy write would re-validate, by digest, for a write's plan.
     fn plan_policy_digest(&self, _route: &str) -> Option<crate::compile_cache::StoredDigest> {
         None

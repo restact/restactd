@@ -1291,6 +1291,24 @@ async fn gone_blob_is_409(cache: bool) {
     assert_eq!(r.sched.running(), 0, "nothing is left running");
 }
 
+/// A policy write on a verb whose own code blob is gone, with the record unchanged, is D7's 409 and not the
+/// race 503: a retry cannot bring the blob back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_record_is_409() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(267), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    fs.hide_blob(&crate::store::sha256_hex(&wat_unique(267)));
+    for attempt in 1..=2 {
+        let reply = write(&r.st, "alice", Write::Policy, &verb, 0, 0, Some(Duration::from_secs(60))).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "attempt {attempt}: stored-code loss is D7's 409: {}", reply.text);
+        assert!(!reply.headers.contains_key(header::RETRY_AFTER), "attempt {attempt}: a 409 does not invite a retry");
+        assert!(!reply.text.contains("retry"), "attempt {attempt}: no retry wording: {}", reply.text);
+    }
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache() {
     gone_blob_is_409(false).await;

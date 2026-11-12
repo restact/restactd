@@ -926,3 +926,15 @@ fn compile_child_the_mapping_tripwire_flags_shared_writable_and_memfd_mappings_o
     let memfd_private = format!("{clean}7f1e5c000000-7f1e5c100000 rw-p 00000000 00:01 126 /memfd:wasmtime-image (deleted)\n");
     assert!(uncounted_mapping(&memfd_private).is_some());
 }
+
+#[test]
+fn the_reseeds_thread_count_belongs_to_its_own_thread() {
+    use crate::compile_child::{reseed_threads_active, ReseedThreads};
+    assert!(!reseed_threads_active(), "outside a reseed a compile keeps the default one thread");
+    let mark = ReseedThreads::set();
+    assert!(reseed_threads_active(), "the reseed's own thread compiles at the parallel count");
+    let other = std::thread::spawn(reseed_threads_active).join().unwrap();
+    assert!(!other, "a compile on another thread, a request's during a reset, carries no thread override");
+    drop(mark);
+    assert!(!reseed_threads_active(), "and the reseed's setting ends with it");
+}

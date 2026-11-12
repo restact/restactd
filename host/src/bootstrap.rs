@@ -665,7 +665,7 @@ pub(crate) fn bootstrap_all(state: &AppState, turn: CompileTurn) {
     // compile site in the sequence rides on it: none asks the scheduler (ADR-0164 D3, D4).
     let _reseed = match turn {
         CompileTurn::Boot => None,
-        CompileTurn::Reseed(lease) => Some(Reseed::begin(state, lease)),
+        CompileTurn::Reseed(lease) => Some(Reseed::begin(lease)),
     };
     // Taken first so a hook the seeding writes fire sees the set, and again once the runners
     // have registered, since they change `source-languages`.
@@ -682,27 +682,19 @@ pub(crate) enum CompileTurn {
 }
 
 /// The reseed's hold on the compile slot: the lease, the debug mark that fails a compile site asking the
-/// scheduler for its own turn, and the parallel flag, cleared again when the reseed ends.
+/// scheduler for its own turn, and the parallel thread count for this thread's compiles only.
 struct Reseed {
-    flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    _threads: crate::compile_child::ReseedThreads,
     _mark: crate::compile_cache::sched::ReseedLeaseMark,
     _lease: crate::compile_cache::sched::Lease,
 }
 
 impl Reseed {
-    fn begin(state: &AppState, lease: crate::compile_cache::sched::Lease) -> Self {
-        let flag = state.exec.compile_parallel_flag();
-        if let Some(f) = &flag {
-            f.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        Reseed { flag, _mark: crate::compile_cache::sched::ReseedLeaseMark::set(), _lease: lease }
-    }
-}
-
-impl Drop for Reseed {
-    fn drop(&mut self) {
-        if let Some(f) = &self.flag {
-            f.store(false, std::sync::atomic::Ordering::Relaxed);
+    fn begin(lease: crate::compile_cache::sched::Lease) -> Self {
+        Reseed {
+            _threads: crate::compile_child::ReseedThreads::set(),
+            _mark: crate::compile_cache::sched::ReseedLeaseMark::set(),
+            _lease: lease,
         }
     }
 }

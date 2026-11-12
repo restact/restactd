@@ -1122,9 +1122,6 @@ impl Executor for ProcessExecutor {
     fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
         self.inner.compile_scheduler()
     }
-    fn compile_parallel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        Some(self.inner.compile_parallel_flag())
-    }
     fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         self.inner.plan_policy_digest(route)
     }
