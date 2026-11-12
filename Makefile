@@ -541,6 +541,10 @@ body-deadline-test: build ## Request-body transfer deadline: a trickled body is 
 body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
 	./scripts/body-budget-test.sh
 
+.PHONY: response-budget-test
+response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
+	./scripts/response-budget-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh

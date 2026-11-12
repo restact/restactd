@@ -5,6 +5,12 @@ pub(crate) mod body_budget_http_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_tests;
 #[cfg(test)]
+pub(crate) mod response_budget_http_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_socket_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_tests;
+#[cfg(test)]
 pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
