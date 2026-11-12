@@ -4,6 +4,9 @@
 
 use std::path::PathBuf;
 
+#[path = "support/mod_tree.rs"]
+mod mod_tree;
+
 fn src() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
 }
@@ -71,4 +74,17 @@ fn the_guard_sees_every_shape_of_test_gate() {
     }
     assert!(test_gated_mods("#[cfg(feature = \"testing\")]\nmod e;").is_empty());
     assert!(test_gated_mods("mod f;").is_empty());
+}
+
+#[test]
+fn every_src_file_is_declared_by_a_mod() {
+    // Integration tests may `#[path]`-include a src file (e.g. tests/require_artifact.rs); that counts as reached.
+    let roots = mod_tree::integration_roots(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"));
+    let problems = mod_tree::orphans(&src(), &roots);
+    assert!(problems.is_empty(), "declare each file in its parent module (a `mod` line, or `src/tests.rs` for a test module), or delete it:\n{}", problems.join("\n"));
+}
+
+#[test]
+fn the_orphan_scan_flags_what_it_should() {
+    mod_tree::self_check().expect("fixture io");
 }
