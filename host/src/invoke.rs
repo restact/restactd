@@ -244,11 +244,11 @@ pub(crate) async fn invoke_op(
     }
 }
 
-/// RAII claim on an in-flight Idempotency-Key (M4). Inserting `Pending` reserves the
-/// key for single-flight; this guard releases it unless the run committed a result.
-/// It lives in the blocking closure, not the request future: a dropped request
-/// (timeout, disconnect) does not stop the verb, so releasing then would let a retry
-/// run the side effect a second time. The closure's end settles the key either way.
+/// RAII claim on an in-flight Idempotency-Key. Inserting `Pending` reserves the key for
+/// single-flight; this guard releases it unless the run committed a result. The run that
+/// executes the action owns it, not the request future: a dropped request (timeout,
+/// disconnect) does not stop the verb, so releasing then would let a retry run the side
+/// effect a second time. The end of that run settles the key either way.
 struct IdemClaim {
     state: Arc<AppState>,
     ck: String,
