@@ -14,15 +14,18 @@
 #   deadline    a 504 at the request deadline leaves no child
 #   queue       per-principal queues, the open host's shared queue, a refused deploy answered from memory, the charge,
 #               contention being free, abandoned requests, and cache hits that never stall the host
-#   charge      the charge and contention rows again on PostgreSQL when RESTACT_DATABASE_URL is set (the debit is a
-#               database write there; the binary must have been built with the `postgres` feature, as `make
-#               postgres-test` does)
+#   charge      the charge and contention rows again on PostgreSQL, where the debit is a database write. Only
+#               RESTACT_DATABASE_URL names the database, and only this leg passes it to a host; scripts/postgres-test.sh
+#               runs the leg alone (RESTACT_COMPILE_CEILING_PG_ONLY=1) on a binary built with `--features postgres`
 #   probe       once: a failed probe refuses boot; the override boots only for the two platform checks
 #   isolation   once: RESTACT_ISOLATION=process with the compile cache off refuses boot
-#   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc entry is root's)
+#   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
 # The probe rows use RESTACT_TEST_COMPILE_PROBE_FAIL and the hit row RESTACT_TEST_COMPILE_HIT_PAUSE_DIR, which
 # only a debug binary has. Fixture shapes and the figures they come from: the header of the generator.
 set -u
+# Only the PostgreSQL leg may reach the database: every other host runs on its own store.
+PG_URL="${RESTACT_DATABASE_URL:-}"; unset RESTACT_DATABASE_URL
+PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -51,6 +54,7 @@ cleanup() { local rc=$?; stop_host; [ "$rc" -ne 0 ] && [ -f "$LOG" ] && { echo "
 trap cleanup EXIT
 for t in python3 curl openssl; do command -v $t >/dev/null 2>&1 || { echo "this test needs $t"; exit 2; }; done
 for f in "$DEMO" "$JS_RUNNER"; do
+  [ -n "$PG_ONLY" ] && break
   [ -f "$f" ] || { echo "this test needs $f; run scripts/build-examples.sh and scripts/build-js-runner.sh"; exit 2; }
 done
 [ -x "$BIN" ] || { echo "this test needs $BIN (cargo build -p restactd)"; exit 2; }
@@ -80,9 +84,13 @@ start_host() {
   DATA="$RUN_DIR/data$SEQ"; CACHE="$RUN_DIR/cache$SEQ"; mkdir -p "$DATA"
   local a=(); [ "${AUTH:-0}" = 1 ] && a=(RESTACT_JWT_SECRET="$SECRET")
   local i=(); [ -n "${ISO:-}" ] && i=(RESTACT_ISOLATION=process)
-  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" RESTACT_JS_RUNNER_WASM="$ROOT/$JS_RUNNER" \
-      RESTACT_PY_RUNNER_WASM="$ROOT/$PY_RUNNER" RESTACT_DEMO_WASM="$ROOT/$DEMO" RESTACT_EXAMPLES=0 RESTACT_OBJECT_BINDING=implicit \
-      RESTACT_MAX_WASM_INFLIGHT=64 "${a[@]}" "${i[@]}" "$@" "$BIN" ) >"$LOG" 2>&1 &
+  local rt=() f2
+  for f2 in "RESTACT_JS_RUNNER_WASM=$JS_RUNNER" "RESTACT_PY_RUNNER_WASM=$PY_RUNNER" "RESTACT_DEMO_WASM=$DEMO"; do
+    [ -f "$ROOT/${f2#*=}" ] && rt+=("${f2%%=*}=$ROOT/${f2#*=}")
+  done
+  local db=(); [ "${PGLEG:-}" = 1 ] && db=(RESTACT_DATABASE_URL="$PG_URL")
+  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" "${rt[@]}" RESTACT_EXAMPLES=0 RESTACT_OBJECT_BINDING=implicit \
+      RESTACT_MAX_WASM_INFLIGHT=64 "${a[@]}" "${i[@]}" "${db[@]}" "$@" "$BIN" ) >"$LOG" 2>&1 &
   HOST=$!
   local n
   for n in $(seq 1 600); do
@@ -151,7 +159,9 @@ host_a() {
           [ -z "$(entry_of "$f")" ] && ok "$s refused for memory: no cache entry" || bad "$s refused for memory but a cache entry exists";;
         *RESTACT_COMPILE_CPU_SECONDS*) cpu=$((cpu+1)); ok "$s refused 400 for CPU (${t}s)"
           [ -z "$(entry_of "$f")" ] && ok "$s refused for CPU: no cache entry" || bad "$s refused for CPU but a cache entry exists";;
-        *"pooling allocator"*|*"verb world"*) ok "$s compiled in budget and was refused on its shape (${t}s)";;
+        *"pooling allocator"*) ok "$s was refused on its shape (${t}s)"
+          [ -z "$(entry_of "$f")" ] && ok "$s refused on its shape: no cache entry" || bad "$s refused on its shape but its artifact is in the cache";;
+        *"verb world"*) ok "$s compiled in budget and was refused on its shape (${t}s)";;
         *) bad "$s refused 400 for an unexpected reason: $bd";;
       esac
     else
@@ -257,24 +267,24 @@ charge_rows() {
   AUTH=1; local i r
   start_host ch RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_QUOTA_FUEL=150000000 || { bad "charge host did not boot"; return; }
   local tb; tb=$(shape tbl_100x1 7) got429=0
-  for i in 1 2 3 4 5; do r=$(dep "$tb" "ch$i:run" carol); [ "$(st "$r")" = 429 ] && { got429=$i; break; }; [ "$(st "$r")" = 400 ] || bad "charge attempt $i: wanted 400 or 429, got $r"; done
+  for i in 1 2 3 4 5; do r=$(dep "$tb" "ch$i:run" "carol${PSUF:-}"); [ "$(st "$r")" = 429 ] && { got429=$i; break; }; [ "$(st "$r")" = 400 ] || bad "charge attempt $i: wanted 400 or 429, got $r"; done
   [ "$got429" -ge 2 ] && ok "memory refusals reach 429 quota after $((got429-1)) charged refusals" || bad "quota never reached (first 429 at attempt $got429)"
   stop_host
 
   AUTH=1
   start_host cf RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=12000 RESTACT_QUOTA_FUEL=150000000 || { bad "contention host did not boot"; return; }
   local xp=()
-  for i in 1 2 3; do ( dep "$(shape live_16k_64k $((80+i)))" "cx$i:run" xavier "" >/dev/null 2>&1 ) & xp+=($!); done
+  for i in 1 2 3; do ( dep "$(shape live_16k_64k $((80+i)))" "cx$i:run" "xavier${PSUF:-}" "" >/dev/null 2>&1 ) & xp+=($!); done
   sleep 1
   # Concurrent, so every wait (deadline 12 s minus CPU 10 s = 2 s) ends while xavier's first compile still holds the slot.
   local ok503=0 yp=()
-  for i in 1 2 3 4 5 6; do ( dep "$(shape honest "$((90+i))")" "cy$i:run" yolanda 30 >"$RUN_DIR/q.y$i" ) & yp+=($!); done
+  for i in 1 2 3 4 5 6; do ( dep "$(shape honest "$((90+i))")" "cy$i:run" "yolanda${PSUF:-}" 30 >"$RUN_DIR/q.y$i" ) & yp+=($!); done
   wait "${yp[@]}"
   for i in 1 2 3 4 5 6; do [ "$(st "$(cat "$RUN_DIR/q.y$i")")" = 503 ] && ok503=$((ok503+1)); done
   [ "$ok503" -eq 6 ] && ok "yolanda's 6 deploys behind xavier's slot each answered 503 (more than her quota allows)" || bad "$ok503 of 6 contended deploys answered 503"
   for i in "${xp[@]}"; do pkill -P "$i" curl 2>/dev/null; done; wait "${xp[@]}" 2>/dev/null
   no_child_within 3 || bad "xavier's children outlived his curls"
-  r=$(dep "$(shape honest 99)" cy7:run yolanda 30)
+  r=$(dep "$(shape honest 99)" cy7:run "yolanda${PSUF:-}" 30)
   case "$(st "$r")" in 201|400) ok "once xavier stops, yolanda's deploy is not refused 429 or 503: contention was free";; *) bad "yolanda's deploy after the contention answered $r";; esac
 }
 
@@ -283,8 +293,14 @@ core_rows() {
   say "core dumps${ISO:+ (isolation)}: a compile child is not dumpable"
   AUTH=0
   start_host cd RESTACT_COMPILE_CPU_SECONDS=30 || { bad "core host did not boot"; return; }
+  # Under isolation the host already has a worker child; the compile child is the one that was not there before the deploy.
+  local base; base=" $(pgrep -P "$HOST" | tr '\n' ' ') "
   ( dep "$(shape live_16k_64k 3)" cd:run "" 20 >/dev/null 2>&1 ) &
-  local dp=$! p="" t=0; while [ -z "$p" ] && [ $t -lt 100 ]; do p=$(pgrep -P "$HOST" | head -1); sleep 0.1; t=$((t+1)); done
+  local dp=$! p="" t=0 c
+  while [ -z "$p" ] && [ $t -lt 100 ]; do
+    for c in $(pgrep -P "$HOST"); do case "$base" in *" $c "*) ;; *) p=$c; break;; esac; done
+    sleep 0.1; t=$((t+1))
+  done
   if [ -z "$p" ]; then bad "no compile child appeared to inspect"; else
     # The child sets its limits and drops dumpable right after the exec, so retry for up to 10 s; a child that never does fails.
     # A not-dumpable process's /proc/<pid>/environ is root's; the pid directory itself stays the user's whatever the flag.
@@ -346,21 +362,24 @@ isolation_row() {
   stop_host
 }
 
-for ISO in "" process; do
-  host_a; hit_row
-  host_b
-  deadline_row
-  queue_rows
-  charge_rows
-  core_rows
-done
-ISO=
-probe_rows
-isolation_row
-if [ -n "${RESTACT_DATABASE_URL:-}" ]; then
-  PGLEG=1; ISO=; charge_rows; PGLEG=
+if [ -z "$PG_ONLY" ]; then
+  for ISO in "" process; do
+    host_a; hit_row
+    host_b
+    deadline_row
+    queue_rows
+    charge_rows
+    core_rows
+  done
+  ISO=
+  probe_rows
+  isolation_row
+fi
+if [ -n "$PG_URL" ]; then
+  PGLEG=1; PSUF="pg$$"; ISO=; charge_rows; PGLEG=; PSUF=
 else
-  echo "  note: RESTACT_DATABASE_URL is unset, so the PostgreSQL charge leg did not run (make postgres-test sets it)"
+  [ -n "$PG_ONLY" ] && { echo "RESTACT_COMPILE_CEILING_PG_ONLY needs RESTACT_DATABASE_URL"; exit 2; }
+  echo "  note: RESTACT_DATABASE_URL is unset, so the PostgreSQL charge leg did not run (scripts/postgres-test.sh runs it)"
 fi
 stop_host
 
