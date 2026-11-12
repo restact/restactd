@@ -1,8 +1,7 @@
 //! `request::extract` (ADR-0161 D12): which request header fields a verb is handed, and the refusals
 //! before it runs. The unit has no I/O: the declaration, the effective ceiling and deny, and the raw map.
 //!
-//! The module is declared behind `#[cfg(any())]` until `request::extract(decl, ceiling, deny, raw)` exists.
-//! Un-gate it with the implementation and adjust the two adapters below to the refusal type's shape.
+//! The two adapters below fix the shape the tests read `extract`'s answer through.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;

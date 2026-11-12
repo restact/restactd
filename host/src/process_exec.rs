@@ -183,25 +183,35 @@ pub(crate) struct HttpRun {
     rules: Option<crate::http_verb::frame::FrameRules>,
     /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
+    /// The `400` or `501` extraction refused with, answered once the quota check has passed.
+    refusal: Option<InvokeError>,
     pub answer: Option<WireHttp>,
 }
 
 impl HttpRun {
-    /// `may_execute` is the caller's execute decision: the declared fields are selected only for a caller
-    /// the verb admits and only when `required` matches the record's kind, so a `501` or `400` is never
-    /// answered where the run would answer `401`, `403` or `405`. The refusal comes from the parent,
-    /// before any worker runs.
+    /// The declared header fields are selected only for a caller the pinned record's execute policy
+    /// admits and only when `required` matches the record's kind, so a `501` or `400` is never answered
+    /// where the run would answer `401`, `403` or `405`. The parent's gate and the worker's check read the
+    /// one pinned record. A refusal is held in `refusal` for the caller to answer after the quota check,
+    /// the order the in-process backend uses.
     pub(crate) fn new(
         exec: &WasmtimeExecutor,
         route: &str,
         entry: &crate::http_verb::frame::HttpEntry,
         required: Option<VerbKind>,
-        may_execute: bool,
+        principal: &Principal,
     ) -> Result<Self, InvokeError> {
         let pinned = deployment_pin(exec, route)?;
-        let entry = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
-            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl)?,
-            _ => entry.extracted(&crate::http_verb::HttpDecl::default())?,
+        let may_execute = pinned
+            .as_ref()
+            .is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &crate::executors::ExecutorReaders(exec)));
+        let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
+            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl),
+            _ => entry.extracted(&crate::http_verb::HttpDecl::default()),
+        };
+        let (entry, refusal) = match selected {
+            Ok(e) => (e, None),
+            Err(r) => (entry.extracted(&crate::http_verb::HttpDecl::default()).map_err(InvokeError::from)?, Some(InvokeError::from(r))),
         };
         let rules = pinned.as_ref().and_then(|p| {
             let h = p.rec.http.as_ref()?;
@@ -220,6 +230,7 @@ impl HttpRun {
             },
             rules,
             produces,
+            refusal,
             answer: None,
         })
     }
@@ -1589,11 +1600,7 @@ impl Executor for ProcessExecutor {
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         let account = entry.cost_account(principal.label()).to_string();
-        let may_execute = self
-            .inner
-            .verb_policy(route)
-            .is_some_and(|p| p.allows(Action::Execute, principal, &crate::executors::ExecutorReaders(&self.inner)));
-        let mut run = HttpRun::new(&self.inner, route, &entry, required, may_execute)?;
+        let mut run = HttpRun::new(&self.inner, route, &entry, required, principal)?;
         let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
         // The response is what the parent checked, never what the worker's reply claims.
         let a = run.answer.take().unwrap_or(WireHttp { status: 200, headers: Vec::new(), content_type: None });
@@ -1610,7 +1617,7 @@ impl ProcessExecutor {
         principal: &Principal,
         input: Vec<u8>,
         account: &str,
-        http: Option<&mut HttpRun>,
+        mut http: Option<&mut HttpRun>,
     ) -> Result<Vec<u8>, InvokeError> {
         let label = account.to_string();
         // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
@@ -1681,6 +1688,25 @@ impl ProcessExecutor {
                     span,
                     crate::telemetry::facade::invoke_outcome(&result),
                 );
+            }
+            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
+                crate::telemetry::facade::record_invoke_duration_metric(
+                    route,
+                    kind,
+                    tier,
+                    crate::telemetry::facade::invoke_outcome(&result),
+                    caller_kind,
+                    metric_start.elapsed().as_secs_f64(),
+                );
+            }
+            return result;
+        }
+        // A declared header the request got wrong is answered after the quota check and recorded like any
+        // other refusal, the order and the telemetry the in-process backend has.
+        if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
+            let result = Err(refusal);
+            if let Some(span) = &span {
+                crate::telemetry::facade::record_invoke_outcome(span, crate::telemetry::facade::invoke_outcome(&result));
             }
             if let Some((route, kind, tier, caller_kind)) = &metric_labels {
                 crate::telemetry::facade::record_invoke_duration_metric(

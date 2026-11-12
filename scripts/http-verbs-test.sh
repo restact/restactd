@@ -151,7 +151,7 @@ request_matrix() { # request_matrix <label> [KEY=VAL...]
   r="$(deploy_src 'acc/%7Bid%7D:update' action '&request_headers=x-github-event' 'function handle(i){ return {body: "acc=" + request.header("x-github-event")}; }')"
   expect "[$p] deploy the HTTP accessor" 201 '' '' "$r"
   r="$(call PUT /v1/acc/1 -H 'x-github-event: push' -d '{"k":"v"}')"
-  expect "[$p] an accessor reads none on a PUT carrying the field (red until T9's accessor entry lands)" 200 'acc=null' 'push' "$r"
+  expect "[$p] an accessor reads none on a PUT carrying the field" 200 'acc=null' 'push' "$r"
 
   # A stored name the ceiling no longer holds: restart without x-custom.
   r="$(deploy_src hdr:custom action '&request_headers=x-custom' 'function handle(i){ return {body: "c=" + request.header("x-custom")}; }')"

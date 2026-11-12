@@ -243,7 +243,7 @@ with the draft's envelope; refusals are unmarked.
 `http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
 `Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
 `Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:
-Authorization`; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
+Authorization` followed by the verb's declared request header names; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
 SHA-256 of the length-prefixed media type, content language, built disposition and body, and
 `If-None-Match` and `If-Match` are evaluated only then. The output hardening runs last: when it forces
 `attachment` the disposition is rebuilt as `attachment` with the verb's file name. The CORS layer

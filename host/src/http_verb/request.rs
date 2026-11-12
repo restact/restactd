@@ -78,27 +78,37 @@ pub(crate) fn extract(decl: &HttpDecl, ceiling: &[String], deny: &BTreeSet<Strin
     Ok(out)
 }
 
-/// One `warning:` line per stored verb whose declared names the effective ceiling or deny no longer
-/// holds, so the operator learns which routes answer `501` (ADR-0161 D12). A denied name is not
-/// named, as in the refusal itself.
+/// One `warning:` line per stored verb with declared names the effective ceiling or deny no longer
+/// holds, listing every missing name, so the operator learns which routes answer `501` (ADR-0161 D12).
+/// A denied name is not named, as in the refusal itself.
 pub(crate) fn warn_lowered_ceiling(verbs: &[crate::registry::VerbInfo], ceiling: &[String], deny: &BTreeSet<String>) {
     for v in verbs {
         let Some(h) = &v.http else { continue };
+        let mut missing: Vec<String> = Vec::new();
+        let mut denied = false;
         for name in &h.request_headers {
             let n = name.to_ascii_lowercase();
             if deny.contains(&n) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: the stored verb '{}' declares a request header field that the server's identity configuration now reads; it answers 501",
-                    v.route
-                );
-            } else if !ceiling.contains(&n) {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: the stored verb '{}' declares the request header field '{n}', which the request-header ceiling does not hold; it answers 501 (add it with {ENV_REQUEST_HEADERS})",
-                    v.route
-                );
+                denied = true;
+            } else if !ceiling.contains(&n) && !missing.contains(&n) {
+                missing.push(n);
             }
+        }
+        let mut why: Vec<String> = Vec::new();
+        if !missing.is_empty() {
+            let names: Vec<String> = missing.iter().map(|n| format!("'{n}'")).collect();
+            why.push(format!("the request-header ceiling does not hold {} (add with {ENV_REQUEST_HEADERS})", names.join(", ")));
+        }
+        if denied {
+            why.push("it declares a request header field this server never hands a verb".to_string());
+        }
+        if !why.is_empty() {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: the stored verb '{}' answers 501: {}",
+                v.route,
+                why.join("; ")
+            );
         }
     }
 }

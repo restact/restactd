@@ -595,9 +595,9 @@ fn http_verb_response(
             vary.push_str(", ");
             vary.push_str(&n);
         }
-        if let Ok(hv) = HeaderValue::from_str(&vary) {
-            resp.headers_mut().insert(axum::http::header::VARY, hv);
-        }
+        // A joined value that does not parse falls back to the `Authorization` the response always varied on.
+        let hv = HeaderValue::from_str(&vary).unwrap_or_else(|_| HeaderValue::from_static("Authorization"));
+        resp.headers_mut().insert(axum::http::header::VARY, hv);
         if status == 200 {
             let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             let etag = http_etag(

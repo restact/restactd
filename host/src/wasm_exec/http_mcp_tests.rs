@@ -221,8 +221,7 @@ async fn a_plain_text_409_leads_with_the_same_sentence() {
 }
 
 /// The MCP request carried `Accept`; the verb is handed none of the request's own header fields. The
-/// verb declares `accept`, so a facet that forwarded the request's headers would show it here once
-/// `request.header` reads them; the leading text proves the verb ran.
+/// verb declares `accept`, so a facet that forwarded the request's headers would show it here; the leading text proves the verb ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_reading_accept_through_the_facet_sees_none_of_the_mcp_requests() {
     let route = format!("{}/m:peek", uniq("t10"));
