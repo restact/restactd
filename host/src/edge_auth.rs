@@ -17,6 +17,9 @@ use crate::*;
 /// authenticates (and a genuinely-bad token then yields a 401 there or via the
 /// no-secret path — a present-but-invalid token never silently becomes anonymous).
 ///
+/// [`budget_class`] below mirrors this order for the anonymous shares; a new mechanism added here
+/// belongs there too, or its callers count as anonymous (ADR-0170).
+///
 /// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
 /// reactor via `spawn_blocking`.
 /// ADR-0100 D4: records onto whatever `restact.auth` span is already
@@ -348,4 +351,65 @@ pub(crate) fn deny_anonymous_mutation(
         ));
     }
     None
+}
+
+/// A caller the classifier verified: the subject, and for a delegated token the actor (`act.sub`).
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // the access-log holder line reads both fields
+pub(crate) struct Verified {
+    pub(crate) subject: String,
+    pub(crate) actor: Option<String>,
+}
+
+/// Which request-body and slot shares a request counts against (ADR-0170 D3): `Some` only when
+/// [`authenticate_request_inner`] would authenticate the same non-anonymous principal, with no
+/// `sub_scope`; everything else, errors included, is anonymous. It mirrors the chain's order and
+/// reads no store and records nothing, so a delegated token whose grant was revoked keeps its
+/// subject here until it expires, and the handler still answers `401`.
+pub(crate) async fn budget_class(state: &AppState, headers: &HeaderMap) -> Option<Verified> {
+    let token = bearer_token(headers);
+    if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
+        if token.is_some_and(auth::names_delegated_aud) {
+            return None;
+        }
+        return budget_class_subject(state, p, "trusted-header");
+    }
+    if let Some(verifier) = &state.oidc {
+        if let Some(token) = verifier.extract_bearer(headers) {
+            let verifier = verifier.clone();
+            let now = store::now_unix();
+            match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
+                Ok(Ok(p)) => return budget_class_subject(state, p, "oidc"),
+                Ok(Err(e)) if !e.is_benign_fallthrough() => return None,
+                Ok(Err(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    let secret = state.jwt_secret.as_deref();
+    if delegation_recognised() {
+        if let (Some(tok), Some(secret)) = (token, secret) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
+                return budget_class_delegated(dc);
+            }
+        }
+    }
+    let p = auth::authenticate(token, secret, store::now_unix()).ok()?;
+    budget_class_subject(state, p, "hs256")
+}
+
+/// An ordinary principal passes the same subject rules as the chain's `reserve_subject`.
+fn budget_class_subject(state: &AppState, p: Principal, mechanism: &'static str) -> Option<Verified> {
+    let sub = p.subject.as_deref()?;
+    if p.sub_scope.is_some() || state.subject_rules.classify(sub, mechanism, client_subjects_reserved()).is_some() {
+        return None;
+    }
+    Some(Verified { subject: sub.to_string(), actor: None })
+}
+
+/// A verified delegated token with all three claims and a subject other than `anonymous`, the
+/// shape `delegated_principal` accepts before it reads the grant.
+fn budget_class_delegated(dc: auth::DelegatedClaims) -> Option<Verified> {
+    let (Some(sub), Some(act), Some(_grant)) = (dc.sub, dc.act_sub, dc.grant) else { return None };
+    (sub != ANONYMOUS_SUBJECT).then_some(Verified { subject: sub, actor: Some(act) })
 }

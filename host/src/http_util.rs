@@ -357,6 +357,24 @@ pub(crate) fn body_budget_full_problem() -> Response {
     resp
 }
 
+/// The anonymous share of the request-body budget is full: 429 `quota` + `Retry-After`, nothing was
+/// done (ADR-0170 D7). A `429` rather than `503`, so a proxy that ejects on `5xx` keeps the node.
+pub(crate) fn anonymous_body_share_full_problem() -> Response {
+    anonymous_share_problem("the server's buffer for request bodies from unauthenticated callers is full; retry later")
+}
+
+/// The anonymous share of in-flight requests is full (ADR-0170 D7).
+#[allow(dead_code)] // answered by the slot step
+pub(crate) fn anonymous_slots_full_problem() -> Response {
+    anonymous_share_problem("too many requests from unauthenticated callers are in progress; retry later")
+}
+
+fn anonymous_share_problem(detail: &str) -> Response {
+    let mut resp = problem(StatusCode::TOO_MANY_REQUESTS, "quota", detail.to_string(), "");
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// A source validation that hit the operator's window (restact#491, ADR-0123): 503
 /// `unavailable` + `Retry-After`. Not a verdict on the source, and nothing was stored.
 pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
