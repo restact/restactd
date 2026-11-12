@@ -772,6 +772,17 @@ fn bad_return(detail: String) -> InvocationError {
     err("invalid-verb-response", detail)
 }
 
+/// A script-chosen name is echoed in a detail only when it is a short token (the host's rule for
+/// field names), so a huge or control-laden name cannot ride into the record the host attests.
+fn printable<'a>(name: &'a str, placeholder: &'a str) -> &'a str {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(tchar) {
+        name
+    } else {
+        placeholder
+    }
+}
+
 /// Apply the `{status, headers, body}` a `handle` returned through the response setters and
 /// produce the body bytes. `undefined` counts as `{}`; an absent member leaves earlier setter calls
 /// in force and a returned one replaces them (ADR-0161 D16).
@@ -807,7 +818,7 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
     for key in obj.keys::<String>() {
         let key = key.map_err(internal)?;
         if !matches!(key.as_str(), "status" | "headers" | "body") {
-            return Err(bad_return(format!("handle returned '{key}'; its keys are status, headers, body")));
+            return Err(bad_return(format!("handle returned '{}'; its keys are status, headers, body", printable(&key, "(unprintable key)"))));
         }
     }
     let status: Value = obj.get("status").map_err(internal)?;
@@ -829,7 +840,7 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
             let name = name.map_err(internal)?;
             let value: Value = h.get(name.as_str()).map_err(internal)?;
             let Some(value) = value.as_string().map(|v| v.to_string()) else {
-                return Err(bad_return(format!("handle returned header '{name}' with a value that is not a string")));
+                return Err(bad_return(format!("handle returned header '{}' with a value that is not a string", printable(&name, "(unprintable field name)"))));
             };
             let value = value.map_err(|e| err("script-error", e.to_string()))?;
             // Names match case-insensitively; content-type has its own setter and declared set.
@@ -1414,6 +1425,28 @@ mod http_mode_tests {
         assert!(m.contains("handle returned null; return {status, headers, body}"), "{m}");
         let m = refusal("function handle(i){ return [1]; }");
         assert!(m.contains("handle returned an array; return {status, headers, body}"), "{m}");
+    }
+
+    /// A key or header name the script chose is echoed only when it is a short token, so a huge or
+    /// control-laden name cannot ride into the detail the host attests.
+    #[test]
+    fn a_key_or_header_name_is_echoed_only_when_it_is_a_short_token() {
+        let m = refusal("function handle(i){ return { ['k'.repeat(1000000)]: 1 }; }");
+        assert!(m.len() < 200, "{} bytes", m.len());
+        assert!(m.contains("handle returned '(unprintable key)'; its keys are status, headers, body"), "{m}");
+        for key in ["a".repeat(65), "a b".to_string(), "a\\nb".to_string(), String::new()] {
+            let m = refusal(&format!("function handle(i){{ return {{ '{key}': 1 }}; }}"));
+            assert!(m.contains("(unprintable key)"), "{key:?}: {m}");
+        }
+        let m = refusal("function handle(i){ return { headers: { ['h'.repeat(1000000)]: 5 } }; }");
+        assert!(m.len() < 200 && m.contains("(unprintable field name)"), "{} bytes: {m}", m.len());
+        let m = refusal("function handle(i){ return { headers: { 'X-A\\r\\nB': 5 } }; }");
+        assert!(m.contains("(unprintable field name)") && !m.contains('\r') && !m.contains('\n'), "{m:?}");
+        // A plain name stays verbatim.
+        let m = refusal("function handle(i){ return { statusCode: 1 }; }");
+        assert!(m.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{m}");
+        let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
+        assert!(m.contains("header 'Content-Language' with a value that is not a string"), "{m}");
     }
 
     #[test]

@@ -210,6 +210,14 @@ cell!(a_returned_key_outside_the_three_is_refused_naming_it, |st, tok, be| {
     assert!(o.text.contains("handle returned 'statusCode'; its keys are status, headers, body"), "[{be}] {}", o.text);
 });
 
+cell!(an_oversized_returned_key_gets_a_bounded_detail, |st, tok, be| {
+    let route = http_action(&st, &tok, "", "function handle(i){ return { ['k'.repeat(1000000)]: 1 }; }").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] 1 MB key"));
+    assert!(o.text.len() < 1000, "[{be}] {} bytes", o.text.len());
+    assert!(o.text.contains("(unprintable key)"), "[{be}] {}", o.text);
+});
+
 cell!(a_returned_value_that_is_not_an_object_is_refused_naming_its_type, |st, tok, be| {
     let route = http_action(&st, &tok, "", "function handle(i){ return 'just text'; }").await;
     let o = post(&st, &tok, &route, &[]).await;
