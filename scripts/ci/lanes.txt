@@ -24,6 +24,7 @@ A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_
 A|schedule|./scripts/schedule-test.sh
 A|accessor|RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 A|body-deadline|./scripts/body-deadline-test.sh
+A|connection-limit|./scripts/connection-limit-test.sh
 A|source-validate|./scripts/source-validate-test.sh
 A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|remove|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
@@ -40,8 +41,10 @@ A|governed-creation|./scripts/governed-creation-test.sh
 A|policy-inheritance|./scripts/policy-inheritance-test.sh
 A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
+A|http-verb-edge|./scripts/http-verb-edge-test.sh
 
 # --- lane B: spinners and many host boots -------------------------------------------------------
+B|body-budget|./scripts/body-budget-test.sh
 B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh
 B|object-binding|./scripts/object-binding-test.sh
 B|quota|./scripts/quota-test.sh
@@ -53,6 +56,7 @@ B|egress|./scripts/egress-test.sh
 B|oidc|./scripts/oidc-test.sh
 B|release-gate|./scripts/release-gate-test.sh
 B|http-sdk|./scripts/http-sdk-test.sh
+B|http-verbs|./scripts/http-verbs-test.sh
 
 # --- lane C: the restact CLI, the mcp bridge, Python --------------------------------------------
 C|cli-test|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh

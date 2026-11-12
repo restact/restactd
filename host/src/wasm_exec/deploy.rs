@@ -459,11 +459,17 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
-        // ADR-0161 D2/D6: the host does not advertise `verb-http-handler`, so these imports are
-        // not granted. Wasm components only: a script verb's declared imports are the shared
-        // runner's superset world.
+        // ADR-0161 D2/D6: `request` and `response` are granted only while this host advertises
+        // `verb-http-handler`. Wasm components only: a script verb's declared imports are the
+        // shared runner's superset world.
         if let Some(bad) = imports.iter().find(|i| is_http_import(i)) {
-            return Err(DeployError::DisallowedImport(bad.clone()));
+            if !self.http_handlers_advertised() {
+                return Err(DeployError::DisallowedImport(bad.clone()));
+            }
+            // The imports do not make a verb an HTTP one; its deployment does.
+            if opts.http.is_none() {
+                return Err(DeployError::InvalidInput(format!("the component imports {bad} but is deployed without the http parameter (http=true)")));
+            }
         }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
@@ -472,6 +478,12 @@ impl WasmtimeExecutor {
         validate_function_llm_purity(kind, &imports)?;
         let pre = self.link_check(&component, &imports)?;
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
+    }
+
+    /// Whether the advertised set carries the HTTP-handler token, the predicate that answers a
+    /// verb requiring it `501` (ADR-0161 D3).
+    fn http_handlers_advertised(&self) -> bool {
+        self.advertised_features().is_some_and(|a| a.contains(crate::http_verb::TOKEN_HANDLERS))
     }
 
     /// Link `component` against the host's world. An import the host does not provide is refused
@@ -544,6 +556,8 @@ impl WasmtimeExecutor {
         // `Function` kind can never reach this with `declares_llm(&imports)`
         // true.
         let granted_llm = declares_llm(&imports) && grant_llm;
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -699,7 +713,7 @@ impl WasmtimeExecutor {
             invoker: Principal::anonymous(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
-            setter_refusal: None,
+            http: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
@@ -845,11 +859,6 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // Store the source (content-addressed); the executable is the shared
-        // runner, already in the blob store + pre-cache.
-        let source_sha = sha256_hex(source);
-        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
-
         // Grants are computed against the RUNNER's imports (its world is the
         // superset); a grant only ever withholds a declared capability, and the
         // host still enforces allowed_calls + ACLs per verb at runtime.
@@ -869,6 +878,13 @@ impl WasmtimeExecutor {
         // upload handler, bootstrap seeding), so a policy or code re-save carries
         // the stored grant through.
         let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
+
+        // Store the source (content-addressed) only once the record is accepted; the
+        // executable is the shared runner, already in the blob store + pre-cache.
+        let source_sha = sha256_hex(source);
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior

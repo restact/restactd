@@ -22,7 +22,7 @@ PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -466,6 +466,10 @@ isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=proc
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
+.PHONY: http-verbs-test
+http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
+	./scripts/http-verbs-test.sh
+
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
 	./scripts/accessor-test.sh
@@ -537,6 +541,14 @@ py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + 
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends
 	./scripts/body-deadline-test.sh
 
+.PHONY: connection-limit-test
+connection-limit-test: build ## Connection bounds: open-connection cap (reset at accept), header-read and send-stall deadlines, head limit, open-file raise, loopback probe listener, boot refusals; both backends
+	./scripts/connection-limit-test.sh
+
+.PHONY: body-budget-test
+body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
+	./scripts/body-budget-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
@@ -571,7 +583,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m13-prefix.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m14-http-verbs.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 

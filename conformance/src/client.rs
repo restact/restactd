@@ -158,8 +158,18 @@ pub struct Resp {
     /// (the core reserves both names for servers advertising `targeted-invalidation`).
     pub read_set: Option<String>,
     pub body: String,
+    /// Every response header as `(lowercase name, value)`, one entry per field line, for checks that read fields
+    /// the typed members above do not carry.
+    pub headers: Vec<(String, String)>,
     /// The raw response body, for payloads that are not UTF-8 (`body` is its lossy UTF-8 decoding).
     pub body_bytes: Vec<u8>,
+}
+
+impl Resp {
+    /// The values of the header field `name` (compared case-insensitively), one per field line.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
+    }
 }
 
 impl Client {
@@ -168,8 +178,8 @@ impl Client {
         // variables by default; ureq 2 never did.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            // Follow up to 5 redirects, then hand back the last response rather than erroring.
-            .max_redirects(5)
+            // A redirect is handed back as sent: checks judge the status and Location a server answered with.
+            .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(30)))
@@ -209,10 +219,15 @@ impl Client {
         if let Some(t) = &self.token {
             req = req.header("authorization", format!("Bearer {t}"));
         }
+        let mut seen: Vec<&str> = Vec::new();
         for (k, v) in headers {
-            // `set` semantics: a repeated name replaces the earlier value.
-            if let Some(h) = req.headers_mut() {
-                h.remove(*k);
+            // `set` semantics against what the client itself added (the bearer); a name the caller lists more
+            // than once is sent on that many field lines.
+            if !seen.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                if let Some(h) = req.headers_mut() {
+                    h.remove(*k);
+                }
+                seen.push(k);
             }
             req = req.header(*k, *v);
         }
@@ -260,6 +275,26 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Resp, String> {
+        // `GET` content is only a MAY for a server, so a check that relies on it must say so.
+        if method.eq_ignore_ascii_case("GET") && body.is_some_and(|b| !b.is_empty()) {
+            return Err(format!("{method} {path}: a GET with content; send a function's input in ?input= or use send_get_content"));
+        }
+        self.send_any(method, path, headers, body)
+    }
+
+    /// Like `send`, for the checks that put content on a `GET` on purpose (an optional feature's
+    /// probe, or the refusal of a request carrying both `?input=` and content).
+    pub fn send_get_content(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Resp, String> {
+        self.send_any("GET", path, headers, Some(body))
+    }
+
+    fn send_any(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Resp, String> {
         if let Some(why) = self.setup_skipped.as_deref().filter(|_| is_setup_route(path)) {
             return Err(format!("{UNAVAILABLE}{why}"));
         }
@@ -291,9 +326,11 @@ impl Client {
             .map(|n| format!("{n}: {}", String::from_utf8_lossy(resp.headers()[*n].as_bytes())))
             .collect();
         let read_set = if rs.is_empty() { None } else { Some(rs.join(", ")) };
+        let headers: Vec<(String, String)> =
+            resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
         let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, body_bytes })
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, headers, body_bytes })
     }
 }
 

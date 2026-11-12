@@ -115,6 +115,7 @@ build_guest component summarize || { echo "summarize build failed"; exit 2; }
 build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
 build_guest component render-html || { echo "render-html build failed"; exit 2; }
 build_guest component render-pdf || { echo "render-pdf build failed"; exit 2; }
 # The shared JavaScript runtime (ADR-0024); if it can't build, the JS checks SKIP.
@@ -142,6 +143,11 @@ DPORT="${RESTACT_SPIKE_DELEG_PORT:-$((RESTACT_TEST_PORT + 1))}"
 DPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_DELEG_PORT:-}" ] && DPORT_KNOB=RESTACT_SPIKE_DELEG_PORT
 test_host_kill_port "$DPORT"
 test_host_preflight "$DPORT" 'restactd*' "$DPORT_KNOB"
+# The HTTP-verbs section's host binds RESTACT_TEST_PORT+2 (or RESTACT_SPIKE_HTTP_PORT).
+HPORT="${RESTACT_SPIKE_HTTP_PORT:-$((RESTACT_TEST_PORT + 2))}"
+HPORT_KNOB=RESTACT_TEST_PORT; [ -n "${RESTACT_SPIKE_HTTP_PORT:-}" ] && HPORT_KNOB=RESTACT_SPIKE_HTTP_PORT
+test_host_kill_port "$HPORT"
+test_host_preflight "$HPORT" 'restactd*' "$HPORT_KNOB"
 # Every per-run file lives in one private directory, so concurrent runs never share one.
 run_dir_init spike; LOG="$RUN_DIR/host.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
@@ -152,7 +158,7 @@ HOST=$!
 # SIGTERM (graceful) on exit, then WAIT for the host to finish draining and writing its profraw, so the log
 # is closed and an instrumented binary's coverage counters are flushed (a not-waited or SIGKILL'd host leaves
 # a 0-byte profraw).
-spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
+spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; [ -n "${HHOST:-}" ] && kill "$HHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
 trap spike_cleanup EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
@@ -979,6 +985,10 @@ rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
+# A grant parameter takes only allow or deny: any other value is refused, never read as a grant.
+check_code "object=no is refused, not a grant"       400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_body "the refusal names the parameter"         "object must be 'allow' or 'deny'" -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_code "object=allow is accepted"                201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:yes&kind=action&object=allow&$WALL"
 # Review M-sec1: a property name declared by one verb cannot be re-declared by a
 # different verb on the same object (deterministic ACL resolution).
 check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action&$WALL"
@@ -1382,6 +1392,94 @@ else
   kill "$DHOST" 2>/dev/null; wait "$DHOST" 2>/dev/null; DHOST=
 fi
 # ---- END delegated tokens ---------------------------------------------------------------
+
+# ---- HTTP-shaped verbs (ADR-0161, feature verb-http-handler) ------------------------------------------
+# A second host with the switch on, so the section runs whether or not the default host offers the token.
+# The refusals are the point: a verb that sets a status, header or Location the draft refuses is answered 500
+# invalid-verb-response, and a status of 400 or more leaves no write behind.
+say "HTTP-shaped verbs (ADR-0161)"
+HPROBE=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm
+if [ ! -f "$HPROBE" ]; then
+  bad "the http-probe fixture is missing ($HPROBE)"
+else
+  # While the default host does not offer the token, it refuses every parameter the token covers.
+  case "$(curl -gs "$B/.well-known/restact")" in
+    *'"verb-http-handler"'*) echo "  (the default host offers verb-http-handler; the absent-token refusal is covered by the conformance suite)" ;;
+    *)
+      A="$(curl -gs -X POST -H 'Content-Type: application/wasm' --data-binary @"$WC" "$B/v1/modules?verb=httpabs:fn&kind=function&http=true")"
+      case "$A" in *"'http'"*invalid-input*|*invalid-input*"'http'"*) ok "http-verbs: with the token not offered, ?http=true is refused 400 naming http" ;; *) bad "http-verbs: ?http=true was not refused as an unrecognized parameter (got: $A)" ;; esac
+      check_code "http-verbs: with the token not offered, a component importing request/response is refused at upload" 403 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HPROBE" "$B/v1/modules?verb=httpabs:probe&kind=function"
+      ;;
+  esac
+  HLOG="$RUN_DIR/http.log"
+  RESTACT_BIND="127.0.0.1:$HPORT" RESTACT_VERB_HTTP_HANDLERS=1 ./target/debug/restactd >"$HLOG" 2>&1 &
+  HHOST=$!
+  HB="localhost:$HPORT"
+  for _ in $(seq 1 3000); do curl -sf "$HB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  if ! curl -sf "$HB/healthz" >/dev/null 2>&1; then
+    bad "http-verbs: the host with RESTACT_VERB_HTTP_HANDLERS=1 did not start on :$HPORT (log: $HLOG)"
+  else
+    check_json "http-verbs: discovery advertises verb-http-handler and lists the request-header ceiling" \
+      "'verb-http-handler' in d['service']['features'] and isinstance(d['service']['httpVerbs']['requestHeaders'], list)" "$HB/.well-known/restact"
+    HM='Content-Type: application/wasm'
+    HJ='Content-Type: application/json'
+    # No `http` declaration: the component is refused, naming the parameter.
+    HNO="$(curl -gs -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-no:act&kind=action")"
+    case "$HNO" in *invalid-input*"http"*|*"http"*invalid-input*) ok "http-verbs: a component importing request/response without http=true is refused 400 naming http" ;; *) bad "http-verbs: no http=true was not refused (got: $HNO)" ;; esac
+    check_code "http-verbs: request_headers without http=true -> 400" 400 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-no:act&kind=action&request_headers=accept"
+    check_code "http-verbs: deploy the probe as an HTTP action -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk:act&kind=action&http=true"
+    check_code "http-verbs: deploy the probe as an HTTP function -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk:fn&kind=function&http=true"
+    check_code "http-verbs: deploy the probe with a same-origin redirect grant -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-red:act&kind=action&http=true&redirects=same-origin"
+    # Happy path: the verb's status, Location and body are the response.
+    HC='[{"op":"set-status","value":201},{"op":"set-header","name":"Location","value":"/httpsmk/1"},{"op":"body","value":"made"}]'
+    check_code "http-verbs: an action answers the status it set (201)" 201 -X POST -H "$HJ" --data-binary "$HC" "$HB/v1/httpsmk:act"
+    check_body "http-verbs: the verb's body is the response body" "made" -X POST -H "$HJ" --data-binary "$HC" "$HB/v1/httpsmk:act"
+    check_header "http-verbs: the Location the verb set is sent" "ocation: /httpsmk/1" -X POST -H "$HJ" --data-binary "$HC" "$HB/v1/httpsmk:act"
+    check_code "http-verbs: an action answers 204 with no body" 204 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":204}]' "$HB/v1/httpsmk:act"
+    check_code "http-verbs: an action answers 409 as the verb set it" 409 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":409},{"op":"body","value":"taken"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: the 409's body is the verb's own" "taken" -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":409},{"op":"body","value":"taken"}]' "$HB/v1/httpsmk:act"
+    check_code "http-verbs: a function answers 404 as the verb set it (ops as ?input=)" 404 -G --data-urlencode 'input=[{"op":"set-status","value":404}]' "$HB/v1/httpsmk:fn"
+    check_code "http-verbs: a function with no status set answers 200" 200 -G --data-urlencode 'input=[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:fn"
+    check_header "http-verbs: a function's 200 carries an entity tag" "tag:" -G --data-urlencode 'input=[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:fn"
+    check_header "http-verbs: a function's response is no-cache" "no-cache" -G --data-urlencode 'input=[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:fn"
+    check_header "http-verbs: an action's response is no-store" "no-store" -X POST -H "$HJ" --data-binary '[{"op":"body","value":"ok"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: the request method reaches the verb" "POST" -X POST -H "$HJ" --data-binary '[{"op":"method"}]' "$HB/v1/httpsmk:act"
+    # Refusals: what a verb may not set, with the writes it made.
+    for _S in 101 401 429 500 304 301 307 308 206 302; do
+      check_body "http-verbs: an action that sets status $_S is answered 500 invalid-verb-response" "invalid-verb-response" -X POST -H "$HJ" --data-binary "[{\"op\":\"set-status\",\"value\":$_S}]" "$HB/v1/httpsmk:act"
+    done
+    check_code "http-verbs: a refused status is a 500" 500 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":401}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: a function that sets 303 is refused" "invalid-verb-response" -G --data-urlencode 'input=[{"op":"set-status","value":303}]' "$HB/v1/httpsmk:fn"
+    check_body "http-verbs: a 204 with a body is refused" "invalid-verb-response" -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":204},{"op":"body","value":"x"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: a refused status is sticky, whatever the verb then sets" "invalid-verb-response" -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":101},{"op":"set-status","value":200}]' "$HB/v1/httpsmk:act"
+    for _H in Set-Cookie Content-Length Access-Control-Allow-Origin Strict-Transport-Security Refresh WWW-Authenticate ETag X-Accel-Redirect; do
+      check_body "http-verbs: a verb may not set $_H" "invalid-verb-response" -X POST -H "$HJ" --data-binary "[{\"op\":\"set-header\",\"name\":\"$_H\",\"value\":\"zz-9\"}]" "$HB/v1/httpsmk:act"
+    done
+    check_nbody "http-verbs: a refused header's value is not repeated in the refusal" "zz-9" -X POST -H "$HJ" --data-binary '[{"op":"set-header","name":"Set-Cookie","value":"zz-9"}]' "$HB/v1/httpsmk:act"
+    check_nbody "http-verbs: a header injected through a value never reaches the response" "injected=1" -D - -o /dev/null -X POST -H "$HJ" --data-binary '[{"op":"set-header","name":"Content-Language","value":"en\r\nSet-Cookie: injected=1"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: a function's Cache-Control may only add no-store or must-revalidate" "invalid-verb-response" -G --data-urlencode 'input=[{"op":"set-header","name":"Cache-Control","value":"public, max-age=60"}]' "$HB/v1/httpsmk:fn"
+    # Location: the vectors that redirect to another origin are refused, on a grant that admits redirects.
+    for _L in '//evil.example/' '/\\evil.example/' '/%5Cevil.example/' '/%2F%2Fevil.example/' '/.//evil.example/' 'https:evil.example' 'javascript:alert(1)' 'https://partner.example/cb'; do
+      _LJ="$(python3 -c 'import json,sys; print(json.dumps([{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":sys.argv[1]}]))' "$_L" 2>/dev/null)"
+      [ -n "$_LJ" ] && check_body "http-verbs: a Location of $_L is refused" "invalid-verb-response" -X POST -H "$HJ" --data-binary "$_LJ" "$HB/v1/httpsmk-red:act"
+    done
+    check_code "http-verbs: a same-origin Location with a 303 is served" 303 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":"/a/b"}]' "$HB/v1/httpsmk-red:act"
+    check_code "http-verbs: a 303 under the default grant (none) is refused" 500 -X POST -H "$HJ" --data-binary '[{"op":"set-status","value":303},{"op":"set-header","name":"Location","value":"/a/b"}]' "$HB/v1/httpsmk:act"
+    # Commit predicate: a status below 400 commits the verb's write, a status of 400 or more discards it.
+    check_code "http-verbs: deploy the commit probe -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-cm:act&kind=action&http=true"
+    check_code "http-verbs: an action that writes and answers 201" 201 -X POST -H "$HJ" --data-binary '[{"op":"set","value":"committed-9"},{"op":"set-status","value":201}]' "$HB/v1/httpsmk-cm:act"
+    check_body "http-verbs: a status below 400 commits the write" "committed-9" "$HB/v1/httpsmk-cm"
+    check_code "http-verbs: deploy the discard probe -> 201" 201 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-dc:act&kind=action&http=true"
+    check_code "http-verbs: an action that writes and answers 409" 409 -X POST -H "$HJ" --data-binary '[{"op":"set","value":"discarded-9"},{"op":"set-status","value":409}]' "$HB/v1/httpsmk-dc:act"
+    check_nbody "http-verbs: a status of 400 or more discards the write" "discarded-9" "$HB/v1/httpsmk-dc"
+    check_code "http-verbs: an undeclared request header is an error to the verb, not none" 200 -X POST -H "$HJ" --data-binary '[{"op":"header","name":"x-undeclared"}]' "$HB/v1/httpsmk:act"
+    check_body "http-verbs: ... and it names request_headers" "request_headers" -X POST -H "$HJ" --data-binary '[{"op":"header","name":"x-undeclared"}]' "$HB/v1/httpsmk:act"
+    check_code "http-verbs: a request header on the fixed deny cannot be declared" 400 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-deny:fn&kind=function&http=true&request_headers=authorization"
+    check_code "http-verbs: an HTTP verb may not declare a call to an action" 400 -X POST -H "$HM" --data-binary @"$HPROBE" "$HB/v1/modules?verb=httpsmk-call:fn&kind=function&http=true&calls=httpsmk:act"
+  fi
+  [ -n "${HHOST:-}" ] && { kill "$HHOST" 2>/dev/null; wait "$HHOST" 2>/dev/null; HHOST=; }
+fi
+# ---- END HTTP-shaped verbs ----------------------------------------------------------------------------
 
 # ---- Events: a verb publishes only on topics it has authority over, and every frame says who published it ----
 say "Events: publisher stamp and reserved names (restact#311)"

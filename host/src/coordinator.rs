@@ -54,6 +54,19 @@ use crate::store::{RegistrationRecord, Store};
 use crate::sync::LockExt;
 use crate::wasm_exec::InvokeError;
 
+/// One subscription's outcome in a topic claim ([`Coordinator::claim_subscription_fires_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// This node advanced the cursor and delivers.
+    Won,
+    /// This node advanced the cursor, but the topic was deleted after the event: it is skipped, and this node,
+    /// the only one that can say so, logs it. Only a transport with a shared log can report it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Refused,
+    /// A peer decided the pair, or the claim failed (fail closed).
+    Lost,
+}
+
 /// Coordinates object-write critical sections + schedule firing across the
 /// deployment. The single-node default is [`InProcessCoordinator`]; the clustered
 /// impl is the PostgreSQL backend (ADR-0050).
@@ -144,6 +157,17 @@ pub trait Coordinator: Send + Sync {
     /// (restact#691); the default claims one at a time.
     fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
         sub_ids.iter().map(|id| self.claim_subscription_fire(id, ev_seq)).collect()
+    }
+
+    /// [`Self::claim_subscription_fires`] for an event on `topic`, which also decides under the claim's own row
+    /// lock whether the topic was deleted after `ev_seq`: a subscription so refused still advances its cursor,
+    /// so no node delivers the pair later, and is reported [`Claim::Refused`] to the one node that advanced it.
+    /// Only PostgreSQL has a delete a peer can commit during the claim; the default has none.
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, _topic: &str) -> Vec<Claim> {
+        self.claim_subscription_fires(sub_ids, ev_seq)
+            .into_iter()
+            .map(|won| if won { Claim::Won } else { Claim::Lost })
+            .collect()
     }
 
     /// Signal peer nodes that the deployment record for `route` changed (a runtime
@@ -622,6 +646,10 @@ impl Coordinator for FileLockCoordinator {
 
     fn claim_subscription_fires(&self, sub_ids: &[&str], ev_seq: u64) -> Vec<bool> {
         self.inner.claim_subscription_fires(sub_ids, ev_seq)
+    }
+
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, topic: &str) -> Vec<Claim> {
+        self.inner.claim_subscription_fires_on(sub_ids, ev_seq, topic)
     }
 
     fn notify_registry_change(&self, route: &str) {

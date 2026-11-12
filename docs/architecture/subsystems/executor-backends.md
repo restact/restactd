@@ -12,6 +12,10 @@ sources:
   - path: host/src/pg/mod.rs
   - path: host/src/pg/store.rs
   - path: host/src/pg/coordinator.rs
+  - path: host/src/pg/shared.rs
+  - path: host/src/shared_state.rs
+  - path: host/src/webhook_replay.rs
+  - path: host/src/webhook_replay_fs.rs
   - path: spec/decisions/0019-process-isolation-backend.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
   - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
@@ -31,16 +35,25 @@ execution. Two implementations exist, and **every observable behavior must hold 
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
-  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
-  until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
+  requires another token until it has one), and the parent sends that set to the worker in
+  `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. An
+  HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
+  paragraph of [http-verbs](http-verbs.md). Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
-  the log's answer), because the worker's events carry no seq and cannot be ordered against the delete (ADR-0156).
-  It likewise drops those on a topic whose authorization floor is at or above `S0`, a sequence value the parent
-  reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the reservation fails), with one
-  seq-0 `gap` to the topic's live exact subscribers that can read it. The run's own `pending` commit counts, so an
-  isolated verb that changes a `prop:`-read property loses its events on that object (ADR-0158 D7, D10).
+  the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
+  log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
+  ordered against the delete (ADR-0156).
+  It likewise drops those on a topic whose authorization floor is at or above `S0` or cannot be read, where `S0` is a
+  sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
+  reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
+  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its events on
+  that object and on the objects whose floor it governs (ADR-0158 D7, D10).
+  On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
+  tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
+  A stream opened when the log head cannot be read is refused `503`.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
 (`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
@@ -89,3 +102,21 @@ file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_c
 Under process isolation the parent resolves the value once and passes it to every worker; a worker
 without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
 inside the worker, so the check at the call refuses with guest code `quota` before the commit.
+
+## The webhook replay guard (ADR-0161 D21)
+
+The guard sits behind `SharedState` (`webhook_claim`, `webhook_start`, `webhook_accept`,
+`webhook_release`, `webhook_replay_fill`) and follows the store type. `host/src/webhook_replay.rs` holds
+the shared rules: the holder token, the caps, and `ReplayTable`, the exact in-memory count. The owner's
+own cap is tested before the host's, and an identity already present answers before either.
+
+- **Mem:** a `ReplayTable` under a mutex. A pending claim never lapses; it ends with its outcome.
+- **Fs:** the same table plus `webhook-replay.log` (`host/src/webhook_replay_fs.rs`), loaded and
+  compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
+  Pending claims are not written, so a restart forgets them.
+- **PostgreSQL:** the `webhook_replay` table (migration 0019). Every time is the database's `now()`:
+  a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
+  finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
+  prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
+
+`reset` keeps the guard on every store, since forgetting accepted identities would reopen replay.

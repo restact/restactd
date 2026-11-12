@@ -4,8 +4,20 @@ name: 'HTTP-shaped verbs: configuration, deployment, responses and webhook verif
 sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
+  - path: host/src/http_verb/frame.rs
+  - path: host/src/http_verb/request.rs
+  - path: host/src/invoke.rs
+  - path: host/src/server/dispatch.rs
+  - path: host/src/wasm_exec.rs
+  - path: host/src/process_exec.rs
+  - path: host/src/worker.rs
+  - path: examples/http-probe/src/lib.rs
+  - path: host/src/http_verb/verify_deploy.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
+  - path: host/src/http_verb/webhook/account.rs
+  - path: host/src/http_verb/webhook/keys.rs
+  - path: host/src/openapi_doc.rs
   - path: host/src/management.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/manage.rs
@@ -27,7 +39,7 @@ Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICAT
 They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
+secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
@@ -51,8 +63,8 @@ as it was: the parameters are unknown and no config exists.
 `management::deploy_params` is the accepted deploy-parameter list: the core list, plus `http`,
 `request_headers`, `http_produces` and `redirects` when `http_verbs` is set, plus `verify` and
 `verify_secret` when webhooks are. The strict-parameter check refuses any other name, so a host
-without the token refuses them as unknown. While webhook verification is not built, `verify` is
-refused even when listed, so a receiver never deploys unverified.
+without the token refuses them as unknown, and the detail names the feature that would add the
+parameter.
 
 `http_verb::declaration` validates the four parameters and returns an `HttpDecl`, which is stored in
 `DeploymentRecord.http` and mirrored on `DeployedVerb` and `VerbInfo`:
@@ -69,7 +81,22 @@ refused even when listed, so a receiver never deploys unverified.
   checked in `wasm_exec/deploy.rs` with the other call-graph rules.
 
 A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
-deployment states it again, so omitting the parameters declares none.
+deployment states it again, so omitting the parameters declares none and draws a warning.
+
+`verify` and `verify_secret` are parsed by `http_verb::parse_verify` and resolved against the stored
+record by `management::resolve_verify`, inside the verb's critical section:
+
+- A verify-gated verb keeps its scheme, reference and whole `http` declaration when a profile
+  deployment omits `verify`; `verify=none` clears them, and that deployment declares `http` again or drops it with the warning. Only the owner sets, keeps or clears it
+  (`403` otherwise, on a deployment, `PUT :code` and a rollback).
+- `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
+- `http_verb::check_record` holds the record's invariants and runs from the commit in
+  `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
+  refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
+- `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
+  closures: the deployer's own read of the reference and the backend's resolve.
+
+The deploy response carries `warnings` (always) and the effective `http`.
 
 ## The stamp, the off switch and the release gate
 
@@ -83,6 +110,17 @@ registry's `requires` is always the union, which the one `requires` check in `in
 every path when `verb-http-handler` is not advertised. Discovery advertises the token exactly when
 `http_verbs` is `Some`, and `visible_descriptors` leaves out a verb whose `requires` holds an
 unadvertised token, which hides it from discovery, `/openapi.json` and `list_verbs`.
+
+Discovery and OpenAPI render the declaration (`discovery.rs`, `openapi_doc.rs`). `service.httpVerbs.requestHeaders`
+is the ceiling, sorted and with any denied name filtered out. A verb's descriptor carries `httpVerb`
+(`requestHeaders`, `produces` with the verb's own type first, `redirects`), lists `request` and `response`
+in `interfaces`, and reports the `-http-handler` world extending its base world (`plugin`,
+`plugin-object`, `plugin-object-compose-event`); any other base is reported unchanged. An OpenAPI
+operation lists the statuses its kind, redirect grant and, for an accessor, its name admit (`302` for a
+function, `303` for an action, never for an accessor; `201` only from `create`; `204` only from `create`,
+`update`, `set` and `delete`, as `response::check_status` does), gives `302` and `303` a `Location` header,
+and lists each declared request header as an optional header parameter except `Accept`, `Content-Type` and
+`Authorization`, which OpenAPI 3.1 ignores.
 
 Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, `WEBHOOK_VERIFICATION_READY`), both
 false, and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
@@ -130,7 +168,130 @@ detail names the rule and the field, never the value the verb supplied.
   has no body, `Location` comes only with `201`, `302` or `303`, and a `302` or `303` needs both a
   `Location` and a grant.
 
+## The root frame
+
+`Executor::invoke_http` is `invoke` plus an explicit `HttpEntry` (the method, and a cost account that
+defaults to the caller's label) and an `HttpOutcome` (status, header fields, content type, body)
+extracted afterwards. It runs the `invoke` path on each backend, so the refusals, the quota check and
+the debit are the ones `invoke` makes; the account changes the key they use, and the guest-log
+bucket's and the egress ledger's too. `frame.rs` holds the frame's state.
+
+Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
+kind, the operator's listed redirect origins, the verified webhook mark (reserved: the parent sends
+none until webhook verification fills it), the cost account (a typed `CostAccount`, which keys the
+quota ledger, the guest-log bucket, the egress ledger and the in-flight slot) and the pin, the SHA-256 of the whole resolved
+`DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
+from its environment. Before any guest code it computes the pin over the record its own store
+resolves; on a difference it runs and commits nothing and answers `superseded`, which the parent
+serves as `503 unavailable` with `Retry-After: 1` (`InvokeError::Superseded`, the one error that
+means the verb never ran; an error return releases the edge's claim). The worker returns the
+response its frame assembled as `WireResponse.http` (status, header pairs, content type). The parent
+never reads the status or an account from the reply: it checks `http` with `check_response` against
+the rules of the record it pinned, serves the checked fields, serves the pinned record's `produces`
+when the verb set no type, and publishes the worker's events only when that status is below 400. A
+breach is audited `webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`,
+drops the events and marks the request's outcome unknown (`mark_unknown_outcome`), so the edge
+accepts the claim with the unknown marker instead of releasing it, because the worker may have
+committed.
+
+In process the root frame's request is the entry, for every verb kind; every other frame, a
+lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
+thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
+or limit outcome wins over it. Each `response` setter is checked at the call
+through `response.rs` and stored on the frame (a repeat call replaces by name); a refused call is
+the sticky refusal, and its detail names the call and the rule. When the root returns, the whole
+response is checked once more (`HttpFrame::assemble`) and the stored status, header fields and
+content type reach `RequestContext`, the one place the edge reads; a trap, a guest error or a
+refusal writes nothing. A composed child's setters stay in the child's frame. A setter called by
+a verb deployed without `http=true` is refused naming the call and `http=true`. A verb that is not an HTTP verb answers `200` and its bytes.
+
+## The commit, events and composition
+
+`HostState::atomic` (`wasm_exec.rs`, `frame_atomic`) is the one per-frame predicate behind every
+buffered-write branch: the executor's consistency level asks for the atomic commit, or the frame
+belongs to a verb deployed with `http=true`. An HTTP frame therefore buffers its bound, shared and
+foreign writes, including `remove` and `remove-at`, whatever `RESTACT_CONSISTENCY` says, and
+commits them together when it returns. A frame whose stored status is 400 or more
+(`HttpFrame::discards_commit`) commits nothing, fires no hook and publishes nothing, and its body
+is still served. A trap or a returned error discards the same way.
+
+`event.publish` in an HTTP frame is checked at the call and appended to the frame's buffer. A frame
+that can publish reserves `S0` with `EventBus::dispatch_mark` and takes `deletion_mark` when it
+starts (`FrameMarks`). After a successful commit `ExecCtx::publish_frame_events` asks
+`late_verdicts` for each topic, in call order: a deleted topic's events are dropped, a topic whose
+`$policy` or `$owner` floor reached `S0` since is dropped with one sequence-0 `gap`, and the rest
+are published. A bus that cannot reserve dates the frame at 0, so marked topics fail closed. A
+capturing bus (an isolation worker) takes no marks and publishes as is, since the parent dates the
+run.
+
+An HTTP frame composes functions only. At run time a compose to an action, or one admitted only by
+a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if` in an HTTP frame
+is refused `unsupported-consistency` with a detail naming the HTTP verb, before any compare;
+`object-cas` stays advertised. From a function beneath the frame it is refused as a function's
+write.
+
+A frame that is not the entry's root and stored a status of 400 or more fails
+(`HttpFrame::failed_outcome`) with the draft's composition table: `400`, `415` and `422` are
+`invalid-input`, `403` `forbidden`, `404` and `410` `not-found`, `409` `conflict`, and the message
+names the status. The four codes are guest-raisable, so they pass the host-code gate. A status below
+400 returns the body, a composed `302` included, and the header fields and content type are dropped.
+A hook, schedule or subscription firing runs its verb as such a root (the synthetic request), so the
+same failure is its recorded outcome (`lastError.code`, the hook's `not fired` line) in process and
+under isolation.
+
+## The edge
+
+A `:verb` route whose deployed verb has an `http` declaration, on a host with `http_verbs` set, takes
+`invoke::invoke_http_function` (`GET`) or `invoke_http_action` (`POST`); every other verb keeps the
+plain path unchanged. `Prefer: respond-async` is ignored for an HTTP verb. The request context
+carries the operator's listed redirect origins, which `frame_rules` hands every frame's `Location`
+check.
+
+Accessor dispatch (`server/dispatch.rs`) takes the same two functions for an HTTP verb, passing the
+request's own method (`PUT`, `PATCH`, `DELETE`, `POST` or `GET`) as the entry's, so the accessor sees
+it from `request.method()`, in process and across `WireRequest.http_entry`. The verb's status and
+header fields are the data-plane response, under the accessor subset of the status table, and a
+status of 400 or more discards the commit, so the object stays unchanged.
+
+Request header fields are extracted once, at the seam after the record resolves and before the verb runs
+(`http_verb/request.rs::extract`). A route entry carries the raw `HeaderMap` with the server's effective
+ceiling and deny (`invoke::route_entry`); `HttpEntry::extracted` selects the declared pairs, trimmed, and
+refuses a bad byte or a repeated field with `400`, and a name outside the ceiling or on the deny with `501`
+(the deny's detail does not name the field). In process the engine does this in `invoke_entered`; under
+isolation the parent does it in `HttpRun::new` and ships the pairs in `WireHttpEntry.fields`, which the worker
+does not filter again, since the pin fixes the record. Both run it only for a caller the verb's execute policy
+admits and a method that matches the kind, so a refusal never discloses a declaration. The entry kind decides
+who may carry fields: only `EntryKind::Route` does; an accessor entry and the MCP facet's entry never extract,
+and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pairs and every other frame none;
+`HttpFrame::call_header` answers a declared name from them and any other name with an `invalid-input` that names
+the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
+ceiling no longer holds.
+
+The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
+`http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it
+with the draft's envelope; refusals are unmarked.
+
+`http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
+`Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
+`Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:
+Authorization` followed by the verb's declared request header names; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
+SHA-256 of the length-prefixed media type, content language, built disposition and body, and
+`If-None-Match` and `If-Match` are evaluated only then. The output hardening runs last: when it forces
+`attachment` the disposition is rebuilt as `attachment` with the verb's file name. The CORS layer
+exposes `Content-Disposition` beside `Location` on every response.
+
+An action under an `Idempotency-Key` holds its claim in the blocking closure, beside the in-flight
+slot and the wasm permit (ADR-0161 D21). The stored envelope opens with a format byte: `2` is a
+response (status, media type, built header fields, body), stored only below `400`; `3` marks an
+unknown outcome. Anything else, including a legacy envelope on an HTTP route, answers `500 internal`
+and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
+worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
+marker: a resend answers `409 conflict` and the verb does not run again.
+
 ## Webhook schemes and the MAC
+
+A delivery is anonymous until its signature verifies, so under authentication it holds the anonymous shares of the
+request slots and the body budget from its arrival until its response head (ADR-0170); a full share answers it `429`.
 
 `host/src/http_verb/webhook/schemes.rs` is pure: it knows no executor, store or secrets backend,
 so the whole check is unit-testable against the registry's vectors.
@@ -147,3 +308,26 @@ so the whole check is unit-testable against the registry's vectors.
 
 A repeated or non-text field is malformed. A signature of a bad form inside a header that
 carries the element (Stripe `v1`, Standard Webhooks `v1`) never matches and ends as a mismatch.
+
+## The webhook key cache
+
+`host/src/http_verb/webhook/keys.rs` is the one place a verify key is resolved from the secrets mount
+(ADR-0161 D17). `serve()` passes the configured backend through `keys::wrap_for_boot` once and hands the
+wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds the cache (`None` with no
+secrets mount).
+
+- A key serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
+- A signature mismatch on a key more than 5 seconds old may force one refresh. A refresh whose resolve fails
+  answers a mismatch and spends the same 5-second window as a failed lookup (one memory covers both), so a down
+  backend costs one call per reference per window; the cached key keeps serving until its 30 seconds run out.
+- Resolves are single-flight per reference, run on the blocking pool detached from the request (a dropped request
+  leaves its permit with the resolve and still fills the cache), take one of four host-wide permits, and at most
+  one is in flight per owner. A second reference of a busy owner, and a refresh whose owner already has a resolve
+  in flight or that finds no free permit, are refused at once as rate-limited; a lookup from another owner waits
+  for a permit.
+- Invalidation: `secrets::InvalidatingBackend` drops the reference's entry (key and remembered failure) after
+  every `put` and `delete` through the wrapped backend, and marks a resolve already in flight so its value is
+  neither cached nor served: its waiters, including a lookup or refresh that joined after the write, go round
+  once more on a fresh resolve. The mount's data-plane writes are the only writers in the server process. A write
+  made in another process is covered by the 30-second lifetime. An expired entry is dropped when a lookup meets
+  it, and a once-a-minute task sweeps the rest.

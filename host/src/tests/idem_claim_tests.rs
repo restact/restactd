@@ -730,6 +730,17 @@ mod key_cap {
     }
 
     #[tokio::test]
+    async fn a_repeated_key_field_is_refused_and_the_verb_does_not_run() {
+        let (st, runs) = counting_state();
+        let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-2")]).await;
+        assert_refused(s, &b);
+        let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-1"), ("prefer", "respond-async")]).await;
+        assert_refused(s, &b);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(matches!(st.shared.idem_claim(&ck("alice", "k-1")), IdemOutcome::Claimed), "a refused request left a claim");
+    }
+
+    #[tokio::test]
     async fn the_cap_counts_bytes_not_characters() {
         let (st, runs) = counting_state();
         // 128 two-byte characters is 128 chars but 256 bytes.
@@ -737,12 +748,13 @@ mod key_cap {
         assert_eq!(over.len(), LIMIT + 1);
         let (s, b) = post(&st, "alice", over.as_bytes()).await;
         assert_refused(s, &b);
+        assert!(b.contains("longer than 255 bytes"), "the length rule, not the character rule, must refuse it: {b}");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
-        // Positive control: 127 two-byte characters plus one ASCII byte is exactly 255 bytes.
-        let at = format!("{}k", "\u{e9}".repeat(127));
-        assert_eq!(at.len(), LIMIT);
+        // Positive control: an ASCII key of exactly 255 bytes is within the limit (a multibyte key is
+        // refused for its characters, not its length).
+        let at = "k".repeat(LIMIT);
         let (s, b) = post(&st, "alice", at.as_bytes()).await;
-        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "a 255-byte multibyte key is within the limit: {b}");
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "a 255-byte key is within the limit: {b}");
     }
 
     #[tokio::test]
@@ -805,5 +817,234 @@ mod key_cap {
         // Positive control: a 255-byte key from an anonymous caller is ignored and the action runs.
         let (s, b) = post_with(&st, None, "k".repeat(LIMIT).as_bytes(), &[]).await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
+    }
+
+    /// A key that is not visible ASCII is not a valid Structured Field String, so it is refused rather
+    /// than dropped (a dropped key lets the client's retry run the action twice).
+    #[tokio::test]
+    async fn a_key_that_is_not_ascii_is_refused_and_the_verb_does_not_run() {
+        let (st, runs) = counting_state();
+        let cases: [(&str, &[u8]); 3] = [
+            ("utf-8", "caf\u{e9}-1".as_bytes()),
+            ("obs-text byte", b"k\xe9y-1"),
+            ("tab", b"k\ty-1"),
+        ];
+        for (what, key) in cases {
+            let (s, b) = post(&st, "alice", key).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "a {what} key must be refused 400, not ignored: {b}");
+            assert!(b.contains("invalid-input"), "{what}: problem type invalid-input: {b}");
+            assert!(b.to_lowercase().contains("idempotency-key"), "{what}: the message must name the header: {b}");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the verb ran for a refused request");
+        // Positive control: a visible-ASCII key runs and replays.
+        let (s, b) = post(&st, "alice", b"plain-1").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_non_ascii_key_leaves_no_claim_and_a_repeat_is_refused_again() {
+        let (st, runs) = counting_state();
+        let key = "caf\u{e9}";
+        for _ in 0..2 {
+            let (s, b) = post(&st, "alice", key.as_bytes()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        }
+        assert!(matches!(st.shared.idem_claim(&ck("alice", key)), IdemOutcome::Claimed), "the refused request left a claim behind");
+        st.shared.idem_release(&ck("alice", key));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_non_ascii_key_is_refused_in_async_mode_and_starts_no_operation() {
+        let (st, runs) = counting_state();
+        let (s, b) = post_with(&st, Some("alice"), "caf\u{e9}".as_bytes(), &[("prefer", "respond-async")]).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert!(b.contains("invalid-input") && b.to_lowercase().contains("idempotency-key"), "{b}");
+        let (_, l) = call_get(&st, "alice", "/operations").await;
+        assert!(!l.contains("operations/"), "a refused async request created an operation: {l}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the action ran");
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_caller_under_auth_is_refused_for_a_non_ascii_key() {
+        let (st, runs) = counting_state();
+        let (s, b) = post_with(&st, None, "caf\u{e9}".as_bytes(), &[]).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert!(b.contains("invalid-input"), "{b}");
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+}
+
+// ---- a respond-async POST honors Idempotency-Key like the synchronous path ----
+
+mod async_key {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Two keyed-action routes backed by a native counter that parks briefly, so the operation stays
+    /// in flight while a repeat arrives.
+    fn counting_state() -> (Arc<AppState>, Arc<AtomicUsize>) {
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
+        let runs = Arc::new(AtomicUsize::new(0));
+        for route in ["idem:a", "idem:b"] {
+            let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+            let c = runs.clone();
+            let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes())
+            });
+            exec.register_native_verb(route, spec, h);
+        }
+        (crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default()), runs)
+    }
+
+    /// (status, Location, body) of an async POST.
+    async fn post_async(st: &Arc<AppState>, who: &str, route: &str, key: Option<&str>) -> (StatusCode, Option<String>, String) {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/{route}"))
+            .header("prefer", "respond-async")
+            .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
+        if let Some(k) = key {
+            b = b.header("idempotency-key", k);
+        }
+        let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        let loc = resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, loc, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn op_count(st: &Arc<AppState>, who: &str) -> usize {
+        let (s, b) = call_get(st, who, "/operations").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        b.matches("operations/").count()
+    }
+
+    async fn settled(st: &Arc<AppState>, who: &str, loc: &str) {
+        let t = Instant::now();
+        loop {
+            let (s, b) = call_get(st, who, loc).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            if b.contains("\"done\":true") {
+                return;
+            }
+            assert!(t.elapsed() < DEADLINE, "the operation never settled: {b}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeat_with_the_same_key_returns_the_original_202_and_starts_no_second_operation() {
+        let (st, runs) = counting_state();
+        let (s1, l1, b1) = post_async(&st, "alice", "idem:a", Some("ak-1")).await;
+        assert_eq!(s1, StatusCode::ACCEPTED, "{b1}");
+        let l1 = l1.expect("Location on the 202");
+        // Repeat while the first is still running, then once it has settled: both replay the original.
+        let (s2, l2, b2) = post_async(&st, "alice", "idem:a", Some("ak-1")).await;
+        assert_eq!((s2, l2.as_deref(), b2.as_str()), (StatusCode::ACCEPTED, Some(l1.as_str()), b1.as_str()), "in-flight repeat must replay the original 202");
+        settled(&st, "alice", &l1).await;
+        let (s3, l3, b3) = post_async(&st, "alice", "idem:a", Some("ak-1")).await;
+        assert_eq!((s3, l3.as_deref(), b3.as_str()), (StatusCode::ACCEPTED, Some(l1.as_str()), b1.as_str()), "a settled repeat must replay the original 202");
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the repeat started a second run");
+        assert_eq!(op_count(&st, "alice").await, 1, "the repeat created a second operation");
+    }
+
+    #[tokio::test]
+    async fn concurrent_repeats_start_exactly_one_operation() {
+        let (st, runs) = counting_state();
+        let mut hs = Vec::new();
+        for _ in 0..8 {
+            let st = st.clone();
+            hs.push(tokio::spawn(async move { post_async(&st, "alice", "idem:a", Some("ak-race")).await }));
+        }
+        let mut locs = std::collections::BTreeSet::new();
+        for h in hs {
+            let (s, l, b) = h.await.unwrap();
+            // The winner is 202; a loser replays the 202 or is refused 409 while the claim is pending.
+            assert!(s == StatusCode::ACCEPTED || s == StatusCode::CONFLICT, "{s}: {b}");
+            if s == StatusCode::ACCEPTED {
+                locs.insert(l.expect("Location on a 202"));
+            }
+        }
+        assert_eq!(locs.len(), 1, "concurrent repeats must name one operation: {locs:?}");
+        settled(&st, "alice", locs.iter().next().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "a concurrent repeat started a second run");
+        assert_eq!(op_count(&st, "alice").await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_key_on_another_route_or_for_another_caller_is_a_different_key() {
+        let (st, runs) = counting_state();
+        let (s, la, _) = post_async(&st, "alice", "idem:a", Some("ak-2")).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        let (s, lb, _) = post_async(&st, "alice", "idem:b", Some("ak-2")).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        let (s, lbob, _) = post_async(&st, "bob", "idem:a", Some("ak-2")).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        assert!(la != lb && la != lbob && lb != lbob, "each (caller, route) pair gets its own operation: {la:?} {lb:?} {lbob:?}");
+        settled(&st, "alice", la.as_deref().unwrap()).await;
+        settled(&st, "alice", lb.as_deref().unwrap()).await;
+        settled(&st, "bob", lbob.as_deref().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    /// Without a key, two async POSTs are two operations (the key is what makes a repeat a replay).
+    #[tokio::test]
+    async fn without_a_key_each_async_post_starts_its_own_operation() {
+        let (st, runs) = counting_state();
+        let (_, l1, _) = post_async(&st, "alice", "idem:a", None).await;
+        let (_, l2, _) = post_async(&st, "alice", "idem:a", None).await;
+        assert_ne!(l1, l2);
+        settled(&st, "alice", l1.as_deref().unwrap()).await;
+        settled(&st, "alice", l2.as_deref().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// The key's scope is (caller, route, key) whatever the mode: a key settled by a synchronous call
+    /// replays its result to a `respond-async` request, and a key settled by an async start replays
+    /// the 202 to a synchronous one.
+    #[tokio::test]
+    async fn a_key_is_shared_by_both_modes() {
+        let (st, runs) = counting_state();
+        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("sh-1"), "").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
+        let (s, _, b) = post_async(&st, "alice", "idem:a", Some("sh-1")).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "an async request must replay the sync result");
+        let (s, l, b1) = post_async(&st, "alice", "idem:b", Some("sh-2")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b1}");
+        let (s, b2) = call_as(&st, "alice", "POST", "/v1/idem:b", Some("sh-2"), "").await;
+        assert_eq!((s, b2.as_str()), (StatusCode::ACCEPTED, b1.as_str()), "a sync request must replay the 202");
+        settled(&st, "alice", l.as_deref().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A keyed async start refused for capacity frees its claim: the retry with the same key is
+    /// admitted rather than answered 409 behind a claim nothing will ever settle.
+    #[tokio::test]
+    async fn a_keyed_async_start_refused_for_capacity_frees_its_claim() {
+        let (st, runs) = counting_state();
+        let mut ids = Vec::new();
+        while let crate::shared_state::OpCreate::Created(id) = st.shared.op_create("alice") {
+            ids.push(id);
+        }
+        let (s, _, b) = post_async(&st, "alice", "idem:a", Some("cap-1")).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+        st.shared.op_settle(&ids[0], Ok(Vec::new()));
+        let (s, l, b) = post_async(&st, "alice", "idem:a", Some("cap-1")).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "the refused start left its key claimed: {b}");
+        settled(&st, "alice", l.as_deref().unwrap()).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// A sync run's stored result is not an async replay: the async decoder leaves a sync record alone.
+    #[tokio::test]
+    async fn a_key_settled_by_a_synchronous_call_still_replays_synchronously() {
+        let (st, runs) = counting_state();
+        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("ak-3"), "").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
+        let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("ak-3"), "").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

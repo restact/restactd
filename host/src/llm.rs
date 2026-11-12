@@ -74,6 +74,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::auth::Principal;
+use crate::http_verb::webhook::account::CostAccount;
 use crate::budget;
 use crate::egress::{
     self, EgressConfig, EgressError, MediatedResponse, Prepared, Scrubber, SplicedRequest,
@@ -212,10 +213,24 @@ pub(crate) struct CompletionResponse {
 /// runs only once that cap has already admitted the call, and its own
 /// `LLM_CALLS_EXCEEDED` constant exists so the caller and this module agree
 /// on one cap value.
+#[cfg(test)]
 pub(crate) fn complete(
     ctx: &ExecCtx,
     principal: &Principal,
     billed_principal: &Principal,
+    verb: &str,
+    req: CompletionRequest,
+) -> Result<CompletionResponse, LlmError> {
+    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req)
+}
+
+/// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
+/// reservation stays with the billed principal.
+pub(crate) fn complete_for(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    billed_principal: &Principal,
+    account: &CostAccount,
     verb: &str,
     req: CompletionRequest,
 ) -> Result<CompletionResponse, LlmError> {
@@ -232,7 +247,7 @@ pub(crate) fn complete(
     };
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, verb, &req, &mut out);
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, &mut out);
     let DispatchOut { plane, provider } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
@@ -243,7 +258,7 @@ pub(crate) fn complete(
         requested_model.as_deref(),
         &outcome,
     );
-    meter(ctx, billed_principal, &outcome);
+    meter(ctx, account, &outcome);
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
@@ -436,11 +451,13 @@ struct DispatchOut {
     provider: Option<&'static str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     ctx: &ExecCtx,
     cfg: &EgressConfig,
     principal: &Principal,
     billed_principal: &Principal,
+    account: &CostAccount,
     verb: &str,
     req: &CompletionRequest,
     out: &mut DispatchOut,
@@ -475,7 +492,9 @@ fn dispatch(
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
-    let record = ctx.read_object(&req.connector, principal).ok_or_else(|| {
+    let record = ctx.read_object_checked(&req.connector, principal).map_err(|_| {
+        EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
+    })?.ok_or_else(|| {
         EgressError::new(
             egress::EGRESS_DENIED,
             format!(
@@ -552,7 +571,7 @@ fn dispatch(
     };
     // D6: the caller's own egress quota, checked BEFORE the call — the SAME
     // ledger a mediated HTTP call debits (Tier 0, ADR-0095 D5's table).
-    if let Some(hit) = ctx.quotas().egress_exceeded(billed_principal.label()) {
+    if let Some(hit) = ctx.quotas().egress_exceeded_account(account) {
         return Err(EgressError::new(
             egress::QUOTA,
             format!("{}; rule quota", hit.detail()),
@@ -650,7 +669,8 @@ fn dispatch(
         let values = match egress::resolve_secret_refs(
             ctx.secrets_mount_pattern(),
             ctx.secrets_backend(),
-            |path, princ| ctx.read_object(path, princ),
+            // A secret read fault refuses the splice (fail closed), reported as the same denial as absent.
+            |path, princ| ctx.read_object_checked(path, princ).ok().flatten(),
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,
@@ -771,13 +791,13 @@ fn dispatch(
 /// per-tenant quota ledger a mediated HTTP call does — `ExecCtx::quotas()` is
 /// the identical `Arc<Quotas>` `AppState::exec`'s own `quota_debit_egress`
 /// trait method delegates to.
-fn meter(ctx: &ExecCtx, principal: &Principal, outcome: &Result<MediatedResponse, LlmError>) {
+fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse, LlmError>) {
     let m = match outcome {
         Ok(r) => r.metering.clone(),
         Err(e) => e.metering.clone(),
     };
-    ctx.quotas().debit_egress(
-        principal.label(),
+    ctx.quotas().debit_egress_account(
+        account,
         m.bytes_in.saturating_add(m.bytes_out),
         m.wall_ms,
     );
@@ -1695,6 +1715,31 @@ mod tests {
         assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
         assert!(err.detail.contains("could not be read"), "{}", err.detail);
         assert!(listener.requests().is_empty(), "nothing was sent");
+    }
+
+    /// A store fault on any early read of the connector record is `unavailable`, never the
+    /// "no connector readable" denial that an absent record gets.
+    #[test]
+    fn a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied() {
+        use crate::tests::fault_store_tests::FaultStore;
+        let mut unavailable = 0;
+        for n in 1..=3 {
+            let listener = Listener::start(ok_reply(r#"{}"#));
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);
+            store.fail_get_attrs_nth(CONN, n);
+            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
+            if store.injected() >= 1 {
+                // The own-policy lookup has no error channel and fails closed as ungoverned.
+                if err.code == "unavailable" {
+                    assert_eq!(err.status(), 503u16, "read {n}: {}", err.detail);
+                    unavailable += 1;
+                } else {
+                    assert_eq!(err.code, "egress-connector-ungoverned", "read {n}: {}", err.detail);
+                }
+            }
+        }
+        assert!(unavailable >= 2, "the record read and the owner read must both answer unavailable, got {unavailable}");
     }
 
     // ---- (1) the happy path: credential spliced, appears nowhere ----------
@@ -3114,7 +3159,7 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut out = DispatchOut::default();
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut out)
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8: assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,

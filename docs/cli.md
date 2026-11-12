@@ -71,12 +71,18 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 | `--exec public\|owner` | Who may invoke the verb. The default is `owner`. |
 | `--deny CAP` | Withhold a capability: `object`, `compose`, `event` or `llm`. Repeatable. |
 | `--fuel N`, `--mem-mb N`, `--wall-ms N` | Per-call limits. |
-| `--runs-as owner` | Run with the owner's authority. |
+| `--runs-as owner\|caller` | Run with the owner's authority, or the caller's (the default). |
+| `--http` | Declare an HTTP-shaped verb. The server must advertise `verb-http-handler`, else exit 3 naming it. |
+| `--request-header NAME` | A request header the HTTP verb reads. Repeat it; sent as one comma list. Needs `--http`. |
+| `--http-produces TYPE` | A media type the HTTP verb answers in. One per flag, repeatable; sent as one comma list. Needs `--http`. |
+| `--redirects none\|same-origin\|listed-origins` | Where the HTTP verb may redirect. Needs `--http`. |
 | `--lib FILE` | Put a library file in front of a `.js` or `.py` source. Repeatable; each file is followed by a newline. |
 | `--update` | Replace the code of an existing verb. |
 | `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
 
-`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--runs-as`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written.
+`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--redirects`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written. A deploy that returns `warnings` prints each as a `warning:` line on stderr (not with `--json`, whose `result` carries them).
+
+A deploy sends its options in the request target, and a target over 65,534 bytes (the host address counts) is refused before the deploy is sent, with exit 2. The message gives the size and names the largest field, usually `input_schema` or `output_schema`; shorten that field. Each byte outside `A-Z a-z 0-9 . _ ~ -` counts three once encoded.
 
 ### Call
 
@@ -86,7 +92,13 @@ restact call notes/todo:save --input '{"text":"call Sam"}'
 restact call greeter:hello -o greeting.txt
 ```
 
-The method comes from the server's discovery document, matched against the route the way a client would. A host lists a verb in discovery only to a caller who may read or invoke it, so a route missing from the listing may still be deployed. For such a route the command sends a credential-free `OPTIONS` and reads `Allow`: `GET` means a function and `POST` an action, and the call then goes out with your token, so a caller who may not use the verb gets the host's own 401 or 403 (exit 4). A 404 to the probe is a not-found failure (exit 1). When the probe gives no single kind (a 405, 501 or an `Allow` naming both) or discovery lists the route with conflicting kinds, the command stops with exit 2 and asks for `--get` or `--post`; either flag skips the probe. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers, and `-o FILE` writes the response body to a file.
+The method comes from the server's discovery document, matched against the route the way a client would. A host lists a verb in discovery only to a caller who may read or invoke it, so a route missing from the listing may still be deployed. For such a route the command sends a credential-free `OPTIONS` and reads `Allow`: `GET` means a function and `POST` an action, and the call then goes out with your token, so a caller who may not use the verb gets the host's own 401 or 403 (exit 4). A 404 to the probe is a not-found failure (exit 1). When the probe gives no single kind (a 405, 501 or an `Allow` naming both) or discovery lists the route with conflicting kinds, the command stops with exit 2 and asks for `--get` or `--post`; either flag skips the probe. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers (a `--header` for either alongside its flag is refused with exit 2), and `-o FILE` writes the response body to a file.
+
+`--header NAME=VALUE` (repeatable) sends a request header. When discovery lists the verb, only the names its `httpVerb.requestHeaders` declares are accepted (any letter case); another name is refused with exit 2, naming the declared list, and nothing is sent. `--get` and `--post` do not change that. For a verb discovery does not list, the header is sent as given. `Authorization`, `Proxy-Authorization` and `Cookie` are refused locally (exit 2): the command sends its own token. So are the framing fields `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `TE`, `Upgrade`, `Expect` and `Trailer`, and a name given twice, since each field goes out once. `--header content-type=...` replaces the type the input implies; `--header accept` or `--header idempotency-key` together with `--accept` or `--idempotency-key` is exit 2 naming both.
+
+A `201`, or a `302` from a function or a `303` from an action whose discovery entry has `httpVerb` with `redirects` other than `none`, carrying a `Location`, is a success (exit 0): the `Location` goes to stderr as `Location: ...`, and `--json` adds a `location` member. The command never follows it. A `302` or `303` without a `Location`, or from any other verb, is still exit 1. The entry is read after the answer arrives, so `--get`, `--post` and `--header` change nothing about the outcome.
+
+Whose error a failed call is: the verb's own only when discovery gives the verb an `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422, and the response's media type is in `httpVerb.produces`. Then stderr reads `the verb answered NNN: <body>`, with the body cut at 1024 characters and marked `(truncated)`; in `--json` the same text is the error's `message` and there is no `problem` member. Any other failure, such as a proxy's `502` or the host's own `401`, keeps its `HTTP NNN` text.
 
 When the server answers a `get` or `list` accessor deploy with a `Restact-Warning` header (its `execute` policy is narrower than the read it fronts, which does not make it a read boundary), the command prints a `warning:` line on stderr; stdout and the exit status are unchanged. With `--json`, the document gains a `warnings` array of `{"code": "accessor-read-boundary", "verb": "get"|"list", "target": "object"|"instance"}`. Only members the client knows are kept, rebuilt from fixed text. `restact put` prints the same line for a verb policy write, such as `restact put 'notes/{id}:get/policy'`. See [HTTP API](http-api.md#deploy-a-verb).
 

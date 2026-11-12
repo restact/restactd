@@ -1419,7 +1419,7 @@ default open with their M2/M7 meaning:
 |---|---|
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
-| `deploy_verb` `runs_as`/`invoker`/`exec`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
+| `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
@@ -1802,7 +1802,8 @@ MCP schema.
   (after `__path` is removed); a missing `input`, or any other key, is `invalid_params` naming it.
   Arguments are never dropped silently. The generic `invoke_verb` tools are unchanged.
 - **Output.** An object-rooted `outputSchema` becomes the tool's `outputSchema`; any other declared
-  one gives none (wrapping would change the result shape clients read).
+  one gives none (wrapping would change the result shape clients read). An HTTP verb is the exception:
+  its declared output becomes the schema of the `body` member of the result envelope (D32).
 - **`deploy_verb`.** Takes `input_schema`/`output_schema` (any JSON Schema value; the host
   validates). They count as options (D23): on an existing route they force an options redeploy,
   which needs `verb-private-default`. A host without `verb-schemas` is refused with a tool error
@@ -1832,15 +1833,14 @@ a discovery request that carries no bearer. A discovery request that does carry 
 probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
 failure naming the status and `Location`, with the "configure the https URL" advice when an
 `http` target points at `https`. A `302`/`303` from
-`invoke_verb` or a verb tool renders as a success (`structuredContent` `{status, location,
+`invoke_verb` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
 contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/v1/` target, no
 `resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
 given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
 accepts.
 
-Known gap: a verb tool with a declared `outputSchema` still gets the 302/303 success
-`structuredContent` `{status, location, contentType}`, which does not match that schema. The
-bridge task of the verb-redirect program decides how to render it.
+An HTTP verb's redirect is the envelope of D32 instead. A plain verb's tool keeps the object
+`outputSchema` it declared or the OpenAPI document gave, which its redirect success does not match.
 
 ### D31 — results by media type (ADR-0153, #1171)
 
@@ -1864,6 +1864,80 @@ tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`too
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, are unchanged.
+
+### D32 — HTTP verbs: the result envelope, whose error it is, deploy parameters (ADR-0161 Channel reach)
+
+A verb whose discovery entry carries `httpVerb` answers a status, headers and a body, so the bridge
+renders it differently from a plain verb, which keeps D8 and D31 unchanged.
+
+- **Envelope.** The tool's `outputSchema` is `{status: integer, location?: string, body?: S}` with
+  `status` required; `S` is the verb's declared output schema of any root type (its `$ref`s moved under
+  `/properties/body`), or any value. `structuredContent` is that envelope on every answer the verb itself gave, success or error, including a non-object body refused by the rule below. `status` is the status
+  the bridge received, never read from the body. `body` is the parsed JSON, or the text of a text body;
+  a binary body stays in its content block and has no `body`. A `204`, and a `201` or `202` without a
+  body, are `{status: N}` and succeed.
+- **Text.** The first block reads "the verb answered NNN", then "; Location: <value>", marked
+  "(cross-origin; not followed)" when the `Location` is on another origin, then the body as D31 renders
+  it. A same-origin `/v1/` `Location` adds the `get_object` hint of D30. The status, `Location` and
+  content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
+- **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
+  them, are successes and never followed. Any other `3xx` is a tool error naming the status and `Location`, as D30 describes for a plain verb.
+- **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
+  envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
+  and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a
+  bare 400 from the HTTP stack, a proxy's 502, a problem document. The command line decides the same
+  way, from `restact::http_verb`; the bridge keeps no second copy.
+- **Declared object output.** ADR-0137 D8's rule holds for `body`: a declared object output and a body
+  that is not an object is a tool error. It keeps the envelope's `status` and `Location` (the verb
+  answered, and may have written) and leaves out `body`, so the result still validates.
+- **Error bodies.** The host's error body is read up to 64 KiB; a longer one is cut and the result says
+  so (`(truncated at 64 KiB)`, `_meta["restact/http-response"].truncated`).
+- **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
+  `POST /v1/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
+  nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
+  carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
+  list clears one, and `http: false` is the only way to drop the declaration and sends none of the
+  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
+  only. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
+  merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
+  A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
+  discovery lists first.
+- **Header ceiling.** A tool whose declared request-header names are not all within the host's
+  `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
+  that advertises no ceiling gets no annotation.
+
+### D33 — Verify-gated verbs: reachable only by a signed delivery (ADR-0161 D22, Channel reach)
+
+A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret reference never
+appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
+discovery as the one source for "gated" and keeps no list of its own.
+
+- **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `invoke_verb` refuses
+  it as a tool error containing "signed deliveries only", before any request to the route.
+  `get_verb` and the deploy result carry `reachable: "signed deliveries only"` in `structuredContent`
+  and the text, and the deploy text gives no `invoke_verb` recipe or tool name; its `structuredContent`
+  has no `tool` either (the exception to D9). A deploy decides from the host's answer (the `http.verify`
+  of the `201` body), and from what was asked only when the body carries no `http`. A code or options
+  redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. Every
+  success answer shows a gate's scheme only: `host.http.verify` in a deploy answer is cut to `{scheme}`.
+  A refused secret check can name the reference, and only its owner reaches that check.
+- **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
+  (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
+  sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
+  Naming a scheme on a **create** also sends `exec=public` and `llm=deny` unless given: the host
+  refuses a signed receiver that is not public to execute or that holds `llm`. A webhook sender calls
+  anonymously (D22) and the signature check is its authentication. This is the one place a call
+  without `RESTACT_MCP_ALLOW_VERB_ADMIN` sets `execute`; a redeploy never sends either default, so an
+  existing verb is not widened (a verb that is not yet public gets the host's refusal, and a verb admin
+  answers it with an explicit `exec`).
+- **Gates.** `verify: "none"` removes the signature check, so it needs
+  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
+  The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
+  owner without `runs_as`) come back as tool errors carrying the host's detail, like any other refusal.
+  Clearing the gate never carries the descriptor's `runs_as=owner` over, so that last rule can fire.
+  Re-keying an owner-run gated verb (a new `verify_secret`) needs no verb admin: it does not widen
+  `execute`, and a code redeploy under `RESTACT_MCP_ALLOW_DEPLOY` already runs the deployer's code as the
+  owner.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 

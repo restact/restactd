@@ -112,7 +112,7 @@ RouteContext {              // #[non_exhaustive]
     method: String, path: String, query: String,
     headers: Vec<(String, String)>,   // names lowercased; use rc.header("user-agent")
     body: Vec<u8>,
-}
+}                           // the body counts against the host's request-body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, and for an anonymous caller under authentication the anonymous share, `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`) while the handler runs; a full budget → `503`, a full share → `429`, before it is called
 rc.caller() -> &Principal           // the host-verified caller (anonymous with no credential)
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style

@@ -542,6 +542,16 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
             );
         }
     }
+    // The header ceiling (ADR-0161 D24), sorted, with any denied name filtered so a header
+    // authentication reads is never advertised. `webhookSchemes` joins with webhook verification.
+    if let Some(cfg) = &state.http_verbs {
+        let mut ceiling: Vec<&String> = cfg.ceiling.iter().filter(|n| !cfg.deny.contains(n.as_str())).collect();
+        ceiling.sort();
+        ceiling.dedup();
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("httpVerbs".to_string(), serde_json::json!({ "requestHeaders": ceiling }));
+        }
+    }
     // ADR-0109 D12: `serviceConfig.delegation`, present only with the token.
     // The values are the constants the grants and exchange handlers clamp
     // against, so the advertisement cannot drift from the behavior.
@@ -648,6 +658,7 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // `identity` is ambient, not part of the gated world taxonomy — like `host`
     // it does not appear in the object/compose world names. It only distinguishes
     // a leaf verb that imports nothing else (`plugin-identity` vs bare `plugin`).
+    let mut interfaces = interfaces;
     let has_identity = interfaces.iter().any(|i| i == "rest-act:plugin/identity");
     // MIN-11: the `event` worlds were never reported. A verb granted `event` targets
     // a `…-event` world; in the taxonomy (and the x-restact schema enum) the event
@@ -667,6 +678,24 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             (false, false) if has_identity => "plugin-identity",
             (false, false) => "plugin",
         }
+    };
+    // An HTTP verb (ADR-0161 D24) lists `request`/`response` and reports the `-http-handler` world
+    // extending its base when one exists; any other base is reported unchanged. The stored `http`
+    // is the only authority, so a non-HTTP verb's world and interfaces are untouched.
+    let world = if vi.http.is_some() {
+        for i in ["rest-act:plugin/request", "rest-act:plugin/response"] {
+            if !interfaces.iter().any(|x| x == i) {
+                interfaces.push(i.to_string());
+            }
+        }
+        match world {
+            "plugin" => "plugin-http-handler",
+            "plugin-object" => "plugin-object-http-handler",
+            "plugin-object-compose-event" => "plugin-object-compose-event-http-handler",
+            other => other,
+        }
+    } else {
+        world
     };
     // Declared call graph with each edge's kind (M11). A FUNCTION caller may only
     // call functions — enforced at deploy + runtime (C2) — so its edges are always
@@ -729,6 +758,26 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // Output media type (ADR-0023), if declared.
     if let Some(produces) = &vi.produces {
         desc["produces"] = serde_json::Value::String(produces.clone());
+    }
+    // HTTP shape (ADR-0161 D24): public like `produces`, so in both renderings. The verb's own
+    // `produces` type leads the list.
+    if let Some(h) = &vi.http {
+        let mut produces: Vec<String> = Vec::new();
+        for m in vi.produces.iter().chain(h.produces.iter()) {
+            if !produces.contains(m) {
+                produces.push(m.clone());
+            }
+        }
+        desc["httpVerb"] = serde_json::json!({
+            "requestHeaders": h.request_headers,
+            "produces": produces,
+            "redirects": h.redirects.as_str(),
+        });
+        // A verify gate shows its scheme only: the secret reference and its acceptor stay
+        // private, in both renderings (ADR-0161 D24).
+        if let Some(v) = &h.verify {
+            desc["httpVerb"]["verify"] = serde_json::json!({ "scheme": v.scheme });
+        }
     }
     // Deployer-authored description (ADR-0102), if declared — emitted in BOTH
     // the full and the redacted descriptor (never gated on `redact`): unlike a

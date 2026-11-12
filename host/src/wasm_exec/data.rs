@@ -93,7 +93,8 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> Option<crate::store::Attrs> {
-        self.ctx.read_object(object_path, principal)
+        // The public accessor has no error channel, so a store fault reads as absent here.
+        self.ctx.read_object_checked(object_path, principal).ok().flatten()
     }
 
     /// Every client-addressable object path that has stored data, sorted (ADR-0028).
@@ -593,11 +594,11 @@ impl WasmtimeExecutor {
     ///
     /// **Fail-closed (SEC-2):** the cascade is NOT an authority escalation. Before
     /// removing anything it verifies `principal` may delete EVERY anchored definition
-    /// — the same `write` authority a direct `DELETE :verb/code` requires — and
-    /// refuses the whole delete (`Forbidden`) if any verb is not the caller's to
-    /// remove. So an object owner cannot cascade away a foreign-owned verb that the
-    /// per-verb policy would otherwise protect. The check + the cascade + the data
-    /// delete all run under the object's per-key lock, so the decision can't race a
+    /// — the same `manage` (owner-only) authority a direct `DELETE :verb/code`
+    /// requires (ADR-0060 D3) — and refuses the whole delete (`Forbidden`) if any
+    /// verb is not the caller's to remove. So an object owner cannot cascade away a
+    /// verb they do not own. The check + the cascade + the data delete all run
+    /// under the object's per-key lock, so the decision can't race a
     /// concurrent mutation (SEC-6 / TOCTOU). A deploy of a definition anchored at this
     /// object, under a coupled object-binding mode, takes the same object lock
     /// (`management.rs`, before its verb key), so a deploy and this delete serialize: the
@@ -738,19 +739,20 @@ impl WasmtimeExecutor {
                 };
                 let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
                 // Fail-closed precheck: every definition anchored at the object (bound
-                // to it, or a pattern beneath it) must be the caller's to delete.
+                // to it, or a pattern beneath it) must be one the caller may remove
+                // directly, which is `manage` (ADR-0060 D3), not `write`.
                 let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
                 for rec in &recs {
                     let route = &rec.route;
-                    if !rec.policy().allows(crate::policy::Action::Write, principal, readers_resolver) {
+                    if !rec.policy().allows(crate::policy::Action::Manage, principal, readers_resolver) {
                         // A caller who may not read the object is answered as for an
                         // absent one; a reader gets the honest refusal.
                         if !can_read {
                             return Err(InvokeError::NotFound);
                         }
                         return Err(InvokeError::Forbidden(format!(
-                            "object '{object_path}' carries a verb ('{route}') you may not remove; \
-                             delete or reassign it before deleting the object"
+                            "object '{object_path}' carries a verb ('{route}') you may not manage, so you may not remove it; \
+                             its owner must remove it before the object can be deleted"
                         )));
                     }
                 }
@@ -1538,18 +1540,8 @@ impl ExecCtx {
     /// never-created path (the `attrs.is_empty()` guard), so the data plane agrees
     /// with the `GET /v1` listing on what exists.
     ///
-    /// Lossy by signature: a store fault is logged and reads as `None`. A caller that must tell a
-    /// fault from "absent" uses [`read_object_checked`](Self::read_object_checked) (restact#1011).
-    pub(crate) fn read_object(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<crate::store::Attrs> {
-        self.read_object_checked(object_path, principal).ok().flatten()
-    }
-
-    /// [`read_object`](Self::read_object) that reports a store fault: `Err` is `Unavailable`
-    /// (503), never "absent". Absent and read-denied are `Ok(None)`.
+    /// `Err` is a store fault (`Unavailable`, 503), never "absent": absent and read-denied are
+    /// `Ok(None)`.
     pub(crate) fn read_object_checked(
         &self,
         object_path: &str,
@@ -1646,7 +1638,7 @@ impl ExecCtx {
         Ok(None)
     }
 
-    /// The read-ACL filter core of [`read_object`](Self::read_object), operating on
+    /// The read-ACL filter core of [`read_object_checked`](Self::read_object_checked), operating on
     /// an ALREADY-LOADED attribute map — so a caller that has the attrs in hand (the
     /// `query_objects` candidate rows) filters without a second `get_attrs`. The
     /// caller must have confirmed `object_path` is addressable; the same
@@ -3592,19 +3584,19 @@ impl ExecCtx {
     }
 
     /// The caller-readable map and its tag from ONE `get_attrs` snapshot (ADR-0148 D6).
-    pub(crate) fn read_object_tagged(
+    pub(crate) fn read_object_tagged_checked(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<(crate::store::Attrs, String)> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, String)>, InvokeError> {
         if !is_addressable_object_path(object_path) {
-            return None;
+            return Ok(None);
         }
-        let attrs = self.store.get_attrs(object_path).unwrap_or_default();
-        self.read_object_tagged_from(object_path, &attrs, principal).ok().flatten()
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        self.read_object_tagged_from(object_path, &attrs, principal)
     }
 
-    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged`
+    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged_checked`
     /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
     /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
     /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
@@ -6201,11 +6193,11 @@ mod tests {
 
     /// The object's current tag (ADR-0148 D6), from one snapshot with the readable map.
     fn etag_of(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> String {
-        exec.ctx().read_object_tagged(path, who).map(|(_, tag)| tag).expect("a readable object")
+        exec.ctx().read_object_tagged_checked(path, who).expect("no fault").map(|(_, tag)| tag).expect("a readable object")
     }
 
     /// A blob object that later gains a JSON member keeps a blob-basis tag, so the tag
-    /// `read_object_tagged` returns is the one `GET` serves and a ledger `IfMatch` commits.
+    /// `read_object_tagged_checked` returns is the one `GET` serves and a ledger `IfMatch` commits.
     #[test]
     fn read_object_tagged_on_a_blob_object_matches_the_get_tag_and_satisfies_if_match() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -6215,7 +6207,7 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
         exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
-        let (_, tag) = exec.ctx().read_object_tagged("bl/1", &anon).expect("readable");
+        let (_, tag) = exec.ctx().read_object_tagged_checked("bl/1", &anon).expect("no fault").expect("readable");
         match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
             crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
             _ => panic!("expected the binary representation"),
@@ -7133,7 +7125,7 @@ mod tests {
                 let who = Principal::anonymous();
                 for _ in 0..PER_WRITER {
                     loop {
-                        let (cur, tag) = exec.ctx().read_object_tagged("ctr/1", &who).expect("readable");
+                        let (cur, tag) = exec.ctx().read_object_tagged_checked("ctr/1", &who).expect("no fault").expect("readable");
                         let n: u64 = cur.str_of("n").unwrap().parse().unwrap();
                         let mut next = BTreeMap::new();
                         next.insert("n".to_string(), serde_json::Value::from((n + 1).to_string()));
@@ -8063,6 +8055,7 @@ mod tests {
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
             late: None,
+            trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");
@@ -8272,7 +8265,7 @@ mod tests {
             d.instance_attrs.insert("ip".into(), "i".into());
             d.wrote_instance.insert("ip".into());
             arm(&probe);
-            super::persist_object_data_checked(&exec.ctx, &d, &bob()).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
+            super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
             assert_write_event_precedes_delete(&probe, "onChange");
         }
     }
@@ -9122,7 +9115,7 @@ mod tests {
             allowed_calls: HashSet::new(),
             source_media_type: "application/wasm".to_string(),
             // Owned by "thing-owner" (not "anonymous") so the cascade's own
-            // fail-closed pre-check (`dv.policy.allows(Action::Write, principal)`)
+            // fail-closed pre-check (`dv.policy.allows(Action::Manage, principal)`)
             // admits the SAME principal that owns and deletes the object below —
             // a real end-to-end coupled-mode delete, not just the store-first
             // ordering in isolation.
@@ -9200,6 +9193,75 @@ mod tests {
             "a refused cascade delete must never touch the (corrupted) manifest file"
         );
         assert_ne!(before, after);
+    }
+
+    /// ADR-0030: the object-delete cascade removes a verb only for a caller who could remove it directly,
+    /// and removing a verb needs `manage` (owner-only, ADR-0060 D3). A `write` grantee who owns the object
+    /// is refused, with the object and the verb left in place; the verb's owner deleting it cascades.
+    /// Kills: the cascade precheck asking for `write` instead of `manage`.
+    #[test]
+    fn object_delete_cascade_needs_manage_on_each_bound_verb_not_write() {
+        let deputy = || Principal {
+            subject: Some("deputy".into()),
+            ..Default::default()
+        };
+        let verb_owner = || Principal {
+            subject: Some("verb-owner".into()),
+            ..Default::default()
+        };
+        let build = || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store: Arc<dyn VerbStore> =
+                Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            let mut opts = r2i1_opts();
+            opts.policy = Policy::default_for("verb-owner");
+            opts.policy.write = vec![
+                crate::policy::Subject::Owner,
+                crate::policy::Subject::Sub("deputy".into()),
+            ];
+            exec.deploy("thing:poke", &r2i1_tiny_component(), opts)
+                .expect("deploy the bound verb");
+            (dir, exec)
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("body".to_string(), serde_json::Value::from("hi".to_string()));
+
+        // The deputy owns the object and holds only `write` on the verb.
+        let (_dir, exec) = build();
+        exec.object_put("thing", &deputy(), attrs.clone(), None)
+            .expect("deputy creates the object");
+        assert!(exec.resolve_kind("thing:poke").is_some(), "sanity: the verb is served");
+        let refused = exec.object_delete("thing", &deputy(), true, None);
+        assert!(
+            matches!(refused, Err(InvokeError::Forbidden(_))),
+            "a write-only grantee must not cascade-remove a verb it cannot DELETE :code; got {refused:?}"
+        );
+        assert!(
+            exec.resolve_kind("thing:poke").is_some(),
+            "the refused cascade must leave the verb deployed"
+        );
+        assert!(
+            exec.verb_code("thing:poke").is_some(),
+            "the refused cascade must leave the verb's code served"
+        );
+        assert!(
+            exec.object_get("thing", &deputy()).is_some(),
+            "the refused cascade must leave the object in place"
+        );
+
+        // Control: the verb's owner, who owns the object too, cascades.
+        let (_dir2, exec2) = build();
+        exec2
+            .object_put("thing", &verb_owner(), attrs, None)
+            .expect("owner creates the object");
+        exec2
+            .object_delete("thing", &verb_owner(), true, None)
+            .expect("the verb's owner may cascade-delete");
+        assert!(
+            exec2.resolve_kind("thing:poke").is_none(),
+            "the owner's cascade removes the bound verb"
+        );
     }
 
     /// The tombstone of a marked anchor is written before the cascade removes anything, so a write fault
@@ -10207,7 +10269,7 @@ mod tests {
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let sub = tracing_subscriber::registry().with(layer.clone());
         tracing::subscriber::with_default(sub, || {
-            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice());
+            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice(), exec.ctx.atomic_invocation);
         });
         assert_eq!(store.injected(), 1, "the commit reload fault must fire");
         layer
@@ -10935,7 +10997,7 @@ mod tests {
                 d.instance_attrs.remove(name);
                 d.wrote_instance.insert(name.into());
                 let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
                 assert!(
                     matches!(&r, Err(InvokeError::Forbidden(m)) if *m == format!("'{name}' is in a reserved namespace")),
                     "[atomic={atomic}] {name}: {r:?}"
@@ -10971,7 +11033,7 @@ mod tests {
             },
         );
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(
             matches!(&r, Err(InvokeError::Forbidden(m)) if m == "'$policy' is in a reserved namespace"),
             "{r:?}"
@@ -11001,7 +11063,7 @@ mod tests {
         d.wrote_instance.insert("ip".into());
         d.shared_attrs.insert("sp".into(), "s".into());
         d.wrote_shared.insert("sp".into());
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(
             matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "ancestor-claim"),
             "the commit's creation is refused: {r:?}"
@@ -11350,7 +11412,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m1/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "nothing committed");
     }
@@ -11423,7 +11485,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m2/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m2/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m2/1").expect("attrs"), before, "nothing committed");
     }
@@ -11592,7 +11654,7 @@ mod tests {
             }
             exec.ctx.store.put_attrs("m3/1", &cur).expect("corrupt");
             let before = exec.ctx.store.get_attrs("m3/1").expect("attrs");
-            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{shape}] {r:?}");
             assert_eq!(exec.ctx.store.get_attrs("m3/1").expect("attrs"), before, "[{shape}] nothing committed");
         }
