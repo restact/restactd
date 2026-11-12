@@ -251,3 +251,21 @@ pub fn read_capped(r: impl std::io::Read, max: u64) -> std::io::Result<Option<Ve
         Some(buf)
     })
 }
+
+#[cfg(test)]
+mod wire_origin_tests {
+    use super::wire_origin;
+
+    #[test]
+    fn the_origin_is_measured_as_the_http_client_serializes_it() {
+        assert_eq!(wire_origin("http://Example.COM:80"), "http://example.com");
+        assert_eq!(
+            wire_origin("https://bücher.example:443/"),
+            "https://xn--bcher-kva.example"
+        );
+        assert_eq!(
+            wire_origin("http://[0:0:0:0:0:0:0:1]:9180/prefix/"),
+            "http://[::1]:9180/prefix"
+        );
+    }
+}

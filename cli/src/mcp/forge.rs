@@ -3320,7 +3320,7 @@ mod m9_deploy_tests {
         assert_refused_naming_field(&result, &host);
     }
 
-    /// `~` is three bytes on the wire and a space one (`%20` or `+`), whatever a different
+    /// `~` is three bytes on the wire and a space one (`+`), whatever a different
     /// encoder would say: the check measures the bytes that are sent.
     #[tokio::test]
     async fn a_tilde_heavy_schema_is_refused_by_what_goes_on_the_wire() {
