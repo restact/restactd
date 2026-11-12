@@ -231,7 +231,7 @@ mod tests {
             "`tick_cap` must bound the parsed value above by MAX_INTERRUPT_TICKS so it can only lower the cap"
         );
         assert!(
-            JS.lines().any(|l| l.trim() == "FRAME_RUN => run_with_tick_cap(script, input, cap),"),
+            JS.lines().any(|l| l.trim() == "FRAME_RUN | FRAME_HTTP => run_with_tick_cap(script, input, cap),"),
             "js-runner `invoke` must run the frame under the cap from `tick_cap`, not the constant"
         );
     }
