@@ -1419,7 +1419,7 @@ default open with their M2/M7 meaning:
 |---|---|
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
-| `deploy_verb` `runs_as`/`invoker`/`exec`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
+| `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
@@ -1905,6 +1905,39 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
 - **Header ceiling.** A tool whose declared request-header names are not all within the host's
   `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
   that advertises no ceiling gets no annotation.
+
+### D33 — Verify-gated verbs: reachable only by a signed delivery (ADR-0161 D22, Channel reach)
+
+A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret reference never
+appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
+discovery as the one source for "gated" and keeps no list of its own.
+
+- **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `invoke_verb` refuses
+  it as a tool error containing "signed deliveries only", before any request to the route.
+  `get_verb` and the deploy result carry `reachable: "signed deliveries only"` in `structuredContent`
+  and the text, and the deploy text gives no `invoke_verb` recipe or tool name; its `structuredContent`
+  has no `tool` either (the exception to D9). A deploy decides from the host's answer (the `http.verify`
+  of the `201` body), and from what was asked only when the body carries no `http`. A code or options
+  redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. Every
+  success answer shows a gate's scheme only: `host.http.verify` in a deploy answer is cut to `{scheme}`.
+  A refused secret check can name the reference, and only its owner reaches that check.
+- **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
+  (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
+  sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
+  Naming a scheme on a **create** also sends `exec=public` and `llm=deny` unless given: the host
+  refuses a signed receiver that is not public to execute or that holds `llm`. A webhook sender calls
+  anonymously (D22) and the signature check is its authentication. This is the one place a call
+  without `RESTACT_MCP_ALLOW_VERB_ADMIN` sets `execute`; a redeploy never sends either default, so an
+  existing verb is not widened (a verb that is not yet public gets the host's refusal, and a verb admin
+  answers it with an explicit `exec`).
+- **Gates.** `verify: "none"` removes the signature check, so it needs
+  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
+  The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
+  owner without `runs_as`) come back as tool errors carrying the host's detail, like any other refusal.
+  Clearing the gate never carries the descriptor's `runs_as=owner` over, so that last rule can fire.
+  Re-keying an owner-run gated verb (a new `verify_secret`) needs no verb admin: it does not widen
+  `execute`, and a code redeploy under `RESTACT_MCP_ALLOW_DEPLOY` already runs the deployer's code as the
+  owner.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 

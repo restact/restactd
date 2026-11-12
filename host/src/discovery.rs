@@ -779,6 +779,11 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             "produces": produces,
             "redirects": h.redirects.as_str(),
         });
+        // A verify gate shows its scheme only: the secret reference and its acceptor stay
+        // private, in both renderings (ADR-0161 D24).
+        if let Some(v) = &h.verify {
+            desc["httpVerb"]["verify"] = serde_json::json!({ "scheme": v.scheme });
+        }
     }
     // Deployer-authored description (ADR-0102), if declared — emitted in BOTH
     // the full and the redacted descriptor (never gated on `redact`): unlike a

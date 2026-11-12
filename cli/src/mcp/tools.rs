@@ -181,6 +181,9 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
+/// What `reachable` says of a verify-gated verb (ADR-0161 D22).
+pub(crate) const SIGNED_DELIVERIES_ONLY: &str = "signed deliveries only";
+
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub tools: Vec<Tool>,
@@ -475,6 +478,10 @@ pub fn build_catalog_with_gates(
             verb,
             schemas,
         } = entry;
+        // A call without a signature is refused at the host, so a tool would only ever fail (ADR-0161 D22).
+        if verb.is_verify_gated() {
+            continue;
+        }
         let base_name = if multi_host {
             build_tool_name(route, Some(host_name))
         } else {
@@ -1020,6 +1027,20 @@ fn deploy_verb_tool(
         }),
     );
     properties.insert(
+        "verify".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no invoke_verb recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+        }),
+    );
+    properties.insert(
+        "verify_secret".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "The secret reference the signature is checked against, e.g. \"ws/1/secrets/hook-key\" (the host reads the secret; it is never shown). Sent with `verify`. Needs `webhook-verification`."
+        }),
+    );
+    properties.insert(
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
@@ -1088,6 +1109,11 @@ fn deploy_verb_tool(
              `runs_as` takes owner or caller (with verb admin enabled); the llm option stays \
              \"deny\" only. An options redeploy keeps the declaration unless you name it; \
              `http: false` drops it.\n\n\
+             Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
+             the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
+             no invoke_verb recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
+             that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \
+             it otherwise, and its detail comes back as the tool error.\n\n\
              Read the MCP resource {} before writing source — it covers the full IO \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -5762,5 +5788,54 @@ mod tests {
         let props = &tool_input(tool_named(&catalog, "deploy_verb"))["properties"];
         assert!(props.get("runs_as").is_none(), "{props}");
         assert!(props.get("http").is_some(), "control: the HTTP parameters need no admin gate: {props}");
+    }
+
+    // --- verify-gated verbs (ADR-0161 D22, Channel reach) -----------------------------------
+
+    /// A discovery doc with a verify-gated receiver `demo:hook`, a plain HTTP verb `demo:go` and a
+    /// plain verb `demo:plain`.
+    fn webhook_doc() -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({
+            "service": {"features": ["verb-http-handler", "webhook-verification"]},
+            "verbs": [
+                {"route": "demo:hook", "verb": {"name": "hook", "kind": "action", "httpVerb": {
+                    "requestHeaders": ["x-github-event"], "produces": ["application/json"], "redirects": "none",
+                    "verify": {"scheme": "github"}}}},
+                {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": {
+                    "requestHeaders": [], "produces": ["application/json"], "redirects": "none"}}},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// A call without a signature is a 403 at the host, so a tool for the verb would only ever fail.
+    #[test]
+    fn a_verify_gated_verb_is_not_a_tool_and_its_neighbours_stay_tools() {
+        let doc = webhook_doc();
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let names: Vec<&str> = catalog.tools.iter().map(|t| t.name.as_ref()).collect();
+        assert!(!names.iter().any(|n| n.contains("hook")), "no tool for the signed receiver: {names:?}");
+        assert!(catalog.by_name.values().all(|e| e.route != "demo:hook"), "nor a dispatch entry");
+        assert!(names.contains(&"demo__go"), "control: a plain HTTP verb stays a tool: {names:?}");
+        assert!(names.contains(&"demo__plain"), "control: a plain verb stays a tool: {names:?}");
+    }
+
+    /// `deploy_verb` offers `verify` and `verify_secret`, and its description carries the D22 rule
+    /// on clearing `verify` verbatim.
+    #[test]
+    fn deploy_verb_declares_verify_and_names_the_clearing_rule() {
+        let doc = webhook_doc();
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let t = tool_named(&catalog, "deploy_verb");
+        let props = &tool_input(t)["properties"];
+        for k in ["verify", "verify_secret"] {
+            assert_eq!(props[k]["type"], "string", "{k}: {props}");
+            assert!(props[k]["description"].is_string(), "{k}");
+        }
+        let d = t.description.clone().unwrap_or_default();
+        assert!(d.contains("clearing verify on a verb that runs as its owner also needs runs_as"), "{d}");
+        assert!(d.contains("verify_secret"), "{d}");
     }
 }

@@ -78,6 +78,14 @@ The verb's own `400`, `403`, `404`, `409`, `410`, `415` or `422` in one of its d
 error carrying the envelope; any other failure is the problem as for a plain verb. `deploy_verb` takes
 `http`, `request_headers`, `http_produces` and `redirects` for such a verb.
 
+A verb gated by a signature (`httpVerb.verify` in discovery) is reachable only by a signed delivery: it
+is no tool, `invoke_verb` refuses it, and `get_verb` and the deploy result say
+`reachable: "signed deliveries only"` with no `invoke_verb` recipe. `deploy_verb` takes `verify` (a
+scheme, or `none`) and `verify_secret` (the secret reference), refused naming `webhook-verification`
+when the host lacks it. Naming a scheme on a create also sets `exec=public` and `llm=deny`, which the
+host requires: a webhook sender calls anonymously and the signature check is its authentication. It is
+the one place a call without verb admin sets `execute`; a redeploy never does. See DESIGN.md D33.
+
 **Built-in tools.** These are always present unless a setting or a missing server feature says
 otherwise:
 
@@ -198,7 +206,8 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
 - `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds
-  `runs_as`, `invoker` and `exec` to `deploy_verb`. Off by default.
+  `runs_as`, `invoker` and `exec` to `deploy_verb` and allows `verify: "none"` there (refused at call time
+  while off). Off by default.
 - `RESTACT_MCP_ALLOW_REGISTRATIONS`: on lists `create_schedule`, `create_subscription` and
   `delete_registration` when the server advertises the feature. Off by default.
 - A tool that a setting hides is refused if a client calls it anyway.
