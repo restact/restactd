@@ -100,6 +100,9 @@ pub struct WireHttpEntry {
     /// route has no stored record (a native verb).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_origins: Vec<String>,
 }
 
 /// The response a worker's root frame assembled, which the parent checks again against its own record
@@ -190,6 +193,7 @@ impl HttpRun {
                 mark: None,
                 cost_account: None,
                 pin: pinned.map(|p| p.digest),
+                redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
             },
             rules,
             answer: None,
@@ -810,6 +814,7 @@ impl ProcessExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
+                    crate::request::mark_unknown_outcome();
                     return (
                         Err(host_err(format!("worker wait: {e}"))),
                         0,
@@ -828,6 +833,7 @@ impl ProcessExecutor {
         let out = match reader.join() {
             Ok(b) => b,
             Err(_) => {
+                crate::request::mark_unknown_outcome();
                 return (
                     Err(host_err("worker stdout reader panicked".into())),
                     0,
@@ -840,6 +846,7 @@ impl ProcessExecutor {
         // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
         // limit (see `charged_fuel`).
         if out.len() > limit {
+            crate::request::mark_unknown_outcome();
             return (
                 Err(over_limit_err(limit)),
                 0,
@@ -851,6 +858,7 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
@@ -862,6 +870,7 @@ impl ProcessExecutor {
                     .unwrap_or(false);
                 #[cfg(not(unix))]
                 let killed_by_signal = false;
+                crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal {
                     WorkerExit::Killed
                 } else {
@@ -925,6 +934,8 @@ impl ProcessExecutor {
                         "webhook-audit: reason=worker-integrity route={}",
                         crate::egress::escape_field(route)
                     );
+                    // The worker may have committed, so the edge accepts its claim rather than releasing it.
+                    crate::request::mark_unknown_outcome();
                     events_allowed = false;
                     breach = Some(detail);
                 }

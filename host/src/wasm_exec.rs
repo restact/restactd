@@ -3748,7 +3748,7 @@ pub(crate) fn record_frame_rules(
             Redirects::SameOrigin => RedirectGrant::SameOrigin,
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
-        listed_origins: Vec::new(),
+        listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
         declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
     }
 }
@@ -5727,8 +5727,9 @@ impl WasmtimeExecutor {
         principal: &Principal,
         input: Vec<u8>,
         entry: &crate::http_verb::frame::HttpEntry,
+        redirect_origins: Vec<String>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>, Option<crate::process_exec::WireHttp>) {
-        let ctx = Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new()));
+        let ctx = Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins));
         let (result, fuel, produces) =
             crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
         let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
@@ -6905,6 +6906,9 @@ mod http_response_tests;
 
 #[cfg(test)]
 pub(crate) mod http_commit_tests;
+
+#[cfg(test)]
+mod http_edge_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

@@ -187,8 +187,6 @@ pub(crate) trait Executor: Send + Sync {
     /// the record it resolved; the worker answers the response its frame assembled, and the parent
     /// checks it again against its own record, so the outcome is what the parent accepted. A worker
     /// whose record differs from the pin runs nothing and the call is [`InvokeError::Superseded`].
-    // Consumer: the HTTP edge's verb dispatch (ADR-0161 D8).
-    #[allow(dead_code)]
     fn invoke_http(
         &self,
         route: &str,

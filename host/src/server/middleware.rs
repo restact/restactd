@@ -250,6 +250,7 @@ pub(crate) fn cors_layer(
         .expose_headers([
             ETAG,
             LOCATION,
+            axum::http::header::CONTENT_DISPOSITION,
             HeaderName::from_static("restact-read-set"),
             HeaderName::from_static("restact-read-set-coarse"),
             HeaderName::from_static("restact-warning"),

@@ -710,7 +710,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or (under `RESTACT_ISOLATION=process`) whose worker was lost without a reply (detail "lost before it answered"), a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `415` | unsupported source language |
@@ -838,7 +838,7 @@ runs normally. With `Prefer: respond-async` the first request's `202` (its `Loca
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
 a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
-meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
+meanwhile answers `409`, then replays the result. Under `RESTACT_ISOLATION=process`, a worker lost without a reply (killed, or no readable output) may have committed, so its key keeps answering `409` `conflict` with the detail "lost before it answered" until the entry ages out and the action is not run again: send a new key. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
 `quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
 Once the table is full, a new key evicts the oldest stored result of the caller holding the most of

@@ -11,6 +11,8 @@ pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
+pub(crate) mod idem_lost_worker_tests;
+#[cfg(test)]
 pub(crate) mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
 #[cfg(test)]

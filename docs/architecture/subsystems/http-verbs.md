@@ -5,6 +5,7 @@ sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
+  - path: host/src/invoke.rs
   - path: host/src/wasm_exec.rs
   - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
@@ -142,18 +143,18 @@ the debit are the ones `invoke` makes; the account only changes the quota key. `
 frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the verified mark and the cost account (the last two reserved, absent today) and the pin, the
+kind, the operator's listed redirect origins, the verified mark and the cost account (the last two reserved, absent today) and the pin, the
 SHA-256 of the whole resolved `DeploymentRecord` in canonical JSON, schemas included. The worker
 takes them from there and never from its environment. Before any guest code it computes the pin over
 the record its own store resolves; on a difference it runs and commits nothing and answers
 `superseded`, which the parent serves as `503 unavailable` with `Retry-After: 1` (`InvokeError::Superseded`,
-the one error that means the verb never ran, so the edge releases its claim on it and accepts it on
-every other). The worker returns the response its frame assembled as `WireResponse.http`
+the one error that means the verb never ran; an error return releases the edge's claim). The worker returns the response its frame assembled as `WireResponse.http`
 (status, header pairs, content type). The parent never reads the status or an account from the reply:
 it checks `http` with `check_response` against the rules of the record it pinned, serves the checked
 fields, and publishes the worker's events only when that status is below 400. A breach is audited
-`webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`, drops the events and,
-because the worker may have committed, is not a release.
+`webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`, drops the events and
+marks the request's outcome unknown (`mark_unknown_outcome`), so the edge accepts the claim with the unknown marker instead of releasing it, because the worker may have committed.
+
 In process the root frame's request is the entry, for every verb kind; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
 thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
@@ -189,6 +190,31 @@ a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if`
 is refused `unsupported-consistency` with a detail naming the HTTP verb, before any compare;
 `object-cas` stays advertised. From a function beneath the frame it is refused as a function's
 write.
+
+## The edge
+
+A `:verb` route whose deployed verb has an `http` declaration, on a host with `http_verbs` set, takes
+`invoke::invoke_http_function` (`GET`) or `invoke_http_action` (`POST`); every other verb keeps the
+plain path unchanged. `Prefer: respond-async` is ignored for an HTTP verb. The request context
+carries the operator's listed redirect origins, which `frame_rules` hands every frame's `Location`
+check.
+
+`http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
+`Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
+`Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:
+Authorization`; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
+SHA-256 of the length-prefixed media type, content language, built disposition and body, and
+`If-None-Match` and `If-Match` are evaluated only then. The output hardening runs last: when it forces
+`attachment` the disposition is rebuilt as `attachment` with the verb's file name. The CORS layer
+exposes `Content-Disposition` beside `Location` on every response.
+
+An action under an `Idempotency-Key` holds its claim in the blocking closure, beside the in-flight
+slot and the wasm permit (ADR-0161 D21). The stored envelope opens with a format byte: `2` is a
+response (status, media type, built header fields, body), stored only below `400`; `3` marks an
+unknown outcome. Anything else, including a legacy envelope on an HTTP route, answers `500 internal`
+and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
+worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
+marker: a resend answers `409 conflict` and the verb does not run again.
 
 ## Webhook schemes and the MAC
 
