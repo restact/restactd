@@ -13,9 +13,7 @@ use serde_json::{json, Value};
 /// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
 pub(crate) const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
 
-// hyper answers these two with no body, so restactd has no problem detail of its own. The client
-// cannot tell its bare status from a proxy's (nginx refuses a request line at 8 KiB), so each
-// line is true of any hop and gives restactd's figure as one data point.
+// hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
 const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
 (restactd: 64 KiB); send large input in the request body";
 const BARE_414_DEPLOY: &str = "the deploy's query string (schemas, description, `calls`) is longer \
@@ -110,7 +108,10 @@ impl Problem {
     /// This problem as the answer to a deploy: a synthesized `414` names the deploy's query string
     /// rather than the URL. A host-sent problem keeps its own detail.
     pub fn for_deploy(mut self) -> Problem {
-        if let Some(rest) = self.detail.as_deref().and_then(|d| d.strip_prefix(BARE_414_URL)) {
+        let rest = (self.status == Some(414))
+            .then(|| self.detail.as_deref().and_then(|d| d.strip_prefix(BARE_414_URL)))
+            .flatten();
+        if let Some(rest) = rest {
             let detail = format!("{BARE_414_DEPLOY}{rest}");
             if let Some(obj) = self.raw.as_object_mut() {
                 obj.insert("detail".into(), Value::String(detail.clone()));
@@ -225,6 +226,18 @@ mod tests {
         let p = Problem::from_http(431, None, b"");
         let d = p.detail.unwrap();
         assert!(d.contains("server or a proxy in front of it") && d.contains("100 header fields"), "{d}");
+    }
+
+    #[test]
+    fn a_deploy_431_keeps_the_header_line() {
+        let d = Problem::from_http(431, None, b"").for_deploy().detail.unwrap();
+        assert!(d.contains("100 header fields") && d.contains("server or a proxy in front of it"), "{d}");
+    }
+
+    #[test]
+    fn for_deploy_rewrites_only_a_414() {
+        let raw = json!({"status": 500, "detail": BARE_414_URL});
+        assert_eq!(Problem::from_raw(500, raw).for_deploy().detail.as_deref(), Some(BARE_414_URL));
     }
 
     #[test]

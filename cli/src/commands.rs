@@ -297,14 +297,13 @@ pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
 
 /// A bare `414` to a deploy POST says the query string is the long part, not the URL.
 fn deploy_414(mut e: CliError) -> CliError {
-    if e.status != Some(414) {
-        return e;
+    let Some(raw) = e.problem.clone().filter(|_| e.status == Some(414)) else { return e };
+    let before = restact::problem::Problem::from_raw(414, raw);
+    let after = before.clone().for_deploy();
+    if after.detail != before.detail {
+        e.message = crate::client::problem_message(&after);
+        e.problem = Some(after.raw);
     }
-    let Some(raw) = e.problem.take() else { return e };
-    let problem = restact::problem::Problem::from_raw(414, raw).for_deploy();
-    let head = problem.title.as_deref().unwrap_or("HTTP 414");
-    e.message = format!("{head} (HTTP 414): {}", problem.detail.as_deref().unwrap_or(""));
-    e.problem = Some(problem.raw);
     e
 }
 

@@ -291,10 +291,11 @@ Consumer ADR-0052.
   loop is accepting.
 - **Deploys over the request-target limit.** Deploy metadata travels in the query string, so a
   declaration whose fields are each within their own limit can pass hyper's 64 KiB target limit
-  once encoded and is refused with a bare `414`, and neither the CLI nor the bridge checks first.
-  Proxies in front refuse far shorter request lines (nginx 8 KiB by default, an AWS ALB 16 KiB,
-  fixed). This predates the decision, which only documents it; the fix (metadata in the body, or a
-  client-side pre-check) is restactd#1409.
+  once encoded. The CLI and the bridge measure the encoded target before sending and refuse
+  locally, naming the limit and the largest field; a deploy through any other client, or one a
+  proxy in front refuses earlier (nginx 8 KiB by default, an AWS ALB 16 KiB, fixed), still gets a
+  bare `414`, which the CLI and the bridge explain. Moving the metadata into the body would remove
+  the limit for every client.
 - With the cap `off`, the open-file limit is the bound again; with a deadline `off`, idle or stalled
   clients hold connections until the cap.
 

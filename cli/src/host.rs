@@ -166,16 +166,17 @@ pub fn build_client(b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<re
     let tls = client_tls_config(https).map_err(fail)?;
     b.pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
         .tls_backend_preconfigured(tls)
-        .build().map_err(|e| {
-        let mut chain = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        while let Some(s) = src {
-            chain.push_str(": ");
-            chain.push_str(&s.to_string());
-            src = s.source();
-        }
-        fail(chain)
-    })
+        .build()
+        .map_err(|e| {
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(": ");
+                chain.push_str(&s.to_string());
+                src = s.source();
+            }
+            fail(chain)
+        })
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
