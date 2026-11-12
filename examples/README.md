@@ -56,6 +56,6 @@ bindings` does it without compiling.
 ## Language runners
 
 - **`js-runner/`** — the trusted QuickJS component that interprets uploaded JavaScript
-  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`.
+  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`; hosting notes are in [`js-runner/README.md`](js-runner/README.md).
 - **`py-runner/`** — the trusted monty component that interprets uploaded Python
   ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)); build it with `scripts/build-py-runner.sh`.

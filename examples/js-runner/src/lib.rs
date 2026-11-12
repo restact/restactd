@@ -29,6 +29,10 @@
 //! `caller.invoker()` (ADR-0084): unlike every other `caller.*` binding, it is
 //! NOT ambient — the host returns `null` unless this verb was deployed with
 //! the `?invoker=1` grant.
+//!
+//! The one environment value the runner reads is `RESTACT_JS_MAX_TICKS`, set by an embedder with no
+//! wasm fuel to lower the interrupt-tick cap (it can never raise it; see `tick_cap`). restactd gives
+//! guests an empty environment, so the built-in cap always applies there.
 #[allow(warnings)]
 mod bindings;
 
@@ -121,7 +125,8 @@ const BACKSTOP_EXIT: i32 = 97;
 /// the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once it is called
 /// `BACKSTOP_CALLS` more times after the trip. Builtins that loop natively without polling (for
 /// example `copyWithin`, `reverse` or `splice` over a huge array-like) never call the handler, so
-/// a host with no fuel still needs its own wall-clock bound.
+/// a host with no fuel still needs its own wall-clock bound. `max_ticks` is at most
+/// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>), InvocationError> {
     let rt = Runtime::new().map_err(|e| err("internal", e.to_string()))?;
     rt.set_memory_limit(heap); // < the host's 32 MiB memory limiter — this one bites.
@@ -772,9 +777,36 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, Invocat
     }
 }
 
-/// Interpret `script` and call its `invoke(input)` with the request input.
+/// Name of the one WASI environment value the runner reads: an embedder's lower interrupt cap.
+const TICK_CAP_VAR: &str = "RESTACT_JS_MAX_TICKS";
+
+/// The interrupt cap for this instance, from the embedder's `RESTACT_JS_MAX_TICKS`. Unset or blank is
+/// the built-in cap; a plain positive integer lowers it and is clamped, never raising it; anything
+/// else (including 0) is refused so a mistyped safety bound is not silently ignored. The message
+/// never echoes the value.
+fn tick_cap(raw: Option<&std::ffi::OsStr>) -> Result<u32, InvocationError> {
+    let Some(raw) = raw else { return Ok(MAX_INTERRUPT_TICKS) };
+    let bad = || err("internal", format!("{TICK_CAP_VAR} must be a positive integer"));
+    let text = raw.to_str().ok_or_else(bad)?.trim_matches(|c: char| c.is_ascii_whitespace());
+    if text.is_empty() {
+        return Ok(MAX_INTERRUPT_TICKS);
+    }
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let digits = text.trim_start_matches('0');
+    if digits.is_empty() {
+        return Err(bad());
+    }
+    // Too many digits for u64 is above the built-in cap, so it clamps.
+    let wanted = digits.parse::<u64>().unwrap_or(u64::MAX);
+    Ok(wanted.min(MAX_INTERRUPT_TICKS as u64) as u32)
+}
+
+/// `run` under the built-in cap (tests; production reads the embedder's cap in `invoke`).
+#[cfg(test)]
 fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)
+    run_with_tick_cap(script, input, tick_cap(None)?)
 }
 
 /// `run` with an explicit heap (the seam the engine-setup test drives with a tiny one).
@@ -783,7 +815,7 @@ fn run_with_heap(script: &[u8], input: &[u8], heap: usize) -> Result<Vec<u8>, In
     run_with_limits(script, input, MAX_INTERRUPT_TICKS, heap)
 }
 
-/// `run` with an explicit interrupt cap (the seam the unit tests drive with a small one).
+/// `run` with an explicit interrupt cap (the embedder's, or a small one in unit tests).
 fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
     run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)
 }
@@ -843,8 +875,10 @@ fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationE
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
         let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
+        // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.
+        let cap = tick_cap(std::env::var_os(TICK_CAP_VAR).as_deref())?;
         match mode {
-            FRAME_RUN => run(script, input),
+            FRAME_RUN => run_with_tick_cap(script, input, cap),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
         }

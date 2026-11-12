@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- The JavaScript runner reads one WASI environment value, `RESTACT_JS_MAX_TICKS`, so an embedder without wasm fuel can lower its interrupt-tick cap. It can only lower the built-in cap; a larger value is clamped, and a malformed value or `0` fails every frame with `internal`. restactd gives guests an empty environment, so it never applies there.
 - `Subject`, `PropScope` and `PropAcl` are re-exported at the crate root, so the types of `Policy`'s and `PropertyDef`'s public fields can be named and their values built.
 - An object path is at most 1024 bytes, the same bound as an event topic. A longer path answers `400 invalid-input` naming the cap on the data plane, `:verb` routes, deploys and a verb's writes. An object already stored at a longer path becomes unreachable: it is no longer listed, read or deletable over HTTP.
 - Deploying a `get` or `list` accessor, or narrowing its `execute` policy, answers with a `Restact-Warning` header when that policy is narrower than the read it fronts, because an accessor's policy does not guard the object's other read paths. The `restact` command line and the `restact mcp` bridge show it.
