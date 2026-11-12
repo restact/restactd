@@ -159,9 +159,9 @@ impl WasmtimeExecutor {
         // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
         // address-space isolation (OS process / microVM) is a deferred Executor
         // backend; this bounds blast radius and resource exhaustion in-process.
-                                            // Pooling allocator: pre-reserved, bounded instance/memory pools with
-                                            // guard regions — DoS resistance + deterministic memory. Generous,
-                                            // tunable limits; falls back to on-demand if the pool can't initialize.
+        // Pooling allocator: pre-reserved, bounded instance/memory pools with
+        // guard regions — DoS resistance + deterministic memory. Generous,
+        // tunable limits; falls back to on-demand if the pool can't initialize.
         let mut pool = PoolingAllocationConfig::default();
         pool.total_component_instances(1000);
         pool.total_core_instances(1000);

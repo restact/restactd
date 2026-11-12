@@ -612,6 +612,21 @@ mod probe_real_child {
         assert_eq!(r.dumpable, 0);
     }
 
+    /// A host run under a hard core limit of 0 (docker `--ulimit core=0`, `LimitCORE=0`) still starts the child.
+    #[test]
+    fn compile_child_starts_under_an_inherited_hard_core_limit_of_zero() {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = child_exe();
+        let tmp = tempfile::tempdir().unwrap();
+        let wrapper = tmp.path().join("limited-child.sh");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nulimit -c 0\nexec {} \"$@\"\n", exe.display())).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = probe(&wrapper, ProbeMode::Loose).expect("the child answers under a hard core limit of 0");
+        assert!(r.reserve_ok && r.main_thread_ok && r.second_thread_ok, "{r:?}");
+        assert_eq!(r.rlimit_core, 0, "the inherited hard limit wins: {r:?}");
+        assert_eq!(r.dumpable, 0, "{r:?}");
+    }
+
     /// A binary that cannot be re-executed as the child fails here, not at the first deploy.
     #[test]
     fn compile_child_probe_of_a_binary_that_is_not_the_child_has_no_answer() {

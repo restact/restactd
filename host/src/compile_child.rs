@@ -399,18 +399,24 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
 
     // Detached threads: they end by themselves (EPIPE, EOF) once the child is gone, so a panic here
     // cannot leave the driver waiting on them.
+    // A thread that cannot be spawned (EAGAIN) ends the child as busy, like a process that cannot.
+    let mut no_thread = false;
     if let Some(mut stdin) = stdin {
         let bytes = Zeroizing::new(input.to_vec());
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&bytes);
-        });
+        no_thread |= std::thread::Builder::new()
+            .spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+            .is_err();
     }
     let (tx, rx) = mpsc::channel::<FrameState>();
     let cap = opts.artifact_cap;
     if let Some(stdout) = stdout {
-        std::thread::spawn(move || {
-            let _ = tx.send(read_frame(stdout, cap));
-        });
+        no_thread |= std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(read_frame(stdout, cap));
+            })
+            .is_err();
     }
 
     let backstop = Duration::from_secs(u64::from(opts.cpu_seconds) * 2 + 1);
@@ -421,6 +427,10 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     let mut kill = None;
     let mut status = None;
     loop {
+        if no_thread {
+            kill = Some(KillReason::Deadline);
+            break;
+        }
         match guard.0.try_wait() {
             Ok(Some(s)) => {
                 status = Some(s);
@@ -905,7 +915,9 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
     }
     let data = if probe { baseline.saturating_mul(1024).saturating_add(h.mem_bytes) } else { h.mem_bytes };
     let set = |res, soft: u64, hard: u64| setrlimit(res, Rlimit { current: Some(soft), maximum: Some(hard) });
-    set(Resource::Core, 1, 1).map_err(|_| EXIT_LIMIT)?;
+    // 1 where it can be set; an inherited hard limit of 0 (docker --ulimit core=0) stays 0.
+    let core = rustix::process::getrlimit(Resource::Core).maximum.map_or(1, |m| m.min(1));
+    set(Resource::Core, core, core).map_err(|_| EXIT_LIMIT)?;
     let data_set = set(Resource::Data, data, data);
     if cfg!(target_os = "linux") {
         data_set.map_err(|_| EXIT_LIMIT)?;
@@ -957,7 +969,8 @@ fn run_child() -> Result<(), i32> {
 }
 
 fn compile_and_reply(h: &Header, bytes: &[u8]) -> Result<(), i32> {
-    let mut out = std::io::stdout().lock();
+    // Not locked across the compile: the panic hook writes to stdout from whichever thread panics.
+    let mut out = std::io::stdout();
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
     if h.count_limit != 0 {
         if let Err((construct, msg)) = crate::wasm_exec::check_component_count(bytes, h.count_limit as usize) {

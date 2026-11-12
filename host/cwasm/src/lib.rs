@@ -223,8 +223,8 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // only functions here that compute such a tag are `seal`, which takes a `Component` and
     // calls `Component::serialize` itself, and `reseal`, which re-tags only an entry whose tag
     // already verified under the per-compile key `seal` used, so no caller can tag other bytes
-    // through this crate. A
-    // holder of the raw key can forge a tag by hand and is inside the trust boundary (ADR-0119
-    // Residual risk), and wasmtime's own header check still runs inside `deserialize`.
+    // through this crate. A holder of the raw key can forge a tag by hand and is inside the trust
+    // boundary (ADR-0119 Residual risk), and so is the compile child, which holds the per-compile
+    // key and runs this binary (ADR-0164). wasmtime's own header check still runs inside `deserialize`.
     unsafe { Component::deserialize(engine, artifact) }.map_err(|e| Error::Artifact(e.to_string()))
 }
