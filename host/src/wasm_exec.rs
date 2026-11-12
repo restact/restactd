@@ -3703,7 +3703,7 @@ impl rest_act::plugin::request::Host for HostState {
 impl HostState {
     fn http_frame(&mut self) -> &mut crate::http_verb::frame::HttpFrame {
         let kind = self.kind;
-        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind, None))
+        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind))
     }
 }
 
@@ -4576,7 +4576,7 @@ fn invoke_core_resolved(
     let request = if is_root { crate::request::current() } else { None };
     let mut http_frame = match entry {
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
-        _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
+        _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind),
     }
     .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
     .with_spelling(spelling_for(&dv));
@@ -4851,6 +4851,12 @@ fn invoke_core_resolved(
                 });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
                 let (mut r, mut store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
+                if r.is_ok() {
+                    if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
+                        r = Err(e);
+                    }
+                }
                 // A status of 400 or more is an error return for the commit; the body is still served (ADR-0161 D9).
                 let discarded = store.data().http.as_ref().is_some_and(|h| h.discards_commit());
                 // Persist buffered object-data writes only on success. The lifecycle
@@ -6955,6 +6961,9 @@ pub(crate) mod http_isolation_tests;
 
 #[cfg(test)]
 pub(crate) mod webhook_account_tests;
+
+#[cfg(test)]
+pub(crate) mod http_script_isolation_tests;
 
 #[cfg(test)]
 mod http_response_tests;

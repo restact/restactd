@@ -492,7 +492,7 @@ fn a_composed_childs_setter_calls_never_reach_the_roots_outcome() {
     put(&e, "pb/kid", "view", VerbKind::Function, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
     put(&e, "pb/root", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid:view"]);
     let child = json!({"op": "compose", "route": "pb/kid:view", "input": serde_json::to_string(&json!([
-        status(404), hdr("content-language", "fr"), ctype("text/csv"), body("kid-body")
+        status(200), hdr("content-language", "fr"), ctype("text/csv"), body("kid-body")
     ])).unwrap()});
 
     let o = ok(run(&e, "pb/root:run", vec![child.clone()]));
@@ -533,6 +533,82 @@ fn a_plain_child_calling_a_setter_is_refused_in_its_own_frame_only() {
     assert_eq!(o.status, 202);
     let text = String::from_utf8_lossy(&o.body).to_string();
     assert!(text.contains("ERR:") && text.contains("response.set-status") && text.contains("http=true"), "{text}");
+}
+
+// ---- composition (ADR-0161 D15) ----
+
+/// The draft's composition table: a composed HTTP verb's status of 400 or more reaches its caller as an
+/// `invocation-error` with this code and a message that names the status. Each row runs under an HTTP
+/// root and under a plain one, so the mapping is the child's, not the caller's.
+const COMPOSITION_TABLE: [(u16, &str); 7] = [
+    (400, "invalid-input"),
+    (415, "invalid-input"),
+    (422, "invalid-input"),
+    (403, "forbidden"),
+    (404, "not-found"),
+    (410, "not-found"),
+    (409, "conflict"),
+];
+
+/// The root's outcome after its `compose` op: its body holds the callee's output, or `ERR:<code>:<message>;`.
+fn composed_outcome(e: &WasmtimeExecutor, root: &str, child_route: &str, child_ops: Vec<Value>) -> HttpOutcome {
+    let call = json!({"op": "compose", "route": child_route, "input": serde_json::to_string(&child_ops).unwrap()});
+    ok(run(e, root, vec![call]))
+}
+
+fn composed(e: &WasmtimeExecutor, root: &str, child_route: &str, child_ops: Vec<Value>) -> String {
+    String::from_utf8_lossy(&composed_outcome(e, root, child_route, child_ops).body).into_owned()
+}
+
+#[test]
+fn a_composed_http_function_answering_400_or_more_is_the_tables_error() {
+    let e = rig();
+    for (n, (st, code)) in COMPOSITION_TABLE.iter().enumerate() {
+        let kid = format!("pb/ct{n}");
+        put(&e, &kid, "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+        let child_route = format!("{kid}:view");
+        let calls = [child_route.as_str()];
+        // An HTTP root, and a root that is not an HTTP verb.
+        let http_root = format!("pb/ctr{n}");
+        let plain_root = format!("pb/ctp{n}");
+        put(&e, &http_root, "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &calls);
+        put(&e, &plain_root, "run", VerbKind::Action, None, None, &calls);
+        for root in [format!("{http_root}:run"), format!("{plain_root}:run")] {
+            let o = composed_outcome(&e, &root, &child_route, vec![status(*st), hdr("content-language", "fr"), body("kid-body-must-not-pass")]);
+            let text = String::from_utf8_lossy(&o.body).into_owned();
+            // A failed child leaves the root's own outcome untouched: no status, field or type of the child's.
+            assert_eq!(o.status, 200, "{root}: the child's {st} is not the root's status");
+            assert!(o.headers.is_empty(), "{root}: the child's header fields are dropped: {:?}", o.headers);
+            assert_eq!(o.content_type, None, "{root}: the child's content type is dropped");
+            assert!(
+                text.starts_with(&format!("ERR:{code}:")),
+                "{root}: a child answering {st} must reach the caller as `{code}`, got `{text}`"
+            );
+            assert!(text.contains(&st.to_string()), "{root}: the message names the status {st}: `{text}`");
+            assert!(!text.contains("kid-body-must-not-pass"), "{root}: a failed child's body is not passed up: `{text}`");
+        }
+    }
+}
+
+/// The control for the table: a child below 400 returns its body.
+#[test]
+fn a_composed_http_function_below_400_returns_its_body() {
+    let e = rig();
+    put(&e, "pb/cb", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/cbr", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/cb:view"]);
+    let text = composed(&e, "pb/cbr:run", "pb/cb:view", vec![status(200), hdr("content-language", "fr"), body("kid-body")]);
+    assert_eq!(text, "kid-body", "control: an HTTP child answering 200 returns its body");
+}
+
+/// A `302` is below 400, so a composed child that redirects (under its grant) returns its body as a
+/// success; the `Location` is a header field and is dropped.
+#[test]
+fn a_composed_302_returns_the_body_as_a_success() {
+    let e = rig();
+    put(&e, "pb/c3", "view", VerbKind::Function, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
+    put(&e, "pb/c3r", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/c3:view"]);
+    let text = composed(&e, "pb/c3r:run", "pb/c3:view", vec![hdr("location", "/elsewhere"), status(302), body("moved-body")]);
+    assert_eq!(text, "moved-body", "a composed 302 is a success holding the body, not an error and not a header");
 }
 
 // ---- the spelling a component's refusal uses, and the frame mode a run is sent in ----

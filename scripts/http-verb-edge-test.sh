@@ -16,9 +16,6 @@
 # time. Each held cell asserts the 409 it depends on. The write-count and status cells need the probe,
 # which deploy refuses until the request/response imports are allowed: they are in-crate
 # (wasm_exec/http_edge_tests.rs).
-#
-# PAUSED until the isolation carry lands: an isolated worker answers 200 with no header fields, so the
-# status and header cells (an action's 201 with Location, a stored non-200 replay) run in-process only.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,7 +32,6 @@ PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-paused() { printf '  \033[33mPAUSED\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d: wanted $w, got $c"; }
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -136,7 +132,6 @@ matrix() { # matrix <label> <iso> [KEY=VAL...]
     { [ "$(status_of "$r")" -ge 400 ] && [ "$(status_of "$r")" != 409 ]; } && ok "[$p] control: the run stopped on its limit ($(status_of "$r"))" || bad "[$p] control: wanted a limit stop, got '$r'"
     r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: kn' --data-binary 'sleep:10' "$B/v1/ik:near")"
     { [ "$(status_of "$r")" = 200 ] && [ "$(body_of "$r")" = slept:10 ]; } && ok "[$p] the resend ran: the stop released the key" || bad "[$p] a limit stop must release the key, got '$r'"
-    paused "[$p] an action's 201 with Location, and a stored non-200 replay, need the isolation carry"
   fi
 }
 

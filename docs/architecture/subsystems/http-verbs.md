@@ -6,6 +6,7 @@ sources:
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
   - path: host/src/invoke.rs
+  - path: host/src/server/dispatch.rs
   - path: host/src/wasm_exec.rs
   - path: host/src/process_exec.rs
   - path: host/src/worker.rs
@@ -199,6 +200,15 @@ is refused `unsupported-consistency` with a detail naming the HTTP verb, before 
 `object-cas` stays advertised. From a function beneath the frame it is refused as a function's
 write.
 
+A frame that is not the entry's root and stored a status of 400 or more fails
+(`HttpFrame::failed_outcome`) with the draft's composition table: `400`, `415` and `422` are
+`invalid-input`, `403` `forbidden`, `404` and `410` `not-found`, `409` `conflict`, and the message
+names the status. The four codes are guest-raisable, so they pass the host-code gate. A status below
+400 returns the body, a composed `302` included, and the header fields and content type are dropped.
+A hook, schedule or subscription firing runs its verb as such a root (the synthetic request), so the
+same failure is its recorded outcome (`lastError.code`, the hook's `not fired` line) in process and
+under isolation.
+
 ## The edge
 
 A `:verb` route whose deployed verb has an `http` declaration, on a host with `http_verbs` set, takes
@@ -206,6 +216,12 @@ A `:verb` route whose deployed verb has an `http` declaration, on a host with `h
 plain path unchanged. `Prefer: respond-async` is ignored for an HTTP verb. The request context
 carries the operator's listed redirect origins, which `frame_rules` hands every frame's `Location`
 check.
+
+Accessor dispatch (`server/dispatch.rs`) takes the same two functions for an HTTP verb, passing the
+request's own method (`PUT`, `PATCH`, `DELETE`, `POST` or `GET`) as the entry's, so the accessor sees
+it from `request.method()`, in process and across `WireRequest.http_entry`. The verb's status and
+header fields are the data-plane response, under the accessor subset of the status table, and a
+status of 400 or more discards the commit, so the object stays unchanged.
 
 The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
 `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it
