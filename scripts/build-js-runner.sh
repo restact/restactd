@@ -31,6 +31,13 @@ cd "$ROOT/examples/js-runner"
 # so it is at least VISIBLE in every build log, not silently unpinned.
 cargo component --version
 rustc --version
+# QuickJS's __FILE__ and debug info would bake the checkout path into the runner, so a pinned runner hash
+# would reproduce only from the same path. cc uses the first of CFLAGS_wasm32_wasip2, TARGET_CFLAGS, CFLAGS
+# that is set, so seed from that one to keep the operator's flags (cc splits them on whitespace).
+case "$ROOT" in
+  *[[:space:]]*) echo "warning: $ROOT contains whitespace, so the build root cannot be mapped out of the C compile; this build embeds the path and is not byte-identical across checkouts" >&2 ;;
+  *) export CFLAGS_wasm32_wasip2="${CFLAGS_wasm32_wasip2:-${TARGET_CFLAGS:-${CFLAGS:-}}} -ffile-prefix-map=$ROOT=." ;;
+esac
 cargo component build --locked --release --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/js_runner.wasm"
 echo "built: examples/js-runner/$WASM"

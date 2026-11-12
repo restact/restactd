@@ -30,6 +30,8 @@ WORKDIR /src
 COPY wit ./wit
 COPY examples/js-runner ./examples/js-runner
 COPY examples/py-runner ./examples/py-runner
+# The C compile of QuickJS must not embed the build root, so these bytes match a local scripts/build-js-runner.sh build.
+ENV CFLAGS_wasm32_wasip2="-ffile-prefix-map=/src=."
 RUN cd examples/js-runner && cargo component build --locked --release --target wasm32-wasip2
 RUN cd examples/py-runner && cargo component build --locked --release --target wasm32-wasip2
 RUN mkdir /out \
