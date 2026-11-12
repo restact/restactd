@@ -191,6 +191,25 @@ fn retention_for(rig: &dyn Rig) {
     token_of(g.webhook_claim(&id(1), &owner(0), Retention::For(3600)), "past its retention");
 }
 
+/// `github` keeps an identity for 72 hours after the server accepted it (the draft's "Replay"), so a run
+/// that takes a minute between the claim and the accept does not shorten the retention by that minute.
+pub(crate) fn github_retention_runs_from_acceptance(rig: &dyn Rig) {
+    const RETAIN: u64 = 72 * 3600;
+    let g = rig.open(cfg(100, None));
+    let t = token_of(g.webhook_claim(&id(1), &owner(0), Retention::For(RETAIN)), "claim");
+    rig.advance(60);
+    assert!(g.webhook_accept(&id(1), &t), "the holder accepts after its minute-long run");
+    rig.advance(RETAIN - 30);
+    assert_eq!(
+        g.webhook_claim(&id(1), &owner(0), Retention::For(RETAIN)),
+        WebhookClaim::Accepted,
+        "[{}] 72 h less 30 s after acceptance is inside the retention, though 72 h and 30 s after the claim",
+        rig.name()
+    );
+    rig.advance(31);
+    token_of(g.webhook_claim(&id(1), &owner(0), Retention::For(RETAIN)), "72 h and 1 s after acceptance the identity has aged out");
+}
+
 fn exactly_one_racer_wins(rig: &dyn Rig) {
     let g = rig.open(cfg(1000, None));
     let ret = Retention::Until(rig.now() + 600);
@@ -282,6 +301,11 @@ impl Rig for MemRig {
     fn advance(&self, secs: u64) {
         self.0.advance(secs)
     }
+}
+
+#[test]
+fn mem_github_retention_runs_from_acceptance() {
+    github_retention_runs_from_acceptance(&MemRig(ManualClock::new()));
 }
 
 #[test]
@@ -430,6 +454,11 @@ impl Rig for FsRig {
     fn advance(&self, secs: u64) {
         self.clock.advance(secs)
     }
+}
+
+#[test]
+fn fs_github_retention_runs_from_acceptance() {
+    github_retention_runs_from_acceptance(&FsRig::new());
 }
 
 #[test]
