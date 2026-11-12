@@ -322,6 +322,8 @@ pub enum Invocation {
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
+        /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
+        location: Option<String>,
     },
     Problem(Problem),
 }
@@ -946,6 +948,7 @@ impl HostClient {
                 warnings,
                 bytes,
                 content_type,
+                location,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(

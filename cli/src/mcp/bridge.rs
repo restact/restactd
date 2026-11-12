@@ -1170,6 +1170,7 @@ impl BridgeServer {
             Err(result) => return Ok(result),
         };
         let found = catalog.resolve_route_kind(host_idx, &args.route);
+        let http = catalog.http_verb(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
             let mut result = CallToolResult::structured_error(
@@ -1234,12 +1235,17 @@ impl BridgeServer {
             // problem-to-tool-error mapping — so an agent switching between the two
             // surfaces sees the same result shapes, except that a tool with a declared
             // object outputSchema also turns a non-object body into a tool error.
-            Ok(Invocation::Ok { bytes, content_type, .. }) => {
-                let uri = resources::build_uri(host.base_url(), &args.route);
-                Ok(tools::body_result(&bytes, content_type.as_deref(), &uri))
-            }
-            Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
-                .unwrap_or_else(|| problem.into_tool_error())),
+            Ok(invocation) => Ok(match http {
+                Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
+                None => match invocation {
+                    Invocation::Ok { bytes, content_type, .. } => {
+                        let uri = resources::build_uri(host.base_url(), &args.route);
+                        tools::body_result(&bytes, content_type.as_deref(), &uri)
+                    }
+                    Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
+                        .unwrap_or_else(|| problem.into_tool_error()),
+                },
+            }),
             Err(err) => tools::inline_failure(err, false),
         }
     }
@@ -1276,7 +1282,8 @@ impl BridgeServer {
             ));
         };
 
-        self.call_dynamic_verb_impl(&entry, arguments, bearer).await
+        let http = catalog.http_verb(entry.host, &entry.route);
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer).await
     }
 
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
@@ -1294,9 +1301,22 @@ impl BridgeServer {
     /// forwarded to the host, with `__path` itself stripped before the remainder is
     /// sent on as the verb's own JSON input body. An exact (non-templated) route's
     /// dispatch is byte-unchanged from before this fix.
+    #[cfg(test)]
     async fn call_dynamic_verb_impl(
         &self,
         entry: &CatalogEntry,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_dynamic_verb_with(entry, None, arguments, bearer).await
+    }
+
+    /// `call_dynamic_verb_impl` for a verb whose discovery entry (`http`, when it declares
+    /// `httpVerb`) decides how its answer is rendered.
+    async fn call_dynamic_verb_with(
+        &self,
+        entry: &CatalogEntry,
+        http: Option<&restact::discovery::VerbDescriptor>,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
@@ -1345,19 +1365,20 @@ impl BridgeServer {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape by media type (see `tools::body_result`),
             // except a declared object outputSchema, which makes a non-object body an error.
-            Ok(Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
-                Ok(tools::object_output_result(&bytes, content_type.as_deref(), &entry.route))
-            }
-            Ok(Invocation::Ok { bytes, content_type, .. }) => {
-                let uri = resources::build_uri(host.base_url(), &route);
-                Ok(tools::body_result(&bytes, content_type.as_deref(), &uri))
-            }
-            // A REST:ACT problem is the tool having run and failed — a tool-level
-            // error the caller should see, not a protocol error (see the
-            // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
-            // The bridge itself stays healthy; only this one call is reported failed.
-            Ok(Invocation::Problem(problem)) => Ok(tools::redirect_success(&problem, host.base_url())
-                .unwrap_or_else(|| problem.into_tool_error())),
+            Ok(invocation) => Ok(match (http, invocation) {
+                (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
+                (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
+                    tools::object_output_result(&bytes, content_type.as_deref(), &entry.route)
+                }
+                (None, Invocation::Ok { bytes, content_type, .. }) => {
+                    let uri = resources::build_uri(host.base_url(), &route);
+                    tools::body_result(&bytes, content_type.as_deref(), &uri)
+                }
+                // A REST:ACT problem is the tool having run and failed: a tool-level error the
+                // caller should see, not a protocol error (see `ServerHandler::call_tool`).
+                (None, Invocation::Problem(problem)) => tools::redirect_success(&problem, host.base_url())
+                    .unwrap_or_else(|| problem.into_tool_error()),
+            }),
             Err(err) => tools::inline_failure(err, false),
         }
     }

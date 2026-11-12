@@ -76,6 +76,13 @@ impl ServiceInfo {
     pub fn has_feature(&self, tok: &str) -> bool {
         self.features.iter().any(|f| f == tok)
     }
+
+    /// The request-header names the host lets an HTTP verb declare (`service.httpVerbs.requestHeaders`,
+    /// the ceiling); `None` when the host advertises none, so nothing is known about it.
+    pub fn http_verb_header_ceiling(&self) -> Option<Vec<String>> {
+        let list = self.extra.get("httpVerbs")?.get("requestHeaders")?.as_array()?;
+        Some(list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

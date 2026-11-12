@@ -185,9 +185,24 @@ pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 pub struct Catalog {
     pub tools: Vec<Tool>,
     pub by_name: HashMap<String, CatalogEntry>,
+    /// Every listed verb's discovery entry, `(host, route text)`: what a call needs to decide
+    /// whose error an answer is and what its redirect means.
+    verbs: Vec<(usize, String, restact::discovery::VerbDescriptor)>,
 }
 
 impl Catalog {
+    /// The discovery entry of the HTTP verb that serves `route` on `host` (an exact route, else
+    /// its best wildcard template); `None` for a plain verb or a route discovery does not list.
+    /// The match runs over every listed verb first, so a plain verb is never taken for the HTTP
+    /// template beside it.
+    pub fn http_verb(&self, host: usize, route: &str) -> Option<&restact::discovery::VerbDescriptor> {
+        restact::http_verb::find_in(
+            self.verbs.iter().filter(|(h, _, _)| *h == host).map(|(_, r, v)| (r.as_str(), v)),
+            route,
+        )
+        .filter(|v| v.http_verb.is_some())
+    }
+
     /// Resolve a route to its verb kind on the given host, `invoke_verb`'s kind lookup (M8). The
     /// rules (exact match first, then the wildcard template the host's leftmost-literal
     /// precedence picks) live in [`restact::route::resolve_route_kind`], which tells "no such
@@ -439,6 +454,8 @@ pub fn build_catalog_with_gates(
         }
     }
     entries.sort_by(|a, b| a.route.cmp(b.route));
+    let ceilings: HashMap<usize, Option<Vec<String>>> =
+        docs.iter().map(|hd| (hd.host, hd.doc.service.http_verb_header_ceiling())).collect();
 
     let mut used_names: std::collections::HashSet<String> = RESERVED_NAMES
         .iter()
@@ -447,6 +464,7 @@ pub fn build_catalog_with_gates(
         .collect();
     let mut tools = Vec::with_capacity(entries.len());
     let mut by_name = HashMap::with_capacity(entries.len());
+    let verbs: Vec<_> = entries.iter().map(|e| (e.host, e.route.to_string(), e.verb.clone())).collect();
 
     for entry in entries {
         let Entry {
@@ -464,7 +482,7 @@ pub fn build_catalog_with_gates(
         };
         let name = dedupe_name(base_name, route, &mut used_names);
 
-        let description = describe(verb, kind, route, host_name, multi_host);
+        let mut description = describe(verb, kind, route, host_name, multi_host);
         let route_schemas = schemas.and_then(|index| index.lookup(route, kind));
         // ADR-0137 D8: per half, the verb's declared schema beats the OpenAPI chain, and a
         // declared half is never backed by the chain even when it yields no MCP schema.
@@ -491,6 +509,16 @@ pub fn build_catalog_with_gates(
             }
             input_schema = merge_path_param_into_schema(&input_schema, route);
         }
+        if let Some(http) = &verb.http_verb {
+            description.push_str(HTTP_RESULT_NOTE);
+            let ceiling = ceilings.get(&host).and_then(Option::as_ref);
+            if let Some(over) = ceiling.and_then(|c| names_outside_ceiling(&http.request_headers, c)) {
+                description.push_str(&format!(
+                    "\n\nThis verb declares the request header(s) {over}, which this host's \
+                     ceiling does not allow: always 501 on this host."
+                ));
+            }
+        }
         let mut tool = Tool::new(name.clone(), description, input_schema);
         let mut declared_output = false;
         tool.output_schema = match &verb.output_schema {
@@ -507,6 +535,11 @@ pub fn build_catalog_with_gates(
         // be either, and the discovery document doesn't say which.
         if matches!(kind, VerbKind::Function) {
             tool = tool.annotate(ToolAnnotations::new().read_only(true).idempotent(true));
+        }
+        if verb.http_verb.is_some() {
+            // ADR-0161 Channel reach: an HTTP verb's result is always the envelope, so the
+            // declared output (any root type) is the schema of `body`, never the tool's own.
+            tool.output_schema = Some(Arc::new(http_envelope_schema(verb.output_schema.as_ref())));
         }
         let declared_output_schema = declared_output;
         tools.push(tool);
@@ -582,7 +615,7 @@ pub fn build_catalog_with_gates(
         &host_names,
     ));
 
-    Catalog { tools, by_name }
+    Catalog { tools, by_name, verbs }
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
@@ -956,6 +989,37 @@ fn deploy_verb_tool(
         );
     }
     properties.insert(
+        "http".to_string(),
+        serde_json::json!({
+            "type": "boolean",
+            "description": "true declares an HTTP-shaped verb: the host hands it the request (method, headers, query, body) and takes its status, headers and body back, so its tool result is {status, location?, body?}. false drops the declaration from an existing verb and is the only way to; an options redeploy otherwise carries `http`, `request_headers`, `http_produces` and `redirects` over from the verb. Needs the host's `verb-http-handler` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+        }),
+    );
+    properties.insert(
+        "request_headers".to_string(),
+        serde_json::json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "The request header names an HTTP verb reads, e.g. [\"accept\"]; the host allows only names inside its own ceiling. [] declares none. Needs `http`."
+        }),
+    );
+    properties.insert(
+        "http_produces".to_string(),
+        serde_json::json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "The media types an HTTP verb answers in, the first being its default, e.g. [\"application/json\", \"text/plain\"]. An error answer is the verb's own only in one of these types. Needs `http`."
+        }),
+    );
+    properties.insert(
+        "redirects".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "enum": ["none", "same-origin", "listed-origins"],
+            "description": "Which redirects an HTTP verb may answer: a 302 from a function or a 303 from an action, reported to the caller and never followed. Default none. Needs `http`."
+        }),
+    );
+    properties.insert(
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
@@ -980,8 +1044,8 @@ fn deploy_verb_tool(
             "runs_as".to_string(),
             serde_json::json!({
                 "type": "string",
-                "enum": ["owner"],
-                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
+                "enum": ["owner", "caller"],
+                "description": "Who the verb runs as: its owner, or the caller (the default). Hazard of owner: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
             }),
         );
         properties.insert(
@@ -1017,6 +1081,13 @@ fn deploy_verb_tool(
              either way the verb receives it decoded as a UTF-8 string. Its return \
              value becomes the response body: a string passes through verbatim, an \
              object/array is JSON-stringified, and null/undefined is an empty body.\n\n\
+             HTTP section: with `http: true` (plus `request_headers`, `http_produces` and \
+             `redirects`) the verb is an HTTP handler, not a JSON function. Its tool result is \
+             {{status, location?, body?}}: read what the verb returned at structuredContent.body, \
+             and a status of 400 or more the verb set is a tool error with the same shape. \
+             `runs_as` takes owner or caller (with verb admin enabled); the llm option stays \
+             \"deny\" only. An options redeploy keeps the declaration unless you name it; \
+             `http: false` drops it.\n\n\
              Read the MCP resource {} before writing source — it covers the full IO \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI
@@ -1505,6 +1576,128 @@ pub(crate) fn redirect_success(
     Some(result)
 }
 
+/// The `_meta` key carrying an HTTP verb's response facts for apps; never the only carrier.
+pub(crate) const HTTP_RESPONSE_META: &str = "restact/http-response";
+
+/// What the host answered to an HTTP verb's call.
+struct HttpAnswer<'a> {
+    status: u16,
+    location: Option<&'a str>,
+    content_type: Option<&'a str>,
+    body: &'a [u8],
+}
+
+/// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
+/// verb's own answer is a success or an error is decided here and nowhere else: a 2xx and a
+/// redirect the verb is granted are successes, an error answer in a type the verb produces is a
+/// tool error with the same envelope, and anything else keeps the host's problem shape (it may
+/// have come from the server or a proxy in front of it).
+pub(crate) fn http_verb_result(
+    verb: &restact::discovery::VerbDescriptor,
+    route: &str,
+    base_url: &str,
+    invocation: Invocation,
+) -> CallToolResult {
+    let uri = crate::mcp::resources::build_uri(base_url, route);
+    match invocation {
+        Invocation::Ok { status, bytes, content_type, location, .. } => http_envelope_result(
+            verb,
+            route,
+            base_url,
+            &uri,
+            &HttpAnswer { status, location: location.as_deref(), content_type: content_type.as_deref(), body: &bytes },
+            false,
+        ),
+        Invocation::Problem(problem) => {
+            let status = problem.status.unwrap_or(0);
+            if let (true, Some(location)) =
+                (restact::http_verb::redirect_admitted(verb, status), problem.location.as_deref())
+            {
+                let answer = HttpAnswer { status, location: Some(location), content_type: problem.content_type.as_deref(), body: &[] };
+                return http_envelope_result(verb, route, base_url, &uri, &answer, false);
+            }
+            if restact::http_verb::is_verbs_own_error(Some(verb), status, problem.content_type.as_deref()) {
+                let answer = HttpAnswer {
+                    status,
+                    location: None,
+                    content_type: problem.content_type.as_deref(),
+                    body: &problem.body,
+                };
+                return http_envelope_result(verb, route, base_url, &uri, &answer, true);
+            }
+            problem.into_tool_error()
+        }
+    }
+}
+
+fn http_envelope_result(
+    verb: &restact::discovery::VerbDescriptor,
+    route: &str,
+    base_url: &str,
+    uri: &str,
+    a: &HttpAnswer<'_>,
+    is_error: bool,
+) -> CallToolResult {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("status".into(), Value::from(a.status));
+    let mut lead = format!("the verb answered {}", a.status);
+    let mut hint = None;
+    if let Some(location) = a.location {
+        envelope.insert("location".into(), Value::from(location));
+        lead.push_str(&format!("; Location: {}", restact::output::sanitize_line(location)));
+        if is_cross_origin(location, base_url) {
+            lead.push_str(" (cross-origin; not followed)");
+        } else if let Some(path) = same_origin_object_path(location, base_url) {
+            hint = Some(format!("read it with get_object, path \"{}\"", restact::output::sanitize_line(&path)));
+        }
+    }
+    let mut blocks = vec![ContentBlock::text(lead)];
+    if !a.body.is_empty() {
+        // The success shape's own classification, so the body member and the content block agree.
+        match classify_body(a.body, a.content_type) {
+            Body::Json { value, .. } => {
+                envelope.insert("body".into(), value);
+            }
+            Body::Text { text, .. } => {
+                envelope.insert("body".into(), Value::from(text));
+            }
+            Body::Binary { .. } => {}
+        }
+        // ADR-0137 D8 holds for `body`: a declared object output makes any other body an error.
+        let declared_object = matches!(&verb.output_schema,
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object"));
+        if !is_error && declared_object && !envelope.get("body").is_some_and(Value::is_object) {
+            return object_output_result(a.body, a.content_type, route);
+        }
+        blocks.extend(body_result(a.body, a.content_type, uri).content);
+    }
+    blocks.extend(hint.map(ContentBlock::text));
+    let mut result = if is_error { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
+    result.structured_content = Some(Value::Object(envelope));
+    let mut meta = serde_json::Map::new();
+    meta.insert("status".into(), Value::from(a.status));
+    if let Some(l) = a.location {
+        meta.insert("location".into(), Value::from(l));
+    }
+    if let Some(c) = a.content_type {
+        meta.insert("contentType".into(), Value::from(c));
+    }
+    let mut outer = serde_json::Map::new();
+    outer.insert(HTTP_RESPONSE_META.into(), Value::Object(meta));
+    result.meta = Some(rmcp::model::MetaObject::from(outer));
+    result
+}
+
+/// Whether `location` names another origin than the host's, resolved against the host's URL. An
+/// unparseable one is not claimed to be anything.
+fn is_cross_origin(location: &str, base_url: &str) -> bool {
+    let Some(base) = reqwest::Url::parse(base_url).ok() else { return false };
+    let Some(target) = base.join(location).ok() else { return false };
+    target.scheme() != base.scheme()
+        || target.host_str() != base.host_str()
+        || target.port_or_known_default() != base.port_or_known_default()
+}
+
 /// The object path a `Location` names, when it is on the host's own origin under `{base path}/v1/`
 /// and `get_object` would accept it; else `None`, so no hint is better than a refused one.
 fn same_origin_object_path(location: &str, base_url: &str) -> Option<String> {
@@ -1745,6 +1938,47 @@ fn append_within_cap(base: &str, suffix: &str) -> String {
         let trimmed: String = base.chars().take(max_base_len).collect();
         format!("{trimmed}{suffix}")
     }
+}
+
+/// Appended to an HTTP verb's tool description: where its answer is read.
+const HTTP_RESULT_NOTE: &str = "\n\nThis verb answers as an HTTP handler: the result's structuredContent is \
+{status, location?, body?}. Read the verb's own output at structuredContent.body; status is the HTTP \
+status the verb answered, and a redirect it answered (302 or 303) is reported, never followed.";
+
+/// The declared names the ceiling does not list (case-insensitively), joined, or `None` when
+/// every one is inside it.
+fn names_outside_ceiling(declared: &[String], ceiling: &[String]) -> Option<String> {
+    let out: Vec<&str> = declared
+        .iter()
+        .filter(|d| !ceiling.iter().any(|c| c.eq_ignore_ascii_case(d)))
+        .map(String::as_str)
+        .collect();
+    (!out.is_empty()).then(|| out.iter().map(|n| restact::output::sanitize_line(n)).collect::<Vec<_>>().join(", "))
+}
+
+/// The `outputSchema` of an HTTP verb's tool: `{status, location?, body?}` with `status` required
+/// and `declared` (the verb's own output schema, of any root type) as the schema of `body`.
+pub(crate) fn http_envelope_schema(declared: Option<&Value>) -> JsonObject {
+    let body = match declared {
+        Some(Value::Object(_)) => {
+            let mut inner = relocate_refs(declared.unwrap_or(&Value::Null), "/properties/body");
+            if let Value::Object(o) = &mut inner {
+                o.remove("$schema");
+            }
+            inner
+        }
+        Some(Value::Bool(false)) => json!({"not": {}}),
+        _ => json!({}),
+    };
+    let mut props = serde_json::Map::new();
+    props.insert("status".into(), json!({"type": "integer", "description": "the HTTP status the verb answered"}));
+    props.insert("location".into(), json!({"type": "string", "description": "the Location header of the answer, when it had one"}));
+    props.insert("body".into(), body);
+    let mut w = serde_json::Map::new();
+    w.insert("type".into(), json!("object"));
+    w.insert("properties".into(), Value::Object(props));
+    w.insert("required".into(), json!(["status"]));
+    w
 }
 
 fn describe(
@@ -4627,7 +4861,7 @@ mod tests {
         };
         let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
         let props = deploy_properties(&catalog);
-        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner"]));
+        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner", "caller"]));
         assert_eq!(props["invoker"]["type"], "boolean");
         assert_eq!(
             props["exec"]["enum"],

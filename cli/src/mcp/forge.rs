@@ -65,6 +65,12 @@ pub struct DeployArgs {
     pub input_schema: Option<Value>,
     #[serde(default, deserialize_with = "some_value")]
     pub output_schema: Option<Value>,
+    /// ADR-0161 HTTP-shaped verb declaration. `Some(false)` is the only way to drop one on a
+    /// redeploy; `None` keeps what the verb has.
+    pub http: Option<bool>,
+    pub request_headers: Option<Vec<String>>,
+    pub http_produces: Option<Vec<String>>,
+    pub redirects: Option<String>,
 }
 
 /// Keep an explicit JSON `null` as `Some(Value::Null)` (serde maps it to `None` by default).
@@ -103,6 +109,10 @@ impl Default for DeployArgs {
             llm: None,
             input_schema: None,
             output_schema: None,
+            http: None,
+            request_headers: None,
+            http_produces: None,
+            redirects: None,
         }
     }
 }
@@ -138,7 +148,8 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     let args: DeployArgs = deserialize_args(arguments, "deploy_verb")?;
     require_non_empty("object", &args.object)?;
     require_non_empty("verb", &args.verb)?;
-    require_closed("runs_as", args.runs_as.as_deref(), &["owner"])?;
+    require_closed("runs_as", args.runs_as.as_deref(), &["owner", "caller"])?;
+    require_closed("redirects", args.redirects.as_deref(), &["none", "same-origin", "listed-origins"])?;
     require_closed("exec", args.exec.as_deref(), &["public", "owner"])?;
     for (name, value) in [
         ("compose", &args.compose),
@@ -230,6 +241,20 @@ pub async fn deploy_impl(
                 "'input_schema'/'output_schema' need a host that advertises the `{}` feature, \
                  which this host does not. Nothing was sent.",
                 restact::host::VERB_SCHEMAS
+            )),
+            false,
+        ));
+    }
+    let names_http = args.http.is_some()
+        || args.request_headers.is_some()
+        || args.http_produces.is_some()
+        || args.redirects.is_some();
+    if names_http && !doc.service.has_feature(HTTP_VERB_HANDLER) {
+        return Ok((
+            refusal(format!(
+                "'http', 'request_headers', 'http_produces' and 'redirects' need a host that \
+                 advertises the `{HTTP_VERB_HANDLER}` feature, which this host does not. \
+                 Nothing was sent."
             )),
             false,
         ));
@@ -545,7 +570,13 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.llm.is_some()
         || args.input_schema.is_some()
         || args.output_schema.is_some()
+        || args.http.is_some()
+        || args.request_headers.is_some()
+        || args.http_produces.is_some()
+        || args.redirects.is_some()
 }
+
+const HTTP_VERB_HANDLER: &str = "verb-http-handler";
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
 
@@ -641,6 +672,23 @@ fn module_params(
         if d.get("invoker").and_then(Value::as_bool) == Some(true) {
             p.insert("invoker", "1".to_string());
         }
+        // The host re-declares an HTTP verb from the upload, so the stored declaration rides along.
+        if let Some(h) = d.get("httpVerb") {
+            p.insert("http", "true".to_string());
+            for (param, key) in [("request_headers", "requestHeaders"), ("http_produces", "produces")] {
+                let names: Vec<&str> = h
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if !names.is_empty() {
+                    p.insert(param, names.join(","));
+                }
+            }
+            if let Some(r) = h.get("redirects").and_then(Value::as_str) {
+                p.insert("redirects", r.to_string());
+            }
+        }
     }
     // Given arguments override. `calls`: an explicit empty list clears the edges on a
     // redeploy and is simply omitted on a create.
@@ -680,6 +728,31 @@ fn module_params(
                 p.insert(key, v.to_string());
             }
             None => {}
+        }
+    }
+    // `http=false` drops the declaration, so it sends no HTTP parameter at all; a list given
+    // empty clears what was carried over.
+    if args.http == Some(false) {
+        for key in ["http", "request_headers", "http_produces", "redirects"] {
+            p.remove(key);
+        }
+    } else {
+        if args.http == Some(true) {
+            p.insert("http", "true".to_string());
+        }
+        for (key, list) in [("request_headers", &args.request_headers), ("http_produces", &args.http_produces)] {
+            match list {
+                Some(l) if l.is_empty() => {
+                    p.remove(key);
+                }
+                Some(l) => {
+                    p.insert(key, l.join(","));
+                }
+                None => {}
+            }
+        }
+        if let Some(r) = &args.redirects {
+            p.insert("redirects", r.clone());
         }
     }
     match args.invoker {
@@ -762,6 +835,10 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("llm", args.llm.is_some()),
         ("input_schema", args.input_schema.is_some()),
         ("output_schema", args.output_schema.is_some()),
+        ("http", args.http.is_some()),
+        ("request_headers", args.request_headers.is_some()),
+        ("http_produces", args.http_produces.is_some()),
+        ("redirects", args.redirects.is_some()),
     ]
     .into_iter()
     .filter_map(|(k, given)| given.then_some(k))

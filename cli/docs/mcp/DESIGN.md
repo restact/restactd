@@ -1802,7 +1802,8 @@ MCP schema.
   (after `__path` is removed); a missing `input`, or any other key, is `invalid_params` naming it.
   Arguments are never dropped silently. The generic `invoke_verb` tools are unchanged.
 - **Output.** An object-rooted `outputSchema` becomes the tool's `outputSchema`; any other declared
-  one gives none (wrapping would change the result shape clients read).
+  one gives none (wrapping would change the result shape clients read). An HTTP verb is the exception:
+  its declared output becomes the schema of the `body` member of the result envelope (D32).
 - **`deploy_verb`.** Takes `input_schema`/`output_schema` (any JSON Schema value; the host
   validates). They count as options (D23): on an existing route they force an options redeploy,
   which needs `verb-private-default`. A host without `verb-schemas` is refused with a tool error
@@ -1832,15 +1833,13 @@ a discovery request that carries no bearer. A discovery request that does carry 
 probe and the caller's OpenAPI fetch use the no-redirect client; a discovery `3xx` is then a
 failure naming the status and `Location`, with the "configure the https URL" advice when an
 `http` target points at `https`. A `302`/`303` from
-`invoke_verb` or a verb tool renders as a success (`structuredContent` `{status, location,
+`invoke_verb` or a verb tool of a plain verb renders as a success (`structuredContent` `{status, location,
 contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `/v1/` target, no
 `resource_link`); any other `3xx` is a tool error naming status and `Location`. The hint is
 given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
 accepts.
 
-Known gap: a verb tool with a declared `outputSchema` still gets the 302/303 success
-`structuredContent` `{status, location, contentType}`, which does not match that schema. The
-bridge task of the verb-redirect program decides how to render it.
+An HTTP verb's redirect is the envelope of D32 instead.
 
 ### D31 — results by media type (ADR-0153, #1171)
 
@@ -1864,6 +1863,42 @@ tool, `invoke_verb`, `get_object` (`_meta.etag` kept) and `resources/read` (`too
 
 No `{"$raw":...}` wrapper appears in a success result. Problem bodies, and the admin, registration and forge
 tools that read the host's own JSON endpoints, are unchanged.
+
+### D32 — HTTP verbs: the result envelope, whose error it is, deploy parameters (ADR-0161 Channel reach)
+
+A verb whose discovery entry carries `httpVerb` answers a status, headers and a body, so the bridge
+renders it differently from a plain verb, which keeps D8 and D31 unchanged.
+
+- **Envelope.** The tool's `outputSchema` is `{status: integer, location?: string, body?: S}` with
+  `status` required; `S` is the verb's declared output schema of any root type (its `$ref`s moved under
+  `/properties/body`), or any value. `structuredContent` is always that envelope. `status` is the status
+  the bridge received, never read from the body. `body` is the parsed JSON, or the text of a text body;
+  a binary body stays in its content block and has no `body`. A `204`, and a `201` or `202` without a
+  body, are `{status: N}` and succeed.
+- **Text.** The first block reads "the verb answered NNN", then "; Location: <value>", marked
+  "(cross-origin; not followed)" when the `Location` is on another origin, then the body as D31 renders
+  it. A same-origin `/v1/` `Location` adds the `get_object` hint of D30. The status, `Location` and
+  content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
+- **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
+  them, are successes and never followed. Any other `3xx` is a tool error as before.
+- **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
+  envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
+  and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a
+  bare 400 from the HTTP stack, a proxy's 502, a problem document. The command line decides the same
+  way, from `restact::http_verb`; the bridge keeps no second copy.
+- **Declared object output.** ADR-0137 D8's rule holds for `body`: a declared object output and a body
+  that is not an object is a tool error.
+- **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
+  `POST /v1/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
+  nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
+  carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
+  list clears one, and `http: false` is the only way to drop the declaration and sends none of the
+  four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
+  only. The host's `Restact-Warning` members and the bridge's own warnings are merged, as text blocks and
+  in `structuredContent.warnings`.
+- **Header ceiling.** A tool whose declared request-header names are not all within the host's
+  `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
+  that advertises no ceiling gets no annotation.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 
