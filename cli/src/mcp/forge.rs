@@ -3260,4 +3260,53 @@ mod m9_deploy_tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
+    // --- request-target limit on a deploy ---------------------------------------------------
+
+    /// A schema whose string value costs exactly `cost` bytes once percent-encoded (`{` is three).
+    fn schema_costing(cost: usize) -> Value {
+        json!({"p": format!("{}{}", "{".repeat(cost / 3), "x".repeat(cost % 3))})
+    }
+
+    /// Deploys a schema making the encoded target `target_len(origin_len)` bytes; a probe deploy on
+    /// the same mock first fixes the fixed part of the target.
+    async fn deploy_target_at(target_len: impl Fn(usize) -> usize) -> (CallToolResult, MockHost) {
+        let host = host_for(schema_world(World::absent())).await;
+        let (probe, _) = deploy(&host, json!({"input_schema": schema_costing(0)})).await;
+        assert_ne!(probe.is_error, Some(true), "{}", all_text(&probe));
+        let base = one_post(&host).path.len();
+        let cost = target_len(host.url.len()) - base;
+        let (result, _) = deploy(&host, json!({"input_schema": schema_costing(cost)})).await;
+        (result, host)
+    }
+
+    fn assert_refused_naming_field(result: &CallToolResult, host: &MockHost) {
+        assert_eq!(result.is_error, Some(true), "{}", all_text(result));
+        let text = all_text(result);
+        assert!(text.contains("65534") || text.contains("65,534"), "names the limit: {text}");
+        assert!(text.contains("input_schema"), "names the field: {text}");
+        assert_eq!(module_posts(host).len(), 1, "only the probe was sent: {:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn a_deploy_whose_encoded_target_is_over_65534_bytes_is_refused_naming_the_field() {
+        let (result, host) = deploy_target_at(|_| 65_535).await;
+        assert_refused_naming_field(&result, &host);
+    }
+
+    /// The HTTP stack counts the origin in the same 65,534 bytes, so a target the server would
+    /// accept can still be unsendable: it is refused the same way, not as an opaque failure.
+    #[tokio::test]
+    async fn a_target_the_http_stack_cannot_send_is_refused_naming_the_field() {
+        let (result, host) = deploy_target_at(|origin| 65_534 - origin + 1).await;
+        assert_refused_naming_field(&result, &host);
+    }
+
+    #[tokio::test]
+    async fn the_largest_sendable_target_goes_out_and_counts_the_encoded_length() {
+        let (result, host) = deploy_target_at(|origin| 65_534 - origin).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 2, "{:?}", host.requests());
+        assert_eq!(posts[1].path.len(), 65_534 - host.url.len(), "`{{` is three bytes, not one");
+    }
 }
