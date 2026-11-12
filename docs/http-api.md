@@ -346,7 +346,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
   `widget/{id}:notify`, never the concrete route.
-- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
+- **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap, and `503` when the PostgreSQL event log cannot be read at subscribe) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
   request falls through to the normal data-plane representation (the complete kill-switch). A delete still
@@ -936,7 +936,8 @@ role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-che
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
 An event published before the topic's last deletion is skipped the same way with `reason=pre-delete`, checked
-before the read gate and on every node, even when the registrant can read the re-created object.
+before the read gate on a node that has seen the deletion, even when the registrant can read the re-created object.
+On PostgreSQL a deletion only the shared log knows is decided at the claim, after the node's min gap and queue room.
 An `onDelete` is checked against the read policy the object had when it was deleted, which the event carries
 with it on every store, PostgreSQL included. An `onDelete` that carries none is skipped. Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.

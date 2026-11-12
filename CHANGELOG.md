@@ -65,6 +65,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Security
 
+- Deleting an object in a coupled binding mode removes a bound verb only for a caller who may manage it, the owner-only authority that removing the verb directly needs. A `write` grantee of a verb could remove it by deleting the object.
 - The `object`, `compose`, `event` and `llm` deploy parameters take only `allow` or `deny`. Any other value used to grant the capability and is now `400 invalid-input`, refused before anything is stored.
 - Only an object's owner sets its `$policy`, and no `write` grant admits it. An ownerless object is owned by `anonymous`, and under policy inheritance a governed object takes its anchor's owner. A caller who may read the object and is not the owner gets `403`, and one who may not read it gets `404`.
 - `GET /v1/<object>?meta=policy` answers only the caller who may set the policy, and never an anonymous caller once authentication is configured. Everyone else gets `404`. It no longer answers a caller who merely holds `write`.
