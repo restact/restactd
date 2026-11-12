@@ -222,6 +222,29 @@ fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
     assert!(plain.get("httpVerb").is_none(), "{plain}");
 }
 
+/// ADR-0161 D24: a verify-gated verb's descriptor names the scheme and nothing else of the gate.
+#[test]
+fn a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate() {
+    let state = crate::tests::http_tests::fresh_state();
+    let mut d = decl(&["x-github-event"], &[], Redirects::None);
+    d.verify = Some(crate::http_verb::VerifyDecl {
+        scheme: "github".to_string(),
+        secret: "ws/1/secrets/t23w-hook-key".to_string(),
+        accepted_by: "alice".to_string(),
+    });
+    let vi = script_verb(&[], Some(d));
+    for (which, desc) in [
+        ("full", crate::discovery::verb_descriptor_json(&state, &vi)),
+        ("redacted", crate::discovery::verb_descriptor_redacted(&state, &vi)),
+    ] {
+        assert_eq!(desc["httpVerb"]["verify"], json!({"scheme": "github"}), "[{which}] {desc}");
+        let text = desc.to_string();
+        for leak in ["t23w-hook-key", "secrets/", "accepted_by", "acceptedBy", "alice"] {
+            assert!(!text.contains(leak), "[{which}] the descriptor must not carry `{leak}`: {desc}");
+        }
+    }
+}
+
 #[test]
 fn a_descriptor_with_no_declared_fields_still_carries_the_required_members() {
     let state = crate::tests::http_tests::fresh_state();

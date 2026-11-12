@@ -71,6 +71,9 @@ pub struct DeployArgs {
     pub request_headers: Option<Vec<String>>,
     pub http_produces: Option<Vec<String>>,
     pub redirects: Option<String>,
+    /// ADR-0161 D22: the signature scheme and the secret reference gating the verb; `none` clears it.
+    pub verify: Option<String>,
+    pub verify_secret: Option<String>,
 }
 
 /// Keep an explicit JSON `null` as `Some(Value::Null)` (serde maps it to `None` by default).
@@ -113,6 +116,8 @@ impl Default for DeployArgs {
             request_headers: None,
             http_produces: None,
             redirects: None,
+            verify: None,
+            verify_secret: None,
         }
     }
 }
@@ -259,6 +264,15 @@ pub async fn deploy_impl(
             false,
         ));
     }
+    if (args.verify.is_some() || args.verify_secret.is_some()) && !doc.service.has_feature(WEBHOOK_VERIFICATION) {
+        return Ok((
+            refusal(format!(
+                "'verify' and 'verify_secret' need a host that advertises the \
+                 `{WEBHOOK_VERIFICATION}` feature, which this host does not. Nothing was sent."
+            )),
+            false,
+        ));
+    }
     let names_http = args.http.is_some()
         || args.request_headers.is_some()
         || args.http_produces.is_some()
@@ -357,6 +371,7 @@ pub async fn deploy_impl(
     // Whether the request is `POST /v1/modules`, whose 404/405/501 means the host does not
     // offer the reference deployment profile (ADR-0108 D13).
     let mut via_post = true;
+    let host_gated = existing.is_some_and(|e| e.verb.is_verify_gated());
     let (invocation, created, runs_as_owner, llm_granted) = if !route_exists || create_only {
         // A create. Under create-only an existing route still goes here, never to a bare
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
@@ -378,7 +393,8 @@ pub async fn deploy_impl(
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
         // `llm` (the D12 criterion is structural, not a source scan).
-        let llm = kind == "action" && args.llm.as_deref() != Some("deny");
+        let names_scheme = args.verify.as_deref().is_some_and(|v| v != "none");
+        let llm = kind == "action" && args.llm.as_deref() != Some("deny") && !names_scheme;
         (invocation, true, owner, llm)
     } else if options_redeploy {
         if !born_private {
@@ -453,6 +469,16 @@ pub async fn deploy_impl(
                         .map(|w| restact::output::sanitize_line(w).chars().take(HOST_WARNING_LIMIT).collect::<String>()),
                 );
             }
+            // The host's recorded declaration decides; a body that carries none falls back to what
+            // was asked (a named scheme, `none`, else the gate the verb already had).
+            let gated = match body.get("http").and_then(Value::as_object) {
+                Some(h) => h.get("verify").is_some_and(|v| !v.is_null()),
+                None => match args.verify.as_deref() {
+                    Some("none") => false,
+                    Some(_) => true,
+                    None => host_gated,
+                },
+            };
             let result = deploy_success_result(
                 &route,
                 &tool_name,
@@ -460,6 +486,7 @@ pub async fn deploy_impl(
                 created,
                 &warnings,
                 &host_warnings,
+                gated,
             );
             Ok((result, true))
         }
@@ -597,12 +624,15 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.request_headers.is_some()
         || args.http_produces.is_some()
         || args.redirects.is_some()
+        || args.verify.is_some()
+        || args.verify_secret.is_some()
 }
 
 /// The longest host warning, in characters, relayed to the model.
 const HOST_WARNING_LIMIT: usize = 512;
 
 const HTTP_VERB_HANDLER: &str = "verb-http-handler";
+const WEBHOOK_VERIFICATION: &str = "webhook-verification";
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
 
@@ -692,7 +722,12 @@ fn module_params(
         if let Some(v) = d.get("description").and_then(Value::as_str) {
             p.insert("description", v.to_string());
         }
-        if d.get("runsAs").and_then(Value::as_str) == Some("owner") {
+        // Clearing a gate must not restate the owner for the caller: the host refuses `verify=none`
+        // on an owner-run verb unless the deployment states `runs_as` (ADR-0161 D22).
+        let clearing_gate = args.verify.as_deref() == Some("none")
+            && args.runs_as.is_none()
+            && d.get("httpVerb").and_then(|h| h.get("verify")).is_some();
+        if d.get("runsAs").and_then(Value::as_str) == Some("owner") && !clearing_gate {
             p.insert("runs_as", "owner".to_string());
         }
         if d.get("invoker").and_then(Value::as_bool) == Some(true) {
@@ -747,10 +782,19 @@ fn module_params(
         ("object", args.object_data.clone()),
         ("event", args.event.clone()),
         ("llm", args.llm.clone()),
+        // Never carried: discovery shows the scheme only, and the host keeps a gate that is omitted.
+        ("verify", args.verify.clone()),
+        ("verify_secret", args.verify_secret.clone()),
     ] {
         if let Some(v) = value {
             p.insert(key, v);
         }
+    }
+    // The host requires a new signed receiver to be public and llm-free (ADR-0161 D22), so a create
+    // naming a scheme sends both; a redeploy never does (D33). An explicit `exec` or `llm` wins.
+    if base.is_none() && args.verify.as_deref().is_some_and(|v| v != "none") {
+        p.entry("exec").or_insert_with(|| "public".to_string());
+        p.entry("llm").or_insert_with(|| "deny".to_string());
     }
     // A schema is JSON: `null` clears the half (no parameter, nothing carried over).
     for (key, schema) in [("input_schema", &args.input_schema), ("output_schema", &args.output_schema)] {
@@ -873,6 +917,8 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("request_headers", args.request_headers.is_some()),
         ("http_produces", args.http_produces.is_some()),
         ("redirects", args.redirects.is_some()),
+        ("verify", args.verify.is_some()),
+        ("verify_secret", args.verify_secret.is_some()),
     ]
     .into_iter()
     .filter_map(|(k, given)| given.then_some(k))
@@ -969,10 +1015,11 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 fn deploy_success_result(
     route: &str,
     tool_name: &str,
-    host_body: Value,
+    mut host_body: Value,
     created: bool,
     warnings: &[String],
     host_warnings: &[restact::warning::AccessorReadBoundary],
+    gated: bool,
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
@@ -980,21 +1027,41 @@ fn deploy_success_result(
     // will never show the new tool; a downstream M4 field failure — see DESIGN.md's
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
-    let text = format!(
-        "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
-         '{tool_name}' once tools/list_changed has been picked up — or immediately \
-         via the invoke_verb tool with route '{route}' (no tools/list round-trip \
-         needed; use that if '{tool_name}' does not appear in your tool list)."
-    );
+    // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
+    let text = if gated {
+        format!(
+            "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
+             without a valid signature is refused at the host, so it is not an MCP tool.",
+            tools::SIGNED_DELIVERIES_ONLY
+        )
+    } else {
+        format!(
+            "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
+             '{tool_name}' once tools/list_changed has been picked up — or immediately \
+             via the invoke_verb tool with route '{route}' (no tools/list round-trip \
+             needed; use that if '{tool_name}' does not appear in your tool list)."
+        )
+    };
     let mut content = vec![ContentBlock::text(text)];
     content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
     content.extend(host_warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
     let mut result = CallToolResult::success(content);
-    // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
+    // D9: `route`/`tool` are present (`tool` not for a verify-gated verb, D33); `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
+    // The bridge shows a gate's scheme only; the reference and the account behind it stay with the owner.
+    if let Some(v) = host_body.pointer_mut("/http/verify").and_then(Value::as_object_mut) {
+        v.retain(|k, _| k == "scheme");
+    }
     let mut structured = json!({"route": route, "tool": tool_name, "created": created});
+    if gated {
+        // A verb no tool serves names no tool (the exception to D9).
+        if let Some(o) = structured.as_object_mut() {
+            o.remove("tool");
+        }
+        structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
+    }
     if !warnings.is_empty() || !host_warnings.is_empty() {
         let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
         structured["warnings"] = json!(warnings
@@ -2058,6 +2125,8 @@ mod m9_deploy_tests {
         meta_status: u16,
         put_policy_status: u16,
         post_reply: Option<(u16, String)>,
+        /// The body of a successful `POST /v1/modules` (default `{}`).
+        post_ok: Option<Value>,
         features: Vec<&'static str>,
     }
 
@@ -2070,6 +2139,7 @@ mod m9_deploy_tests {
                 meta_status: 200,
                 put_policy_status: 204,
                 post_reply: None,
+                post_ok: None,
                 features: vec!["conditional-requests"],
             }
         }
@@ -2140,7 +2210,7 @@ mod m9_deploy_tests {
                     if world.post_resets_policy {
                         world.policy = default_policy();
                     }
-                    json_reply(201, &json!({}))
+                    json_reply(201, &world.post_ok.clone().unwrap_or(json!({})))
                 }
                 _ => problem_reply(404, "no such route in the mock"),
             }
@@ -3751,5 +3821,242 @@ mod m9_deploy_tests {
         let q = query(&one_post(&host));
         assert!(!q.contains_key("http_produces"), "{q:?}");
         assert_eq!(q.get("produces").map(String::as_str), Some("text/plain"), "{q:?}");
+    }
+
+    // --- verify-gated verbs (ADR-0161 D22, Channel reach): the deploy parameters -------------
+
+    const SIGNED_ONLY: &str = "signed deliveries only";
+    const SECRET_REF: &str = "ws/1/secrets/hook-key";
+
+    fn webhook_features(mut w: World) -> World {
+        w.features.push("verb-http-handler");
+        w.features.push("webhook-verification");
+        w
+    }
+
+    fn gated_descriptor() -> Value {
+        let mut d = http_descriptor();
+        d["httpVerb"]["verify"] = json!({"scheme": "github"});
+        d
+    }
+
+    fn verify_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        q.iter().filter(|(k, _)| k.starts_with("verify")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// A create names the scheme and the secret reference to the host; the deploy answers that the
+    /// verb is reachable only by a signed delivery and hands out no `invoke_verb` recipe (a call
+    /// without a signature is a 403 at the host).
+    #[tokio::test]
+    async fn a_verify_gated_deploy_sends_the_gate_and_reports_signed_deliveries_only() {
+        let host = host_for(webhook_features(World::absent())).await;
+        let (result, changed) = deploy(
+            &host,
+            json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let q = query(&one_post(&host));
+        assert_eq!(verify_query(&q), pairs(&[("verify", "github"), ("verify_secret", SECRET_REF)]), "{q:?}");
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
+        assert!(!all_text(&result).contains("invoke_verb"), "no recipe for a verb no tool call can reach: {}", all_text(&result));
+        assert!(structured(&result).get("tool").is_none(), "no tool name for a verb that is no tool: {}", structured(&result));
+    }
+
+    /// Control: a deploy with no gate keeps the recipe and reports no `reachable`.
+    #[tokio::test]
+    async fn an_ungated_deploy_keeps_its_recipe_and_has_no_reachable() {
+        let host = host_for(webhook_features(World::absent())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(structured(&result).get("reachable").is_none(), "{}", structured(&result));
+        assert!(all_text(&result).contains("invoke_verb"), "{}", all_text(&result));
+    }
+
+    /// A source-only redeploy of a verify-gated verb is still a gated verb: the answer says so.
+    #[tokio::test]
+    async fn a_code_redeploy_of_a_gated_verb_still_reports_signed_deliveries_only() {
+        let host = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action"})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")), "{:?}", host.requests());
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
+        assert!(!all_text(&result).contains("invoke_verb"), "{}", all_text(&result));
+    }
+
+    /// The host keeps the gate when `verify` and `verify_secret` are omitted, so an options
+    /// redeploy sends neither (sending the scheme without the reference would be refused, and the
+    /// reference is never in discovery); the HTTP declaration still rides over.
+    #[tokio::test]
+    async fn an_options_redeploy_of_a_gated_verb_sends_no_verify_and_no_secret() {
+        let host = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert!(verify_query(&q).is_empty(), "{q:?}");
+        assert_eq!(q.get("http").map(String::as_str), Some("true"), "the HTTP declaration still rides over: {q:?}");
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
+    }
+
+    /// `verify` and `verify_secret` need `webhook-verification`, as the HTTP parameters need
+    /// `verb-http-handler`: refused naming the token, with nothing sent.
+    #[tokio::test]
+    async fn verify_parameters_are_refused_naming_the_feature_when_the_host_lacks_it() {
+        for extra in [
+            json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF}),
+            json!({"kind": "action", "http": true, "verify": "none"}),
+            json!({"kind": "action", "http": true, "verify_secret": SECRET_REF}),
+        ] {
+            let mut w = World::absent();
+            w.features.push("verb-http-handler");
+            let host = host_for(w).await;
+            let (result, changed) = deploy(&host, extra.clone()).await;
+            assert_eq!(result.is_error, Some(true), "{extra}: {}", all_text(&result));
+            assert!(!changed);
+            assert!(all_text(&result).contains("webhook-verification"), "{extra}: {}", all_text(&result));
+            assert!(module_posts(&host).is_empty(), "{extra}: nothing was sent: {:?}", host.requests());
+        }
+    }
+
+    /// A refusal the host makes of the gate (D22: here the rule on clearing `verify` of an
+    /// owner-run verb) is relayed as the host said it, like any other 400.
+    #[tokio::test]
+    async fn a_host_refusal_of_the_gate_is_passed_through_as_a_400() {
+        let detail = "verify=none removes the signature check from a verb that runs as its owner, so anyone could run it as the owner; add runs_as=owner to confirm that, or runs_as=caller to run it as each caller";
+        let mut world = webhook_features(World::with(gated_descriptor()).born_private());
+        world.post_reply = Some((
+            400,
+            json!({"type": "about:blank", "title": "invalid", "status": 400, "detail": detail, "restact_code": "invalid-input"}).to_string(),
+        ));
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({"kind": "action", "verify": "none"})).await;
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(!changed);
+        assert_eq!(query(&one_post(&host)).get("verify").map(String::as_str), Some("none"), "the request WAS sent");
+        assert!(all_text(&result).contains(detail), "the host's words come back: {}", all_text(&result));
+        assert!(structured(&result).get("reachable").is_none(), "{}", structured(&result));
+    }
+
+    #[test]
+    fn the_verify_parameters_parse_as_strings() {
+        parse(json!({"verify": "github", "verify_secret": SECRET_REF})).expect("strings parse");
+        for bad in [json!({"verify": 1}), json!({"verify_secret": ["a"]})] {
+            let err = parse(bad.clone()).map(|_| ()).expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    fn owner_gated_descriptor() -> Value {
+        let mut d = gated_descriptor();
+        d["runsAs"] = json!("owner");
+        d
+    }
+
+    /// Clearing the gate of an owner-run verb must reach the host without a `runs_as` the caller
+    /// never stated, so the host's D22 refusal can fire; the refusal comes back as the host said it.
+    #[tokio::test]
+    async fn clearing_verify_does_not_carry_the_owner_runs_as_over() {
+        let detail = "verify=none removes the signature check from a verb that runs as its owner; add runs_as";
+        let mut world = webhook_features(World::with(owner_gated_descriptor()).born_private());
+        world.post_reply = Some((
+            400,
+            json!({"type": "about:blank", "title": "invalid", "status": 400, "detail": detail, "restact_code": "invalid-input"}).to_string(),
+        ));
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({"kind": "action", "verify": "none"})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("verify").map(String::as_str), Some("none"), "{q:?}");
+        assert!(!q.contains_key("runs_as"), "the carried runs_as would defeat the host's rule: {q:?}");
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(!changed);
+        assert!(all_text(&result).contains(detail), "{}", all_text(&result));
+    }
+
+    /// Controls: a stated `runs_as` is sent, and a scheme (not `none`) still carries the owner over.
+    #[tokio::test]
+    async fn a_stated_runs_as_is_sent_and_a_scheme_keeps_the_carried_one() {
+        let host = host_for(webhook_features(World::with(owner_gated_descriptor()).born_private())).await;
+        deploy(&host, json!({"kind": "action", "verify": "none", "runs_as": "owner"})).await;
+        assert_eq!(query(&one_post(&host)).get("runs_as").map(String::as_str), Some("owner"));
+        let host = host_for(webhook_features(World::with(owner_gated_descriptor()).born_private())).await;
+        deploy(&host, json!({"kind": "action", "verify": "github", "verify_secret": SECRET_REF})).await;
+        assert_eq!(query(&one_post(&host)).get("runs_as").map(String::as_str), Some("owner"));
+    }
+
+    /// Naming a scheme on a create sets the two things the host requires of a signed receiver.
+    #[tokio::test]
+    async fn a_scheme_on_a_create_sends_exec_public_and_llm_deny() {
+        let host = host_for(webhook_features(World::absent())).await;
+        deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("exec").map(String::as_str), Some("public"), "{q:?}");
+        assert_eq!(q.get("llm").map(String::as_str), Some("deny"), "{q:?}");
+    }
+
+    /// No scheme, no default: `none` and an absent `verify` send neither.
+    #[tokio::test]
+    async fn no_scheme_means_no_implicit_exec_or_llm() {
+        for extra in [
+            json!({"kind": "action", "http": true, "verify": "none"}),
+            json!({"kind": "action", "http": true}),
+        ] {
+            let host = host_for(webhook_features(World::absent())).await;
+            deploy(&host, extra.clone()).await;
+            let q = query(&one_post(&host));
+            assert!(!q.contains_key("exec") && !q.contains_key("llm"), "{extra}: {q:?}");
+        }
+    }
+
+    /// An explicit `exec` or `llm` is the caller's and is kept.
+    #[tokio::test]
+    async fn an_explicit_exec_or_llm_beats_the_default() {
+        let host = host_for(webhook_features(World::absent())).await;
+        deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF, "exec": "owner"})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(q.get("llm").map(String::as_str), Some("deny"), "{q:?}");
+    }
+
+    /// An existing verb is never widened by a default: an options redeploy sends no implicit
+    /// `exec` or `llm`, whether it names a scheme or not.
+    #[tokio::test]
+    async fn an_options_redeploy_sends_no_implicit_exec_or_llm() {
+        for (desc, extra) in [
+            (http_descriptor(), json!({"kind": "action", "verify": "github", "verify_secret": SECRET_REF})),
+            (owner_gated_descriptor(), json!({"kind": "action", "description": "x"})),
+        ] {
+            let host = host_for(webhook_features(World::with(desc).born_private())).await;
+            deploy(&host, extra.clone()).await;
+            let q = query(&one_post(&host));
+            assert!(!q.contains_key("exec") && !q.contains_key("llm"), "{extra}: {q:?}");
+        }
+    }
+
+    /// The bridge shows a gate's scheme and never the reference or the account behind it.
+    #[tokio::test]
+    async fn the_deploy_answer_shows_the_scheme_only() {
+        let mut world = webhook_features(World::absent());
+        world.post_ok = Some(json!({"http": {"verify": {"scheme": "github", "secret": SECRET_REF, "accepted_by": "alice"}}}));
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        assert_eq!(structured(&result)["host"]["http"]["verify"], json!({"scheme": "github"}), "{}", structured(&result));
+        assert!(!structured(&result).to_string().contains(SECRET_REF), "{}", structured(&result));
+    }
+
+    /// `reachable` follows the host's answer: a `201` that records no gate is not signed-only,
+    /// whatever the arguments named; one that records it is, and a body with no `http` falls back to the arguments.
+    #[tokio::test]
+    async fn reachable_follows_the_hosts_answer() {
+        let mut world = webhook_features(World::absent());
+        world.post_ok = Some(json!({"http": {"requestHeaders": []}}));
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        assert!(structured(&result).get("reachable").is_none(), "the host recorded no gate: {}", structured(&result));
+        let mut world = webhook_features(World::absent());
+        world.post_ok = Some(json!({"http": {"verify": {"scheme": "github"}}}));
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "verify": "none"})).await;
+        assert_eq!(structured(&result)["reachable"], json!(SIGNED_ONLY), "{}", structured(&result));
     }
 }

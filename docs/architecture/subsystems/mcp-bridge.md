@@ -43,7 +43,7 @@ A successful host body reaches the caller byte-exact up to the cap (`RESTACT_MCP
 It parses JSON with `strict_json.rs`, which refuses a repeated member name, so a tool's text block and its
 `structuredContent` never disagree.
 
-A verb whose discovery entry carries `httpVerb` is rendered as a `{status, location?, body?}` result envelope with its own error provenance, not by this classifier alone (D32 in `cli/docs/mcp/DESIGN.md`).
+A verb whose discovery entry carries `httpVerb` is rendered as a `{status, location?, body?}` result envelope with its own error provenance, not by this classifier alone (D32 in `cli/docs/mcp/DESIGN.md`); one gated by `httpVerb.verify` is no tool and has no recipe (D33).
 
 Rules live in `cli/CLAUDE.md`: the draft wins over host behavior, unadvertised
 features are absent, config is the `RESTACT_MCP_*` environment with the selected context as the default target, and a gap in the standard is recorded in

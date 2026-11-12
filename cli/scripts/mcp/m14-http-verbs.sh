@@ -3,7 +3,9 @@
 # verb's tool declares the result envelope {status, location?, body?} as its outputSchema and
 # answers with exactly that as structuredContent, so a granted 303 validates against what the
 # tool declared; the verb's own error is told from a server's or a proxy's by provenance; and
-# deploy_verb carries the HTTP declaration (parameters, host warnings, options redeploy).
+# deploy_verb carries the HTTP declaration (parameters, host warnings, options redeploy). A
+# verify-gated webhook receiver is no tool: its deploy says "signed deliveries only" and hands out
+# no invoke_verb recipe.
 # Each cell drives the real bridge over stdio against a live host and checks the outcome.
 set -u
 cd "$(dirname "$0")" || exit 1
@@ -412,10 +414,146 @@ run_deploy_round() {
 
 sc_is_created() { printf '%s' "$BODY" | jq -e '.result.structuredContent.created == true' >/dev/null 2>&1; }
 
+# ---- round 6: verify-gated webhook receivers ---------------------------------------------------
+
+SIGNED_ONLY='signed deliveries only'
+D22_RULE='clearing verify on a verb that runs as its owner also needs runs_as'
+HOOK_SRC='function handle(i){ return {status: 200}; }'
+
+# secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the route.
+secret_ref() {
+  local code
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" --arg r "$3" '{value:$v, verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/v1/ws/1/secrets/$1")
+  [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret $1 (HTTP $code)"
+}
+
+run_webhook_round() {
+  say "M14 - a verify-gated verb is reachable only by a signed delivery: no tool, no recipe, verify=none behind verb admin"
+  local sec
+  sec=$(mktemp -d "${TMPDIR:-/tmp}/m14-secrets.XXXXXX"); chmod 700 "$sec"
+  printf '{}' > "$sec/secrets.json"; chmod 600 "$sec/secrets.json"
+  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" RESTACT_WEBHOOK_VERIFICATION=on \
+    RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || { rm -rf "$sec"; exit 1; }
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/v1/hv")
+  [ "$RC" = 201 ] || bad "seed object hv (RC=$RC)"
+  secret_ref hook-key 0123456789abcdef0123456789abcdef hv:hook
+  secret_ref short-key 0123abcd hv:short
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
+  mcp_req tools/list '{}'
+  printf '%s' "$BODY" | jq -e '.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties | has("verify") and has("verify_secret")' >/dev/null 2>&1 \
+    && ok "deploy_verb offers verify and verify_secret" || bad "deploy_verb's schema lacks verify and verify_secret"
+  printf '%s' "$BODY" | jq -e --arg r "$D22_RULE" '.result.tools[] | select(.name=="deploy_verb") | .description | contains($r)' >/dev/null 2>&1 \
+    && ok "deploy_verb's description names the D22 rule" || bad "deploy_verb's description lacks: $D22_RULE"
+
+  # The rest needs a host that advertises webhook-verification: a gated verb's `requires` names that
+  # token, so a host without it hides the verb from discovery. The round runs in full once it does.
+  if ! curl -fsS "$BASE/.well-known/restact" | jq -e '.service.features | index("webhook-verification") != null' >/dev/null 2>&1; then
+    run_webhook_unadvertised
+    mcp_stop
+    stop_host
+    rm -rf "$sec"
+    return
+  fi
+
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/hook-key"}')"
+  if is_ok && sc_created_with_reachable; then
+    ok "deploy_verb with verify and verify_secret creates the receiver; the result says reachable: \"$SIGNED_ONLY\""
+  else
+    bad "verify-gated deploy: $BODY"
+  fi
+  if texts | grep -q 'invoke_verb' || texts | grep -q 'callable as MCP tool'; then
+    bad "the deploy result still offers a way to call the verb: $(texts)"
+  else
+    ok "...and offers no invoke_verb recipe or tool name"
+  fi
+  curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1 \
+    && ok "control: the host recorded the gate (discovery names the scheme, never the reference)" || bad "setup: the host's meta shows no verify gate"
+
+  # a plain HTTP verb on the same host is still a tool
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"open",kind:"action",source:$s,http:true}')"
+  is_ok || bad "seed hv:open: $BODY"
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("hv__hook") == null) and (index("hv__open") != null)' >/dev/null 2>&1; then
+    ok "tools/list: hv:hook is absent and the plain HTTP verb hv:open is a tool"
+  else
+    bad "tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name | select(startswith("hv__"))]')"
+  fi
+
+  # invoke_verb and get_verb on the receiver
+  call invoke_verb '{"route":"hv:hook"}'
+  if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q "$SIGNED_ONLY" || printf '%s' "$MCP_ERR" | grep -q "$SIGNED_ONLY"; }; then
+    ok "invoke_verb on the receiver is refused and says '$SIGNED_ONLY'"
+  else
+    bad "invoke_verb on the receiver: $BODY $MCP_ERR"
+  fi
+  call get_verb '{"object":"hv","verb":"hook"}'
+  if is_ok && printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent.reachable == $r' >/dev/null 2>&1; then
+    ok "get_verb says the receiver is reachable: \"$SIGNED_ONLY\""
+  else
+    bad "get_verb on the receiver: $BODY"
+  fi
+
+  # an options redeploy keeps the gate: the bridge sends neither verify nor verify_secret
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook",kind:"action",source:$s,wall_ms:20000}')"
+  if is_ok && curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/hv:hook/meta" | jq -e '.verb.httpVerb.verify == {"scheme":"github"}' >/dev/null 2>&1; then
+    ok "an options redeploy keeps the gate on the host"
+  else
+    bad "the options redeploy lost or refused the gate: $BODY"
+  fi
+
+  # a host D22 refusal comes back as a tool error with the host's detail (the key is too short)
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"short",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/short-key"}')"
+  if is_err && texts | grep -q 'shorter than the 16 bytes'; then
+    ok "a host refusal (secret under 16 bytes) is a tool error carrying the host's detail"
+  else
+    bad "the host's refusal was not passed through: $BODY"
+  fi
+  curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:short/meta" | grep -q 404 \
+    && ok "...and nothing was deployed" || bad "the refused verb exists"
+
+  # verify=none without verb admin: refused before anything is sent
+  call deploy_verb '{"object":"hv","verb":"bare","kind":"action","source":"function handle(i){ return {status: 200}; }","http":true,"verify":"none"}'
+  if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q 'RESTACT_MCP_ALLOW_VERB_ADMIN' || printf '%s' "$MCP_ERR" | grep -q 'RESTACT_MCP_ALLOW_VERB_ADMIN'; } \
+    && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:bare/meta" | grep -q 404; then
+    ok "verify=none without RESTACT_MCP_ALLOW_VERB_ADMIN is refused, naming it, and deploys nothing"
+  else
+    bad "verify=none without verb admin: $BODY $MCP_ERR"
+  fi
+  mcp_stop
+  stop_host
+  rm -rf "$sec"
+}
+
+# On a host that runs the webhook switch but doesn't advertise webhook-verification.
+run_webhook_unadvertised() {
+  dep hv:hook action "http=true&verify=github&verify_secret=ws/1/secrets/hook-key" "$HOOK_SRC" "$ALICE"
+  [ "$RC" = 201 ] || [ "$RC" = 200 ] || bad "setup: deploy hv:hook straight to the host (RC=$RC)"
+  dep hv:open action "http=true" "$HOOK_SRC" "$ALICE"
+  [ "$RC" = 201 ] || [ "$RC" = 200 ] || bad "setup: deploy the plain HTTP verb hv:open (RC=$RC)"
+  mcp_req tools/list '{}'
+  printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("hv__hook") == null) and (index("hv__open") != null)' >/dev/null 2>&1 \
+    && ok "a verify-gated verb is not a tool on a host that doesn't advertise webhook-verification, and a plain HTTP verb beside it is" \
+    || bad "tools/list lists hv:hook: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name | select(startswith("hv__"))]')"
+  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook2",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/hook-key"}')"
+  if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q 'webhook-verification' || printf '%s' "$MCP_ERR" | grep -q 'webhook-verification'; } \
+    && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:hook2/meta" | grep -q 404; then
+    ok "deploy_verb refuses verify naming webhook-verification and deploys nothing"
+  else
+    bad "deploy_verb with verify on a host without webhook-verification: $BODY $MCP_ERR"
+  fi
+  printf '  SKIP : the rest of the webhook round: the host does not advertise webhook-verification\n'
+}
+
+sc_created_with_reachable() {
+  printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent | .created == true and .reachable == $r' >/dev/null 2>&1
+}
+
 run_envelope_round
 run_error_round
 run_provenance_round
 run_ceiling_round
 run_deploy_round
+run_webhook_round
 
 summary
