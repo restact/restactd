@@ -825,12 +825,15 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 
 ### Idempotency
 
-For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes (a multibyte value counts by its
-encoded length); a longer one is `400` `invalid-input` naming the header, for every caller (an anonymous one
+For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes made only of printable ASCII
+and sent once; any other one (longer, with another character, or repeated) is `400` `invalid-input` naming the header, for every caller (an anonymous one
 included) and with `Prefer: respond-async` too, and nothing is claimed, started or run. A repeat by the same authenticated caller on
-the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
+the same route replays the first result with its Content-Type, whatever the body. Both modes share the key: a result settled
+synchronously replays to a `respond-async` request and the stored `202` replays to a synchronous one. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
-runs normally. Anonymous callers share one identity, so their key (within the cap) is ignored and the action just runs.
+runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
+result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
+a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
