@@ -323,6 +323,9 @@ pub async fn deploy_impl(
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
         // covers a route this caller cannot see.
         let params = module_params(&route, kind, &args.language_or_default(), &args, None);
+        if let Err(e) = host.check_module_target(&params) {
+            return Ok((target_too_long(&e), false));
+        }
         let owner = args.runs_as.as_deref() == Some("owner");
         // The route was absent from discovery, so this deploy must create and never replace
         // a verb another caller made in between (or one this caller cannot see): with the
@@ -359,6 +362,9 @@ pub async fn deploy_impl(
                 .unwrap_or_else(default_language)
         });
         let params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        if let Err(e) = host.check_module_target(&params) {
+            return Ok((target_too_long(&e), false));
+        }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
         let invocation = host
             .post_module_params(&params, &language, &args.source)
@@ -774,6 +780,19 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         "options": named,
     }));
     result.content = vec![ContentBlock::text(message)];
+    result
+}
+
+/// The tool error for a deploy whose request target is over the limit, so the agent can shorten
+/// the named field instead of seeing an opaque transport failure.
+fn target_too_long(e: &restact::cmdargs::TargetTooLong) -> CallToolResult {
+    let detail = e.to_string();
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "deploy request too long",
+        "detail": detail,
+        "field": e.field.as_ref().map(|(name, _)| name),
+    }));
+    result.content = vec![ContentBlock::text(detail)];
     result
 }
 
@@ -3259,5 +3278,78 @@ mod m9_deploy_tests {
         })))
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+    }
+    // --- request-target limit on a deploy ---------------------------------------------------
+
+    /// A schema whose string value costs exactly `cost` bytes once percent-encoded (`{` is three).
+    fn schema_costing(cost: usize) -> Value {
+        json!({"p": format!("{}{}", "{".repeat(cost / 3), "x".repeat(cost % 3))})
+    }
+
+    /// Deploys a schema making the encoded target `target_len(origin_len)` bytes; a probe deploy on
+    /// the same mock first fixes the fixed part of the target.
+    async fn deploy_target_at(target_len: impl Fn(usize) -> usize) -> (CallToolResult, MockHost) {
+        let host = host_for(schema_world(World::absent())).await;
+        let (probe, _) = deploy(&host, json!({"input_schema": schema_costing(0)})).await;
+        assert_ne!(probe.is_error, Some(true), "{}", all_text(&probe));
+        let base = one_post(&host).path.len();
+        let cost = target_len(host.url.len()) - base;
+        let (result, _) = deploy(&host, json!({"input_schema": schema_costing(cost)})).await;
+        (result, host)
+    }
+
+    fn assert_refused_naming_field(result: &CallToolResult, host: &MockHost) {
+        assert_eq!(result.is_error, Some(true), "{}", all_text(result));
+        let text = all_text(result);
+        assert!(text.contains("65534") || text.contains("65,534"), "names the limit: {text}");
+        assert!(text.contains("input_schema"), "names the field: {text}");
+        assert_eq!(module_posts(host).len(), 1, "only the probe was sent: {:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn a_deploy_whose_encoded_target_is_over_65534_bytes_is_refused_naming_the_field() {
+        let (result, host) = deploy_target_at(|_| 65_535).await;
+        assert_refused_naming_field(&result, &host);
+    }
+
+    /// The HTTP stack counts the origin in the same 65,534 bytes, so a target the server would
+    /// accept can still be unsendable: it is refused the same way, not as an opaque failure.
+    #[tokio::test]
+    async fn a_target_the_http_stack_cannot_send_is_refused_naming_the_field() {
+        let (result, host) = deploy_target_at(|origin| 65_534 - origin + 1).await;
+        assert_refused_naming_field(&result, &host);
+    }
+
+    /// `~` is three bytes on the wire and a space one (`+`), whatever a different
+    /// encoder would say: the check measures the bytes that are sent.
+    #[tokio::test]
+    async fn a_tilde_heavy_schema_is_refused_by_what_goes_on_the_wire() {
+        let host = host_for(schema_world(World::absent())).await;
+        let schema = json!({"p": "~".repeat(22_000)});
+        let (result, _) = deploy(&host, json!({"input_schema": schema})).await;
+        assert_eq!(result.is_error, Some(true), "{}", all_text(&result));
+        let text = all_text(&result);
+        assert!(text.contains("65534") && text.contains("input_schema"), "{text}");
+        assert!(module_posts(&host).is_empty(), "{:?}", host.requests());
+    }
+
+    #[tokio::test]
+    async fn a_space_heavy_schema_that_fits_on_the_wire_is_sent() {
+        let host = host_for(schema_world(World::absent())).await;
+        let schema = json!({"p": " ".repeat(25_000)});
+        let (result, _) = deploy(&host, json!({"input_schema": schema})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 1, "{:?}", host.requests());
+        assert!(posts[0].path.len() + host.url.len() <= 65_534);
+    }
+
+    #[tokio::test]
+    async fn the_largest_sendable_target_goes_out_and_counts_the_encoded_length() {
+        let (result, host) = deploy_target_at(|origin| 65_534 - origin).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 2, "{:?}", host.requests());
+        assert_eq!(posts[1].path.len(), 65_534 - host.url.len(), "`{{` is three bytes, not one");
     }
 }
