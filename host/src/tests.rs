@@ -23,6 +23,16 @@ pub(crate) mod inflight_share_tests;
 #[cfg(test)]
 pub(crate) mod oidc_refresh_tests;
 #[cfg(test)]
+pub(crate) mod live_window_http_tests;
+#[cfg(test)]
+pub(crate) mod live_window_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_http_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_socket_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_tests;
+#[cfg(test)]
 pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;

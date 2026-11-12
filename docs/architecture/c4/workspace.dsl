@@ -32,6 +32,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     principal_inflight = component "principal_inflight" "A per-principal cap on concurrent wasm invocations." "Rust module" "Component"
                     registrations = component "registrations" "Schedules + topic subscriptions as registered resources." "Rust module" "Component"
                     replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
+                    response_budget = component "response_budget" "A per-node byte budget for response bodies the node holds while a client reads slowly." "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
                     unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
@@ -378,11 +379,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_replay_floor_events = restactd.host.replay_floor -> restactd.host.events "uses" "" "Minor"
         r_replay_floor_store = restactd.host.replay_floor -> restactd.host.store "uses" "" "Minor"
         r_request_sync = restactd.host.request -> restactd.host.sync "uses" "" "Minor"
+        r_response_budget_lib = restactd.host.response_budget -> restactd.host.lib "uses" "" "Minor"
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
         r_server_edge_auth = restactd.host.server -> restactd.host.edge_auth "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
+        r_server_response_budget = restactd.host.server -> restactd.host.response_budget "uses" "" "Minor"
         r_server_telemetry = restactd.host.server -> restactd.host.telemetry "uses"
         r_shared_state_app_state = restactd.host.shared_state -> restactd.host.app_state "uses" "" "Minor"
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
@@ -563,38 +566,38 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.events
             include restactd.host.http_util
+            include restactd.host.http_verb
+            include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.registrations
             include restactd.host.wasm_exec
             exclude r_http_util_wasm_exec
+            exclude r_http_verb_http_util
+            exclude r_llm_http_verb
             exclude r_llm_wasm_exec
             exclude r_registrations_http_util
+            exclude r_registrations_invoke
             exclude r_wasm_exec_app_state
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
             include restactd.host.app_state
-            include restactd.host.http_verb
-            include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.management
             include restactd.host.object_list
             include restactd.host.principal_inflight
             include restactd.host.registrations
             include restactd.host.replay_floor
+            include restactd.host.response_budget
             include restactd.host.site
             include restactd.host.sse
             include restactd.host.store
             include restactd.host.unread_body
             include restactd.host.wasm_exec
-            exclude r_http_verb_management
-            exclude r_http_verb_principal_inflight
             exclude r_lib_app_state
             exclude r_lib_store
             exclude r_lib_wasm_exec
-            exclude r_management_http_verb
             exclude r_principal_inflight_app_state
-            exclude r_principal_inflight_http_verb
             exclude r_replay_floor_store
             exclude r_site_app_state
             exclude r_wasm_exec_app_state

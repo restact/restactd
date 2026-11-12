@@ -362,6 +362,18 @@ pub(crate) fn body_budget_full_problem() -> Response {
     resp
 }
 
+/// The per-node response budget is full: 503 `unavailable` + `Retry-After`, nothing was changed.
+pub(crate) fn response_budget_full_problem() -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server's buffer for responses is full; retry later".to_string(),
+        "",
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// The anonymous share of the request-body budget is full: 429 `quota` + `Retry-After`, nothing was
 /// done (ADR-0170 D7). A `429` rather than `503`, so a proxy that ejects on `5xx` keeps the node.
 pub(crate) fn anonymous_body_share_full_problem() -> Response {

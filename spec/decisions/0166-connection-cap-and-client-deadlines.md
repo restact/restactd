@@ -19,6 +19,9 @@ restactd#1388, a pre-release finding that nothing bounded open connections, slow
 keep-alive time or clients that stop reading. **Depends on:** ADR-0165 (its boot parsers are reused).
 **No draft, `wit/`, x-restact schema, registry or discovery change.**
 
+**Amended 2026-11-12 by [ADR-0169](0169-response-byte-budget.md):** the slow-reader residual below is now bounded in bytes by
+the response budget, and the accept loop sets `SO_SNDBUF` on every accepted socket.
+
 ## Context
 
 restactd bounded requests in handlers (`RESTACT_MAX_INFLIGHT`), request bodies (time:
@@ -276,8 +279,8 @@ Consumer ADR-0052.
 - **Slow readers.** A client that stops reading is cut after 60 s. A client that reads about a third of
   its socket's send buffer per minute holds its connection and its response indefinitely: up to about
   1024 × the largest response (an 8 MiB blob) in user space, plus each socket's send queue (up to
-  4 MiB by default) in kernel memory, which a container's memory limit also counts. A byte bound on
-  held responses is a separate pre-release change.
+  4 MiB by default) in kernel memory, which a container's memory limit also counts. ADR-0169 bounds the
+  held responses and the send queue.
 - Kernel socket buffers (unread requests, unsent responses) are charged to the container's memory limit
   on cgroup v2 and are not part of decision 3's figures; the sizing docs give the measured total.
 - On a host whose hard open-file limit is below about twice the headroom, the clamped cap may still
