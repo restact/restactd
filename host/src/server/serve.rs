@@ -232,10 +232,6 @@ pub(crate) async fn serve(
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
     // HTTP-layer only and lives in AppState.
-    // One startup line echoing the resolved quota posture + a warning on an
-    // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
-    // "lifetime", the lockout the operator set it to escape) — ADR-0057.
-    quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
     // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
@@ -285,7 +281,7 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
@@ -332,6 +328,11 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
         return Err(BootError::refused(msg));
     }
+    // One startup line echoing the resolved quota posture + a warning on an
+    // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
+    // "lifetime", the lockout the operator set it to escape) — ADR-0057.
+    // The webhook account's caps are part of the line, so it is logged once verification is known (ADR-0161 D20).
+    quotas.log_config(store.storage_cap(), store.object_cap(), http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
