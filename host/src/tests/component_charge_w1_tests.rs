@@ -14,7 +14,7 @@
 //! the shapes down; `RESTACT_W1_FULL=1` runs them at full size, twins included. Linux with glibc only.
 //! `RESTACT_W1_ONLY=<substring>` runs the cells whose name contains it.
 use crate::wasm_exec::component_charge::{
-    census_of, component_charge, exceeds_ceiling, Census, MAX_ARTIFACT_BYTES,
+    census_of, component_charge, exceeds_ceiling, Census, C_TYPE_BYTE, MAX_ARTIFACT_BYTES,
 };
 use restact_cwasm::{open, seal, CacheKey, Fingerprint};
 use sha2::{Digest, Sha256};
@@ -176,7 +176,8 @@ fn instance_types(types: usize, per: usize) -> String {
 }
 
 /// `types` instance types of `per` exports each, each export a component type (`(type $e (component))`) with a
-/// one-character name, the instance types exported so an empty linker satisfies them: the densest kind of the pooled component type tables, from the fewest encoded bytes.
+/// one-character name, the instance types exported so an empty linker satisfies them: the densest kind of the
+/// pooled component type tables, from the fewest encoded bytes.
 fn component_types(types: usize, per: usize) -> String {
     let one = |t: usize| {
         let exports: String = (0..per).map(|i| format!(r#"(export "{}" (component (type $e)))"#, short_name(i))).collect();
@@ -322,8 +323,8 @@ fn hostile_shapes() -> Vec<Shape> {
     }
 
     // Field 12's densest kind: component types measure about 35 B of heap per encoded byte against the instance
-    // kind's 28 B, so a refit of field 12 must come from this cell, not the instance-only one. Full size is one past
-    // `TypeComponent`'s 10,922-slot preallocation, 421 types of 26 exports.
+    // kind's 28 B, so a refit of field 12 must come from this cell, not the instance-only one. Full size is past
+    // `TypeComponent`'s 10,922-slot preallocation: 421 types of 26 exports.
     if full {
         v.push(shape("component-types-421x26", component_types(421, 26)));
     } else {
@@ -621,14 +622,19 @@ fn charge_holds_against_hostile_shapes() {
             type_bytes_of.insert(s.name.clone(), type_bytes);
         }
     }
-    // Field 12 is 80 B per encoded byte: twice 40 B, so the densest kind (empty component types, one-character
-    // names) must measure at most 40 B of heap per byte, less the empty component's own 31,328 B.
+    // Field 12 charges twice the heap per encoded byte of the densest kind (empty component types, one-character
+    // names), so a coefficient refit below this cell's figure fails here. The baseline is the empty component's heap,
+    // from the `tiny` cell when this pass ran it.
+    let base = heaps.get("tiny").copied().unwrap_or(31_328);
     for (name, heap) in &heaps {
         if name.starts_with("component-types-") {
             let bytes = type_bytes_of[name].saturating_sub(23).max(1);
-            let per_byte = heap.saturating_sub(31_328) as f64 / bytes as f64;
+            let per_byte = heap.saturating_sub(base) as f64 / bytes as f64;
             eprintln!("W1 {name}: {per_byte:.2} B of heap per encoded type byte");
-            assert!(per_byte <= 40.0, "{name}: {per_byte:.2} B per encoded byte is over half of field 12's 80 B");
+            assert!(
+                2.0 * per_byte <= C_TYPE_BYTE as f64,
+                "{name}: twice {per_byte:.2} B per encoded byte is over field 12's {C_TYPE_BYTE} B"
+            );
         }
     }
     // A control carries the same bytes as its cell under a name nothing decodes, so its heap is the section count's

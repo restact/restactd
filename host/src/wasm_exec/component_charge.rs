@@ -280,8 +280,10 @@ pub(crate) fn census_of_info(info: &[u8]) -> Result<Census, String> {
 
 /// The structures Wasmtime decodes at load that this census walks (`ComponentArtifacts`, `CompiledComponentInfo`,
 /// `Component`, `CompiledModuleInfo`, `Metadata`, `Module`, `FunctionType`, `FunctionName`) are destructured with no
-/// `..`; `ComponentTypes`, `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and the struct and exception field
-/// lists have private or boxed storage and are counted through their public lengths, so a field an upgrade adds fails the build until it is classified. Each counted collection carries its type,
+/// `..`. `ComponentTypes`, `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and `WasmFuncType` keep private
+/// fields the build cannot see into, so a collection an upgrade adds inside one of them is caught by W1, not the
+/// build. `ComponentTypes` is counted whole by encoded size; the others are counted through public lengths or bounded
+/// by D1's table. Each counted collection carries its type,
 /// the enums that hold or select a collection are matched with no `_` arm, and every other value reached is held to
 /// `Copy` by [`leaf`] (ADR-0168 D1).
 fn count(artifacts: &ComponentArtifacts) -> Result<Census, String> {
