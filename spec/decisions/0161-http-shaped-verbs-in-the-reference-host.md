@@ -863,7 +863,8 @@ Several of the draft's rules meet the engine as it stands:
   human-mode deploy prints the host's `warnings` to stderr. `restact call` exits 0 on a `201`,
   `302` or `303` with a `Location`, which it prints to stderr (`--json` includes it), and takes a
   repeatable `--header`, refused locally with the declared list when discovery lists the verb. It
-  decides whose error it is by the bridge's test.
+  decides whose error it is by the bridge's test, and counts a `302` or `303` as success only from
+  an HTTP verb whose kind and redirect grant admit it, as the HTTP Verbs draft's Status table does.
 - **`plugins/` skills.** The deploy cheat-sheets, the script contract and the authoring guide gain
   an HTTP section, and a cheat-sheet covers `verifiers`. The `deploy_verb` description lists the
   new parameters. The deploy cheat-sheets name the `runs_as` rule for `verify=none`. The webhook

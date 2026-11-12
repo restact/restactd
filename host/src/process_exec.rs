@@ -4054,7 +4054,7 @@ mod tests {
 
     /// Every event a live receiver holds right now, as `(seq, name)`.
     #[cfg(unix)]
-    fn drain_rx(rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>) -> Vec<(u64, String)> {
+    fn drain_rx(rx: &mut crate::events::LiveReceiver) -> Vec<(u64, String)> {
         let mut out = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             out.push((ev.seq, ev.name));

@@ -31,7 +31,7 @@ forwards (runs-as-caller end to end) and, when configured, its file root. The ma
 
 The protocol-generic HTTP client lives in the `restact` library (`cli/`, package `restact`), which has no rmcp in its
 dependency tree. `cli/src/host.rs` is `HostClient` (discover, invoke, objects, deploy, verb properties, blobs,
-registrations, the feature constants), `cli/src/discovery.rs` the discovery model, `cli/src/problem.rs` the RFC 9457
+registrations, the feature constants), `cli/src/discovery.rs` the discovery model, `cli/src/http_verb.rs` whose error an HTTP verb's answer is (shared with the bridge), `cli/src/problem.rs` the RFC 9457
 parsing, `cli/src/route.rs` the route rules plus `resolve_route_kind` over `CatalogEntry`s, and `cli/src/testing.rs`
 the request-capturing mock host (feature `testing`, off by default, `#[doc(hidden)]`; this crate's own tests turn
 it on). The `mcp` module keeps everything MCP-specific: `cli/src/mcp/route.rs` wraps the core's checks in

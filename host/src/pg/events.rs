@@ -854,9 +854,24 @@ mod tests {
         v.into_iter().map(|s| s as u64).collect()
     }
 
+    /// What `drain` reads from: the bus's live receiver or the global tap.
+    trait Recv {
+        async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError>;
+    }
+    impl Recv for crate::events::LiveReceiver {
+        async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError> {
+            crate::events::LiveReceiver::recv(self).await
+        }
+    }
+    impl Recv for tokio::sync::broadcast::Receiver<Event> {
+        async fn recv(&mut self) -> Result<Event, tokio::sync::broadcast::error::RecvError> {
+            tokio::sync::broadcast::Receiver::recv(self).await
+        }
+    }
+
     /// Everything a live receiver gets until `last` arrives (plus a short grace for a trailing frame):
     /// whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
-    async fn drain(rx: &mut tokio::sync::broadcast::Receiver<Event>, last: u64) -> (bool, Vec<u64>) {
+    async fn drain(rx: &mut impl Recv, last: u64) -> (bool, Vec<u64>) {
         use tokio::sync::broadcast::error::RecvError;
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
         loop {

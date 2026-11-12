@@ -23,6 +23,16 @@ pub(crate) mod inflight_share_tests;
 #[cfg(test)]
 pub(crate) mod oidc_refresh_tests;
 #[cfg(test)]
+pub(crate) mod live_window_http_tests;
+#[cfg(test)]
+pub(crate) mod live_window_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_http_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_socket_tests;
+#[cfg(test)]
+pub(crate) mod response_budget_tests;
+#[cfg(test)]
 pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
@@ -217,6 +227,10 @@ pub(crate) mod http_verb_deploy_tests;
 // The stamped `requires`, the off switch and the boot lines.
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
+
+// Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
+#[cfg(test)]
+pub(crate) mod http_verb_discovery_tests;
 
 // Webhook verification at deployment.
 #[cfg(test)]

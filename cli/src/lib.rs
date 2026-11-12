@@ -12,6 +12,7 @@ pub mod cmdargs;
 pub mod discovery;
 pub mod exit;
 pub mod history;
+pub mod http_verb;
 pub mod host;
 pub mod output;
 pub mod problem;

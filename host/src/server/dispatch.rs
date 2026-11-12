@@ -117,11 +117,16 @@ pub(crate) async fn handle_v1(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp = handle_v1_inner(eff_method, state, path, params, headers, deadline.map(|d| d.0), body)
+    let resp = handle_v1_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), body)
         .instrument(auth_span)
         .await;
     if is_head {
-        let (parts, _) = resp.into_parts();
+        use http_body::Body as _;
+        let (mut parts, body) = resp.into_parts();
+        // The length the GET would have had (RFC 9110 §9.3.2); axum would otherwise measure the emptied body.
+        if let (Some(n), false) = (body.size_hint().exact(), parts.headers.contains_key(axum::http::header::CONTENT_LENGTH)) {
+            parts.headers.insert(axum::http::header::CONTENT_LENGTH, n.into());
+        }
         Response::from_parts(parts, Body::empty())
     } else {
         resp
@@ -133,6 +138,7 @@ pub(crate) async fn handle_v1(
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
 async fn handle_v1_inner(
     method: Method,
+    is_head: bool,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     Query(params): Query<HashMap<String, String>>,
@@ -248,7 +254,7 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers));
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head);
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),

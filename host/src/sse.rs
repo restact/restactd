@@ -247,6 +247,7 @@ pub(crate) fn sse_subscribe(
     after: u64,
     subtree_scope: bool,
     has_precondition: bool,
+    is_head: bool,
 ) -> Response {
     use axum::response::sse::{KeepAlive, Sse};
     use axum::response::IntoResponse;
@@ -364,22 +365,36 @@ pub(crate) fn sse_subscribe(
             .event("gap")
             .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
-    let replay_stream = tokio_stream::iter(
-        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
-        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
-        // made the read decision for every other event on this topic, and gating each retained event would
-        // multiply store reads by the ring size.
-        gap_frame
-            .into_iter()
-            .chain(
-                replay
-                    .into_iter()
-                    .skip(start)
-                    .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
-                    .filter_map(event_to_sse),
-            )
-            .collect::<Vec<_>>(),
-    );
+    // A HEAD sends no body, so it is never charged. The ring's retained events are charged now, with room or not
+    // at all (ADR-0169 D6), and each event's share returns as it is formatted, one per poll, instead of the whole
+    // replay being formatted up front.
+    // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of an
+    // earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already made the
+    // read decision for every other event on this topic, and gating each retained event would multiply
+    // store reads by the ring size.
+    let replay: Vec<crate::events::Event> =
+        replay.into_iter().skip(start).filter(|ev| ev.name != "onDelete" || sse_admits(ev)).collect();
+    let mut shares: Vec<Option<crate::response_budget::Charge>> = Vec::new();
+    if let Some(budget) = state.response_budget.as_ref().filter(|_| !replay.is_empty() && !is_head) {
+        let total: usize = replay.iter().map(|ev| crate::events::event_bytes(ev).next_multiple_of(1024)).sum();
+        match budget.try_charge(total) {
+            // Shares go out from the end, so an oversize replay's uncharged events are the first formatted and the
+            // whole budget stays held until the rest fits in it.
+            Some(mut charge) => {
+                shares.extend(replay.iter().rev().map(|ev| charge.take(crate::events::event_bytes(ev))));
+                shares.reverse();
+            }
+            None => return crate::http_util::response_budget_full_problem(),
+        }
+    }
+    shares.resize_with(replay.len(), || None);
+    let replay_stream = tokio_stream::iter(gap_frame.into_iter().chain(replay.into_iter().zip(shares).filter_map(
+        |(ev, share)| {
+            let frame = event_to_sse(ev);
+            drop(share);
+            frame
+        },
+    )));
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
     // events. Host topics have no backing object and were decided at open. A topic's own
@@ -392,7 +407,7 @@ pub(crate) fn sse_subscribe(
     // A run of late events held back by the authorization floor is told as one `gap` without a count
     // (ADR-0158 D7): the subscriber may have missed events it could not have been shown.
     let mut in_late_gap = false;
-    let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
+    let live = rx.into_stream().filter_map(move |r| match r {
         Ok(ev) => {
             if live_bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, snapshot_head, pre_head)).is_some() {
                 return None;
@@ -416,13 +431,15 @@ pub(crate) fn sse_subscribe(
         // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
         // `gap` signal (instead of silently dropping it) so the client knows it
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
-        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
             telemetry::facade::record_events_dropped(n);
             let count = if snapshot_head > 0 && !past_head { u64::MAX } else { n };
             Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
                 .data(gap_data(count))))
         }
+        // `into_stream` ends at close, so this arm is not reached.
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
     // never replayed (see `event_to_sse_no_id`'s doc). Host topics (`@host/…`) have
@@ -440,7 +457,7 @@ pub(crate) fn sse_subscribe(
             let exec = state.exec.clone();
             let subscriber = principal.clone();
             Box::pin(
-                tokio_stream::wrappers::BroadcastStream::new(subtree_rx).filter_map(
+                subtree_rx.into_stream().filter_map(
                     move |r| match r {
                         Ok(ev) => {
                             if subtree_bus.live_floor_refusal(&ev, subtree_head).is_some() {
@@ -464,13 +481,14 @@ pub(crate) fn sse_subscribe(
                                 None
                             }
                         }
-                        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             telemetry::facade::record_events_dropped(n);
                             let count = if subtree_head > 0 && !subtree_past_head { u64::MAX } else { n };
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
                                 .data(gap_data(count))))
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
                     },
                 ),
             )
@@ -494,6 +512,8 @@ pub(crate) fn sse_subscribe(
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response();
+    // Its replay is charged above and its live frames are bounded by the bus, so the layer passes it.
+    resp.extensions_mut().insert(crate::response_budget::SelfCharged);
     // The stream's content is principal-dependent (read-ACL gated above), so mark
     // it uncacheable-by-identity (spec §HTTP-semantics: `Cache-Control: private` +
     // `Vary: Authorization`) — an intermediary must never serve one subscriber's

@@ -52,6 +52,7 @@ mod strict_json;
 mod app_state;
 mod auth;
 mod body_budget;
+mod response_budget;
 mod unread_body;
 mod boot_error;
 mod bootstrap;
