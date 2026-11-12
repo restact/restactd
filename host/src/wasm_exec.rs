@@ -54,6 +54,11 @@ mod types;
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
 mod ancestry;
 mod clocks;
+// Charged-bytes rule for the loaded-component cache; no caller until the cache uses it.
+#[allow(dead_code)]
+pub(crate) mod component_charge;
+#[cfg(test)]
+mod component_charge_tests;
 mod data;
 mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};

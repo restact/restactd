@@ -17,6 +17,9 @@ pub(crate) mod tree_deadline_tests;
 pub(crate) mod tree_deadline_hook_tests;
 #[cfg(test)]
 pub(crate) mod wasi_alloc_tests;
+/// The loaded-component charge holds against hostile component shapes.
+#[cfg(test)]
+pub(crate) mod component_charge_w1_tests;
 #[cfg(test)]
 pub(crate) mod wasi_limits_tests;
 #[cfg(test)]
