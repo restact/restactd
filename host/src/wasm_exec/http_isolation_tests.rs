@@ -230,6 +230,17 @@ impl Rig {
     fn http(&self, route: &str, ops: &[Value], method: &str) -> Result<HttpOutcome, InvokeError> {
         self.exec.invoke_http(route, None, &who("alice"), serde_json::to_vec(ops).unwrap(), entry(method))
     }
+
+    /// [`Self::http`] under a request context, which is where the edge reads the claim's fate
+    /// (`unknown_outcome`) and where the operator's listed origins come from.
+    fn http_in(&self, ctx: &Arc<crate::request::RequestContext>, route: &str, ops: &[Value]) -> Result<HttpOutcome, InvokeError> {
+        crate::request::with_request(ctx.clone(), || self.http(route, ops, "POST"))
+    }
+}
+
+/// A request context as the edge builds it, with the operator's listed redirect origins.
+fn edge_ctx(origins: &[&str]) -> Arc<crate::request::RequestContext> {
+    Arc::new(crate::request::RequestContext::new("POST", Vec::new()).with_redirect_origins(origins.iter().map(|o| o.to_string()).collect()))
 }
 
 fn decl() -> HttpDecl {
@@ -580,15 +591,19 @@ fn an_event_published_across_a_policy_change_is_dropped_with_a_gap_under_isolati
 
 /// Run a held frame whose stored record is rewritten after the parent has pinned it and before the worker
 /// starts. Returns the error, which must be the retryable 503.
-fn redeployed_between(r: &Rig, w: &W, ops: Vec<Value>, rewrite: impl FnOnce()) -> InvokeError {
+fn redeployed_between(r: &Rig, w: &W, ops: Vec<Value>, rewrite: impl FnOnce()) -> (InvokeError, Arc<crate::request::RequestContext>) {
     let hold = r.hold.clone().expect("a held rig");
     let exec = r.exec.clone();
     let route = w.route.clone();
-    let h = std::thread::spawn(move || exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST")));
+    let ctx = edge_ctx(&[]);
+    let ctx2 = ctx.clone();
+    let h = std::thread::spawn(move || {
+        crate::request::with_request(ctx2, || exec.invoke_http(&route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry("POST")))
+    });
     hold.wait_started();
     rewrite();
     hold.release();
-    h.join().unwrap().expect_err("a frame whose deployment changed while it was starting must not run")
+    (h.join().unwrap().expect_err("a frame whose deployment changed while it was starting must not run"), ctx)
 }
 
 fn assert_retryable_503(e: InvokeError) {
@@ -605,10 +620,11 @@ fn assert_retryable_503(e: InvokeError) {
 fn a_redeploy_between_the_lookup_and_the_start_is_a_retryable_503_that_ran_nothing() {
     let r = Rig::held(Be::Proc, "atomic-invocation");
     let w = world(&r, Some(decl()), &[]);
-    let e = redeployed_between(&r, &w, writes(&w, Some(201)), || {
+    let (e, ctx) = redeployed_between(&r, &w, writes(&w, Some(201)), || {
         r.put_record(&w.route, "action", &r.sha, &ALL_IMPORTS, Some(&decl()), &[], json!({"description": "redeployed"}));
     });
     assert_retryable_503(e);
+    assert!(!ctx.unknown_outcome(), "the verb never ran, so the edge releases its claim");
     assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (Some("v0"), Some("v0")), "no persisted write");
     assert!(!r.fired(&w.mark_bound) && !r.fired(&w.mark_foreign), "no hook fired");
     assert!(r.events(&w.topic).is_empty(), "no event published");
@@ -622,10 +638,11 @@ fn a_narrowing_redeploy_never_yields_persisted_writes_with_a_500() {
     let wide = HttpDecl { produces: vec!["text/csv".into()], ..decl() };
     let w = world(&r, Some(wide), &[]);
     let ops = vec![set("v1"), set_at(&w.foreign, "v2"), ctype("text/csv"), body("a,b")];
-    let e = redeployed_between(&r, &w, ops, || {
+    let (e, ctx) = redeployed_between(&r, &w, ops, || {
         r.put_record(&w.route, "action", &r.sha, &ALL_IMPORTS, Some(&decl()), &[], json!({}));
     });
     assert_retryable_503(e);
+    assert!(!ctx.unknown_outcome(), "the verb never ran, so the edge releases its claim");
     assert_eq!((r.value(&w.bound).as_deref(), r.value(&w.foreign).as_deref()), (Some("v0"), Some("v0")), "no persisted write");
 }
 
@@ -675,14 +692,18 @@ fn a_forged_worker_answer_is_turned_into_a_500_invalid_verb_response() {
     ];
     for (name, http) in cases {
         let (r, w) = forged_rig(&forged(http, json!({})));
-        let e = r.http(&w.route, &[body("x")], "POST").expect_err(&format!("{name} must not be served"));
+        let ctx = edge_ctx(&[]);
+        let e = r.http_in(&ctx, &w.route, &[body("x")]).expect_err(&format!("{name} must not be served"));
         let (s, code, _, _) = served(e);
         assert_eq!((s, code.as_str()), (500, "invalid-verb-response"), "{name}");
+        assert!(ctx.unknown_outcome(), "{name}: the worker may have committed, so the edge accepts the claim");
     }
     // Control: an honest answer through the same stub is served, so the refusals above are the check's.
     let (r, w) = forged_rig(&forged(json!({"status": 201, "headers": [["content-language", "en"]], "content_type": null}), json!({})));
-    let o = r.http(&w.route, &[body("x")], "POST").expect("an honest answer");
+    let ctx = edge_ctx(&[]);
+    let o = r.http_in(&ctx, &w.route, &[body("x")]).expect("an honest answer");
     assert_eq!(o.status, 201, "control");
+    assert!(!ctx.unknown_outcome(), "control: an honest answer leaves the claim to the edge's ordinary rule");
 }
 
 /// The status the parent serves is `http.status`, never the worker's top-level `status`, and a forged
@@ -717,5 +738,46 @@ fn the_parent_publishes_a_workers_events_only_below_400() {
         let o = r.http(&w.route, &[body("x")], "POST").expect("runs");
         assert_eq!(r.events(&w.topic).contains(&"note".to_string()), published, "status {code}: the worker's event is {}", if published { "published" } else { "dropped" });
         assert_eq!(o.status, code);
+    }
+}
+
+/// A reply the parent refuses publishes none of its events: the worker may have committed, but a breach is
+/// not a status below 400. Kills: a breach arm that leaves the events to the republish loop.
+#[test]
+fn a_breaching_reply_publishes_none_of_its_events() {
+    let cases = [
+        ("status 401", json!({"status": 401, "headers": [], "content_type": null})),
+        ("a Set-Cookie header", json!({"status": 200, "headers": [["set-cookie", "a=b"]], "content_type": null})),
+    ];
+    for (name, http) in cases {
+        let r = Rig::stubbed(&json!({}));
+        let w = world(&r, Some(decl()), &[]);
+        let reply = forged(http, json!({"events": json!([[w.topic, "note", "{}", true]])}));
+        std::fs::write(r.dir.path().join("reply.json"), reply.to_string()).unwrap();
+        let e = r.http(&w.route, &[body("x")], "POST").expect_err(name);
+        assert_eq!(served(e).1, "invalid-verb-response", "{name}");
+        assert!(!r.events(&w.topic).contains(&"note".to_string()), "{name}: the breaching reply's event was published");
+    }
+}
+
+/// The operator's listed redirect origins reach an isolated worker through the hand-over, so a `303` to a listed
+/// origin is served on both backends, an unlisted one is `500 invalid-verb-response`, and with no origins
+/// listed the same `Location` is refused. Kills: a hand-over that sends no origins.
+#[test]
+fn listed_redirect_origins_hold_under_isolation() {
+    for be in backends() {
+        let r = Rig::new(be, "conditional");
+        let d = HttpDecl { redirects: Redirects::ListedOrigins, ..decl() };
+        let w = world(&r, Some(d), &[]);
+        let go = |ctx: &Arc<crate::request::RequestContext>, url: &str| r.http_in(ctx, &w.route, &[status(303), header("location", url), body("")]);
+        let listed = edge_ctx(&["https://ok.example"]);
+        let o = go(&listed, "https://ok.example/x").unwrap_or_else(|e| panic!("[{be:?}] a listed origin was refused: {e:?}"));
+        assert_eq!(o.status, 303, "[{be:?}]");
+        assert!(o.headers.iter().any(|(n, v)| n == "location" && v.starts_with("https://ok.example")), "[{be:?}] {:?}", o.headers);
+        let e = go(&listed, "https://evil.example/x").expect_err("an unlisted origin");
+        let (st, code, _, _) = served(e);
+        assert_eq!((st, code.as_str()), (500, "invalid-verb-response"), "[{be:?}] unlisted");
+        let e = go(&edge_ctx(&[]), "https://ok.example/x").expect_err("no origins listed");
+        assert_eq!(served(e).1, "invalid-verb-response", "[{be:?}] none listed");
     }
 }
