@@ -136,11 +136,50 @@ fn fan_out(k: usize, lifted: bool, ascription: &str, versioned: bool) -> String 
     )
 }
 
+/// A name of three bytes from the 94 printable ASCII bytes, distinct for each `i` under 830,584, written as hex
+/// escapes so no byte needs quoting.
+fn three_byte_name(i: usize) -> String {
+    [i / (94 * 94), (i / 94) % 94, i % 94].iter().map(|x| format!("\\{:02x}", 0x21 + x)).collect()
+}
+
+/// A core module of `count` repeated `name` custom sections, each holding only a module-name subsection (id 0, size
+/// 4, length 3, three bytes): 13 bytes each, and Wasmtime interns every distinct name. `section` is the custom
+/// section's name, so `nbme` makes the control that is never decoded as names (ADR-0168).
+fn module_name_sections(count: usize, section: &str) -> String {
+    let customs: String = (0..count).map(|i| format!(r#"(@custom "{section}" "\00\04\03{}")"#, three_byte_name(i))).collect();
+    format!("(component (core module $m (func) {customs}) (core instance (instantiate $m)))")
+}
+
+/// A name of one to four lowercase letters, distinct for each `i` under 475,254.
+fn short_name(mut i: usize) -> String {
+    let mut out = String::new();
+    loop {
+        out.insert(0, (b'a' + (i % 26) as u8) as char);
+        i /= 26;
+        if i == 0 {
+            return out;
+        }
+        i -= 1;
+    }
+}
+
+/// `types` instance types of `per` exports each, each export of the same empty instance type, each type imported once:
+/// every reference is converted and stored as an entry of the component type tables, from a few encoded bytes, with
+/// one import and no export names beyond the types' own. The parser caps a scope at 4,096 instances, so a count past
+/// that takes several types.
+fn instance_types(types: usize, per: usize) -> String {
+    let one = |t: usize| {
+        let exports: String = (0..per).map(|i| format!(r#"(export "{}" (instance (type $e)))"#, short_name(i))).collect();
+        format!(r#"(type $big{t} (instance (type $e (instance)) {exports})) (import "x{t}" (instance (type $big{t})))"#)
+    };
+    format!("(component {})", (0..types).map(one).collect::<Vec<_>>().join(" "))
+}
+
 /// The hostile shapes at the sizes of this run.
 fn hostile_shapes() -> Vec<Shape> {
     let full = full();
     let (n, m) = if full { (65_537usize, 63usize) } else { (4_097, 8) };
-    let big_types = if full { 380 } else { 33 };
+    let big_types = if full { 381 } else { 33 };
     let modules = if full { 999 } else { 101 };
     let long_names = if full { 4_000 } else { 65 };
     let mut v = Vec::new();
@@ -172,11 +211,11 @@ fn hostile_shapes() -> Vec<Shape> {
         core_module_component(&format!("{} (func)", types(big_types, 1000, 1000))),
     ));
     if full {
-        // As many of those types as the 10 MiB upload cap allows; the 380-type cell above is its twin.
+        // As many of those types as the 10 MiB upload cap allows; the 381-type cell above is its twin.
         v.push(refusal(
             "types1000x1000-2000",
             core_module_component(&format!("{} (func)", types(2_000, 1000, 1000))),
-            "types1000x1000-380",
+            "types1000x1000-381",
         ));
     }
 
@@ -240,6 +279,30 @@ fn hostile_shapes() -> Vec<Shape> {
     v.push(shape(format!("long-export-names-{long_names}"), core_module_component(&long)));
     let named: String = (0..n).map(|i| format!("(func $a_rather_long_function_name_for_the_names_section_{i})")).collect();
     v.push(shape(format!("names-section-{n}"), core_module_component(&named)));
+
+    // Module names in repeated `name` sections: 13 upload bytes a distinct name, interned in each module's string
+    // pool with nothing else counting them. Scaled N is seven-eighths of 4,096 plus one, where the pool's hash table
+    // holds the most room per string. At full size it is a refusal at the most the 10 MiB upload cap holds, with a
+    // twin at seven-eighths of 2^19 plus one. Each cell has a control of the same bytes under the section name
+    // `nbme`, whose heap must not grow with N: the heap follows the interned names, not the section count.
+    if full {
+        v.push(refusal("module-names-806000", module_name_sections(806_000, "name"), "module-names-458753"));
+        v.push(shape("module-names-458753", module_name_sections(458_753, "name")));
+        v.push(shape("module-names-control-806000", module_name_sections(806_000, "nbme")));
+        v.push(shape("module-names-control-458753", module_name_sections(458_753, "nbme")));
+    } else {
+        v.push(shape("module-names-3585", module_name_sections(3_585, "name")));
+        v.push(shape("module-names-control-3585", module_name_sections(3_585, "nbme")));
+    }
+
+    // Field 12's density: N entries of the component type tables that are not interned, each from a few bytes.
+    // Full size is past serde's preallocation of the instance table, and the refusal is the most the upload cap holds.
+    if full {
+        v.push(refusal("instance-types-240x4000", instance_types(240, 4_000), "instance-types-36x4000"));
+        v.push(shape("instance-types-36x4000", instance_types(36, 4_000)));
+    } else {
+        v.push(shape("instance-types-2x2049", instance_types(2, 2_049)));
+    }
 
     // Module type duplicates: one module declaring `n` identical types.
     let dup: String = (0..n).map(|_| "(type (func))").collect();
@@ -444,7 +507,7 @@ fn parse_figure(out: &str, tag: &str, field: &str) -> Option<u64> {
 }
 
 /// Compile and seal in the parent, measure in a child, and assert the charge covers the total.
-fn run_cell(s: &Shape, dir: &Path) {
+fn run_cell(s: &Shape, dir: &Path) -> Option<u64> {
     let engine = engine();
     let component = crate::compile_cache::load_component(None, &engine, &s.wasm)
         .unwrap_or_else(|e| panic!("cell {}: compile failed: {e:#}", s.name));
@@ -461,7 +524,7 @@ fn run_cell(s: &Shape, dir: &Path) {
             s.name
         );
         eprintln!("W1 {}: refused (image {image_len}, census {census:?})", s.name);
-        return;
+        return None;
     }
     let digest: [u8; 32] = Sha256::digest(&s.wasm).into();
     let key = CacheKey::from_bytes(&KEY).expect("key");
@@ -502,20 +565,39 @@ fn run_cell(s: &Shape, dir: &Path) {
         "cell {}: measured {total} bytes (code {code}, images {memimg}, heap {heap}) exceeds the charge {charged}",
         s.name
     );
+    Some(heap)
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn charge_holds_against_hostile_shapes() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    // Under the worktree's own target dir: /tmp is a small per-user quota here.
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/w1-scratch");
+    std::fs::create_dir_all(&scratch).expect("scratch dir");
+    let dir = tempfile::tempdir_in(&scratch).expect("tempdir");
     let shapes = hostile_shapes();
     assert!(shapes.len() >= 30, "every counted kind is a cell");
     let filter = std::env::var("RESTACT_W1_ONLY").ok();
+    let mut heaps = std::collections::HashMap::new();
     for s in &shapes {
         if filter.as_deref().is_some_and(|f| !s.name.contains(f)) {
             continue;
         }
-        run_cell(s, dir.path());
+        if let Some(heap) = run_cell(s, dir.path()) {
+            heaps.insert(s.name.clone(), heap);
+        }
+    }
+    // A control carries the same bytes as its cell under a name nothing decodes, so its heap is the section count's
+    // share alone: well under the cell's, whose heap is the interned names.
+    for (name, heap) in &heaps {
+        if let Some(count) = name.strip_prefix("module-names-").filter(|c| !c.starts_with("control")) {
+            if let Some(control) = heaps.get(&format!("module-names-control-{count}")) {
+                assert!(
+                    control * 4 < *heap,
+                    "module-names-{count}: the control's heap {control} is not far under the cell's {heap}; the heap must follow the names"
+                );
+            }
+        }
     }
 }
 
@@ -527,7 +609,7 @@ fn every_refusal_cell_has_an_accepted_twin() {
     }
     let shapes = hostile_shapes();
     let refusals: Vec<&Shape> = shapes.iter().filter(|s| s.outcome == Outcome::Refuse).collect();
-    for want in ["types16-", "types1000x1000-2000", "fan-out-type-", "fan-out-lifted-", "fan-out-type-ascribed-", "sparse-slots", "lifts-lowers-"] {
+    for want in ["module-names-", "instance-types-", "types16-", "types1000x1000-2000", "fan-out-type-", "fan-out-lifted-", "fan-out-type-ascribed-", "sparse-slots", "lifts-lowers-"] {
         assert!(refusals.iter().any(|s| s.name.starts_with(want)), "a refusal cell for {want}");
     }
     for r in refusals {

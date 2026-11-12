@@ -46,6 +46,8 @@ pub(crate) const C_INITIALIZER: u64 = 256;
 pub(crate) const C_COMPONENT_IMPORT: u64 = 256;
 pub(crate) const C_CANONICAL: u64 = 256;
 pub(crate) const C_ARGUMENT: u64 = 160;
+/// Field 19, a placeholder until fitted; never below 176 B.
+pub(crate) const C_INTERNED_STRING: u64 = 224;
 
 /// The counted items of a component, read from the compiled form Wasmtime decodes at every load, in field
 /// order 1 to 18. The encoding is a version byte then each field as a little-endian `u64`: 145 bytes.
@@ -87,6 +89,8 @@ pub(crate) struct Census {
     pub canonical_entries: u64,
     /// 18. Arguments of the module instantiations.
     pub instantiation_args: u64,
+    /// 19. Distinct strings in the modules' string pools (names of exports, imports and modules).
+    pub interned_strings: u64,
 }
 
 impl Census {
@@ -110,7 +114,10 @@ impl Census {
             component_imports,
             canonical_entries,
             instantiation_args,
+            interned_strings,
         } = self;
+        // Not yet counted or encoded.
+        let _ = interned_strings;
         [
             *functions,
             *core_exports,
@@ -182,6 +189,7 @@ impl Census {
             component_imports,
             canonical_entries,
             instantiation_args,
+            interned_strings: 0,
         })
     }
 }

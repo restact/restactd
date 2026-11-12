@@ -2,15 +2,15 @@
 use super::component_charge::{
     census_of, census_of_info, charge, default_bound, exceeds_ceiling, floor, resolve, Census, CEILING, CENSUS_VERSION,
     CHARGE_GRANULE, C_ARGUMENT, C_CANONICAL, C_COMPONENT_IMPORT, C_CORE_EXPORT, C_CORE_IMPORT, C_EXPORT_ITEM,
-    C_EXPORT_NAME, C_FUNCTION, C_GLOBAL, C_INITIALIZER, C_MEMORY_TABLE_TAG, C_MODULE, C_SEGMENT, C_TABLE_SLOT, C_TYPE,
+    C_EXPORT_NAME, C_FUNCTION, C_GLOBAL, C_INITIALIZER, C_INTERNED_STRING, C_MEMORY_TABLE_TAG, C_MODULE, C_SEGMENT, C_TABLE_SLOT, C_TYPE,
     C_TYPE_BYTE, C_TYPE_ENTRY, C_VALTYPE, MAX_ARTIFACT_BYTES, VARIABLE,
 };
 use wasmtime::component::Linker;
 use wasmtime::{Config, Engine};
 
 const MIB: u64 = 1024 * 1024;
-const FIELDS: usize = 18;
-/// In field order, 1 to 18.
+const FIELDS: usize = 19;
+/// In field order, 1 to 19.
 const COEFFICIENTS: [u64; FIELDS] = [
     C_FUNCTION,
     C_CORE_EXPORT,
@@ -30,6 +30,7 @@ const COEFFICIENTS: [u64; FIELDS] = [
     C_COMPONENT_IMPORT,
     C_CANONICAL,
     C_ARGUMENT,
+    C_INTERNED_STRING,
 ];
 
 fn env(v: Option<&'static str>) -> impl Fn(&str) -> Option<String> {
@@ -56,8 +57,9 @@ fn set(c: &mut Census, field: usize, n: u64) {
         &mut c.component_imports,
         &mut c.canonical_entries,
         &mut c.instantiation_args,
+        &mut c.interned_strings,
     ];
-    *f.into_iter().nth(field).expect("one of eighteen fields") = n;
+    *f.into_iter().nth(field).expect("one of nineteen fields") = n;
 }
 
 /// A census with `n` items of the field at `field` (the order of `COEFFICIENTS`).
@@ -154,10 +156,11 @@ fn an_overflowing_census_saturates_over_the_ceiling() {
 fn census_round_trips() {
     let c = numbered();
     let bytes = c.encode();
-    assert_eq!(bytes.len(), 145, "a version byte and eighteen u64s");
+    assert_eq!(bytes.len(), 153, "a version byte and nineteen u64s");
     assert_eq!(bytes[0], CENSUS_VERSION, "the version byte comes first");
     assert_eq!(&bytes[1..9], &1u64.to_le_bytes(), "little-endian, field 1 first");
-    assert_eq!(&bytes[137..145], &18u64.to_le_bytes(), "field 18 last");
+    assert_eq!(&bytes[137..145], &18u64.to_le_bytes(), "field 18 second to last");
+    assert_eq!(&bytes[145..153], &19u64.to_le_bytes(), "field 19 last");
     assert_eq!(Census::decode(&bytes), Ok(c));
     let mut big = Census::default();
     for f in 0..FIELDS {
@@ -170,6 +173,8 @@ fn census_round_trips() {
     wrong[0] = wrong[0].wrapping_add(1);
     assert!(Census::decode(&wrong).is_err(), "a wrong version byte");
     assert!(Census::decode(&bytes[..bytes.len() - 1]).is_err(), "a short buffer");
+    // A Revision 5 census (version 1, eighteen fields) is now short: nothing shipped with it.
+    assert!(Census::decode(&bytes[..145]).is_err(), "a 145-byte census");
     assert!(Census::decode(&[]).is_err(), "an empty buffer");
     let mut trailing = bytes.clone();
     trailing.push(0);
@@ -183,10 +188,13 @@ fn census_round_trips() {
 fn coefficients_are_pinned_to_the_census_version() {
     // A change to the table needs a version bump, and the other way round: edit both and this together.
     assert_eq!(
-        (CENSUS_VERSION, COEFFICIENTS),
-        (1, [80, 320, 320, 144, 320, 64, 8, 32, 16_384, 1_120, 112, 80, 288, 512, 256, 256, 256, 160]),
+        (CENSUS_VERSION, COEFFICIENTS[..18].to_vec()),
+        (1, vec![80, 320, 320, 144, 320, 64, 8, 32, 16_384, 1_120, 112, 80, 288, 512, 256, 256, 256, 160]),
         "the coefficient table and the census version move together"
     );
+    // Field 19 is fitted by the implementer: twice the review's measured 81 B, rounded up to 16 B, is the floor.
+    let field_19 = std::hint::black_box(C_INTERNED_STRING);
+    assert!(field_19 >= 176 && field_19.is_multiple_of(16), "field 19 is {field_19} B");
 }
 
 #[test]
@@ -228,7 +236,7 @@ fn a_value_below_the_floor_is_refused_naming_the_variable_and_the_floor() {
 
 #[test]
 fn zero_off_negative_fraction_and_text_are_each_refused_naming_the_variable() {
-    for v in ["0", "off", "OFF", "-1", "-134217728", "1.5", "134217728.0", "abc", "512MiB", "1e9", "99999999999999999999999"] {
+    for v in ["0", "off", "OFF", "-1", "+1", "+134217728", "-134217728", "1.5", "134217728.0", "abc", "512MiB", "1e9", "99999999999999999999999"] {
         let e = resolve(env(Some(v))).expect_err(v);
         assert!(e.contains(VARIABLE), "{v}: {e}");
     }
@@ -256,6 +264,59 @@ fn artifact_of(wat: &str) -> Vec<u8> {
 
 fn census(wat: &str) -> Census {
     census_of(&artifact_of(wat)).expect("census_of a real artifact")
+}
+
+fn component(module: &str) -> String {
+    format!("(component {module})")
+}
+
+/// A core module with one custom section per module name, each holding only a module-name subsection:
+/// `(@custom ...)` is emitted as written, so a `name` section can repeat. `section` is the custom section's name,
+/// so `nbme` makes the control that is never decoded as names (ADR-0168).
+fn module_names(names: &[&str], section: &str) -> String {
+    let customs: String = names
+        .iter()
+        .map(|n| {
+            let (len, sub) = (n.len(), n.len() + 1);
+            format!(r#"(@custom "{section}" "\00\{sub:02x}\{len:02x}{n}")"#)
+        })
+        .collect();
+    format!("(core module {customs})")
+}
+
+#[test]
+fn interned_strings_grow_by_one_per_distinct_name() {
+    let base = census(&component(&module_names(&[], "name")));
+    assert_eq!(base.interned_strings, 0, "a module with no names interns nothing");
+    for k in [1usize, 64] {
+        let names: Vec<String> = (0..k).map(|i| format!("m{i:03}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let c = census(&component(&module_names(&refs, "name")));
+        assert_eq!(c.interned_strings, k as u64, "{k} distinct module names");
+        let mut rest = c.clone();
+        rest.interned_strings = 0;
+        assert_eq!(rest, base, "no other field moves with {k} names");
+    }
+    let same: Vec<&str> = vec!["same"; 64];
+    assert_eq!(census(&component(&module_names(&same, "name"))).interned_strings, 1, "one name in 64 sections");
+    // The control: the same bytes under another section name are never decoded as names.
+    let names: Vec<String> = (0..64).map(|i| format!("m{i:03}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(census(&component(&module_names(&refs, "nbme"))).interned_strings, 0, "an nbme section interns nothing");
+    // Exports and imports intern their strings too: e export names, m imports with a module and a field each.
+    let (e, m) = (3u64, 2u64);
+    let c = census(
+        r#"(component (core module (import "i0" "f0" (func)) (import "i1" "f1" (func))
+            (func (export "e0")) (func (export "e1")) (func (export "e2"))))"#,
+    );
+    assert_eq!(c.interned_strings, e + 2 * m, "export names plus import module and field names");
+    // Two modules in one component add.
+    let two = census(&format!(
+        "(component {} {})",
+        module_names(&["aaa", "bbb"], "name"),
+        module_names(&["ccc"], "name")
+    ));
+    assert_eq!(two.interned_strings, 3, "the counts of two modules add");
 }
 
 #[test]
