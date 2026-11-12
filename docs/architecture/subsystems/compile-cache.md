@@ -28,7 +28,7 @@ entry under a second key in place, and only after the first tag verified.
 before it reads the module: parent-death signal, first place for the OOM killer, `RLIMIT_DATA` as the memory
 ceiling, `RLIMIT_CPU`, no core dump, not dumpable. It runs the function count, compiles, refuses an artifact over
 the 64 MiB entry cap, seals under a key made for that one compile and writes one frame. The parent reads the
-frame length-first, reseals it under the cache key, writes the entry and opens it, so the parent parses none of
+frame length-first, reseals it under the cache key, opens it and writes the entry only if it opens, so the parent parses none of
 the upload. The driver holds the child in a guard that kills and reaps it on any unwind, before the slot lease
 is released. A breach ends the child and the deploy answers `400 invalid-component` naming the limit.
 

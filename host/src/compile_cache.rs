@@ -506,7 +506,7 @@ pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8
 }
 
 /// [`load_component`] with the compile run in this process or in a compile child (ADR-0164). A child
-/// compile's artifact is re-tagged under the cache key before it is written and opened.
+/// compile's artifact is re-tagged under the cache key, opened, and written only if it opens.
 pub fn load_component_with(
     mode: &CompileMode,
     cache: Option<&CompileCache>,
@@ -569,7 +569,7 @@ fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: 
 }
 
 /// Compile in a child sealed under a key made for this one compile, then hand off: re-tag in place under
-/// the cache key (verify first), write the entry, and open it. With the cache off the parent opens the
+/// the cache key (verify first), open it, and write the entry only if it opens. With the cache off the parent opens the
 /// artifact under the per-compile key and writes nothing.
 #[allow(clippy::too_many_arguments)]
 fn child_compile(

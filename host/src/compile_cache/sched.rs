@@ -110,8 +110,8 @@ impl Scheduler {
         self.state.lock_safe().waiting
     }
 
-    /// Give the next waiters the free slots, one turn per key in ring order. A waiter whose future is
-    /// gone is skipped: no child exists for it yet.
+    /// Give the next waiters the free slots, one turn per key in ring order. A waiter whose receiver is
+    /// gone is skipped; its guard owns the receiver, so this is defensive.
     fn dispatch(st: &mut State, slots: usize) {
         while st.running < slots {
             let Some(key) = st.ring.pop_front() else { return };
@@ -222,8 +222,8 @@ impl Drop for WaitGuard {
         if found {
             st.waiting -= 1;
         } else if self.rx.try_recv().is_ok() {
-            // A grant was delivered and never taken: hand the slot on. Otherwise `dispatch` already took
-            // this waiter off the queue and counted nothing for it.
+            // A grant was delivered and never taken: hand the slot on. Otherwise `dispatch` took this
+            // waiter off the queue and counted nothing for it; the `try_recv` check is defensive.
             st.running = st.running.saturating_sub(1);
             Scheduler::dispatch(&mut st, self.sched.slots);
         }
