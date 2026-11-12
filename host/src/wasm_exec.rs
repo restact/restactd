@@ -7020,8 +7020,9 @@ mod frame_boundary_tests {
         assert!(t.attested_detail("quota", "x").is_none());
     }
 
-    /// A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; the same
-    /// code from a compiled frame, or never recorded, is a forgery answered `invalid-input`.
+    /// A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
+    /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
+    /// the call site, pinned by the Wasm leg of `attested-codes-test.sh`.
     #[test]
     fn a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not() {
         for code in ["cpu-budget", "invalid-verb-response"] {
