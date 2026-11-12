@@ -160,14 +160,16 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 match process_exec::deployment_pin(&exec, &req.root) {
                     Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true),
                     Err(e) => (Err(e), 0, None, None, false),
-                    Ok(_) => {
-                        let mut entry = http_verb::frame::HttpEntry::from_wire(&h.method, &h.kind);
-                        if let Some(a) = &h.cost_account {
-                            entry = entry.with_account(a.clone());
+                    Ok(_) => match http_verb::frame::HttpEntry::from_wire(&h.method, &h.kind, &h.fields) {
+                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false),
+                        Ok(mut entry) => {
+                            if let Some(a) = &h.cost_account {
+                                entry = entry.with_account(a.clone());
+                            }
+                            let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
+                            (r, f, p, http, false)
                         }
-                        let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
-                        (r, f, p, http, false)
-                    }
+                    },
                 }
             }
         });

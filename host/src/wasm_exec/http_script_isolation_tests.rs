@@ -115,7 +115,7 @@ fn run(t: &Tier, be: Be, src: &str) -> Option<Answer> {
     exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([crate::http_verb::TOKEN_HANDLERS.to_string()])));
     let route = format!("scr{}:run", NEXT.fetch_add(1, Ordering::SeqCst));
     let opts = DeployOptions {
-        http: Some(HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None }),
+        http: Some(HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }),
         kind: VerbKind::Action,
         limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
         allowed_calls: Default::default(),

@@ -73,7 +73,7 @@ fn rig(atomic: bool) -> Arc<WasmtimeExecutor> {
 }
 
 fn decl() -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None }
+    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
 }
 
 /// Register the probe as `object:verb`, owned by alice, with the data, compose and event capabilities and an

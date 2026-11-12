@@ -78,6 +78,8 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
+    /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
+    pub http: Option<crate::http_verb::HttpDecl>,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -183,8 +185,8 @@ pub(crate) trait Executor: Send + Sync {
     /// request and its cost account is the quota key. A verb that is not an HTTP verb answers
     /// `200` and its bytes. Never a second path: each backend runs its `invoke` path. In process the
     /// root sees the entry's method and the outcome carries the frame's content type. Under
-    /// `RESTACT_ISOLATION=process` the parent hands the worker the method, the entry kind and a pin of
-    /// the record it resolved; the worker answers the response its frame assembled, and the parent
+    /// `RESTACT_ISOLATION=process` the parent hands the worker the method, the entry kind, the declared
+    /// request header fields it extracted and a pin of the record it resolved; the worker answers the response its frame assembled, and the parent
     /// checks it again against its own record, so the outcome is what the parent accepted. A worker
     /// whose record differs from the pin runs nothing and the call is [`InvokeError::Superseded`].
     fn invoke_http(

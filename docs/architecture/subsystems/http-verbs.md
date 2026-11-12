@@ -5,12 +5,14 @@ sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
+  - path: host/src/http_verb/request.rs
   - path: host/src/invoke.rs
   - path: host/src/server/dispatch.rs
   - path: host/src/wasm_exec.rs
   - path: host/src/process_exec.rs
   - path: host/src/worker.rs
   - path: examples/http-probe/src/lib.rs
+  - path: host/src/http_verb/verify_deploy.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
   - path: host/src/http_verb/webhook/account.rs
@@ -60,8 +62,8 @@ as it was: the parameters are unknown and no config exists.
 `management::deploy_params` is the accepted deploy-parameter list: the core list, plus `http`,
 `request_headers`, `http_produces` and `redirects` when `http_verbs` is set, plus `verify` and
 `verify_secret` when webhooks are. The strict-parameter check refuses any other name, so a host
-without the token refuses them as unknown. While webhook verification is not built, `verify` is
-refused even when listed, so a receiver never deploys unverified.
+without the token refuses them as unknown, and the detail names the feature that would add the
+parameter.
 
 `http_verb::declaration` validates the four parameters and returns an `HttpDecl`, which is stored in
 `DeploymentRecord.http` and mirrored on `DeployedVerb` and `VerbInfo`:
@@ -78,7 +80,22 @@ refused even when listed, so a receiver never deploys unverified.
   checked in `wasm_exec/deploy.rs` with the other call-graph rules.
 
 A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
-deployment states it again, so omitting the parameters declares none.
+deployment states it again, so omitting the parameters declares none and draws a warning.
+
+`verify` and `verify_secret` are parsed by `http_verb::parse_verify` and resolved against the stored
+record by `management::resolve_verify`, inside the verb's critical section:
+
+- A verify-gated verb keeps its scheme, reference and whole `http` declaration when a profile
+  deployment omits `verify`; `verify=none` clears them, and that deployment declares `http` again or drops it with the warning. Only the owner sets, keeps or clears it
+  (`403` otherwise, on a deployment, `PUT :code` and a rollback).
+- `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
+- `http_verb::check_record` holds the record's invariants and runs from the commit in
+  `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
+  refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
+- `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
+  closures: the deployer's own read of the reference and the backend's resolve.
+
+The deploy response carries `warnings` (always) and the effective `http`.
 
 ## The stamp, the off switch and the release gate
 
@@ -232,6 +249,20 @@ it from `request.method()`, in process and across `WireRequest.http_entry`. The 
 header fields are the data-plane response, under the accessor subset of the status table, and a
 status of 400 or more discards the commit, so the object stays unchanged.
 
+Request header fields are extracted once, at the seam after the record resolves and before the verb runs
+(`http_verb/request.rs::extract`). A route entry carries the raw `HeaderMap` with the server's effective
+ceiling and deny (`invoke::route_entry`); `HttpEntry::extracted` selects the declared pairs, trimmed, and
+refuses a bad byte or a repeated field with `400`, and a name outside the ceiling or on the deny with `501`
+(the deny's detail does not name the field). In process the engine does this in `invoke_entered`; under
+isolation the parent does it in `HttpRun::new` and ships the pairs in `WireHttpEntry.fields`, which the worker
+does not filter again, since the pin fixes the record. Both run it only for a caller the verb's execute policy
+admits and a method that matches the kind, so a refusal never discloses a declaration. The entry kind decides
+who may carry fields: only `EntryKind::Route` does; an accessor entry and the MCP facet's entry never extract,
+and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pairs and every other frame none;
+`HttpFrame::call_header` answers a declared name from them and any other name with an `invalid-input` that names
+the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
+ceiling no longer holds.
+
 The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
 `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it
 with the draft's envelope; refusals are unmarked.
@@ -239,7 +270,7 @@ with the draft's envelope; refusals are unmarked.
 `http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
 `Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
 `Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:
-Authorization`; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
+Authorization` followed by the verb's declared request header names; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
 SHA-256 of the length-prefixed media type, content language, built disposition and body, and
 `If-None-Match` and `If-Match` are evaluated only then. The output hardening runs last: when it forces
 `attachment` the disposition is rebuilt as `attachment` with the verb's file name. The CORS layer
