@@ -6,6 +6,7 @@ sources:
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
   - path: host/src/invoke.rs
+  - path: host/src/wasm_exec.rs
   - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
@@ -30,7 +31,7 @@ Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICAT
 They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
+secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
@@ -152,6 +153,31 @@ response is checked once more (`HttpFrame::assemble`) and the stored status, hea
 content type reach `RequestContext`, the one place the edge reads; a trap, a guest error or a
 refusal writes nothing. A composed child's setters stay in the child's frame. A setter called by
 a verb deployed without `http=true` is refused naming the call and `http=true`. A verb that is not an HTTP verb answers `200` and its bytes.
+
+## The commit, events and composition
+
+`HostState::atomic` (`wasm_exec.rs`, `frame_atomic`) is the one per-frame predicate behind every
+buffered-write branch: the executor's consistency level asks for the atomic commit, or the frame
+belongs to a verb deployed with `http=true`. An HTTP frame therefore buffers its bound, shared and
+foreign writes, including `remove` and `remove-at`, whatever `RESTACT_CONSISTENCY` says, and
+commits them together when it returns. A frame whose stored status is 400 or more
+(`HttpFrame::discards_commit`) commits nothing, fires no hook and publishes nothing, and its body
+is still served. A trap or a returned error discards the same way.
+
+`event.publish` in an HTTP frame is checked at the call and appended to the frame's buffer. A frame
+that can publish reserves `S0` with `EventBus::dispatch_mark` and takes `deletion_mark` when it
+starts (`FrameMarks`). After a successful commit `ExecCtx::publish_frame_events` asks
+`late_verdicts` for each topic, in call order: a deleted topic's events are dropped, a topic whose
+`$policy` or `$owner` floor reached `S0` since is dropped with one sequence-0 `gap`, and the rest
+are published. A bus that cannot reserve dates the frame at 0, so marked topics fail closed. A
+capturing bus (an isolation worker) takes no marks and publishes as is, since the parent dates the
+run.
+
+An HTTP frame composes functions only. At run time a compose to an action, or one admitted only by
+a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if` in an HTTP frame
+is refused `unsupported-consistency` with a detail naming the HTTP verb, before any compare;
+`object-cas` stays advertised. From a function beneath the frame it is refused as a function's
+write.
 
 ## The edge
 

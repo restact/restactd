@@ -58,7 +58,8 @@ pub(crate) struct HttpOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct FrameRules {
     pub kind: VerbKind,
-    pub accessor: Option<String>,
+    /// The verb's own name, which the status table keys an accessor's answers on.
+    pub verb_name: Option<String>,
     pub grant: RedirectGrant,
     pub listed_origins: Vec<String>,
     pub declared_types: Vec<String>,
@@ -66,8 +67,24 @@ pub(crate) struct FrameRules {
 
 impl FrameRules {
     fn as_rules<'a>(&'a self, listed: &'a [&'a str], declared: &'a [&'a str]) -> ResponseRules<'a> {
-        ResponseRules { kind: self.kind, accessor: self.accessor.as_deref(), grant: self.grant, listed_origins: listed, declared_types: declared }
+        ResponseRules { kind: self.kind, accessor: self.verb_name.as_deref(), grant: self.grant, listed_origins: listed, declared_types: declared }
     }
+}
+
+/// An `event.publish` an HTTP frame holds until its commit (ADR-0161 D10).
+#[derive(Debug)]
+pub(crate) struct BufferedEvent {
+    pub topic: String,
+    pub name: String,
+    pub data: String,
+}
+
+/// The marks an HTTP frame takes when it starts, so a late publish is judged against the moment the
+/// frame began (ADR-0161 D10, ADR-0158 D7): the deletion mark and the reserved dispatch value `S0`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameMarks {
+    pub deletion: u64,
+    pub s0: u64,
 }
 
 /// One frame's HTTP state, carried on its `HostState`.
@@ -85,6 +102,10 @@ pub(crate) struct HttpFrame {
     response_headers: Vec<(String, String)>,
     /// The fields to send, as the assembled check stored them.
     sent_headers: Vec<(String, String)>,
+    /// The events the verb published, in call order, held until the commit.
+    events: Vec<BufferedEvent>,
+    /// Taken at frame start for a frame that may publish; `None` for one that cannot.
+    marks: Option<FrameMarks>,
 }
 
 impl HttpFrame {
@@ -113,6 +134,8 @@ impl HttpFrame {
             status: None,
             response_headers: Vec::new(),
             sent_headers: Vec::new(),
+            events: Vec::new(),
+            marks: None,
         }
     }
 
@@ -120,6 +143,34 @@ impl HttpFrame {
     pub(crate) fn with_rules(mut self, rules: Option<FrameRules>) -> Self {
         self.rules = rules;
         self
+    }
+
+    /// Whether this frame belongs to a verb deployed with `http=true` (ADR-0161 D9).
+    pub(crate) fn is_http(&self) -> bool {
+        self.rules.is_some()
+    }
+
+    /// A status of 400 or more is an error return for the commit: nothing persists and the buffered
+    /// events are dropped, while the body is still served (ADR-0161 D9).
+    pub(crate) fn discards_commit(&self) -> bool {
+        self.is_http() && self.status.is_some_and(|s| s >= 400)
+    }
+
+    pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
+        self.marks = Some(marks);
+    }
+
+    pub(crate) fn marks(&self) -> Option<FrameMarks> {
+        self.marks
+    }
+
+    /// Hold an event the call checked, to publish after the commit (ADR-0161 D10).
+    pub(crate) fn buffer_event(&mut self, topic: String, name: String, data: String) {
+        self.events.push(BufferedEvent { topic, name, data });
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<BufferedEvent> {
+        std::mem::take(&mut self.events)
     }
 
     pub(crate) fn method(&self) -> &str {
@@ -155,7 +206,7 @@ impl HttpFrame {
     pub(crate) fn call_set_status(&mut self, status: u16) -> Result<(), String> {
         let call = "response.setStatus";
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
-        match response::check_status(r.kind, r.accessor.as_deref(), r.grant, status) {
+        match response::check_status(r.kind, r.verb_name.as_deref(), r.grant, status) {
             Ok(()) => {
                 self.status = Some(status);
                 Ok(())

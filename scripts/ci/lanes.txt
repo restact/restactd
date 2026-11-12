@@ -42,6 +42,7 @@ A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 A|http-verb-edge|./scripts/http-verb-edge-test.sh
 
 # --- lane B: spinners and many host boots -------------------------------------------------------
+B|body-budget|./scripts/body-budget-test.sh
 B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh
 B|object-binding|./scripts/object-binding-test.sh
 B|quota|./scripts/quota-test.sh
