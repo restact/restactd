@@ -158,3 +158,5 @@ rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Stable `set_linger`; already in the tree, adds no crate.
 socket2 = "0.6"
+# Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
+tokio = { version = "1", features = ["test-util"] }
