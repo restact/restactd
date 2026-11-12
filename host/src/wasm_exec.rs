@@ -6988,7 +6988,13 @@ mod http_response_tests;
 pub(crate) mod http_commit_tests;
 
 #[cfg(test)]
+mod http_probe;
+
+#[cfg(test)]
 mod http_edge_tests;
+
+#[cfg(test)]
+mod http_import_grant_tests;
 
 #[cfg(test)]
 mod http_mcp_tests;

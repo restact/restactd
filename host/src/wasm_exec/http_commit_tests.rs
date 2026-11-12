@@ -25,6 +25,7 @@
 //! feature is on.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use super::*;
 use crate::http_verb::frame::HttpOutcome;
 use crate::http_verb::frame_tests::entry;
@@ -36,7 +37,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 const SHA: &str = "http-commit-test:probe";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -48,13 +48,6 @@ pub(crate) fn who(s: &str) -> Principal {
 /// The three levels a cell runs at, with the executor flag each maps to.
 fn levels() -> [(&'static str, bool); 3] {
     [("eventual", false), ("conditional", false), ("atomic-invocation", true)]
-}
-
-fn probe_bytes() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| {
-        panic!("examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh`", p.display())
-    })
 }
 
 /// An executor over `store` with the probe compiled and cached under one sha every verb below shares.

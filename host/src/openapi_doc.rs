@@ -69,9 +69,9 @@ fn operation_id(method: &str, route: &str) -> String {
 /// body schemas. `descriptor` MUST be the redacted descriptor (never the full
 /// one) so the document never exceeds unauthenticated discovery. `route` here
 /// is always the CANONICAL route string (verbatim from the registry, possibly
-/// with a duplicate `{id}` for a multi-wildcard binding) — it only feeds the
-/// operationId/summary text, so it stays untouched by the path-key
-/// disambiguation `openapi_paths` does. `param_names` is the (already
+/// with a duplicate `{id}` for a multi-wildcard binding) — it feeds the
+/// operationId/summary text and names the accessor an HTTP verb's statuses
+/// depend on, so it stays untouched by the path-key disambiguation `openapi_paths` does. `param_names` is the (already
 /// disambiguated, in path order) list of path-parameter names for the PATH KEY
 /// this operation is nested under; OpenAPI 3.1 requires a `parameters` entry
 /// for every `{...}` template variable in the path, so an entity-bound (`{id}`)
@@ -102,22 +102,41 @@ fn verb_operation(
     // request headers; the statuses the draft refuses never appear.
     let mut parameters: Vec<serde_json::Value> = Vec::new();
     if let Some(h) = descriptor.get("httpVerb") {
-        let action = kind.as_str() != "function";
-        let mut codes: Vec<&str> = vec!["200", "204", "400", "403", "404", "409", "410", "415", "422"];
-        if action {
-            codes.extend(["201", "202"]);
+        let action = kind == VerbKind::Action;
+        // The accessor name narrows 201 and 204 as `response::check_status` does; an accessor never redirects.
+        let leaf = crate::wasm_exec::split_route(route).1;
+        let accessor = crate::wasm_exec::accessor_required_kind(leaf).is_some();
+        let mut codes: Vec<&str> = vec!["200", "400", "403", "404", "409", "410", "415", "422"];
+        if !accessor || matches!(leaf, "create" | "update" | "set" | "delete") {
+            codes.push("204");
         }
-        if h["redirects"].as_str().is_some_and(|r| r != "none") {
+        if action {
+            codes.push("202");
+            if !accessor || leaf == "create" {
+                codes.push("201");
+            }
+        }
+        if !accessor && h["redirects"].as_str().is_some_and(|r| r != "none") {
             codes.push(if action { "303" } else { "302" });
         }
         codes.sort_unstable();
         let responses = op["responses"].as_object_mut();
         if let Some(responses) = responses {
             for c in codes {
-                responses.entry(c).or_insert_with(|| serde_json::json!({ "description": http_status_text(c) }));
+                responses.entry(c).or_insert_with(|| {
+                    let mut r = serde_json::json!({ "description": http_status_text(c) });
+                    if c == "302" || c == "303" {
+                        r["headers"] = serde_json::json!({ "Location": { "description": "The redirect target", "schema": { "type": "string" } } });
+                    }
+                    r
+                });
             }
         }
         for name in h["requestHeaders"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+            // OpenAPI 3.1 ignores a header parameter named Accept, Content-Type or Authorization.
+            if ["accept", "content-type", "authorization"].iter().any(|r| name.eq_ignore_ascii_case(r)) {
+                continue;
+            }
             parameters.push(serde_json::json!({ "name": name, "in": "header", "required": false, "schema": { "type": "string" } }));
         }
     }

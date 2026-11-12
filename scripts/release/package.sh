@@ -60,7 +60,7 @@ if product in ("restactd", "restactd-full", "restactd-runners"):
     for f in ("js_runner.wasm", "py_runner.wasm", "SHA256SUMS"):
         files["share/restactd/runners/" + f] = (need(os.path.join(runners, f), "runner " + f), 0o644)
 if product == "restact-conformance":
-    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "counter.js"):
+    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "http_probe.wasm", "counter.js"):
         files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures, f), "fixture " + f), 0o644)
 if docs:
     for f in ("README.md", "CHANGELOG.md"):

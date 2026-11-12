@@ -1,9 +1,6 @@
 //! HTTP-shaped verbs, the configuration half (ADR-0161 D1, D2, D4-D7): the two switches, the
 //! request-header ceiling and its fixed deny, the redirect origins, the deployment record's `http`
 //! member, the token-dependent deploy parameters and their refusals.
-//!
-//! `http_import_without_declaration_is_refused` is ignored until the `request`/`response`
-//! interfaces exist in `wit/`.
 
 use std::sync::Arc;
 
@@ -561,17 +558,6 @@ async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
     // Functions compose.
     let r = deploy(&st, &tok, &format!("verb={ns}:hf&kind=function&http=true&calls={ns}:fun")).await;
     assert_eq!(r.status, StatusCode::CREATED, "an HTTP verb may call a function: {}", r.text);
-}
-
-/// A component that imports `request` or `response` is an HTTP verb only if it says so.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the `request` and `response` interfaces in wit/"]
-async fn http_import_without_declaration_is_refused() {
-    // Build a component importing `rest-act:plugin/request@0.1.0` once `wit/` declares it, then:
-    // without `http=true` it is `400 invalid-input` naming `http`, nothing deployed; with
-    // `http=true` and the token on it deploys; with the token off the import is one the host does
-    // not grant.
-    unimplemented!("needs the `request` and `response` interfaces in wit/");
 }
 
 // ---- the record ---------------------------------------------------------------------------

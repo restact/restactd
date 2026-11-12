@@ -13,9 +13,11 @@
 #   (5) a verb's own wall-limit stop near the worker deadline is an error return and releases the key.
 # RESTACT_DATABASE_URL runs the same cells over PostgreSQL.
 # The verb is examples/clock-probe-sdk's sleeper declared http=true, so the parked window is a fixed wall
-# time. Each held cell asserts the 409 it depends on. The write-count and status cells need the probe,
-# which deploy refuses until the request/response imports are allowed: they are in-crate
-# (wasm_exec/http_edge_tests.rs).
+# time. Each held cell asserts the 409 it depends on.
+#   (6) the probe verb (examples/http-probe): a keyed 201 replays its stored status, header and body to the same
+#       caller and runs no code again, another caller's use of the key is its own run, and a keyed 4xx is not
+#       stored, so the resend runs. In-process and under isolation (the write-count cells of the in-crate suite,
+#       wasm_exec/http_edge_tests.rs, only reach the in-process executor).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,6 +26,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 CLOCK=examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm
+HPROBE=examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm
 B=localhost:$RESTACT_TEST_PORT
 SECRET="edge-test-secret-$$-padding-to-32-bytes"
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init http-verb-edge; LOG="$RUN_DIR/host.log"
@@ -107,6 +110,27 @@ matrix() { # matrix <label> <iso> [KEY=VAL...]
   r="$(curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Idempotency-Key: ke' --data-binary 'sleep:10' "$B/v1/ik:short")"
   [ "$(status_of "$r")" = 200 ] && [ "$(body_of "$r")" = slept:10 ] && ok "[$p] the resend ran" || bad "[$p] the resend of an errored key: wanted a run, got '$r'"
 
+  say "[$p] the probe: a keyed 201 replays status, header and body; a keyed 4xx is not stored"
+  local B2 ops hdrs; B2="$(mint bob)"
+  code "[$p] deploy the probe as an HTTP action" 201 -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/wasm' --data-binary @"$HPROBE" "$B/v1/modules?verb=pk:act&kind=action&exec=public&http=true"
+  ops='[{"op":"set","value":"v1"},{"op":"set-status","value":201},{"op":"set-header","name":"Content-Language","value":"fr"},{"op":"body","value":"first"}]'
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Idempotency-Key: pk1' --data-binary "$ops" "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 201 ] && [ "$(body_of "$r")" = first ]; } && ok "[$p] the first keyed call ran (201)" || bad "[$p] the first keyed call: wanted 201 first, got '$r'"
+  ops='[{"op":"set","value":"v2"},{"op":"set-status","value":200},{"op":"body","value":"second"}]'
+  hdrs="$(curl -gs -D - -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Idempotency-Key: pk1' --data-binary "$ops" "$B/v1/pk:act")"
+  case "$hdrs" in HTTP/*" 201"*) ok "[$p] the replay answers the stored 201";; *) bad "[$p] the replay must answer 201: $hdrs";; esac
+  case "$hdrs" in *[Cc]ontent-[Ll]anguage:\ fr*) ok "[$p] the replay carries the stored header";; *) bad "[$p] the replay lost Content-Language: fr: $hdrs";; esac
+  case "$hdrs" in *first*) ok "[$p] the replay carries the stored body";; *) bad "[$p] the replay lost its body: $hdrs";; esac
+  case "$hdrs" in *second*) bad "[$p] the replay ran the verb again: $hdrs";; *) ok "[$p] the replay ran no code";; esac
+  r="$(curl -gs -H "Authorization: Bearer $A" "$B/v1/pk")"
+  case "$r" in *v1*) ok "[$p] exactly the first write is stored";; *) bad "[$p] the stored value is not v1 (the replay ran, or the first write did not commit): $r";; esac
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $B2" -H 'Content-Type: application/json' -H 'Idempotency-Key: pk1' --data-binary '[{"op":"set-status","value":202},{"op":"body","value":"bobs"}]' "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 202 ] && [ "$(body_of "$r")" = bobs ]; } && ok "[$p] another caller's use of the key is its own run" || bad "[$p] bob's call must run (202 bobs), got '$r'"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Idempotency-Key: pk2' --data-binary '[{"op":"set-status","value":409},{"op":"body","value":"refused"}]' "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 409 ] && [ "$(body_of "$r")" = refused ]; } && ok "[$p] a keyed 409 answers the verb's own status and body" || bad "[$p] a keyed 409: wanted 409 refused, got '$r'"
+  r="$(curl -gs -w '\n%{http_code}' -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Idempotency-Key: pk2' --data-binary '[{"op":"set-status","value":201},{"op":"body","value":"ran"}]' "$B/v1/pk:act")"
+  { [ "$(status_of "$r")" = 201 ] && [ "$(body_of "$r")" = ran ]; } && ok "[$p] the 409 released the key, so the resend ran" || bad "[$p] a 4xx must not be replayed; wanted 201 ran, got '$r'"
+
   if [ -n "$iso" ]; then
     say "[$p] a worker lost with no reply leaves the key accepted (SIGKILL, so nothing decodable)"
     start_host RESTACT_ISOLATION=process "$@" || return 1
@@ -143,6 +167,7 @@ else
   cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 fi
 build_guest sdk clock-probe-sdk || { echo "clock-probe-sdk build failed"; exit 2; }
+build_guest component http-probe || { echo "http-probe build failed"; exit 2; }
 
 matrix in-proc ""
 matrix iso 1

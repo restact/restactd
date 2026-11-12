@@ -8,6 +8,7 @@
 //! into the registry. The process-isolation leg is `scripts/http-verbs-test.sh`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use serde_json::{json, Value};
@@ -18,13 +19,7 @@ use crate::app_state::AppState;
 use crate::http_verb::{EnvValues, HttpDecl, HttpVerbsConfig, IdentityHeader, Redirects};
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 const SHA: &str = "http-request-test:probe";
-
-fn probe_bytes() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| panic!("examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh`", p.display()))
-}
 
 struct Fix {
     st: Arc<AppState>,

@@ -93,7 +93,12 @@ fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
     ];
     let first = &both[0]["capabilities"];
     assert_eq!(first["world"], both[1]["capabilities"]["world"], "full and redacted renderings agree");
-    (first["world"].as_str().expect("world").to_string(), names(&first["interfaces"]))
+    let ifaces = names(&first["interfaces"]);
+    let mut once = ifaces.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), ifaces.len(), "an interface is listed once however it got there: {ifaces:?}");
+    (first["world"].as_str().expect("world").to_string(), ifaces)
 }
 
 // ---- the world table ------------------------------------------------------------------------
@@ -137,6 +142,16 @@ fn an_http_component_with_no_extending_world_reports_its_base_world_unchanged() 
         assert_eq!(world, want, "imports {imports:?}");
         assert!(ifaces.contains(&"rest-act:plugin/request".to_string()), "{want}: {ifaces:?}");
         assert!(ifaces.contains(&"rest-act:plugin/response".to_string()), "{want}: {ifaces:?}");
+    }
+}
+
+/// A component that imports `request` and `response` itself and an HTTP declaration that adds them again
+/// must not list either twice.
+#[test]
+fn a_component_importing_request_and_response_lists_each_once() {
+    let (_, ifaces) = world_and_interfaces(&wasm_verb(&["host", "request", "response"], http()));
+    for i in ["rest-act:plugin/request", "rest-act:plugin/response"] {
+        assert_eq!(ifaces.iter().filter(|n| n.as_str() == i).count(), 1, "{i} appears exactly once: {ifaces:?}");
     }
 }
 
@@ -319,12 +334,29 @@ fn the_advertised_ceiling_never_lists_a_denied_name() {
         assert!(!ceiling.contains(&denied.to_string()), "{denied} is on the fixed deny: {ceiling:?}");
     }
     // A ceiling that somehow held a denied name is still filtered at the advert.
-    let mut cfg = HttpVerbsConfig::for_test(&["authorization", "x-a"], &[], false);
-    cfg.deny = crate::http_verb::fixed_deny(&[]).into();
+    let cfg = HttpVerbsConfig::for_test(&["authorization", "x-a"], &[], false);
     let st = state_with(Some(cfg));
     let ceiling = names(&crate::discovery::service_config_json(&st)["httpVerbs"]["requestHeaders"]);
     assert!(ceiling.contains(&"x-a".to_string()), "control: {ceiling:?}");
     assert!(!ceiling.contains(&"authorization".to_string()), "{ceiling:?}");
+}
+
+/// A header this server reads identity from is on the deny, so discovery never offers it to a verb author:
+/// not an operator-named one, and not a default name an operator has turned into one.
+#[test]
+fn the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from() {
+    use crate::http_verb::IdentityHeader;
+    let identity = ["X-Auth-Subject", "Accept-Language"]
+        .map(|n| IdentityHeader { name: n.to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" })
+        .to_vec();
+    let vals = crate::http_verb::EnvValues { handlers: Some("1"), request_headers: Some("x-ok"), identity, ..Default::default() };
+    let cfg = crate::http_verb::config_from_values(&vals).expect("parses").expect("on");
+    let st = state_with(Some(cfg));
+    let ceiling = names(&crate::discovery::service_config_json(&st)["httpVerbs"]["requestHeaders"]);
+    assert!(ceiling.contains(&"x-ok".to_string()) && ceiling.contains(&"accept".to_string()), "control: the rest is listed: {ceiling:?}");
+    for id in ["x-auth-subject", "accept-language"] {
+        assert!(!ceiling.contains(&id.to_string()), "{id} carries identity here and is never advertised: {ceiling:?}");
+    }
 }
 
 #[test]
@@ -456,4 +488,58 @@ async fn a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged() {
     let headers = op["parameters"].as_array().map(|a| a.iter().filter(|x| x["in"] == "header").count()).unwrap_or(0);
     assert_eq!(headers, 0, "{op}");
     assert!(op["x-restact-verb"].get("httpVerb").is_none(), "{op}");
+}
+
+/// An accessor verb's operation lists only the statuses its name admits (ADR-0161 D24; the draft's Status
+/// section): `201` from `create`, `204` from `create`, `update`, `set` and `delete`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
+    let st = http_state();
+    let p = uniq("t11acc");
+    let cases: [(&str, &str, bool, bool); 6] = [
+        ("get", "function", false, false),
+        ("list", "function", false, false),
+        ("create", "action", true, true),
+        ("update", "action", false, true),
+        ("set", "action", false, true),
+        ("delete", "action", false, true),
+    ];
+    for (name, kind, created, no_content) in cases {
+        let s = statuses(&operation(&st, &format!("{p}/%7Bid%7D:{name}"), &format!("kind={kind}&http=true")).await);
+        assert_eq!(s.contains(&"201".to_string()), created, "{name}: 201 is listed only for create: {s:?}");
+        assert_eq!(s.contains(&"204".to_string()), no_content, "{name}: 204 is listed only for create, update, set and delete: {s:?}");
+        for ok in ["200", "400", "403", "404", "409", "410", "415", "422"] {
+            assert!(s.contains(&ok.to_string()), "{name}: baseline {ok} is listed: {s:?}");
+        }
+        assert!(!s.contains(&"302".to_string()) && !s.contains(&"303".to_string()), "{name}: an accessor never redirects: {s:?}");
+    }
+}
+
+/// OpenAPI 3.1 ignores a header parameter named `Accept`, `Content-Type` or `Authorization`, so listing one
+/// documents nothing; the media types ride in the content objects instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_and_content_type_are_not_header_parameters() {
+    let st = state_with(Some(HttpVerbsConfig::for_test(&["accept", "content-type", "x-a"], &[], false)));
+    let p = uniq("t11");
+    let op = operation(&st, &format!("{p}:mediahdrs"), "kind=function&http=true&request_headers=accept,content-type,x-a").await;
+    let headers: Vec<String> = op["parameters"]
+        .as_array()
+        .expect("parameters")
+        .iter()
+        .filter(|x| x["in"] == "header")
+        .map(|x| x["name"].as_str().expect("name").to_ascii_lowercase())
+        .collect();
+    assert_eq!(headers, ["x-a"], "control: an ordinary declared field stays, the two media fields do not: {headers:?}");
+}
+
+/// A redirect response names where its target comes from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_response_declares_a_location_header() {
+    let st = http_state();
+    let p = uniq("t11");
+    for (verb, kind, code) in [("fnloc", "function", "302"), ("actloc", "action", "303")] {
+        let op = operation(&st, &format!("{p}:{verb}"), &format!("kind={kind}&http=true&redirects=same-origin")).await;
+        let h = op["responses"][code]["headers"].as_object().unwrap_or_else(|| panic!("{code} declares `headers`: {}", op["responses"][code]));
+        assert!(h.keys().any(|k| k.eq_ignore_ascii_case("location")), "{code} declares Location: {h:?}");
+    }
 }

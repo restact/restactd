@@ -117,8 +117,11 @@ is the ceiling, sorted and with any denied name filtered out. A verb's descripto
 (`requestHeaders`, `produces` with the verb's own type first, `redirects`), lists `request` and `response`
 in `interfaces`, and reports the `-http-handler` world extending its base world (`plugin`,
 `plugin-object`, `plugin-object-compose-event`); any other base is reported unchanged. An OpenAPI
-operation lists the statuses its kind and redirect grant admit (`302` for a function, `303` for an
-action) and each declared request header as an optional header parameter.
+operation lists the statuses its kind, redirect grant and, for an accessor, its name admit (`302` for a
+function, `303` for an action, never for an accessor; `201` only from `create`; `204` only from `create`,
+`update`, `set` and `delete`, as `response::check_status` does), gives `302` and `303` a `Location` header,
+and lists each declared request header as an optional header parameter except `Accept`, `Content-Type` and
+`Authorization`, which OpenAPI 3.1 ignores.
 
 Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, `WEBHOOK_VERIFICATION_READY`), both
 false, and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
