@@ -3,12 +3,9 @@
 //! the setter refusals naming the call as Python spells it (`response.set_status`).
 //!
 //! Each cell deploys a Python source verb through `POST /v1/modules` on every store backend, with
-//! the HTTP-verb switch on, then runs it through `Executor::invoke_http` (the edge that applies the
-//! outcome is a later step). The runner is required, never skipped, under `RESTACT_REQUIRE_PY=1`.
-//!
-//! A cell fails today for one of two reasons: the host still frames an HTTP verb with mode `0x01`,
-//! so `handle` is never called, or the runner has no `request`/`response` globals and no `handle`.
-//! The cells that pass today are controls.
+//! the HTTP-verb switch on, then runs it through `Executor::invoke_http`; the cells at the end send
+//! requests through the router to pin what a client sees. The runner is required, never skipped,
+//! under `RESTACT_REQUIRE_PY=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -87,6 +84,8 @@ fn refused(r: Result<HttpOutcome, InvokeError>, what: &str) -> String {
             assert_eq!(code, "invalid-verb-response", "{what}: {detail}");
             detail
         }
+        // A runner's own refusal of a bad `handle` return arrives as the attested guest error.
+        Err(InvokeError::Guest { code, message }) if code == "invalid-verb-response" => message,
         other => panic!("{what}: expected a refusal (invalid-verb-response), got {other:?}"),
     }
 }
@@ -122,7 +121,7 @@ macro_rules! each_backend {
 
 // ---- handle(input): what it returns is the response ---------------------------------------------
 
-/// The plan's lead cell: `{status, headers, body}` is applied through the setters.
+/// `{status, headers, body}` is applied through the setters.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handle_returning_status_headers_and_body_answers_them() {
     let src = "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x'}, 'body': 'ok'}\n";
@@ -154,7 +153,6 @@ async fn an_http_verb_with_both_runs_handle() {
 }
 
 /// Mode `0x01` never looks for `handle`: a non-HTTP verb with a function of that name runs `invoke`.
-/// Control: this holds today and must keep holding.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_non_http_verb_with_a_function_named_handle_still_runs_invoke() {
     let src = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
@@ -411,5 +409,76 @@ async fn a_module_level_assignment_shadows_the_global_in_both_modes() {
     each_backend!("t13w2", "kind=action", src, |st, route, be| {
         let out = st.exec.invoke(&route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
         assert_eq!(String::from_utf8_lossy(&out), "mine/also mine", "[{be}] mode 0x01");
+    });
+}
+
+// ---- an HTTP verb with no handle: invoke's return is a body -----------------------------------------
+
+/// With no `handle`, `invoke` runs in mode `0x03` and its return keeps its plain meaning: a
+/// response-shaped dict is a JSON body, never read as a response. The setters still work from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_verb_with_only_invoke_returns_a_body() {
+    let src = "def invoke(i):\n    return {'status': 201, 'note': 1}\n";
+    each_backend!("t13x", HTTP_ACTION, src, |st, route, be| {
+        let o = ok(run(&st, &route, "POST", ""), be);
+        assert_eq!(o.status, 200, "[{be}] invoke's return is never read as a response");
+        let v: serde_json::Value = serde_json::from_slice(&o.body).expect("json body");
+        assert_eq!(v, serde_json::json!({"status": 201, "note": 1}), "[{be}]");
+    });
+    let src = "def invoke(i):\n    response.set_status(201)\n    return 'x'\n";
+    each_backend!("t13x2", HTTP_ACTION, src, |st, route, be| {
+        let o = ok(run(&st, &route, "POST", ""), be);
+        assert_eq!(o.status, 201, "[{be}]");
+        assert_eq!(body_of(&o), "x", "[{be}]");
+    });
+}
+
+// ---- what a client sees ---------------------------------------------------------------------------
+
+struct Out {
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    text: String,
+}
+
+async fn post_route(st: &Arc<AppState>, route: &str) -> Out {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/{route}"))
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .body(Body::from("{}"))
+        .expect("request");
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let status = resp.status();
+    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    Out { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+/// Through the router: a bad `handle` return is a 500 problem+json naming `invalid-verb-response`.
+/// The returned status and headers reach a client only through the HTTP edge, so the cells above
+/// pin them at `invoke_http`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_sees_a_bad_handle_return_as_a_500() {
+    let bad = "def handle(i):\n    return {'status_code': 201}\n";
+    each_backend!("t13y2", HTTP_ACTION, bad, |st, route, be| {
+        let o = post_route(&st, &route).await;
+        assert_eq!(o.status, StatusCode::INTERNAL_SERVER_ERROR, "[{be}] {}", o.text);
+        assert!(o.text.contains("invalid-verb-response") && o.text.contains("status_code"), "[{be}] {}", o.text);
+        let ct = o.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str());
+        assert!(ct.is_some_and(|c| c.contains("problem+json")), "[{be}] {ct:?}");
+    });
+}
+
+/// A key the script chose is echoed only when it is short and plain; a megabyte key is bounded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_huge_returned_key_is_not_echoed() {
+    let src = "def handle(i):\n    return {'k' * 1000000: 1}\n";
+    each_backend!("t13z", HTTP_ACTION, src, |st, route, be| {
+        let detail = refused(run(&st, &route, "POST", ""), be);
+        assert!(detail.len() < 200, "[{be}] the detail is {} bytes", detail.len());
+        assert!(detail.contains("(unprintable key)"), "[{be}] {detail}");
     });
 }

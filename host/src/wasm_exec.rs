@@ -4876,14 +4876,6 @@ fn invoke_core_resolved(
             if dv.source_sha256.is_some() {
                 record_runner_refusal(&r, delegation_refusal);
             }
-            // A script runner refusing what `handle` returned is the verb's own 500, as a refused
-            // setter is (ADR-0161 D16).
-            let r = match r {
-                Err(InvokeError::Guest { code, message }) if dv.source_sha256.is_some() && code == "invalid-verb-response" => {
-                    Err(InvokeError::Refused { code, detail: message })
-                }
-                r => r,
-            };
             // Refund this frame's unburned fuel to the shared pool. Combined with the
             // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
             // net effect on the pool is exactly `-consumed`, so after the whole tree
