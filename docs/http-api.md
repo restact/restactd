@@ -965,7 +965,8 @@ The reset takes the compile scheduler's priority lease after it has drained runn
 anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
 releases everything, wipes nothing and answers `503` "the host is busy compiling; the reset changed nothing; run it
 again". Once it holds the lease it keeps it through the reseed. The reset is exempt from `RESTACT_REQUEST_TIMEOUT_MS`,
-like a checkpoint, and is bounded by that wait.
+like a checkpoint. Its full bound is the drain (10 s), plus the lease wait, plus the wipe, plus the reseed, in which
+each built-in compile is cut at one backstop.
 
 Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_ADMIN_REOWN`, below),
 one that is used for nothing else. The gate matches the caller's subject, so any full bearer minted

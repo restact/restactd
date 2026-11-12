@@ -177,9 +177,11 @@ pub(crate) async fn admin_reset(
         // box with them, and the permits keep a verb from running against a half-seeded registry.
         let st3 = st.clone();
         tokio::task::spawn_blocking(move || {
-            let _lease = lease;
-            let _mark = crate::compile_cache::sched::ReseedLeaseMark::set();
-            crate::bootstrap::bootstrap_all(&st3)
+            let turn = match lease {
+                Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
+                None => crate::bootstrap::CompileTurn::Boot,
+            };
+            crate::bootstrap::bootstrap_all(&st3, turn)
         })
         .await
         .map_err(|join| {

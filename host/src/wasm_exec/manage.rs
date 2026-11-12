@@ -14,6 +14,12 @@ struct RollbackPlan {
     opts: DeployOptions,
 }
 
+/// Why a rollback has no plan: the target is not (or no longer) in the history, or something else refused.
+enum PlanRefusal {
+    NotInHistory,
+    Other(DeployError),
+}
+
 impl WasmtimeExecutor {
     // ---- Verb-property management plane (Milestone F-1) --------------------
 
@@ -301,17 +307,12 @@ impl WasmtimeExecutor {
             http: dv.http.clone(),
             stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
         };
-        let planned_hint = hint.as_ref().is_some_and(PreparedReplace::planned);
         if let Some(h) = hint.filter(PreparedReplace::planned) {
             let prepared = match self.prepared_for_stored(route, &dv.sha256, &opts, h) {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
             };
             return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts).map(|_| ()));
-        }
-        // A verb that turned from source to component after the plan would compile here, under the locks.
-        if self.deploy_compiler().is_some() && dv.source_sha256.is_none() && planned_hint {
-            return Some(Err(DeployError::Busy(super::deploy::WRITE_RACE_DETAIL.to_string())));
         }
         let bytes = match self.store.get_blob(&dv.sha256) {
             Ok(Some(b)) => b,
@@ -328,31 +329,40 @@ impl WasmtimeExecutor {
         if dv.source_sha256.is_some() {
             return None;
         }
-        crate::compile_cache::StoredDigest::from_record_sha(&dv.sha256)
+        crate::compile_cache::StoredDigest::of_record(&dv)
     }
 
     /// The digest of the history entry a rollback names, for the plan. The entry's own field is used, never the
-    /// caller's text, so a sha outside this verb's history yields nothing: no cache entry opened, no blob read.
-    /// `None` also for a source target, whose validation runs in the commit.
+    /// caller's text, so a sha outside this verb's history yields `Ok(None)`: no cache entry opened, no blob
+    /// read. `Ok(None)` also for a source target, whose validation runs in the commit. A store error is `Err`,
+    /// so the write is not planned on a guess.
     pub(crate) fn plan_rollback_digest(
         &self,
         route: &str,
         target_sha256: &str,
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
-    ) -> Option<crate::compile_cache::StoredDigest> {
+    ) -> std::result::Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
         let (op, v) = split_route(route);
-        self.ctx.registry.resolve(op, v)?;
-        let rec = self.store.deployment(&crate::registry::canonical_route(route)).ok().flatten()?;
-        let entry = rec.history.iter().find(|e| {
+        if self.ctx.registry.resolve(op, v).is_none() {
+            return Ok(None);
+        }
+        let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(DeployError::Io(e.to_string())),
+        };
+        let Some(entry) = rec.history.iter().find(|e| {
             e.sha256 == target_sha256
                 && e.source_sha256.as_deref() == target_source_sha256
                 && e.source_media_type.as_deref() == target_source_media_type
-        })?;
+        }) else {
+            return Ok(None);
+        };
         if entry.source_sha256.is_some() {
-            return None;
+            return Ok(None);
         }
-        crate::compile_cache::StoredDigest::from_record_sha(&entry.sha256)
+        Ok(crate::compile_cache::StoredDigest::of_entry(entry))
     }
 
     /// The stored blob a plan named, read once the compile slot is held.
@@ -401,10 +411,20 @@ impl WasmtimeExecutor {
         let planned = hint.as_ref().is_some_and(PreparedReplace::planned);
         let plan = match self.rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, deployed_by, via)? {
             Ok(p) => p,
-            // A planned rollback whose target is no longer there lost a race with another write; the
-            // retry plans again. Without a plan this is the caller's stale echo, a 409 as ever.
-            Err(DeployError::Conflict(_)) if planned => return Some(Err(DeployError::Busy(super::deploy::WRITE_RACE_DETAIL.to_string()))),
-            Err(e) => return Some(Err(e)),
+            // A planned rollback whose target left the history lost a race with another write; the retry
+            // plans again. Without a plan this is the caller's stale echo, a 409 as ever.
+            Err(PlanRefusal::NotInHistory) if planned => {
+                return Some(Err(DeployError::Busy(super::deploy::WRITE_RACE_DETAIL.to_string())))
+            }
+            Err(PlanRefusal::NotInHistory) => {
+                return Some(Err(DeployError::Conflict(
+                    "rollback target does not match any entry currently in the deployment \
+                     history (it may have been superseded by a concurrent deploy)"
+                        .to_string(),
+                )))
+            }
+            // A listed entry whose blob is gone is ADR-0089 D7's 409, whatever the hint.
+            Err(PlanRefusal::Other(e)) => return Some(Err(e)),
         };
         Some(self.deploy_hinted(route, &plan.bytes, plan.want_wasm, plan.opts, hint))
     }
@@ -419,13 +439,13 @@ impl WasmtimeExecutor {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
-    ) -> Option<std::result::Result<RollbackPlan, DeployError>> {
+    ) -> Option<std::result::Result<RollbackPlan, PlanRefusal>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
             Ok(Some(r)) => r,
             Ok(None) => return None,
-            Err(e) => return Some(Err(DeployError::Io(e.to_string()))),
+            Err(e) => return Some(Err(PlanRefusal::Other(DeployError::Io(e.to_string())))),
         };
         let target = match rec.history.iter().find(|e| {
             e.sha256 == target_sha256
@@ -433,13 +453,7 @@ impl WasmtimeExecutor {
                 && e.source_media_type.as_deref() == target_source_media_type
         }) {
             Some(t) => t.clone(),
-            None => {
-                return Some(Err(DeployError::Conflict(
-                    "rollback target does not match any entry currently in the deployment \
-                     history (it may have been superseded by a concurrent deploy)"
-                        .to_string(),
-                )))
-            }
+            None => return Some(Err(PlanRefusal::NotInHistory)),
         };
         // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
         let stamp = crate::store::StampCtx { via, rollback_of: Some(target.delegation.version.clone()) };
@@ -459,10 +473,10 @@ impl WasmtimeExecutor {
                     // requested rollback target cannot be satisfied against the
                     // server's current state" — never 500, which would wrongly
                     // suggest a transient/operator-fixable failure.
-                    return Some(Err(DeployError::Conflict(format!(
+                    return Some(Err(PlanRefusal::Other(DeployError::Conflict(format!(
                         "rollback source blob '{src_sha}' is missing or failed \
                          content-address verification (that version's bytes are gone)"
-                    ))));
+                    )))));
                 }
             };
             let media_type =
@@ -477,11 +491,11 @@ impl WasmtimeExecutor {
                 Ok(Some(b)) => b,
                 _ => {
                     // See the source branch above: 409/`conflict`, not 500.
-                    return Some(Err(DeployError::Conflict(format!(
+                    return Some(Err(PlanRefusal::Other(DeployError::Conflict(format!(
                         "rollback code blob '{}' is missing or failed content-address \
                          verification (that version's bytes are gone)",
                         target.sha256
-                    ))));
+                    )))));
                 }
             };
             // The target is WASM (no source): the rebuilt record's

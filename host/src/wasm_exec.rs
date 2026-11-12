@@ -57,7 +57,7 @@ mod clocks;
 mod data;
 mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
-pub(crate) use deploy::{begin_validation_ledger, take_validation_spend, WRITE_RACE_DETAIL};
+pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
 pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
