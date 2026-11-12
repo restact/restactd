@@ -175,6 +175,7 @@ fn rig() -> (Arc<crate::app_state::AppState>, Arc<RecordExec>, String) {
     let object = format!("{u}/m");
     plant(&inner, &object, "update", VerbKind::Action);
     plant(&inner, &object, "probe", VerbKind::Action);
+    plant(&inner, &object, "get", VerbKind::Function);
     let exec = Arc::new(RecordExec { inner, seen: Mutex::new(Vec::new()) });
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -207,4 +208,17 @@ async fn a_verb_route_request_is_a_route_entry_carrying_its_headers() {
     let s = seen.iter().find(|s| s.route.ends_with(":probe")).expect("the verb was dispatched");
     assert_eq!(s.kind, EntryKind::Route);
     assert_eq!(s.ctx_header.as_deref(), Some("push"));
+}
+
+/// The GET accessor site: a `:get` function serving `GET /v1/<obj>` is also an accessor entry with none
+/// of the request's header fields.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_get_accessor_is_dispatched_with_an_accessor_entry_and_none_of_the_headers() {
+    let (st, exec, object) = rig();
+    send(&st, "GET", &format!("/v1/{object}")).await;
+    let seen = exec.seen.lock().unwrap();
+    let s = seen.iter().find(|s| s.route.ends_with(":get")).unwrap_or_else(|| panic!("the accessor was not dispatched: {:?}", seen.iter().map(|s| &s.route).collect::<Vec<_>>()));
+    assert_eq!(s.kind, EntryKind::Accessor);
+    assert_eq!(s.fields, 0);
+    assert_eq!(s.ctx_header, None, "the GET accessor's request context holds no x-github-event");
 }

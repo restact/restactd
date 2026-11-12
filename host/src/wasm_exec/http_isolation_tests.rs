@@ -825,3 +825,57 @@ fn a_stored_oidc_token_header_is_501_from_the_parent_under_isolation() {
         assert!(!detail.to_ascii_lowercase().contains("x-id-token") && !detail.contains("eyJ"), "[{be:?}] {detail}");
     }
 }
+
+/// The declared fields are selected only for a caller the verb's execute policy admits, on both backends: a
+/// caller the policy refuses is answered `403` or `401` and learns nothing of what the verb declares, neither
+/// from a `501` for a name the ceiling dropped nor from a `400` for a malformed value. The owner, sent the same
+/// request, gets the `501` and the `400`, so the refusals are reachable. Kills: extraction that ignores the
+/// execute decision, in either backend.
+#[test]
+fn a_refused_caller_learns_no_declaration_from_a_501_or_a_400_on_both_backends() {
+    let anon = Principal::default();
+    for be in backends() {
+        let r = Rig::new(be, "conditional");
+        let call = |route: &str, who: &Principal, raw: &axum::http::HeaderMap| {
+            let e = entry("POST").with_request(raw, &header_cfg(&[], &["x-github-event"]));
+            r.exec.invoke_http(route, None, who, serde_json::to_vec(&[body("x")]).unwrap(), e)
+        };
+        // A name the ceiling does not hold.
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["x-custom".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-custom", "v".parse().unwrap());
+        let (st, code, _, _) = served(call(&w.route, &who("alice"), &raw).expect_err("the owner is refused the name"));
+        assert_eq!((st, code.as_str()), (501, "unsupported-feature"), "[{be:?}] owner control");
+        for (label, p) in [("bob", who("bob")), ("anonymous", anon.clone())] {
+            let (st, code, detail, _) = served(call(&w.route, &p, &raw).expect_err("refused"));
+            assert!(st == 401 || st == 403, "[{be:?}] {label}: {st} {code} {detail}");
+            assert!(!detail.to_ascii_lowercase().contains("x-custom"), "[{be:?}] {label}: {detail}");
+        }
+        // A value outside visible ASCII on a field the ceiling holds.
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["x-github-event".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-github-event", axum::http::HeaderValue::from_bytes(b"a\x80b").unwrap());
+        let (st, _, _, _) = served(call(&w.route, &who("alice"), &raw).expect_err("the owner's malformed value"));
+        assert_eq!(st, 400, "[{be:?}] owner control");
+        let (st, code, detail, _) = served(call(&w.route, &who("bob"), &raw).expect_err("refused"));
+        assert_eq!(st, 403, "[{be:?}] bob: {code} {detail}");
+    }
+}
+
+/// An over-quota caller who sends a malformed declared field is answered `429`, as in process: the quota check
+/// runs before the extraction's `400`. The stub rig's call cap is one, spent by the first call.
+/// Kills: extraction answered ahead of the parent's quota check.
+#[test]
+fn an_over_quota_caller_gets_429_before_a_400_under_isolation() {
+    let r = Rig::stubbed(&json!({}));
+    let w = world(&r, Some(HttpDecl { request_headers: vec!["x-github-event".into()], ..decl() }), &[]);
+    let cfg = header_cfg(&[], &["x-github-event"]);
+    let send = |v: &[u8]| {
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-github-event", axum::http::HeaderValue::from_bytes(v).unwrap());
+        r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_request(&raw, &cfg))
+    };
+    let _ = send(b"push");
+    let (st, code, detail, _) = served(send(b"a\x80b").expect_err("refused"));
+    assert_eq!((st, code.as_str()), (429, "quota"), "{detail}");
+}
