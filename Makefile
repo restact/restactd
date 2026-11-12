@@ -376,7 +376,7 @@ release-images: ## Build the slim and -full release images (linux/amd64, Docker,
 	@test -n "$(VERSION)" || { echo "usage: make release-images VERSION=x.y.z"; exit 2; }
 	bash scripts/release/images-local.sh "$(VERSION)"
 
-js-runner-repro: ## SLOW (two cold QuickJS builds): js_runner.wasm is byte-identical from two checkout paths of different lengths; KEEP=1 keeps the copies
+js-runner-repro: ## SLOW (two cold QuickJS builds): js_runner.wasm is byte-identical from two checkout paths (different lengths, one through a symlink) with hostile host CFLAGS; KEEP=1 keeps the copies
 	bash scripts/js-runner-repro-test.sh
 
 release-runners-test: ## Pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
