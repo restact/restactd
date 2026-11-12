@@ -175,8 +175,7 @@ slot and the wasm permit (ADR-0161 D21). The stored envelope opens with a format
 response (status, media type, built header fields, body), stored only below `400`; `3` marks an
 unknown outcome. Anything else, including a legacy envelope on an HTTP route, answers `500 internal`
 and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
-worker lost without a decodable reply, or one that stopped itself at the parent's kill deadline,
-marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
+worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
 marker: a resend answers `409 conflict` and the verb does not run again.
 
 ## Webhook schemes and the MAC
