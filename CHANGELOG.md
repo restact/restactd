@@ -35,6 +35,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Changed
 
+- `RESTACT_MAX_INFLIGHT`, `RESTACT_REQUEST_TIMEOUT_MS` and `RESTACT_MAX_WASM_INFLIGHT` refuse to start on a value that is not a whole number, naming the variable, where they used to fall back to their default. The two that size a permit pool also refuse a value above 2305843009213693951.
 - Breaking for embedders: `restactd::run` and `restactd::run_default` return `Result<(), restactd::BootError>` instead of `anyhow::Result<()>`, and the library no longer ends the process on a boot refusal. The refusal is logged as before and returned, and the library now also logs a runtime failure (a bind, the runtime start, the server loop) as one `fatal:` line that obeys `RESTACT_LOG`, so an embedder should not print the error again; `BootError::exit_code()` is 1, as the binary exits. Map it with `fn main() -> ExitCode` (`Err(e) => e.into()`).
 - Breaking: an asynchronous invocation's `202` body is the operation resource in its first state, `{"name":"operations/<id>","done":false}`, instead of an object with `callId` and `statusUrl`. Take the id from `name` or from the `Location` header, which is unchanged. The `asyncAccepted` schema in the x-restact extension changes to match, and `estimatedDurationSeconds` is gone from it.
 
@@ -65,6 +66,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Security
 
+- Buffered request bodies are bounded per node by a byte budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES` (256 MiB by default, at least 12582912, `off` or `0` removes it). Each body's bytes are charged as they arrive and returned when the response head is ready, and an asynchronous operation's input stays charged until the operation ends, so the bound holds whatever `RESTACT_MAX_INFLIGHT` and `RESTACT_REQUEST_TIMEOUT_MS` are set to, including `0`. A body that does not fit gets `503` `unavailable` with `Retry-After: 1` and nothing is done; bodiless requests and streams after their head are never refused. `POST /mcp` now scans every body for a repeated member regardless of its headers, and answers `413` for a body over its 4 MiB limit before the MCP transport reads it.
 - Deleting an object in a coupled binding mode removes a bound verb only for a caller who may manage it, the owner-only authority that removing the verb directly needs. A `write` grantee of a verb could remove it by deleting the object.
 - The `object`, `compose`, `event` and `llm` deploy parameters take only `allow` or `deny`. Any other value used to grant the capability and is now `400 invalid-input`, refused before anything is stored.
 - Only an object's owner sets its `$policy`, and no `write` grant admits it. An ownerless object is owned by `anonymous`, and under policy inheritance a governed object takes its anchor's owner. A caller who may read the object and is not the owner gets `403`, and one who may not read it gets `404`.
