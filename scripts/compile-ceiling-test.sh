@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+# The deploy path compiles an uploaded component in a child process under a memory ceiling and a CPU limit,
+# through a scheduler: slots are leases that outlive the request, each principal queues on its own, a refusal
+# that ran no compile is free, a cache hit is never queued, and a probe failure refuses boot.
+#
+# Rows, each on the in-process and the process-isolation backend unless noted:
+#   host A      lowered limits (384 MiB, 10 s): every shape from scripts/fixtures/compile_ceiling_shapes.py answers
+#               201 or a 400 naming the limit, leaves no child and no cache entry when refused, and the host's own
+#               peak memory shows it held no compile's memory
+#   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
+#   deadline    a 504 at the request deadline leaves no child
+#   queue       per-principal queues, the open host's shared queue, a refused deploy answered from memory, the charge,
+#               contention being free, abandoned requests, and cache hits that never stall the host
+#   charge      the charge and contention rows again on PostgreSQL when RESTACT_DATABASE_URL is set (the debit is a
+#               database write there; the binary must have been built with the `postgres` feature, as `make
+#               postgres-test` does)
+#   probe       once: a failed probe refuses boot; the override boots only for the two platform checks
+#   isolation   once: RESTACT_ISOLATION=process with the compile cache off refuses boot
+#   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc entry is root's)
+# The probe rows use RESTACT_TEST_COMPILE_PROBE_FAIL and the hit row RESTACT_TEST_COMPILE_HIT_PAUSE_DIR, which
+# only a debug binary has. Fixture shapes and the figures they come from: the header of the generator.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+run_dir_init compile-ceiling
+LOG="$RUN_DIR/host.log"
+BIN="$ROOT/target/debug/restactd"
+GEN="$ROOT/scripts/fixtures/compile_ceiling_shapes.py"
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+SECRET="test-secret-$$-padding-to-32-bytes"
+B=localhost:$RESTACT_TEST_PORT
+WASMH='Content-Type: application/wasm'
+FX="$RUN_DIR/fx"; mkdir -p "$FX" "$RUN_DIR/cwd"
+PASS=0; FAIL=0; HOST=; SEQ=0
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }; test_host_kill_port; return 0; }
+cleanup() { local rc=$?; stop_host; run_dir_finish "$rc"; }
+trap cleanup EXIT
+for t in python3 curl openssl; do command -v $t >/dev/null 2>&1 || { echo "this test needs $t"; exit 2; }; done
+for f in "$DEMO" "$JS_RUNNER"; do
+  [ -f "$f" ] || { echo "this test needs $f; run scripts/build-examples.sh and scripts/build-js-runner.sh"; exit 2; }
+done
+[ -x "$BIN" ] || { echo "this test needs $BIN (cargo build -p restactd)"; exit 2; }
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { # mint <subject> -> HS256 JWT signed with $SECRET
+  local sub="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+
+shape() { # shape <name> <seed> -> path of a fresh fixture file
+  local out="$FX/$1.$2.wasm"
+  [ -f "$out" ] || python3 -I "$GEN" "$1" "$out" "$2" || { echo "fixture generator failed for $1" >&2; exit 2; }
+  printf '%s' "$out"
+}
+
+# start_host <data-tag> [KEY=VAL ...]: a host with its own data and cache dirs, cwd $RUN_DIR/cwd; the auth
+# secret and the backend come from the globals AUTH (1 = HS256) and ISO (process or empty).
+start_host() {
+  shift
+  stop_host
+  SEQ=$((SEQ+1))
+  DATA="$RUN_DIR/data$SEQ"; CACHE="$RUN_DIR/cache$SEQ"; mkdir -p "$DATA"
+  local a=(); [ "${AUTH:-0}" = 1 ] && a=(RESTACT_JWT_SECRET="$SECRET")
+  local i=(); [ -n "${ISO:-}" ] && i=(RESTACT_ISOLATION=process)
+  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" RESTACT_JS_RUNNER_WASM="$ROOT/$JS_RUNNER" \
+      RESTACT_PY_RUNNER_WASM="$ROOT/$PY_RUNNER" RESTACT_DEMO_WASM="$ROOT/$DEMO" RESTACT_EXAMPLES=0 RESTACT_OBJECT_BINDING=implicit \
+      RESTACT_MAX_WASM_INFLIGHT=64 "${a[@]}" "${i[@]}" "$@" "$BIN" ) >"$LOG" 2>&1 &
+  HOST=$!
+  local n
+  for n in $(seq 1 600); do
+    kill -0 "$HOST" 2>/dev/null || { HOST=; return 1; }
+    curl -s -o /dev/null "$B/healthz" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# dep <file> <verb> [subject] [max-time]: POST the file; prints "<status> <seconds>", headers to $RUN_DIR/h.<verb>.
+dep() {
+  local file="$1" verb="$2" who="${3:-}" mt="${4:-120}" auth=()
+  [ -n "$who" ] && auth=(-H "Authorization: Bearer $(mint "$who")")
+  curl -gs -o "$RUN_DIR/b.$verb" -D "$RUN_DIR/h.$verb" -w '%{http_code} %{time_total}' --max-time "$mt" "${auth[@]}" -H "$WASMH" \
+    --data-binary "@$file" "$B/v1/modules?verb=$verb&wall_ms=30000"
+}
+st() { printf '%s' "${1%% *}"; }
+body() { cat "$RUN_DIR/b.$1" 2>/dev/null; }
+hdr() { tr -d '\r' <"$RUN_DIR/h.$1" 2>/dev/null; }
+
+children() { pgrep -P "$HOST" 2>/dev/null | wc -l; }
+cwasm_count() { find "$CACHE" -name '*.cwasm' 2>/dev/null | wc -l; }
+entry_of() { # entry_of <file>: the cache entry for exactly these bytes, if any
+  find "$CACHE" -name "$(sha256sum "$1" | cut -d' ' -f1).cwasm" 2>/dev/null | head -1
+}
+vmhwm_kib() { awk '/^VmHWM:/ {print $2}' "/proc/$HOST/status"; }
+no_child_within() { # no_child_within <seconds>
+  local end=$(( $(date +%s) + $1 ))
+  while [ "$(children)" -gt 0 ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.1; done
+  [ "$(children)" -eq 0 ]
+}
+# sample_children <file>: background sampler of the host's child count every 50 ms; writes the peak to <file>.
+sample_children() {
+  ( peak=0; while kill -0 "$HOST" 2>/dev/null && [ ! -e "$1.stop" ]; do
+      n=$(pgrep -P "$HOST" 2>/dev/null | wc -l); [ "$n" -gt "$peak" ] && peak=$n; echo "$peak" >"$1"; sleep 0.05; done ) &
+  SAMPLER=$!
+}
+stop_sampler() { touch "$1.stop"; wait "$SAMPLER" 2>/dev/null; rm -f "$1.stop"; }
+line_has() { grep -qiE "$1" "$LOG"; }
+no_core() { # no_core <label>: no core file under the host's cwd or data dir
+  if find "$RUN_DIR/cwd" "$DATA" -name 'core*' -type f 2>/dev/null | grep -q .; then bad "$1 — a core file was written"; else ok "$1 — no core file in the working or data directory"; fi
+}
+
+COREDUMPS_BEFORE=0
+command -v coredumpctl >/dev/null 2>&1 && COREDUMPS_BEFORE=$(coredumpctl list --no-pager 2>/dev/null | grep -c restactd)
+
+# ----------------------------------------------------------------------------------------- host A
+host_a() {
+  say "host A${ISO:+ (isolation)}: lowered limits"
+  AUTH=0
+  start_host a RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "host A did not boot"; tail -5 "$LOG"; return; }
+  local mem=0 cpu=0 hwm0 entry_max=0 s r f t
+  hwm0=$(vmhwm_kib)
+  for s in img_100x1 tbl_100x1 live_16k_64k plive_12; do
+    f=$(shape "$s" 1)
+    r=$(dep "$f" "a${s//_/}:run"); t=${r#* }
+    local bd; bd=$(body "a${s//_/}:run")
+    if [ "$(st "$r")" = 201 ]; then
+      ok "$s accepted (201 in ${t}s)"
+      local e; e=$(entry_of "$f"); [ -n "$e" ] && { local sz; sz=$(stat -c %s "$e"); [ "$sz" -gt "$entry_max" ] && entry_max=$sz; }
+    elif [ "$(st "$r")" = 400 ]; then
+      # The fixtures export no verb, so a component that compiles in budget is refused 400 for its world.
+      case "$bd" in
+        *RESTACT_COMPILE_MAX_MEMORY_MB*) mem=$((mem+1)); ok "$s refused 400 for memory (${t}s)"
+          [ -z "$(entry_of "$f")" ] && ok "$s refused for memory: no cache entry" || bad "$s refused for memory but a cache entry exists";;
+        *RESTACT_COMPILE_CPU_SECONDS*) cpu=$((cpu+1)); ok "$s refused 400 for CPU (${t}s)"
+          [ -z "$(entry_of "$f")" ] && ok "$s refused for CPU: no cache entry" || bad "$s refused for CPU but a cache entry exists";;
+        *"pooling allocator"*|*"verb world"*) ok "$s compiled in budget and was refused on its shape (${t}s)";;
+        *) bad "$s refused 400 for an unexpected reason: $bd";;
+      esac
+    else
+      bad "$s answered $(st "$r"), not 201 or 400: $bd"
+    fi
+    awk -v t="$t" 'BEGIN{exit !(t<15)}' && ok "$s answered within 15 s" || bad "$s took ${t}s"
+    no_child_within 2 && ok "$s: no compile child left" || bad "$s: a compile child is still running"
+  done
+  [ "$mem" -ge 1 ] && ok "at least one memory refusal ($mem)" || bad "no shape was refused for memory"
+  [ "$cpu" -ge 1 ] && ok "at least one CPU refusal ($cpu)" || bad "no shape was refused for CPU"
+  local hwm1 grew; hwm1=$(vmhwm_kib); grew=$(( hwm1 - hwm0 ))
+  [ "$grew" -lt $(( 150*1024 + 2*entry_max/1024 )) ] && ok "host VmHWM grew ${grew} KiB: the parent held no compile's memory (P4)" || bad "host VmHWM grew ${grew} KiB, past 150 MiB + 2 x $((entry_max/1024)) KiB"
+  line_has 'compile ceiling: memory=384 MiB \(enforced\)' && ok "boot line names the lowered ceiling" || bad "no boot line 'compile ceiling: memory=384 MiB (enforced)'"
+  no_core "host A"
+  HITFILE=$DEMO
+}
+
+# ----------------------------------------------------------------------------------------- host B
+host_b() {
+  say "host B${ISO:+ (isolation)}: defaults"
+  AUTH=0
+  start_host b || { bad "host B did not boot"; tail -5 "$LOG"; return; }
+  line_has 'compile ceiling: memory=1024 MiB \(enforced\) cpu=30 s concurrency=1' && ok "boot line names the default limits" || bad "no boot line for the defaults"
+  line_has 'oom_score_adj=applied' && ok "boot line: oom_score_adj=applied" || bad "boot line lacks oom_score_adj=applied"
+  curl -s "$B/.well-known/restact" | grep -q 'text/javascript' && ok "the JS runner registered at the defaults" || bad "the JS runner did not register"
+  [ -f "$PY_RUNNER" ] && { curl -s "$B/.well-known/restact" | grep -q 'text/x-python' && ok "the Python runner registered at the defaults" || bad "the Python runner did not register"; }
+  [ "$(st "$(dep "$DEMO" hb:demo)")" = 201 ] && ok "the demo deploys 201 under the defaults" || bad "the demo did not deploy: $(body hb:demo)"
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -H 'Content-Type: text/javascript' --data-binary 'export default () => 1' "$B/v1/modules?verb=hb:js&kind=action&lang=text/javascript")" = 201 ] && ok "a JS verb deploys 201" || bad "a JS verb did not deploy"
+  no_core "host B"
+}
+
+# ------------------------------------------------------------------------------------------ deadline
+deadline_row() {
+  say "deadline${ISO:+ (isolation)}: the request deadline kills the child"
+  AUTH=0
+  start_host d RESTACT_REQUEST_TIMEOUT_MS=3000 RESTACT_COMPILE_CPU_SECONDS=30 || { bad "deadline host did not boot"; return; }
+  local r; r=$(dep "$(shape live_16k_64k 2)" d:live "" 20)
+  local t=${r#* }
+  [ "$(st "$r")" = 504 ] && awk -v t="$t" 'BEGIN{exit !(t>2.5 && t<4.5)}' && ok "a slow compile answers 504 at about 3 s (${t}s)" || bad "wanted 504 at ~3 s, got $r"
+  no_child_within 1 && ok "no compile child 1 s after the 504" || bad "a compile child outlived the 504"
+}
+
+# --------------------------------------------------------------------------------------------- queue
+queue_rows() {
+  say "queue${ISO:+ (isolation)}: HS256, per-principal queues"
+  AUTH=1; local i pids=() out
+  start_host qa RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "queue host did not boot"; return; }
+  for i in 1 2 3 4; do ( dep "$(shape live_16k_64k $((10+i)))" "qx$i:run" alice >"$RUN_DIR/q.x$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
+  local n429=0; for i in 1 2 3 4; do [ "$(st "$(cat "$RUN_DIR/q.x$i")")" = 429 ] && n429=$((n429+1)); done
+  [ "$n429" -eq 0 ] && ok "one principal's 4 concurrent compiles: none 429 (they queue)" || bad "$n429 of 4 concurrent deploys from one principal got 429"
+  for i in 1 2 3; do ( dep "$(shape live_16k_64k $((20+i)))" "qa$i:run" alice >"$RUN_DIR/q.a$i" ) & pids+=($!); ( dep "$(shape live_16k_64k $((30+i)))" "qb$i:run" bob >"$RUN_DIR/q.b$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
+  local bad_n=0; for f in a1 a2 a3 b1 b2 b3; do case "$(st "$(cat "$RUN_DIR/q.$f")")" in 201|400) ;; *) bad_n=$((bad_n+1));; esac; done
+  [ "$bad_n" -eq 0 ] && ok "two principals x 3 concurrent: none 429, all 201 or 400" || bad "$bad_n of 6 deploys from two principals answered something else"
+  # A second deploy of bytes the host refused is answered from memory.
+  local tb; tb=$(shape tbl_100x1 5)
+  out=$(dep "$tb" qt1:run alice); [ "$(st "$out")" = 400 ] || bad "tbl_100x1 was expected to be refused first: $out"
+  out=$(dep "$tb" qt2:run alice)
+  [ "$(st "$out")" = 400 ] && awk -v t="${out#* }" 'BEGIN{exit !(t<0.2)}' && ok "a second deploy of refused bytes answers 400 in under 200 ms (${out#* }s)" || bad "second deploy of refused bytes: $out"
+  stop_host
+
+  say "queue${ISO:+ (isolation)}: the open host's shared queue"
+  AUTH=0
+  start_host qo RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "open host did not boot"; return; }
+  for i in $(seq 1 12); do ( dep "$(shape live_16k_64k $((40+i)))" "qo$i:run" >"$RUN_DIR/q.o$i" ) & pids+=($!); done; wait "${pids[@]}"; pids=()
+  local n=0 other=0; for i in $(seq 1 12); do
+    case "$(st "$(cat "$RUN_DIR/q.o$i")")" in 429) n=$((n+1)); hdr "qo$i:run" | grep -qi '^retry-after:' || bad "a 429 without Retry-After";; 201|400|503) ;; *) other=$((other+1));; esac
+  done
+  [ "$n" -ge 3 ] && ok "open host: $n of 12 distinct slow deploys got 429 (the shared queue is full)" || bad "open host: only $n of 12 got 429"
+  [ "$other" -eq 0 ] && ok "open host: every other deploy answered 201, 400 or 503" || bad "open host: $other deploys answered something else"
+
+  say "queue${ISO:+ (isolation)}: abandoned requests"
+  stop_host; AUTH=0
+  start_host qab RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 || { bad "abandon host did not boot"; return; }
+  sample_children "$RUN_DIR/peak"
+  for i in $(seq 1 20); do dep "$(shape live_16k_64k $((60+i)))" "ab$i:run" "" 1 >/dev/null 2>&1; done
+  sleep 1
+  local left; left=$(children); stop_sampler "$RUN_DIR/peak"
+  [ "$(cat "$RUN_DIR/peak" 2>/dev/null || echo 99)" -le 1 ] && ok "20 abandoned deploys never ran more than 1 compile child" || bad "peak compile children: $(cat "$RUN_DIR/peak")"
+  [ "$left" -eq 0 ] && ok "no compile child 1 s after the loop" || bad "$left compile children outlived the abandoned requests"
+  no_core "abandoned requests"
+}
+
+# --------------------------------------------------------------------------- a cache hit never stalls
+hit_row() {
+  say "queue${ISO:+ (isolation)}: cache hits do not stall the host"
+  AUTH=0; local pause="$RUN_DIR/pause$SEQ" i pids=() n; mkdir -p "$pause"
+  start_host hit RESTACT_TEST_COMPILE_HIT_PAUSE_DIR="$pause" || { bad "hit host did not boot"; return; }
+  [ "$(st "$(dep "$HITFILE" hit0:run)")" = 201 ] && ok "the largest accepted shape deploys, so it is cached" || { bad "the shape did not deploy: $(body hit0:run)"; return; }
+  n=$(( 2 * $(nproc) ))
+  for i in $(seq 1 "$n"); do ( dep "$HITFILE" "hit$i:run" >"$RUN_DIR/hit.$i" ) & pids+=($!); done
+  local t=0; while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
+  [ -e "$pause/reached" ] && ok "the hook fired: a cache-hit open is parked" || { bad "RESTACT_TEST_COMPILE_HIT_PAUSE_DIR never fired; the row proves nothing"; touch "$pause/release"; wait "${pids[@]}"; return; }
+  [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$B/healthz")" = 200 ] && ok "/healthz answers within 1 s while $n hits are parked" || bad "/healthz did not answer while the hits were parked"
+  touch "$pause/release"; wait "${pids[@]}"
+  local good=0; for i in $(seq 1 "$n"); do [ "$(st "$(cat "$RUN_DIR/hit.$i")")" = 201 ] && good=$((good+1)); done
+  [ "$good" -eq "$n" ] && ok "every parked hit answered 201 once released" || bad "only $good of $n parked hits answered 201"
+}
+
+# ------------------------------------------------------------------------------ the charge and R2
+charge_rows() {
+  say "charge${ISO:+ (isolation)}${PGLEG:+ (PostgreSQL)}: refusals are charged, contention is free"
+  AUTH=1; local i r
+  start_host ch RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_QUOTA_FUEL=150000000 || { bad "charge host did not boot"; return; }
+  local tb; tb=$(shape tbl_100x1 7) got429=0
+  for i in 1 2 3 4 5; do r=$(dep "$tb" "ch$i:run" carol); [ "$(st "$r")" = 429 ] && { got429=$i; break; }; [ "$(st "$r")" = 400 ] || bad "charge attempt $i: wanted 400 or 429, got $r"; done
+  [ "$got429" -ge 2 ] && ok "memory refusals reach 429 quota after $((got429-1)) charged refusals" || bad "quota never reached (first 429 at attempt $got429)"
+  stop_host
+
+  AUTH=1
+  start_host cf RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=12000 RESTACT_QUOTA_FUEL=150000000 || { bad "contention host did not boot"; return; }
+  local xp=()
+  for i in 1 2 3; do ( dep "$(shape live_16k_64k $((80+i)))" "cx$i:run" xavier "" >/dev/null 2>&1 ) & xp+=($!); done
+  sleep 1
+  local ok503=0
+  for i in 1 2 3 4 5 6; do r=$(dep "$(shape honest "$((90+i))")" "cy$i:run" yolanda 30); [ "$(st "$r")" = 503 ] && ok503=$((ok503+1)); done
+  [ "$ok503" -eq 6 ] && ok "yolanda's 6 deploys behind xavier's slot each answered 503 (more than her quota allows)" || bad "$ok503 of 6 contended deploys answered 503"
+  kill "${xp[@]}" 2>/dev/null; wait "${xp[@]}" 2>/dev/null; pkill -P $$ curl 2>/dev/null
+  no_child_within 3 || bad "xavier's children outlived his curls"
+  r=$(dep "$(shape honest 99)" cy7:run yolanda 30)
+  case "$(st "$r")" in 201|400) ok "once xavier stops, yolanda's deploy is not refused 429 or 503: contention was free";; *) bad "yolanda's deploy after the contention answered $r";; esac
+}
+
+# ----------------------------------------------------------------------------------- core dumps
+core_rows() {
+  say "core dumps: a compile child is not dumpable"
+  AUTH=0
+  start_host cd RESTACT_COMPILE_CPU_SECONDS=30 || { bad "core host did not boot"; return; }
+  ( dep "$(shape live_16k_64k 3)" cd:run "" 20 >/dev/null 2>&1 ) &
+  local p="" t=0; while [ -z "$p" ] && [ $t -lt 100 ]; do p=$(pgrep -P "$HOST" | head -1); sleep 0.1; t=$((t+1)); done
+  if [ -z "$p" ]; then bad "no compile child appeared to inspect"; else
+    [ "$(stat -c %u "/proc/$p" 2>/dev/null)" = 0 ] && ok "the compile child's /proc entry is root's: it is not dumpable" || bad "the compile child is dumpable (its /proc entry is the host user's)"
+    [ "$(awk '/^Core/ {print}' "/proc/$p/limits" 2>/dev/null | awk '{print $4}')" = 1 ] && ok "its core limit is 1" || bad "the compile child's RLIMIT_CORE is not 1"
+  fi
+  kill %1 2>/dev/null; wait 2>/dev/null
+  no_core "compile child"
+  if command -v coredumpctl >/dev/null 2>&1; then
+    [ "$(coredumpctl list --no-pager 2>/dev/null | grep -c restactd)" -le "$COREDUMPS_BEFORE" ] && ok "coredumpctl shows nothing new for restactd" || bad "coredumpctl shows a new restactd dump"
+  fi
+}
+
+# ------------------------------------------------------------------------------------------ probe
+probe_boot() { # probe_boot <fail-kind> <override|none> -> 0 when the host boots
+  AUTH=0; ISO=
+  local ov=(); [ "$2" = override ] && ov=(RESTACT_COMPILE_ALLOW_UNENFORCED=1)
+  start_host pr RESTACT_TEST_COMPILE_PROBE_FAIL="$1" "${ov[@]}"
+}
+probe_rows() {
+  say "probe: a failed probe refuses boot; the override covers two checks"
+  local t0 end
+  t0=$(date +%s); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
+    [ $(( $(date +%s) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
+    grep -qi 'not enforced' "$LOG" && grep -q 'RESTACT_COMPILE_ALLOW_UNENFORCED' "$LOG" && ok "its output names the check and the override" || bad "output lacks the check or the override: $(tail -3 "$LOG")"
+    test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after a refused boot" || ok "nothing listens on the port"; }
+  stop_host
+  probe_boot not-enforced override && {
+    grep -qi 'NOT ENFORCED' "$LOG" && ok "override: the boot line says NOT ENFORCED" || bad "override: no NOT ENFORCED boot line"
+    grep -qiE 'ERROR.*not enforced|not enforced.*override' "$LOG" && ok "override: an error-level warning names the check" || bad "override: no error-level warning"
+    [ "$(st "$(dep "$DEMO" pr:demo)")" = 201 ] && ok "override: the demo deploys 201" || bad "override: the demo did not deploy"; } || bad "not-enforced with the override did not boot: $(tail -3 "$LOG")"
+  stop_host
+  probe_boot could-not-commit override && { grep -qi 'could not commit' "$LOG" && ok "could-not-commit with the override boots, check named" || bad "could-not-commit boot does not name the check"; } || bad "could-not-commit with the override did not boot"
+  stop_host
+  probe_boot fingerprint override && bad "fingerprint with the override booted" || { grep -qi 'does not cover' "$LOG" && ok "fingerprint refuses even with the override, and says it is not covered" || bad "fingerprint refusal lacks the 'does not cover' sentence: $(tail -3 "$LOG")"; }
+  stop_host
+  probe_boot no-answer override && bad "no-answer with the override booted" || ok "no-answer refuses even with the override"
+  stop_host
+  AUTH=0; ISO=
+  start_host pm RESTACT_COMPILE_ALLOW_UNENFORCED=maybe && bad "RESTACT_COMPILE_ALLOW_UNENFORCED=maybe booted" || { grep -q 'RESTACT_COMPILE_ALLOW_UNENFORCED' "$LOG" && ok "a malformed override refuses boot naming the variable" || bad "malformed override refusal does not name the variable"; }
+  stop_host
+}
+
+# ---------------------------------------------------------------------- isolation needs the cache
+isolation_row() {
+  say "isolation: the compile cache is required"
+  AUTH=0; ISO=process
+  local t0; t0=$(date +%s)
+  start_host iso RESTACT_COMPILE_CACHE_DIR=off && bad "isolation with the compile cache off booted" || {
+    grep -q 'RESTACT_ISOLATION' "$LOG" && grep -q 'RESTACT_COMPILE_CACHE_DIR' "$LOG" && ok "refused at boot, naming RESTACT_ISOLATION and RESTACT_COMPILE_CACHE_DIR" || bad "refusal does not name both variables: $(tail -3 "$LOG")"
+    test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after the refusal" || ok "nothing listens on the port"; }
+  ISO=
+  stop_host
+}
+
+for ISO in "" process; do
+  host_a; hit_row
+  host_b
+  deadline_row
+  queue_rows
+  charge_rows
+done
+ISO=
+core_rows
+probe_rows
+isolation_row
+if [ -n "${RESTACT_DATABASE_URL:-}" ]; then
+  PGLEG=1; ISO=; charge_rows; PGLEG=
+else
+  echo "  note: RESTACT_DATABASE_URL is unset, so the PostgreSQL charge leg did not run (make postgres-test sets it)"
+fi
+stop_host
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -1,0 +1,721 @@
+//! The deploy path holds the compile bounds (ADR-0164 D4): a scheduler of slots as leases with per-principal
+//! queues, a deploy negative cache, the charge and its order, the request deadline and a dropped request reaching
+//! the child, no wasm permit while waiting, and a cache hit never blocking a runtime worker.
+//!
+//! These tests name an API that does not exist yet, so the lib's test build is compile-red until it does.
+//! The names, fixed here (the implementer may add fields and methods, never rename these):
+//!
+//! `crate::compile_cache::sched` (module `host/src/compile_cache/sched.rs`, or a file of the same name):
+//! - `Scheduler::new(slots: usize, cpu_seconds: u32) -> Arc<Scheduler>` with `running() -> usize` and
+//!   `waiting() -> usize` (deploy-class waiters, host-wide), and
+//!   `async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission>`. `key`
+//!   is the principal key `principal_inflight` uses (`"anonymous"` for every caller of an open host); `deadline` is
+//!   the time left to the request's deadline (`None`: no deadline, the wait is at most the CPU limit).
+//!   Dropping the returned future leaves the queue; dropping a `Lease` frees its slot.
+//! - `Admission { kind: AdmissionKind, detail: String }` with `AdmissionKind { QueueFull, HostFull, NoSlot }` and
+//!   `status() -> u16` (`429`, `503`, `503`) and `restact_code() -> &'static str` (`"quota"`, `"unavailable"`, ...).
+//! - `NegativeCache::new()` with `record(&mut self, tuple: [u8; 32], class: Class, now: Instant)` and
+//!   `lookup(&mut self, tuple: [u8; 32], now: Instant) -> bool`.
+//! - `RequestDeadline(pub Instant)`: the request extension the timeout layer sets and the deploy reads.
+//!
+//! `WasmtimeExecutor` gains `set_compile_scheduler(&mut self, Arc<Scheduler>)` and, under `cfg(test)`,
+//! `set_quotas_with_backend(&mut self, max_fuel: Option<u64>, backend: Arc<dyn QuotaStore>)` and
+//! `set_compile_hit_pause(&mut self, Arc<HitPause>)`. `crate::compile_cache::HitPause` (`new() -> Arc<Self>`,
+//! `hold()`, `release()`, `entered() -> usize`) counts every cache-hit open in the deploy's hit hop and, between
+//! `hold()` and `release()`, parks it there. A new one does not park.
+//!
+//! The deploy path is driven through the real router with `CompileMode::Child`; the child is a wrapper script that
+//! records each spawn, so the tests see the child's life from outside.
+//!
+//! Run with `cargo test -p restactd --lib compile_deploy`.
+#![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::compile_cache::sched::{AdmissionKind, NegativeCache, RequestDeadline, Scheduler};
+use crate::compile_cache::{CompileCacheConfig, HitPause};
+use crate::compile_child::{ChildConfig, Class, CompileMode};
+use crate::quota::QuotaStore;
+use crate::store::MemStore;
+use crate::tests::grants_tests::{token, uniq};
+use crate::wasm_exec::WasmtimeExecutor;
+
+// ------------------------------------------------------------------ scheduler (U9)
+
+const KEY_A: &str = "sub:a";
+const KEY_B: &str = "sub:b";
+
+/// Acquire in a task, and report each grant, in order, with the key and a tag.
+fn spawn_waiter(
+    s: &Arc<Scheduler>,
+    key: &str,
+    tag: &'static str,
+    grants: &Arc<Mutex<Vec<&'static str>>>,
+    hold: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let (s, key, grants) = (s.clone(), key.to_string(), grants.clone());
+    tokio::spawn(async move {
+        if let Ok(lease) = s.acquire(&key, Some(Duration::from_secs(60))).await {
+            grants.lock().unwrap().push(tag);
+            tokio::time::sleep(hold).await;
+            drop(lease);
+        }
+    })
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(60)).await;
+}
+
+#[tokio::test]
+async fn t1b_u9_never_more_than_the_slots_run_at_once() {
+    let s = Scheduler::new(2, 30);
+    let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let (s, now, peak) = (s.clone(), now.clone(), peak.clone());
+        tasks.push(tokio::spawn(async move {
+            let lease = s.acquire(&format!("sub:k{i}"), Some(Duration::from_secs(60))).await.expect("a slot in time");
+            let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            now.fetch_sub(1, Ordering::SeqCst);
+            drop(lease);
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 2, "two slots are used, never a third");
+}
+
+#[tokio::test]
+async fn t1b_u9_one_key_is_served_first_in_first_out() {
+    let s = Scheduler::new(1, 30);
+    let blocker = s.acquire(KEY_A, None).await.unwrap();
+    let grants = Arc::new(Mutex::new(Vec::new()));
+    let mut ts = Vec::new();
+    for tag in ["a1", "a2", "a3"] {
+        ts.push(spawn_waiter(&s, KEY_A, tag, &grants, Duration::ZERO));
+        settle().await;
+    }
+    drop(blocker);
+    for t in ts {
+        t.await.unwrap();
+    }
+    assert_eq!(*grants.lock().unwrap(), ["a1", "a2", "a3"]);
+}
+
+#[tokio::test]
+async fn t1b_u9_keys_take_turns_round_robin() {
+    let s = Scheduler::new(1, 30);
+    let blocker = s.acquire("sub:z", None).await.unwrap();
+    let grants = Arc::new(Mutex::new(Vec::new()));
+    let mut ts = Vec::new();
+    for (key, tag) in [(KEY_A, "A1"), (KEY_A, "A2"), (KEY_A, "A3"), (KEY_B, "B1"), (KEY_B, "B2")] {
+        ts.push(spawn_waiter(&s, key, tag, &grants, Duration::ZERO));
+        settle().await;
+    }
+    drop(blocker);
+    for t in ts {
+        t.await.unwrap();
+    }
+    assert_eq!(*grants.lock().unwrap(), ["A1", "B1", "A2", "B2", "A3"], "one turn each, not A's whole queue first");
+}
+
+#[tokio::test]
+async fn t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_is_503() {
+    let s = Scheduler::new(1, 30);
+    let _blocker = s.acquire(KEY_A, None).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let s = s.clone();
+        held.push(tokio::spawn(async move { s.acquire(KEY_A, Some(Duration::from_secs(60))).await.map(|_| ()) }));
+        settle().await;
+    }
+    let ninth = s.acquire(KEY_A, Some(Duration::from_secs(60))).await.err().expect("the 9th waiter is refused at once");
+    assert_eq!((ninth.kind, ninth.status(), ninth.restact_code()), (AdmissionKind::QueueFull, 429, "quota"));
+    // 7 more keys fill the host to 64 waiting; the 65th, on a key with room, is 503.
+    for k in 0..7 {
+        for _ in 0..8 {
+            let s = s.clone();
+            let key = format!("sub:fill{k}");
+            held.push(tokio::spawn(async move { s.acquire(&key, Some(Duration::from_secs(60))).await.map(|_| ()) }));
+        }
+    }
+    settle().await;
+    assert_eq!(s.waiting(), 64);
+    let host = s.acquire("sub:late", Some(Duration::from_secs(60))).await.err().expect("the 65th is refused");
+    assert_eq!((host.kind, host.status(), host.restact_code()), (AdmissionKind::HostFull, 503, "unavailable"));
+    for h in held {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait() {
+    let s = Scheduler::new(2, 30);
+    let l1 = s.acquire(KEY_A, None).await.unwrap();
+    let l2 = s.acquire(KEY_A, None).await.unwrap();
+    assert_eq!(s.running(), 2);
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let s = s.clone();
+        held.push(tokio::spawn(async move { s.acquire(KEY_A, Some(Duration::from_secs(60))).await.map(|_| ()) }));
+        settle().await;
+    }
+    assert_eq!(s.waiting(), 8, "eight wait behind the two that run");
+    let ninth = s.acquire(KEY_A, Some(Duration::from_secs(60))).await.err().expect("the 9th waiter is refused");
+    assert_eq!(ninth.status(), 429);
+    drop((l1, l2));
+    for h in held {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so() {
+    let s = Scheduler::new(1, 30);
+    let _blocker = s.acquire("anonymous", None).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let s = s.clone();
+        held.push(tokio::spawn(async move { s.acquire("anonymous", Some(Duration::from_secs(60))).await.map(|_| ()) }));
+        settle().await;
+    }
+    let refused = s.acquire("anonymous", Some(Duration::from_secs(60))).await.err().expect("refused");
+    assert_eq!(refused.status(), 429);
+    assert!(refused.detail.contains("anonymous callers, who share one queue on this host"), "{}", refused.detail);
+    let named = {
+        let _b = s.acquire(KEY_B, None).await;
+        refused.detail.clone()
+    };
+    assert!(!named.contains("too many compiles are waiting for this caller"), "the open-host wording, not the authenticated one");
+    for h in held {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503() {
+    let s = Scheduler::new(1, 1);
+    let _blocker = s.acquire(KEY_A, None).await.unwrap();
+    let start = Instant::now();
+    let r = s.acquire(KEY_B, Some(Duration::from_millis(1400))).await;
+    let e = r.err().expect("no slot in time");
+    assert_eq!((e.kind, e.status()), (AdmissionKind::NoSlot, 503));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(300) && waited < Duration::from_millis(900), "waits until deadline - cpu limit: {waited:?}");
+}
+
+#[tokio::test]
+async fn t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline() {
+    let s = Scheduler::new(1, 30);
+    let start = Instant::now();
+    let lease = s.acquire(KEY_A, Some(Duration::from_millis(50))).await.expect("a free slot is granted");
+    assert!(start.elapsed() < Duration::from_millis(100));
+    drop(lease);
+}
+
+#[tokio::test]
+async fn t1b_u9_without_a_deadline_the_wait_is_at_most_the_cpu_limit() {
+    let s = Scheduler::new(1, 1);
+    let _blocker = s.acquire(KEY_A, None).await.unwrap();
+    let start = Instant::now();
+    let e = s.acquire(KEY_B, None).await.err().expect("no slot in time");
+    assert_eq!(e.status(), 503);
+    assert!(start.elapsed() >= Duration::from_millis(900) && start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn t1b_u9_a_dropped_waiter_leaves_its_queue() {
+    let s = Scheduler::new(1, 30);
+    let blocker = s.acquire(KEY_A, None).await.unwrap();
+    let waiter = tokio::spawn({
+        let s = s.clone();
+        async move { s.acquire(KEY_B, Some(Duration::from_secs(60))).await.map(|_| ()) }
+    });
+    settle().await;
+    assert_eq!(s.waiting(), 1);
+    waiter.abort();
+    let _ = waiter.await;
+    settle().await;
+    assert_eq!(s.waiting(), 0, "an aborted request frees its place");
+    drop(blocker);
+    let again = s.acquire(KEY_B, Some(Duration::from_secs(1))).await;
+    assert!(again.is_ok(), "the slot did not go to the dropped waiter");
+}
+
+// ------------------------------------------------------------ negative cache (U10)
+
+#[test]
+fn t1b_u10_negative_cache_keeps_refused_forever_memory_ten_minutes_and_never_cpu() {
+    let mut c = NegativeCache::new();
+    let t0 = Instant::now();
+    let (r, m, p) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    c.record(r, Class::Refused, t0);
+    c.record(m, Class::Memory, t0);
+    c.record(p, Class::Cpu, t0);
+    let later = t0 + Duration::from_secs(600) + Duration::from_secs(1);
+    assert!(c.lookup(r, t0) && c.lookup(r, later), "refused has no TTL");
+    assert!(c.lookup(m, t0 + Duration::from_secs(599)), "memory lives ten minutes");
+    assert!(!c.lookup(m, later), "memory expires");
+    assert!(!c.lookup(p, t0), "cpu is never stored");
+}
+
+// ------------------------------------------------------------------ deploy rig
+
+fn script(path: &Path, body: &str) {
+    // A subprocess writes it: writing an executable in-process races other tests' forks (ETXTBSY).
+    let st = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s' \"$0\" > \"$1\" && chmod 755 \"$1\"")
+        .arg(body)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+fn read_lines(p: &Path) -> usize {
+    std::fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0)
+}
+
+/// A child that runs until killed and records each spawn, and which earlier children are still not reaped.
+fn sleeper_exe(dir: &Path) -> PathBuf {
+    let exe = dir.join("sleeper.sh");
+    let d = dir.display();
+    script(
+        &exe,
+        &format!(
+            "#!/bin/sh\nfor p in $(cat {d}/PIDS 2>/dev/null); do kill -0 $p 2>/dev/null && echo alive >> {d}/ALIVE; done\necho $$ >> {d}/PIDS\necho s >> {d}/COUNT\nexec sleep 30\n"
+        ),
+    );
+    exe
+}
+
+/// The real child behind a spawn counter.
+fn counting_exe(dir: &Path) -> PathBuf {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
+    let exe = dir.join("counting.sh");
+    script(&exe, &format!("#!/bin/sh\necho s >> {d}/COUNT\nexec {r}\n", d = dir.display(), r = real.display()));
+    exe
+}
+
+fn wat_unique(i: usize) -> Vec<u8> {
+    wat::parse_str(format!(
+        "(component (core module (func (export \"f{i}\") (result i32) i32.const {i})) )"
+    ))
+    .expect("wat")
+}
+
+/// One module of `n` funcref tables of 1,048,576 entries, one element each at the far end: past a 128 MiB ceiling.
+fn tables(n: usize) -> Vec<u8> {
+    let mut w = String::from("(component (core module (func $f)\n");
+    for i in 0..n {
+        w += &format!("(table $t{i} 1048576 funcref) (elem (table $t{i}) (i32.const 1048575) func $f)\n");
+    }
+    w += "))";
+    wat::parse_str(&w).expect("wat")
+}
+
+struct Rig {
+    st: Arc<AppState>,
+    dir: tempfile::TempDir,
+}
+
+struct RigOpts {
+    exe: fn(&Path) -> PathBuf,
+    slots: usize,
+    cpu_seconds: u32,
+    cache: bool,
+    fuel_cap: Option<u64>,
+    memory_mb: u64,
+    hit_pause: Option<Arc<HitPause>>,
+    backend: Option<Arc<dyn QuotaStore>>,
+}
+
+impl Default for RigOpts {
+    fn default() -> Self {
+        RigOpts { exe: sleeper_exe, slots: 1, cpu_seconds: 30, cache: false, fuel_cap: None, memory_mb: 128, hit_pause: None, backend: None }
+    }
+}
+
+fn cache_cfg(dir: &Path) -> CompileCacheConfig {
+    let root = dir.join("cc");
+    let lookup = move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_string_lossy().into_owned());
+    CompileCacheConfig::resolve(lookup).expect("not fatal").expect("a fresh root enables the cache")
+}
+
+fn exec_for(dir: &Path, o: &RigOpts, count_limit: Option<usize>) -> WasmtimeExecutor {
+    let store = Arc::new(MemStore::new());
+    let cfg = o.cache.then(|| cache_cfg(dir));
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(store, cfg).expect("executor");
+    let child = ChildConfig::new((o.exe)(dir)).memory_mb(o.memory_mb).cpu_seconds(o.cpu_seconds).deadline(Duration::from_secs(120));
+    exec.set_compile_mode(CompileMode::Child(child));
+    exec.set_compile_scheduler(Scheduler::new(o.slots, o.cpu_seconds));
+    if let Some(n) = count_limit {
+        exec.set_max_component_functions(n);
+    }
+    match (&o.backend, o.fuel_cap) {
+        (Some(b), cap) => exec.set_quotas_with_backend(cap, b.clone()),
+        (None, Some(cap)) => exec.set_quotas(Some(cap), None),
+        _ => {}
+    }
+    if let Some(p) = &o.hit_pause {
+        exec.set_compile_hit_pause(p.clone());
+    }
+    exec
+}
+
+fn rig(o: RigOpts) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec_for(dir.path(), &o, None);
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(256));
+    Rig { st: Arc::new(st), dir }
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+}
+
+/// POST one module as `who`, with the request deadline the timeout layer would set.
+async fn deploy(st: &Arc<AppState>, who: &str, bytes: &[u8], deadline: Option<Duration>) -> Reply {
+    deploy_at(st, who, &format!("t1b{}:run", uniq("v").replace('-', "")), bytes, deadline).await
+}
+
+async fn deploy_at(st: &Arc<AppState>, who: &str, verb: &str, bytes: &[u8], deadline: Option<Duration>) -> Reply {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?verb={verb}&wall_ms=30000"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    if let Some(d) = deadline {
+        req.extensions_mut().insert(RequestDeadline(Instant::now() + d));
+    }
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+fn pids(dir: &Path) -> Vec<u32> {
+    std::fs::read_to_string(dir.join("PIDS")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
+fn gone(pid: u32) -> bool {
+    !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+async fn until(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + within;
+    while !f() {
+        assert!(Instant::now() < end, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn exceeded(r: &Rig, who: &str) -> bool {
+    r.st.exec.quota_exceeded(who).is_some()
+}
+
+/// A cap of two flat deploy charges (50M each): "charged once" is the third refusal, not the second.
+const TWO_CHARGES: u64 = 100_000_000;
+
+// ------------------------------------------------------- deadline and gone requests (U11, U18)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u11_the_request_deadline_kills_the_child() {
+    let r = rig(RigOpts::default());
+    let st = r.st.clone();
+    let body = wat_unique(1);
+    let layer = tokio::time::timeout(Duration::from_millis(500), deploy(&st, "alice", &body, Some(Duration::from_millis(500))));
+    assert!(layer.await.is_err(), "the compile is still running at the deadline, which the layer cuts");
+    until("the child spawned", Duration::from_secs(2), || !pids(r.dir.path()).is_empty()).await;
+    let pid = pids(r.dir.path())[0];
+    until("no child after the deadline", Duration::from_millis(1000), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_a_dropped_request_leaves_no_child_within_100ms() {
+    let r = rig(RigOpts::default());
+    let st = r.st.clone();
+    let fut = tokio::spawn(async move { deploy(&st, "alice", &wat_unique(2), Some(Duration::from_secs(30))).await.status });
+    until("the child spawned", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    let pid = pids(r.dir.path())[0];
+    let dropped = Instant::now();
+    fut.abort();
+    let _ = fut.await;
+    until("the child gone", Duration::from_millis(400), || gone(pid)).await;
+    assert!(dropped.elapsed() < Duration::from_millis(100) + Duration::from_millis(60), "gone within 100 ms of the drop: {:?}", dropped.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_the_slot_is_not_reused_before_the_reap() {
+    let r = rig(RigOpts::default());
+    let (s1, s2) = (r.st.clone(), r.st.clone());
+    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(3), Some(Duration::from_secs(30))).await.status });
+    until("the first child spawned", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(4), Some(Duration::from_secs(30))).await.status });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 1, "the second deploy waits for the slot, it does not spawn beside the first");
+    first.abort();
+    let _ = first.await;
+    until("the second child spawned", Duration::from_secs(5), || read_lines(&r.dir.path().join("COUNT")) == 2).await;
+    assert_eq!(read_lines(&r.dir.path().join("ALIVE")), 0, "the first child was reaped before the second spawned");
+    second.abort();
+}
+
+// ------------------------------------------------------------- no permit while waiting (U12)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u12_a_waiting_deploy_holds_no_wasm_permit() {
+    let r = rig(RigOpts::default());
+    let (s1, s2) = (r.st.clone(), r.st.clone());
+    let a = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(5), Some(Duration::from_secs(30))).await.status });
+    until("the slot is held", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    let b = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(6), Some(Duration::from_secs(30))).await.status });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 1, "the second deploy is waiting, which is what this cell is about");
+    assert_eq!(r.st.wasm_limiter.available_permits(), 256, "neither the running nor the waiting compile holds a wasm permit");
+    a.abort();
+    b.abort();
+}
+
+// ----------------------------------------------------------- the charge and the order (U16)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400() {
+    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(TWO_CHARGES), ..RigOpts::default() });
+    let body = tables(100);
+    let first = deploy(&r.st, "alice", &body, Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::BAD_REQUEST, "{}", first.text);
+    assert!(first.text.contains("RESTACT_COMPILE_MAX_MEMORY_MB"), "the detail names the limit: {}", first.text);
+    assert!(!exceeded(&r, "alice"), "one charge of two so far: the debit is not doubled");
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 1, "the compile ran in a child");
+    // The negative cache answers the same bytes, which is also charged, as the re-compile it stands for.
+    let second = deploy(&r.st, "alice", &body, Some(Duration::from_secs(60))).await;
+    assert_eq!(second.status, StatusCode::BAD_REQUEST, "{}", second.text);
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 1, "refused bytes spawn no second child (U10)");
+    assert!(exceeded(&r, "alice"), "the negative-cache answer was charged once, so two charges reach the cap");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_the_debit_lands_before_the_response() {
+    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), ..RigOpts::default() });
+    let reply = deploy(&r.st, "alice", &tables(100), Some(Duration::from_secs(60))).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(exceeded(&r, "alice"), "a usage read right after the 400 includes the charge");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends() {
+    let r = rig(RigOpts { fuel_cap: Some(TWO_CHARGES), ..RigOpts::default() });
+    for i in 0..2 {
+        let st = r.st.clone();
+        let f = tokio::spawn(async move { deploy(&st, "alice", &wat_unique(10 + i), Some(Duration::from_secs(30))).await.status });
+        until("spawned", Duration::from_secs(5), || pids(r.dir.path()).len() == i + 1).await;
+        f.abort();
+        let _ = f.await;
+        let pid = pids(r.dir.path())[i];
+        until("child gone", Duration::from_secs(2), || gone(pid)).await;
+        if i == 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!exceeded(&r, "alice"), "one dropped deploy is one charge, not two");
+        }
+    }
+    until("the second charge", Duration::from_secs(3), || exceeded(&r, "alice")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
+    let r = rig(RigOpts { fuel_cap: Some(1), ..RigOpts::default() });
+    r.st.exec.quota_debit("alice", 10);
+    let reply = deploy(&r.st, "alice", &wat_unique(20), Some(Duration::from_secs(5))).await;
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS, "{}", reply.text);
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 0, "no child, no cache lookup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
+    let r = rig(RigOpts { fuel_cap: Some(50_000_000), ..RigOpts::default() });
+    // A malformed precondition, and a malformed verb name (a cheap static check).
+    for (uri, extra) in [("/v1/modules?verb=t1b:pre&wall_ms=30000", Some(("if-match", "\"x\""))), ("/v1/modules?verb=NOT%20A%20VERB&wall_ms=30000", None)] {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")));
+        if let Some((k, v)) = extra {
+            b = b.header(k, v);
+        }
+        let resp = crate::build_router(r.st.clone(), Vec::new()).oneshot(b.body(Body::from(wat_unique(30))).unwrap()).await.unwrap();
+        assert!(resp.status().is_client_error(), "{uri}: {}", resp.status());
+    }
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 0, "no child for a free refusal");
+    assert!(!exceeded(&r, "alice"), "a free refusal is not charged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried() {
+    let r = rig(RigOpts { fuel_cap: Some(50_000_000), cpu_seconds: 2, ..RigOpts::default() });
+    let verb = "t1b:owned:run";
+    // Carol keeps the one slot busy with a compile that never answers.
+    let s = r.st.clone();
+    let busy = tokio::spawn(async move { deploy(&s, "carol", &wat_unique(40), Some(Duration::from_secs(30))).await.status });
+    until("carol holds the slot", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    // Bob's deadline is under the CPU limit: no slot in time, 503, free.
+    let late = deploy_at(&r.st, "bob", verb, &wat_unique(41), Some(Duration::from_millis(1500))).await;
+    assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE, "{}", late.text);
+    assert!(late.headers.contains_key(header::RETRY_AFTER), "a 503 for no slot carries Retry-After");
+    assert!(!exceeded(&r, "bob"), "contention is free: no compile ran for bob");
+    // Another principal's slot-holding does not drain bob's quota however many times he retries.
+    for i in 0..3 {
+        let again = deploy_at(&r.st, "bob", verb, &wat_unique(42 + i), Some(Duration::from_millis(1500))).await;
+        assert_eq!(again.status, StatusCode::SERVICE_UNAVAILABLE, "{}", again.text);
+    }
+    assert!(!exceeded(&r, "bob"), "retries through contention keep their fuel");
+    busy.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn t1b_u16_the_debit_never_runs_on_a_runtime_worker() {
+    // A backend whose debit blocks until a task on the SAME one-worker runtime signals it: a debit run inline
+    // on the worker could never be signalled.
+    struct Blocking {
+        signal: Arc<AtomicBool>,
+        debited: Arc<AtomicBool>,
+    }
+    impl QuotaStore for Blocking {
+        fn usage(&self, _: &str) -> (u64, u64) {
+            (0, 0)
+        }
+        fn usage_many(&self, _: &[String]) -> std::collections::HashMap<String, (u64, u64)> {
+            Default::default()
+        }
+        fn debit(&self, _: &str, _: u64) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !self.signal.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.debited.store(self.signal.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        fn reset(&self) {}
+    }
+    let (signal, debited) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let pause = HitPause::new();
+    let r = rig(RigOpts {
+        exe: counting_exe,
+        cache: true,
+        hit_pause: Some(pause.clone()),
+        backend: Some(Arc::new(Blocking { signal: signal.clone(), debited: debited.clone() })),
+        ..RigOpts::default()
+    });
+    // Warm the cache, then a hit armed by a deploy whose future is dropped after the hit's open: its charge is
+    // handed off the worker.
+    let body = wat_unique(50);
+    assert_eq!(deploy(&r.st, "alice", &body, Some(Duration::from_secs(30))).await.status, StatusCode::CREATED);
+    let before = pause.entered();
+    let st = r.st.clone();
+    let hit = tokio::spawn(async move { deploy(&st, "alice", &body, Some(Duration::from_secs(30))).await.status });
+    until("the hit was opened", Duration::from_secs(5), || pause.entered() > before).await;
+    hit.abort();
+    let _ = hit.await;
+    // This task runs on the one worker. It can only run, and so signal, if the debit is not on the worker.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    signal.store(true, Ordering::SeqCst);
+    until("the debit ended", Duration::from_secs(3), || debited.load(Ordering::SeqCst)).await;
+}
+
+// ------------------------------------------------------- negative cache and the count (U10)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_spawns_no_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = RigOpts { exe: counting_exe, cache: true, ..RigOpts::default() };
+    let body = wat::parse_str("(component (core module (func (export \"a\")) (func (export \"b\")) (func (export \"c\"))))").unwrap();
+    let mk = |limit: Option<usize>| {
+        let exec = exec_for(dir.path(), &o, limit);
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+        Arc::new(Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared")))
+    };
+    let (open, lowered) = (mk(None), mk(Some(1)));
+    assert_eq!(deploy(&open, "alice", &body, Some(Duration::from_secs(60))).await.status, StatusCode::CREATED);
+    assert_eq!(read_lines(&dir.path().join("COUNT")), 1);
+    let again = deploy(&lowered, "alice", &body, Some(Duration::from_secs(60))).await;
+    assert_eq!(again.status, StatusCode::CREATED, "a hit compiles nothing, so the lowered count does not apply: {}", again.text);
+    assert_eq!(read_lines(&dir.path().join("COUNT")), 1, "no child for a cache hit");
+}
+
+// ------------------------------------------------------------- a cache hit never blocks a worker (U20)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u20_parked_cache_hits_leave_the_runtime_free() {
+    let pause = HitPause::new();
+    let r = rig(RigOpts { exe: counting_exe, cache: true, hit_pause: Some(pause.clone()), ..RigOpts::default() });
+    let body = wat_unique(60);
+    assert_eq!(deploy(&r.st, "alice", &body, Some(Duration::from_secs(60))).await.status, StatusCode::CREATED, "warms the cache");
+    pause.hold();
+    let before = pause.entered();
+    let mut hits = Vec::new();
+    for _ in 0..4 {
+        let (st, b) = (r.st.clone(), body.clone());
+        hits.push(tokio::spawn(async move { deploy(&st, "alice", &b, Some(Duration::from_secs(60))).await.status }));
+    }
+    until("all four hits are parked", Duration::from_secs(5), || pause.entered() >= before + 4).await;
+    let start = Instant::now();
+    tokio::spawn(async {}).await.unwrap();
+    assert!(start.elapsed() < Duration::from_millis(100), "a ping on the same runtime finishes while the hits are parked: {:?}", start.elapsed());
+    pause.release();
+    for h in hits {
+        assert_eq!(h.await.unwrap(), StatusCode::CREATED);
+    }
+}
+
+// ------------------------------------------------------------------ isolation needs the cache (Q7)
+
+fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+}
+
+#[test]
+fn t1b_q7_isolation_with_the_cache_off_is_a_boot_refusal_naming_both_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("file");
+    std::fs::write(&blocked, b"x").unwrap();
+    let blocked = blocked.join("root"); // a root that cannot be created
+    let blocked_s = blocked.to_string_lossy().into_owned();
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("the cache set off", vec![("RESTACT_ISOLATION", "process"), ("RESTACT_COMPILE_CACHE_DIR", "off")]),
+        ("no HOME and no XDG_CACHE_HOME", vec![("RESTACT_ISOLATION", "process")]),
+        ("a root that cannot be created", vec![("RESTACT_ISOLATION", "process"), ("RESTACT_COMPILE_CACHE_DIR", blocked_s.as_str())]),
+    ];
+    for (what, env) in cases {
+        let e = CompileCacheConfig::resolve(lookup(&env)).err().unwrap_or_else(|| panic!("{what}: must refuse boot"));
+        assert!(e.contains("RESTACT_ISOLATION") && e.contains("RESTACT_COMPILE_CACHE_DIR"), "{what}: names both variables: {e}");
+    }
+}
+
+#[test]
+fn t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache_still_boots() {
+    assert!(CompileCacheConfig::resolve(lookup(&[("RESTACT_COMPILE_CACHE_DIR", "off")])).expect("not fatal").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cc").to_string_lossy().into_owned();
+    let on = CompileCacheConfig::resolve(lookup(&[("RESTACT_ISOLATION", "process"), ("RESTACT_COMPILE_CACHE_DIR", root.as_str())]));
+    assert!(on.expect("not fatal").is_some());
+}

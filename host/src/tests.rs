@@ -33,6 +33,7 @@ pub(crate) mod store_probe_tests;
 /// The compile child (ADR-0164): limits, driver, probe, hand-off.
 #[cfg(test)]
 pub(crate) mod compile_child_tests;
+pub(crate) mod compile_deploy_tests;
 pub(crate) mod compile_child_calibration;
 
 #[cfg(test)]
