@@ -232,6 +232,10 @@ pub(crate) mod http_verb_discovery_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_verify_deploy_tests;
 
+// The webhook verifier pipeline through the host (ADR-0161 D17 to D21).
+#[cfg(test)]
+pub(crate) mod webhook_verify_tests;
+
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
 pub(crate) mod requires_features_1159_tests;
