@@ -1163,6 +1163,7 @@ pub(crate) struct BoundSeams {
     holds: Mutex<Vec<Duration>>,
     slow: Mutex<std::collections::HashMap<SlowStep, Duration>>,
     slowest: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
+    last_pass: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
     pub(crate) skipped: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
@@ -1175,6 +1176,15 @@ impl BoundSeams {
         if d > slow.0 {
             *slow = (d, phases);
         }
+    }
+
+    /// A hold that ran a pass: its length and timed steps (the F1 figure).
+    pub(crate) fn record_pass(&self, d: Duration, phases: Vec<(&'static str, Duration)>) {
+        *self.last_pass.lock_safe() = (d, phases);
+    }
+
+    pub(crate) fn last_pass(&self) -> (Duration, Vec<(&'static str, Duration)>) {
+        self.last_pass.lock_safe().clone()
     }
 
     /// The longest no-pass hold and its timed steps, in order.

@@ -2296,7 +2296,7 @@ mod bound {
 
         // A writer parked between reserve and bulk write when the scan fails: its settle writes nothing.
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cfg = cfg_cap(tmp.path(), ROOMY);
         let parked = Arc::new(server(&cfg, &engine));
         load(&parked, &engine, &comp(0));
         let dir = fpd(&parked);
@@ -3321,15 +3321,26 @@ mod figures {
         tempfile::tempdir_in(base).unwrap()
     }
 
+    /// `Dirty` and `Writeback` from `/proc/meminfo`, in kB.
+    fn writeback() -> (u64, u64) {
+        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let kb = |key: &str| {
+            info.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0)
+        };
+        (kb("Dirty:"), kb("Writeback:"))
+    }
+
     #[test]
     #[ignore = "measures one pass over a directory filled to the 2 GiB default"]
     fn f1_one_pass_over_a_full_default_cache() {
         let engine = engine();
         let tmp = scratch();
-        let cache = server(&cfg_cap(tmp.path(), 2 << 30), &engine);
+        let cap = 2u64 << 30;
+        let cache = server(&cfg_cap(tmp.path(), cap), &engine);
         let smallest = entry_len(&engine, &comp(0));
-        let each = round_up(smallest);
-        let n = (2u64 << 30) / each;
+        // The counted size of one entry: its 4 KiB block count, or the floor of a 16,384th of the cap.
+        let each = round_up(smallest).max(round_up(cap.div_ceil(16_384)));
+        let n = cap / each;
         let dir = make_fp_dir(&cache);
         for i in 0..n {
             let p = dir.join(format!("{:064x}.cwasm", i + 1));
@@ -3337,16 +3348,24 @@ mod figures {
             aged_secs(&p, 100 + (i % 5000));
         }
         write_bound(&dir, n * each);
+        // Settle the fill's writeback first, so the pass does not pay for it.
+        let synced = std::process::Command::new("sync").arg("-f").arg(&dir).status().unwrap();
+        assert!(synced.success());
+        std::thread::sleep(Duration::from_secs(20));
+        let before = writeback();
         let w = comp(7);
         let path = path_of(&dir, &w);
         let started = std::time::Instant::now();
         cache.store(&path, &sha_hex(&w), &vec![1u8; smallest as usize], &StoreCtx::call(Seen::Miss));
         let took = started.elapsed();
+        let after = writeback();
+        let (hold, phases) = cache.bound_seams().last_pass();
         eprintln!(
-            "F1: smallest sealed entry {smallest} bytes ({each} counted), {n} entries filled; one pass ({} evicted) took {took:?}",
+            "F1: smallest sealed entry {smallest} bytes ({each} counted), {n} entries filled; one store ({} evicted) took {took:?}; the pass held the lock {hold:?}: {phases:?}; Dirty/Writeback kB before {before:?} after {after:?}",
             cache.stats().evicted
         );
         assert_eq!(cache.stats().passes, 1);
+        assert_eq!(cache.stats().evicted, 4097, "a store that needs room evicts a quarter of 16,384, plus one");
     }
 
     #[test]
