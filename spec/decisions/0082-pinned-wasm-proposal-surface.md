@@ -2,7 +2,7 @@
 status: accepted
 summary: >-
   The engine config pins six wasm proposals off (gc, function-references, exception-handling,
-  wide-arithmetic, component-model-async, threads); an upload using one is refused invalid-component (400).
+  wide-arithmetic, component-model-async, threads) and GC reference types (externref); an upload using one is refused invalid-component (400).
   New proposals enter by an ADR plus a config flip, never by a wasmtime dependency bump.
 ---
 # ADR-0082 — The accepted wasm proposal surface is pinned, not inherited
@@ -33,11 +33,13 @@ fails only later, at instantiation or call time, with a much less accountable er
 
 **Pin the accepted wasm proposal surface explicitly in the engine config.** The host disables the
 six proposals it has not decided to support (`wasm_gc`, `wasm_function_references`,
-`wasm_exceptions`, `wasm_wide_arithmetic`, `wasm_component_model_async`, `wasm_threads`):
+`wasm_exceptions`, `wasm_wide_arithmetic`, `wasm_component_model_async`, `wasm_threads`) and GC reference
+types (`gc_support`):
 
 ~~~rust
 config.wasm_gc(false);
 config.wasm_function_references(false); // gc's prerequisite; its own default — both are pinned
+config.gc_support(false);                 // externref; see the amendment of 2026-11-12
 config.wasm_exceptions(false);
 config.wasm_wide_arithmetic(false);      // on by default since wasmtime 49
 config.wasm_component_model_async(false); // the host's linker/bindgen are fully synchronous
@@ -54,9 +56,9 @@ change this host's accepted surface.
 ## Consequences
 
 - A hostile or merely modern upload using GC, typed function references, exceptions, wide
-  arithmetic, shared memories or atomics, or an async-lifted component gets a clean `invalid-component` deploy refusal, not a novel runtime
+  arithmetic, shared memories or atomics, GC reference types (`externref`), or an async-lifted component gets a clean `invalid-component` deploy refusal, not a novel runtime
   surface. Pinned by the in-crate probe test (`wasm_proposal_surface_is_pinned`, one WAT-built
-  probe component per pinned-off core proposal; `wasm_threads_tests.rs` for threads) and a black-box spike-smoke check (an embedded base64 GC probe → 400
+  probe component per pinned-off core proposal; `wasm_threads_tests.rs` for threads) and a black-box spike-smoke check (an embedded base64 GC probe and an `externref` probe → 400
   `invalid-component`).
 - The guest toolchains this project supports (Rust `wasm32-wasip2`, the QuickJS and monty runner
   components) emit none of the pinned-off features; nothing deployable today is affected.
@@ -64,9 +66,14 @@ change this host's accepted surface.
   wasm-gc) will get the 400 up front; the unlock is a deliberate ADR, which is the point.
 - The pin lists proposals *newly enabled since the surface was last reviewed*; long-stable defaults
   the deployed corpus relies on (reference types, bulk memory, SIMD, multi-value) stay at wasmtime's
-  defaults. If a later review wants a fully-enumerated allowlist instead, that is an extension of
+  defaults, apart from `externref` (see the amendment of 2026-11-12): funcref tables and `ref.func`
+  stay on. If a later review wants a fully-enumerated allowlist instead, that is an extension of
   this decision, not a reversal.
 
 ## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off
 
 Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinned off. Components cannot spawn threads today, so it adds no capability, and a shared memory grows outside the per-store memory accounting. Re-enabling it needs an ADR that brings per-thread CPU and memory accounting.
+
+## Amendment (2026-11-12): GC reference types
+
+Accepted by Chris Byrd. GC reference types (`externref`) are refused at deploy as `invalid-component`. Instantiating a component that uses them sets up a GC store, which takes a second memory slot from the pool and makes the collector's paths reachable by an upload. No component toolchain needs them: the canonical ABI never lowers a WIT type to a reference type. The `gc*` Cargo features stay compiled in: removing them would amend ADR-0119 D1 and gain nothing. The engine fingerprint changes with the setting, so cached compiled entries recompile once.
