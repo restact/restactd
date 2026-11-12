@@ -1,5 +1,6 @@
 //! The serve loop: boot wiring, listeners, background tasks and graceful shutdown.
 
+use crate::server::listen;
 use crate::*;
 
 /// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
@@ -333,6 +334,15 @@ pub(crate) async fn serve(
             return Err(BootError::refused(line));
         }
     };
+    // ADR-0161 D1: the replay guard must outlive a restart, so verification is offered only on a store that keeps identities.
+    if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) && data_dir.is_none() && !(cfg!(feature = "postgres") && pg_url.is_some()) {
+        let msg = format!(
+            "{} needs a durable store to keep accepted deliveries across restarts: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL), or turn it off",
+            crate::http_verb::ENV_WEBHOOK
+        );
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+        return Err(BootError::refused(msg));
+    }
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -670,13 +680,54 @@ pub(crate) async fn serve(
     // `egress` was computed earlier (moved up, see the comment there)
     // so it could be wired into `wexec` before the executor moved into the
     // `Executor` arc; used here unchanged for the `AppState` field below.
-    // 0 = unbounded — the reset quiesce skips permit acquisition.
-    let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
-    // restact#1026: junk in either per-principal cap refuses boot.
-    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| {
+    let boot_fatal = |e: String| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         BootError::refused(e)
-    })?;
+    };
+    let boot_u64 = |key: &str, default: u64| env_u64_strict(key, default).map_err(boot_fatal);
+    let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
+    // 0 = unbounded — the reset quiesce skips permit acquisition.
+    let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
+    let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
+    let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
+    let body_budget = body_budget::from_env().map_err(boot_fatal)?;
+    match &body_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: {} bytes", b.cap());
+            if request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_REQUEST_TIMEOUT_MS=0 turns the body deadline off; a client that stops sending mid-body keeps its share of RESTACT_MAX_INFLIGHT_BODY_BYTES until it disconnects");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_BODY_BYTES is off; buffered request bodies are bounded only by RESTACT_MAX_INFLIGHT and RESTACT_REQUEST_TIMEOUT_MS, and by nothing when either is 0");
+        }
+    }
+    let response_budget = response_budget::from_env().map_err(boot_fatal)?;
+    match &response_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: {} bytes", b.cap_bytes());
+            if max_inflight == 0 || request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT=0 or RESTACT_REQUEST_TIMEOUT_MS=0 leaves the wait unbounded; an unsafe request whose response does not fit waits without a bound");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_RESPONSE_BYTES is off; response bodies held for slow readers are bounded only by RESTACT_MAX_CONNECTIONS times the largest response");
+        }
+    }
+    let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
+    // restact#1026: junk in either per-principal cap refuses boot.
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
+    // before the listener binds.
+    let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
+        0 => 0,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
+    let probe_send_buffer = conn_limits.send_buffer;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -741,7 +792,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone())),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
@@ -750,6 +801,9 @@ pub(crate) async fn serve(
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
         principal_inflight: Arc::new(principal_inflight),
+        body_budget,
+        response_budget,
+        ready_ping: Default::default(),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -839,6 +893,12 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
+    // Both read before `state` moves: the slot step classifies under the router's own delegation
+    // answer, and the shares take the budget the state holds.
+    let grants_live = grants::delegation_live(&state);
+    let slot_state = state.clone();
+    log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
+    let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -851,18 +911,18 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers) {
+    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers);
+    let cors_on = cors.is_some();
+    let app = if let Some(cors) = cors {
         app.layer(cors)
     } else {
         app
     };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // applied outside the timeout so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
-    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
-    let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
         // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
         // subscribe (a bare-object GET with Accept: text/event-stream, ADR-0039) is
@@ -954,10 +1014,17 @@ pub(crate) async fn serve(
         app
     };
     let app = if max_inflight > 0 {
-        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
+        app.layer(server::inflight::layer(
+            slot_state,
+            server::inflight::InflightLimits { permits: max_inflight, anonymous: anonymous_slots, cors: cors_on },
+            grants_live,
+        ))
     } else {
         app
     };
+    // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
+    // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
+    let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
@@ -997,6 +1064,19 @@ pub(crate) async fn serve(
     // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
     // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // A bind failure refuses to start, like the main bind. Bound before serving so a taken port is
+    // found at boot.
+    let probe_listener = match probe_addr {
+        Some(a) => match tokio::net::TcpListener::bind(a).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let line = format!("RESTACT_PROBE_BIND {a} could not be bound: {e}; refusing to start");
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+                return Err(BootError::refused(line));
+            }
+        },
+        None => None,
+    };
     // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
     // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
     // (`restactd audit ancestry`) lists the pairs.
@@ -1022,25 +1102,41 @@ pub(crate) async fn serve(
     // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
     // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
     let stopping_lock = data_dir_lock.clone();
-    // Connect info: the delegation token endpoints rate-limit per source address
-    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    axum::serve(
+    // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
+    // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let main_loop = listen::serve_with_limits(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        app,
+        conn_limits,
+        Arc::new(listen::ConnStats::default()),
+        listen::when_stopped(stop_tx.subscribe()),
+    );
+    let probe_loop = match (probe_listener, probe_app) {
+        (Some(l), Some(app)) => Some(listen::serve_with_limits(
+            l,
+            app,
+            listen::probe_limits(probe_send_buffer),
+            Arc::new(listen::ConnStats::default()),
+            listen::when_stopped(stop_tx.subscribe()),
+        )),
+        _ => None,
+    };
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
-        .await?;
+    .await;
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
-    Ok(())
+    match ended.faulted {
+        Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
+        None => Ok(()),
+    }
 }
 
 /// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
@@ -1055,7 +1151,18 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             return Err(BootError::refused(e));
         }
     };
-    let exe = child_exe.unwrap_or_else(ChildConfig::current_exe);
+    // A named binary is resolved once, so the probe and every spawn run the file the probe checked.
+    let exe = match child_exe {
+        Some(p) => match std::fs::canonicalize(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                let text = format!("HostBuilder::compile_child_exe {}: {e}", p.display());
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
+        None => ChildConfig::current_exe(),
+    };
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();
     let platform = boot::Platform::current();
@@ -1087,7 +1194,11 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
     if !oom_applied {
         tracing::warn!(target: TARGET, "warning: the compile child could not lower its oom_score_adj; an out-of-memory kill may pick the host before a compile");
     }
-    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
+    // The strict reader the rest of boot uses, so a malformed value refuses here with the same line.
+    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", 60_000).map_err(|e| {
+        tracing::error!(target: TARGET, "fatal: {e}");
+        BootError::refused(e)
+    })?;
     if request_timeout_ms > 0 && request_timeout_ms < u64::from(limits.cpu_seconds) * 1000 {
         tracing::warn!(
             target: TARGET,
@@ -1128,4 +1239,29 @@ async fn shutdown_signal() {
         target: telemetry::facade::TARGET_LIFECYCLE,
         "shutdown signal received; draining in-flight requests"
     );
+}
+
+#[cfg(test)]
+pub(crate) use super::listen::apply_send_buffer;
+
+/// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
+fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {
+    let line = if !authenticated {
+        "anonymous shares: inactive (no authentication configured)".to_string()
+    } else {
+        let requests = match (slots, permits) {
+            (_, 0) => "inactive".to_string(),
+            (Some(n), p) => format!("{n} of {p} requests"),
+            (None, _) => "off".to_string(),
+        };
+        let bytes = match budget {
+            None => "inactive".to_string(),
+            Some(b) => match b.share_cap() {
+                Some(n) => format!("{n} of {} request-body bytes", b.cap()),
+                None => "off".to_string(),
+            },
+        };
+        format!("anonymous shares: {requests}; {bytes}")
+    };
+    tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
 }

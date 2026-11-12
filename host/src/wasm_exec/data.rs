@@ -93,7 +93,8 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> Option<crate::store::Attrs> {
-        self.ctx.read_object(object_path, principal)
+        // The public accessor has no error channel, so a store fault reads as absent here.
+        self.ctx.read_object_checked(object_path, principal).ok().flatten()
     }
 
     /// Every client-addressable object path that has stored data, sorted (ADR-0028).
@@ -1539,18 +1540,8 @@ impl ExecCtx {
     /// never-created path (the `attrs.is_empty()` guard), so the data plane agrees
     /// with the `GET /v1` listing on what exists.
     ///
-    /// Lossy by signature: a store fault is logged and reads as `None`. A caller that must tell a
-    /// fault from "absent" uses [`read_object_checked`](Self::read_object_checked) (restact#1011).
-    pub(crate) fn read_object(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<crate::store::Attrs> {
-        self.read_object_checked(object_path, principal).ok().flatten()
-    }
-
-    /// [`read_object`](Self::read_object) that reports a store fault: `Err` is `Unavailable`
-    /// (503), never "absent". Absent and read-denied are `Ok(None)`.
+    /// `Err` is a store fault (`Unavailable`, 503), never "absent": absent and read-denied are
+    /// `Ok(None)`.
     pub(crate) fn read_object_checked(
         &self,
         object_path: &str,
@@ -1647,7 +1638,7 @@ impl ExecCtx {
         Ok(None)
     }
 
-    /// The read-ACL filter core of [`read_object`](Self::read_object), operating on
+    /// The read-ACL filter core of [`read_object_checked`](Self::read_object_checked), operating on
     /// an ALREADY-LOADED attribute map — so a caller that has the attrs in hand (the
     /// `query_objects` candidate rows) filters without a second `get_attrs`. The
     /// caller must have confirmed `object_path` is addressable; the same
@@ -3593,19 +3584,19 @@ impl ExecCtx {
     }
 
     /// The caller-readable map and its tag from ONE `get_attrs` snapshot (ADR-0148 D6).
-    pub(crate) fn read_object_tagged(
+    pub(crate) fn read_object_tagged_checked(
         &self,
         object_path: &str,
         principal: &Principal,
-    ) -> Option<(crate::store::Attrs, String)> {
+    ) -> std::result::Result<Option<(crate::store::Attrs, String)>, InvokeError> {
         if !is_addressable_object_path(object_path) {
-            return None;
+            return Ok(None);
         }
-        let attrs = self.store.get_attrs(object_path).unwrap_or_default();
-        self.read_object_tagged_from(object_path, &attrs, principal).ok().flatten()
+        let attrs = self.store.get_attrs(object_path).map_err(|e| store_fault(object_path, "read", &e))?;
+        self.read_object_tagged_from(object_path, &attrs, principal)
     }
 
-    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged`
+    /// The ONE tag computation, behind `object_get_repr`, `current_etag` and `read_object_tagged_checked`
     /// (ADR-0148 D1/D2). The basis is the caller-readable map (the same read gate for JSON and
     /// binary), plus `$blob`/`$blob-type` for a binary value, plus the object's own stored
     /// `$owner` and `$policy`, verbatim. Reserved names never appear in a readable map, so the
@@ -6202,11 +6193,11 @@ mod tests {
 
     /// The object's current tag (ADR-0148 D6), from one snapshot with the readable map.
     fn etag_of(exec: &WasmtimeExecutor, path: &str, who: &Principal) -> String {
-        exec.ctx().read_object_tagged(path, who).map(|(_, tag)| tag).expect("a readable object")
+        exec.ctx().read_object_tagged_checked(path, who).expect("no fault").map(|(_, tag)| tag).expect("a readable object")
     }
 
     /// A blob object that later gains a JSON member keeps a blob-basis tag, so the tag
-    /// `read_object_tagged` returns is the one `GET` serves and a ledger `IfMatch` commits.
+    /// `read_object_tagged_checked` returns is the one `GET` serves and a ledger `IfMatch` commits.
     #[test]
     fn read_object_tagged_on_a_blob_object_matches_the_get_tag_and_satisfies_if_match() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -6216,7 +6207,7 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("note".to_string(), serde_json::Value::from("x".to_string()));
         exec.object_put("bl/1", &anon, m, None).expect("member put onto the blob object");
-        let (_, tag) = exec.ctx().read_object_tagged("bl/1", &anon).expect("readable");
+        let (_, tag) = exec.ctx().read_object_tagged_checked("bl/1", &anon).expect("no fault").expect("readable");
         match crate::Executor::object_get_repr(&exec, "bl/1", &anon) {
             crate::executors::ObjectRepr::Binary { etag, .. } => assert_eq!(tag, etag),
             _ => panic!("expected the binary representation"),
@@ -7134,7 +7125,7 @@ mod tests {
                 let who = Principal::anonymous();
                 for _ in 0..PER_WRITER {
                     loop {
-                        let (cur, tag) = exec.ctx().read_object_tagged("ctr/1", &who).expect("readable");
+                        let (cur, tag) = exec.ctx().read_object_tagged_checked("ctr/1", &who).expect("no fault").expect("readable");
                         let n: u64 = cur.str_of("n").unwrap().parse().unwrap();
                         let mut next = BTreeMap::new();
                         next.insert("n".to_string(), serde_json::Value::from((n + 1).to_string()));
@@ -8064,6 +8055,7 @@ mod tests {
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
             late: None,
+            trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");

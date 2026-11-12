@@ -176,6 +176,9 @@ pub(crate) fn mk_state_bound(
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -620,6 +623,9 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -12924,6 +12930,9 @@ fn oidc_state() -> Arc<AppState> {
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -15642,6 +15651,30 @@ impl crate::shared_state::SharedState for ListFailsShared {
     }
     fn reset(&self) {
         self.0.reset()
+    }
+    fn webhook_claim(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        owner: &crate::webhook_replay::OwnerTag,
+        retention: crate::webhook_replay::Retention,
+    ) -> crate::webhook_replay::WebhookClaim {
+        self.0.webhook_claim(id, owner, retention)
+    }
+    fn webhook_start(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> crate::webhook_replay::WebhookStart {
+        self.0.webhook_start(id, token)
+    }
+    fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_accept(id, token)
+    }
+    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_release(id, token)
+    }
+    fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
+        self.0.webhook_replay_fill(owner)
     }
 }
 
@@ -28131,7 +28164,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7);
+        st.event_bus.signal_gap(7, 0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28154,7 +28187,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4);
+        st.event_bus.signal_gap(4, 0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28173,7 +28206,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5);
+        st.event_bus.signal_gap(5, 0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"
@@ -30985,11 +31018,11 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     let (s, h, b) = adv_deploy(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(adv_warn(&h).as_deref(), Some(ADV_INSTANCE_GET), "born-private get must warn");
-    // The 201 body is unchanged: no new member.
+    // The advisory is a header, not a body member: the body is the deploy's own members.
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["imports", "kind", "sha256", "verb"], "{b}");
+    assert_eq!(keys, ["imports", "kind", "sha256", "verb", "warnings"], "{b}");
     assert!(h.get(header::LOCATION).is_some());
 
     // Control: exec=public admits everyone the object read admits.

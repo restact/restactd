@@ -228,6 +228,14 @@ pub fn unb64(s: &str) -> Vec<u8> {
 /// composition tree's per-hop wall-clock budgets add up. Override with
 /// `RESTACT_WORKER_TIMEOUT_MS`.
 const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
+/// `RESTACT_WORKER_TIMEOUT_MS`, or the default when unset, unparsable or zero.
+pub(crate) fn worker_timeout_ms_from_env() -> u64 {
+    std::env::var("RESTACT_WORKER_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS)
+}
 /// Poll interval while waiting for the worker to exit.
 const WORKER_POLL_MS: u64 = 5;
 
@@ -304,11 +312,7 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 
 impl ProcessExecutor {
     pub fn new(inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
-        let worker_timeout_ms = std::env::var("RESTACT_WORKER_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
+        let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
         // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
@@ -390,6 +394,10 @@ impl ProcessExecutor {
         // The WASI and table caps are handed over resolved, like the object cap below.
         for (k, v) in self.inner.wasi_limits().as_env() {
             cmd.env(k, v);
+        }
+        #[cfg(test)]
+        if self.inner.atomic_invocation() {
+            cmd.env("RESTACT_CONSISTENCY", "atomic-invocation");
         }
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
@@ -1134,9 +1142,6 @@ impl Executor for ProcessExecutor {
     }
     fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
         self.inner.compile_scheduler()
-    }
-    fn compile_parallel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        Some(self.inner.compile_parallel_flag())
     }
     fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         self.inner.plan_policy_digest(route)
@@ -4095,7 +4100,7 @@ mod tests {
 
     /// Every event a live receiver holds right now, as `(seq, name)`.
     #[cfg(unix)]
-    fn drain_rx(rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>) -> Vec<(u64, String)> {
+    fn drain_rx(rx: &mut crate::events::LiveReceiver) -> Vec<(u64, String)> {
         let mut out = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             out.push((ev.seq, ev.name));

@@ -272,6 +272,7 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
                     ("If-Match", etag),
                 ],
                 body: Some(body),
+                ..Default::default()
             },
         )
         .await
@@ -319,7 +320,7 @@ async fn admin_post(
     };
     let reply = cx
         .client
-        .request("POST", path, Opts { headers, body })
+        .request("POST", path, Opts { headers, body, ..Default::default() })
         .await?;
     Ok((reply.status, reply_json(&reply.body, reply.status)))
 }

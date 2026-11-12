@@ -78,6 +78,8 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
+    /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
+    pub http: Option<crate::http_verb::HttpDecl>,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -314,11 +316,6 @@ pub(crate) trait Executor: Send + Sync {
 
     /// The compile scheduler, when compiles run in a child (ADR-0164). `None` compiles in this process.
     fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
-        None
-    }
-
-    /// The flag that lets a compile child use all its threads, for the boot and reseed budget (ADR-0164 D3).
-    fn compile_parallel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }
 

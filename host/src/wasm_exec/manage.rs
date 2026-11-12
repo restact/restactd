@@ -36,6 +36,7 @@ impl WasmtimeExecutor {
             policy: dv.policy.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
+            http: dv.http.clone(),
         })
     }
 
@@ -307,6 +308,22 @@ impl WasmtimeExecutor {
             http: dv.http.clone(),
             stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
         };
+        // The plan found the record's own code gone. If the record is unchanged and a fresh read still shows the
+        // bytes gone or failing verification, that is stored-code loss, which is ADR-0089 D7's 409 and never clears
+        // on retry. A changed record is a real race and any other read error is a fault the client may retry: both
+        // are the 503 below.
+        if hint.as_ref().and_then(PreparedReplace::recheck_sha256) == Some(dv.sha256.as_str())
+            && match self.store.get_blob(&dv.sha256) {
+                Ok(None) => true,
+                Err(e) => crate::store::is_blob_integrity_fault(&e),
+                Ok(Some(_)) => false,
+            }
+        {
+            return Some(Err(DeployError::Conflict(format!(
+                "code blob '{}' is missing or failed content-address verification (that version's bytes are gone)",
+                dv.sha256
+            ))));
+        }
         if let Some(h) = hint.filter(PreparedReplace::planned) {
             let prepared = match self.prepared_for_stored(route, &dv.sha256, &opts, h) {
                 Ok(p) => p,

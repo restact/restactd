@@ -517,6 +517,32 @@ pub(crate) enum CompileMode {
     Child(ChildConfig),
 }
 
+thread_local! {
+    static RESEED_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The reseed's compiles run at the parallel thread count (ADR-0164 D3). The setting belongs to the reseed's own
+/// thread, so a request's compile during a reset keeps the default one thread.
+pub(crate) struct ReseedThreads(());
+
+impl ReseedThreads {
+    pub(crate) fn set() -> Self {
+        RESEED_THREADS.with(|c| c.set(true));
+        ReseedThreads(())
+    }
+}
+
+impl Drop for ReseedThreads {
+    fn drop(&mut self) {
+        RESEED_THREADS.with(|c| c.set(false));
+    }
+}
+
+/// Whether the calling thread is the reseed's.
+pub(crate) fn reseed_threads_active() -> bool {
+    RESEED_THREADS.with(std::cell::Cell::get)
+}
+
 impl CompileMode {
     /// The same mode with the child's compile threads set (a boot compile may use them).
     pub(crate) fn with_parallel(&self, parallel: bool) -> CompileMode {

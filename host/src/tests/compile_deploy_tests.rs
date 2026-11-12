@@ -1291,6 +1291,80 @@ async fn gone_blob_is_409(cache: bool) {
     assert_eq!(r.sched.running(), 0, "nothing is left running");
 }
 
+/// A policy write on a verb whose own code blob is gone, with the record unchanged, is D7's 409 and not the
+/// race 503: a retry cannot bring the blob back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_record_is_409() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(267), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    fs.hide_blob(&crate::store::sha256_hex(&wat_unique(267)));
+    for attempt in 1..=2 {
+        let reply = write(&r.st, "alice", Write::Policy, &verb, 0, 0, Some(Duration::from_secs(60))).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "attempt {attempt}: stored-code loss is D7's 409: {}", reply.text);
+        assert!(!reply.headers.contains_key(header::RETRY_AFTER), "attempt {attempt}: a 409 does not invite a retry");
+        assert!(!reply.text.contains("retry"), "attempt {attempt}: no retry wording: {}", reply.text);
+    }
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
+}
+
+/// The other side of the unchanged-record test: the plan found the code gone, but the record changed before
+/// the grant, so this is the write's race (503 with Retry-After) and not stored-code loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_the_race_503() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(296), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
+    let (st, v) = (r.st.clone(), verb.clone());
+    let pending = tokio::spawn(async move { write(&st, "alice", Write::Policy, &v, 0, 0, Some(Duration::from_secs(60))).await });
+    until("the policy write waits in the scheduler", Duration::from_secs(4), || r.sched.waiting() == 1).await;
+    fs.hide_blob(&crate::store::sha256_hex(&wat_unique(296)));
+    r.st.exec.replace_code(&verb, &wat_unique(297), None, None, None).expect("verb exists").expect("the direct replace");
+    // The new code is unreadable too, so only the planned-sha comparison tells this race from stored-code loss.
+    fs.hide_blob(&crate::store::sha256_hex(&wat_unique(297)));
+    drop(held);
+    let reply = pending.await.unwrap();
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "a changed record is a race, not stored-code loss: {}", reply.text);
+    assert!(reply.headers.contains_key(header::RETRY_AFTER), "a race 503 carries Retry-After");
+    assert!(reply.text.contains("the verb changed while this write was being prepared; retry"), "{}", reply.text);
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
+}
+
+/// A store read that errors is a fault the client may retry, so it is the 503 and not D7's 409, which is for a
+/// successful read that shows the bytes gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_is_503() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(298), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    fs.fail_get_blob(&crate::store::sha256_hex(&wat_unique(298)));
+    let reply = write(&r.st, "alice", Write::Policy, &verb, 0, 0, Some(Duration::from_secs(60))).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "a failed read is not stored-code loss: {}", reply.text);
+    assert!(reply.headers.contains_key(header::RETRY_AFTER), "a retryable fault carries Retry-After");
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
+    fs.heal();
+}
+
+/// Bytes that fail content-address verification are bytes gone (ADR-0089 D7): the 409, with no retry invited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged_record_is_409() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(299), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    fs.corrupt_get_blob(&crate::store::sha256_hex(&wat_unique(299)));
+    for attempt in 1..=2 {
+        let reply = write(&r.st, "alice", Write::Policy, &verb, 0, 0, Some(Duration::from_secs(60))).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "attempt {attempt}: corrupt bytes are gone: {}", reply.text);
+        assert!(!reply.headers.contains_key(header::RETRY_AFTER), "attempt {attempt}: a 409 does not invite a retry");
+    }
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache() {
     gone_blob_is_409(false).await;

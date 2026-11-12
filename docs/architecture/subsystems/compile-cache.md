@@ -23,8 +23,8 @@ fingerprint, the SHA-256 of the component bytes and the artifact. The fingerprin
 hash plus the dense-image guarantee, which changes the artifact but sits outside that hash. `reseal` re-tags an
 entry under a second key in place, and only after the first tag verified.
 
-**The compile child.** A compile in a serving host runs in a re-executed copy of the binary
-(`compile_child.rs`, entered first in `run()` when `RESTACT_COMPILE_CHILD` is set). The child sets its own limits
+**The compile child.** A compile in a serving host runs in a re-executed copy of the binary (the running binary, or the one an embedder
+names with `HostBuilder::compile_child_exe`; `compile_child.rs`, entered first in `run()` when `RESTACT_COMPILE_CHILD` is set). The child sets its own limits
 before it reads the module: parent-death signal, first place for the OOM killer, `RLIMIT_DATA` as the memory
 ceiling, `RLIMIT_CPU`, no core dump, not dumpable. It runs the function count, compiles, refuses an artifact over
 the 64 MiB entry cap, seals under a key made for that one compile and writes one frame. The parent reads the

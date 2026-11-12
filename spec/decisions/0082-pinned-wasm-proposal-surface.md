@@ -8,6 +8,8 @@ summary: >-
 ---
 # ADR-0082 — The accepted wasm proposal surface is pinned, not inherited
 
+**Amended by [ADR-0164](0164-compile-child-process-ceiling.md) (2026-11-11):** the compiled-unit cap stays as an early refusal but is not a memory bound; the count runs in the compile child, and the child's memory and CPU ceiling is the bound.
+
 ## Context
 
 The reference host's engine configuration (`host/src/wasm_exec/lifecycle.rs`) set three options —

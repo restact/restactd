@@ -288,9 +288,9 @@ enum ReplaceKind {
     NoPlan,
     /// A rollback the plan found no component for. A component target compiles nothing at the commit.
     Unplanned,
-    /// The stored code the plan named was gone once the slot was held. The commit re-checks the history and
-    /// the blob and compiles nothing.
-    Recheck,
+    /// The stored code the plan named (this sha256) was gone once the slot was held. The commit re-checks the
+    /// history and the blob and compiles nothing.
+    Recheck { sha256: String },
 }
 
 /// The answer for a write whose carried result does not fit the verb as the commit finds it. The retry
@@ -319,8 +319,16 @@ impl PreparedReplace {
     }
 
     /// The plan's stored code was gone at the grant; the commit decides what that means.
-    pub(crate) fn recheck() -> Self {
-        PreparedReplace(ReplaceKind::Recheck)
+    pub(crate) fn recheck(sha256: String) -> Self {
+        PreparedReplace(ReplaceKind::Recheck { sha256 })
+    }
+
+    /// The sha256 of the stored code whose bytes were gone at the plan's grant, for a re-check hint.
+    pub(crate) fn recheck_sha256(&self) -> Option<&str> {
+        match &self.0 {
+            ReplaceKind::Recheck { sha256 } => Some(sha256),
+            _ => None,
+        }
     }
 }
 
@@ -406,7 +414,7 @@ impl WasmtimeExecutor {
                 }
                 self.prepare_wasm_with(route, bytes, opts, Some(outcome?))
             }
-            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck)) if want_wasm => {
+            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck { .. })) if want_wasm => {
                 Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()))
             }
             _ => self.prepare_deploy(route, bytes, want_wasm, opts),
@@ -655,6 +663,8 @@ impl WasmtimeExecutor {
         // `Function` kind can never reach this with `declares_llm(&imports)`
         // true.
         let granted_llm = declares_llm(&imports) && grant_llm;
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -958,11 +968,6 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // Store the source (content-addressed); the executable is the shared
-        // runner, already in the blob store + pre-cache.
-        let source_sha = sha256_hex(source);
-        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
-
         // Grants are computed against the RUNNER's imports (its world is the
         // superset); a grant only ever withholds a declared capability, and the
         // host still enforces allowed_calls + ACLs per verb at runtime.
@@ -982,6 +987,13 @@ impl WasmtimeExecutor {
         // upload handler, bootstrap seeding), so a policy or code re-save carries
         // the stored grant through.
         let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
+
+        // Store the source (content-addressed) only once the record is accepted; the
+        // executable is the shared runner, already in the blob store + pre-cache.
+        let source_sha = sha256_hex(source);
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior

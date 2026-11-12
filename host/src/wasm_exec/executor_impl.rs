@@ -188,9 +188,6 @@ impl Executor for WasmtimeExecutor {
     fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
         self.ctx.compile_sched.clone()
     }
-    fn compile_parallel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        Some(WasmtimeExecutor::compile_parallel_flag(self))
-    }
     fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         WasmtimeExecutor::plan_policy_digest(self, route)
     }

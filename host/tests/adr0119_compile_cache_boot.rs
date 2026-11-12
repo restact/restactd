@@ -4,8 +4,8 @@
 //! - an operator key file that is missing or the wrong size refuses boot (D3), naming the variable;
 //! - a cache root that fails the D2 checks does NOT stop the host: it serves with the disk cache off
 //!   and says so on stderr (an optimization must not become a denial-of-service lever);
-//! - no `HOME`/`XDG_CACHE_HOME` and no `RESTACT_COMPILE_CACHE_DIR`: boots, warns once, names the
-//!   variable that fixes it, under both executor backends;
+//! - no `HOME`/`XDG_CACHE_HOME` and no `RESTACT_COMPILE_CACHE_DIR`: in process it boots, warns once and names
+//!   the variable that fixes it; under process isolation the cache is the compile hand-off, so boot is refused;
 //! - a healthy boot with the JS runner present writes sealed entries under the configured root and
 //!   never lets `$HOME/.config/wasmtime/config.toml` redirect compiled code (D1);
 //! - the boot sweep (D6) removes a stale foreign fingerprint directory.
@@ -222,7 +222,7 @@ fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
 }
 
 #[test]
-fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() {
+fn no_home_or_xdg_warns_in_process_and_refuses_under_isolation() {
     for isolation in ["inprocess", "process"] {
         let data = private_tempdir::private_tempdir();
         let mut env: Vec<(&str, &str)> = Vec::new();

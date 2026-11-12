@@ -18,16 +18,16 @@ pub(crate) struct UploadParams {
     kind: Option<String>,
     /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
     exec: Option<String>,
-    /// Capability grant: `deny` withholds the compose capability even if the
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the compose capability even if the
     /// component imports it (E-3 attenuation). Default: grant what's declared.
     compose: Option<String>,
-    /// Capability grant: `deny` withholds the object-data capability even if the
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the object-data capability even if the
     /// component imports it (ADR-0023). Default: grant what's declared.
     object: Option<String>,
-    /// Capability grant: `deny` withholds the event-publish capability even if the
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the event-publish capability even if the
     /// component imports it (ADR-0030). Default: grant what's declared.
     event: Option<String>,
-    /// Capability grant: `deny` withholds the `llm` typed-connector capability
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the `llm` typed-connector capability
     /// even if the component imports it (ADR-0095). Default: grant what's
     /// declared — but D4's deploy-time purity check runs first, so a
     /// `function` that imports `llm` is refused regardless of this param.
@@ -95,7 +95,19 @@ const WEBHOOK_PARAMS: [&str; 2] = ["verify", "verify_secret"];
 pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -> Response {
     let name = keys.iter().filter(|k| !known.contains(k)).min().copied().unwrap_or("");
     let esc: String = name.chars().flat_map(char::escape_default).take(64).collect();
-    let detail = if known.is_empty() {
+    // An empty `known` is an upload that takes no parameters at all, so no switch is to blame.
+    let needs = if known.is_empty() {
+        None
+    } else if HTTP_PARAMS.contains(&name) {
+        Some(crate::http_verb::TOKEN_HANDLERS)
+    } else if WEBHOOK_PARAMS.contains(&name) {
+        Some(crate::http_verb::TOKEN_WEBHOOK)
+    } else {
+        None
+    };
+    let detail = if let Some(token) = needs {
+        format!("unknown deploy parameter '{esc}': it needs the feature '{token}', which this server does not advertise")
+    } else if known.is_empty() {
         format!("unknown parameter '{esc}'; this upload takes no parameters")
     } else {
         format!("unknown deploy parameter '{esc}'; the parameters are {}", known.join(", "))
@@ -245,22 +257,24 @@ fn strict_decode_all(raw_query: Option<&str>, name: &str) -> Result<Vec<String>,
     Ok(out)
 }
 
-/// The HTTP deploy parameters (ADR-0161 D4-D6). Without `verb-http-handler` the parameter list
-/// has none of them, so the strict check has already refused any; `None` declares no HTTP verb.
-fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<Option<crate::http_verb::HttpDecl>, Box<Response>> {
+/// What the HTTP deploy parameters declare: the declaration (without `verify`, which the deployment
+/// resolves against the stored record) and what `verify` asks for.
+struct HttpParams {
+    decl: Option<crate::http_verb::HttpDecl>,
+    verify: crate::http_verb::VerifyParam,
+}
+
+/// The HTTP deploy parameters (ADR-0161 D4-D6, D22). Without `verb-http-handler` the parameter list
+/// has none of them, so the strict check has already refused any; the same holds for `verify` and
+/// `verify_secret` without `webhook-verification`.
+fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str) -> Result<HttpParams, Box<Response>> {
     let bad = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb));
-    let Some(cfg) = &state.http_verbs else { return Ok(None) };
+    let none = HttpParams { decl: None, verify: crate::http_verb::VerifyParam::Absent };
+    let Some(cfg) = &state.http_verbs else { return Ok(none) };
     let first = |name: &str| -> Result<Option<String>, Box<Response>> {
         let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
         Ok(all.into_iter().next())
     };
-    // Deploy-time verification is not built here; refuse rather than deploy a receiver that
-    // would run unverified.
-    for name in WEBHOOK_PARAMS {
-        if !strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?.is_empty() {
-            return Err(bad(format!("{name} is not supported by this server")));
-        }
-    }
     let p = crate::http_verb::DeclParams {
         http: first("http")?,
         request_headers: first("request_headers")?,
@@ -268,7 +282,23 @@ fn parse_http_declaration(raw_query: Option<&str>, state: &AppState, verb: &str)
         redirects: first("redirects")?,
         produces: first("produces")?,
     };
-    crate::http_verb::declaration(&p, cfg, verb).map_err(bad)
+    let decl = crate::http_verb::declaration(&p, cfg, verb).map_err(bad)?;
+    let once = |name: &str| -> Result<Option<String>, Box<Response>> {
+        let all = strict_decode_all(raw_query, name).map_err(|()| bad(format!("{name} is not valid UTF-8")))?;
+        if all.len() > 1 {
+            return Err(bad(format!("{name} is given more than once")));
+        }
+        Ok(all.into_iter().next())
+    };
+    let verify = if cfg.webhooks.is_some() {
+        crate::http_verb::parse_verify(once("verify")?.as_deref(), once("verify_secret")?.as_deref()).map_err(bad)?
+    } else {
+        crate::http_verb::VerifyParam::Absent
+    };
+    if matches!(verify, crate::http_verb::VerifyParam::Set { .. }) && decl.is_none() {
+        return Err(bad("verify is present without http=true".to_string()));
+    }
+    Ok(HttpParams { decl, verify })
 }
 
 /// A feature-token name: lowercase kebab-case.
@@ -1138,6 +1168,13 @@ async fn upload_module_inner(
     if let Some(s) = &exec_override {
         policy.execute = vec![s.clone()];
     }
+    // Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to withhold.
+    for (name, value) in [("compose", &p.compose), ("object", &p.object), ("event", &p.event), ("llm", &p.llm)] {
+        if let Some(other) = value.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
+            let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} must be 'allow' or 'deny' (got '{shown}')"), &p.verb);
+        }
+    }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
@@ -1238,10 +1275,13 @@ async fn upload_module_inner(
     };
 
     // HTTP-verb declaration (ADR-0161 D4-D6): refused before any deploy side effect.
-    let http = match parse_http_declaration(raw_query.as_deref(), &state, &p.verb) {
+    let HttpParams { decl: http, verify: verify_param } = match parse_http_declaration(raw_query.as_deref(), &state, &p.verb) {
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+    let runs_as_stated = p.runs_as.is_some();
+    let secrets_mount = state.secrets_mount.clone();
+    let secrets_backend = state.secrets_backend.clone();
 
     // Declared schemas (ADR-0137): refused before any deploy side effect.
     let mut schemas = crate::registry::VerbSchemas::default();
@@ -1382,7 +1422,7 @@ async fn upload_module_inner(
         }
         _ => None,
     };
-    let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
+    let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>, DeployExtras), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
         let mut charge = charge;
         charge.mark_inline();
@@ -1458,6 +1498,14 @@ async fn upload_module_inner(
             // unchanged (including anonymous callers replacing an
             // anonymous-owned verb on a no-auth host).
             if !Subject::Owner.matches(&who, &reg.policy.owner) {
+                // Only the owner sets, keeps or clears verify (ADR-0161 D22).
+                if reg.http.as_ref().is_some_and(|h| h.verify.is_some()) || verify_param != crate::http_verb::VerifyParam::Absent {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::FORBIDDEN,
+                        code: "forbidden",
+                        detail: format!("'{verb}' is verify-gated or would be; only the owner may set, keep or clear verify"),
+                    });
+                }
                 if exec_param_present {
                     return Err(GateOrDeploy::Gate {
                         status: StatusCode::BAD_REQUEST,
@@ -1580,6 +1628,20 @@ async fn upload_module_inner(
                 detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
             });
         }
+        // The HTTP shape this deployment leaves: verify kept, set or cleared against the stored record.
+        let prior = exec.verb_registration_at(&verb);
+        let warnings = resolve_verify(
+            exec.as_ref(),
+            &who,
+            &verb,
+            &mut opts,
+            prior.as_ref(),
+            &verify_param,
+            runs_as_stated,
+            secrets_mount.as_deref(),
+            secrets_backend.as_ref(),
+        )?;
+        let effective_http = opts.http.clone();
         // RESTACT_QUOTA_VERBS: a CREATE (no stored record at this route) for an owner already at the
         // cap is refused before anything is written. A replace is never counted.
         match exec.verb_creation_gate(&verb, &opts.policy.owner) {
@@ -1656,7 +1718,7 @@ async fn upload_module_inner(
                 if let Some(obj) = &created {
                     crate::delegation::with_request_actor(req_actor.clone(), || exec.object_publish_created(obj, &who));
                 }
-                Ok((info, created, req_actor))
+                Ok((info, created, req_actor, DeployExtras { warnings, http: effective_http }))
             }
             Err(e) => {
                 if let Some(obj) = &created {
@@ -1669,7 +1731,7 @@ async fn upload_module_inner(
         let anchor = crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled());
         let deployed = verb_section(&*coordinator, Some(&*exec), anchor.as_deref().as_slice(), &verb, run)
             .map_err(|e| GateOrDeploy::Gate { status: StatusCode::SERVICE_UNAVAILABLE, code: "unavailable", detail: section_detail(e) })?;
-        let (info, created, req_actor) = deployed?;
+        let (info, created, req_actor, extras) = deployed?;
         // The created object's lifecycle reaction fires only now, with both locks released
         // (a hook that writes the same object takes the lock again).
         if let Some(obj) = created {
@@ -1677,13 +1739,13 @@ async fn upload_module_inner(
         }
         // Advisory only, after the write committed and every lock is released.
         let advisory = advisory_on.then(|| exec.accessor_read_advisory(&verb, &who, !root_gate_auth)).flatten();
-        Ok((info, advisory))
+        Ok((info, advisory, extras))
         })
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
     match result {
-        Ok((info, advisory)) => {
+        Ok((info, advisory, extras)) => {
             // A source-language verb shares the runner, whose imports are the world
             // superset: report only the gated interfaces THIS deploy effectively granted.
             let imports: Vec<String> = match info.script_grants {
@@ -1700,15 +1762,23 @@ async fn upload_module_inner(
             };
             // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
             // §10.2.2) — its invocation path (the definition path for a `{id}` verb).
-            let mut resp = json_response(
-                StatusCode::CREATED,
-                serde_json::json!({
-                    "verb": p.verb,
-                    "kind": kind.as_str(),
-                    "sha256": info.sha256,
-                    "imports": imports,
-                }),
-            );
+            let mut warnings = extras.warnings;
+            // The receiver's writes land under the shared anonymous account when it runs as the caller (ADR-0161 D20).
+            let imports_object = imports.iter().any(|i| i.split('@').next() == Some("rest-act:plugin/object"));
+            if extras.http.as_ref().is_some_and(|h| h.verify.is_some()) && !runs_as_owner && grant_data && imports_object {
+                warnings.push("this receiver's writes count against the shared anonymous storage".to_string());
+            }
+            let mut body = serde_json::json!({
+                "verb": p.verb,
+                "kind": kind.as_str(),
+                "sha256": info.sha256,
+                "imports": imports,
+                "warnings": warnings,
+            });
+            if let (Some(h), Some(o)) = (&extras.http, body.as_object_mut()) {
+                o.insert("http".to_string(), serde_json::to_value(h).unwrap_or_default());
+            }
+            let mut resp = json_response(StatusCode::CREATED, body);
             if let Ok(loc) = HeaderValue::from_str(&format!("/v1/{}", p.verb)) {
                 resp.headers_mut().insert(axum::http::header::LOCATION, loc);
             }
@@ -1757,7 +1827,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
-        Err(GateOrDeploy::Deploy(DeployError::InvalidAccessor(m))) => {
+        Err(GateOrDeploy::Deploy(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
             problem(StatusCode::BAD_REQUEST, "invalid-input", m, &p.verb)
         }
         Err(GateOrDeploy::Deploy(DeployError::InvalidCallGraph(m))) => {
@@ -1771,6 +1841,87 @@ async fn upload_module_inner(
             problem(StatusCode::BAD_REQUEST, "forbidden-side-effect", m, &p.verb)
         }
     }
+}
+
+/// What a deploy reports beyond the stored hash: its warnings and the declaration it left (ADR-0161 D5).
+struct DeployExtras {
+    warnings: Vec<String>,
+    http: Option<crate::http_verb::HttpDecl>,
+}
+
+/// Resolve `verify` against the stored record and check the result (ADR-0161 D4, D22): a verb
+/// that is verify-gated keeps its gate unless the deployment says `verify=none`, the record's
+/// invariants hold, and the secret reference passes its checks. Returns the warnings.
+#[allow(clippy::too_many_arguments)]
+fn resolve_verify(
+    exec: &dyn crate::executors::Executor,
+    who: &Principal,
+    verb: &str,
+    opts: &mut DeployOptions,
+    prior: Option<&crate::executors::ExactRegistration>,
+    param: &crate::http_verb::VerifyParam,
+    runs_as_stated: bool,
+    mount: Option<&str>,
+    backend: Option<&Arc<dyn crate::secrets::SecretsBackend>>,
+) -> Result<Vec<String>, GateOrDeploy> {
+    use crate::http_verb::{VerifyDecl, VerifyParam};
+    let refused = |status: StatusCode, code: &'static str, detail: String| GateOrDeploy::Gate { status, code, detail };
+    let invalid = |detail: String| refused(StatusCode::BAD_REQUEST, "invalid-input", detail);
+    let prior_http = prior.and_then(|r| r.http.clone());
+    let prior_verify = prior_http.as_ref().and_then(|h| h.verify.clone());
+    let anonymous_runs = opts.policy.execute.iter().any(|s| matches!(s, Subject::Public));
+    let mut warnings = Vec::new();
+    match param {
+        VerifyParam::Absent => {
+            if let Some(mut kept) = prior_verify {
+                kept.accepted_by = who.label().to_string();
+                let mut d = opts.http.take().or_else(|| prior_http.clone()).unwrap_or_default();
+                d.verify = Some(kept);
+                opts.http = Some(d);
+            }
+        }
+        VerifyParam::Clear => {
+            if prior_verify.is_some() && prior.is_some_and(|r| r.runs_as_owner) && !runs_as_stated {
+                return Err(invalid(crate::http_verb::CLEAR_OWNER_RUN_DETAIL.to_string()));
+            }
+            if prior_verify.is_some() && opts.runs_as_owner && anonymous_runs {
+                warnings.push("verify=none leaves no signature check on a verb that runs as its owner and admits anonymous callers: anyone can run it as the owner".to_string());
+            }
+            // The gate, its reference and the declaration end together; the deployment states `http` again or drops it.
+        }
+        VerifyParam::Set { scheme, secret } => {
+            if let Some(d) = opts.http.as_mut() {
+                d.verify = Some(VerifyDecl { scheme: scheme.clone(), secret: secret.clone(), accepted_by: who.label().to_string() });
+            }
+        }
+    }
+    if prior_http.is_some() && opts.http.is_none() {
+        warnings.push("this deployment removes the http declaration the verb had, so it is no longer an HTTP verb".to_string());
+    }
+    crate::http_verb::check_record(
+        verb,
+        matches!(opts.kind, VerbKind::Action),
+        opts.http.as_ref(),
+        &opts.requires,
+        &opts.policy.execute,
+        &opts.policy.owner,
+        false,
+    )
+    .map_err(invalid)?;
+    if let Some(v) = opts.http.as_ref().and_then(|h| h.verify.as_ref()) {
+        let route = crate::registry::canonical_route(verb);
+        let checked = crate::http_verb::verify_deploy::check_secret(
+            mount,
+            v,
+            &route,
+            &opts.policy.owner,
+            |r| exec.object_get(r, who),
+            |r| backend.and_then(|b| crate::http_verb::verify_deploy::resolve_secret(b.as_ref(), r)),
+        )
+        .map_err(|r| refused(StatusCode::FORBIDDEN, r.code, r.detail))?;
+        warnings.extend(checked);
+    }
+    Ok(warnings)
 }
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
@@ -2009,7 +2160,7 @@ pub(crate) async fn plan_property_write(
             crate::compile_cache::sched::AdmissionKind::QueueFull => DeployError::QueueFull(a.detail),
             _ => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
         })),
-        Resolved::Gone => Some(PreparedReplace::recheck()),
+        Resolved::Gone => Some(PreparedReplace::recheck(sha.clone())),
         Resolved::Skip | Resolved::Free(_) => Some(PreparedReplace::no_plan()),
         Resolved::Source => None,
     }
@@ -2369,6 +2520,17 @@ fn property_op_locked(
                     route,
                 );
             }
+            // Only the owner changes a verify-gated receiver's code (ADR-0161 D22).
+            if resolved_info.as_ref().is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some()))
+                && !crate::policy::Subject::Owner.matches(principal, &policy.owner)
+            {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' is verify-gated; only the owner may replace its code"),
+                    route,
+                );
+            }
             // D3, mirrored for the invoker grant (ADR-0084): `PUT :verb/code`
             // takes no query params, so it can only PRESERVE an existing grant
             // (`replace_code`/`replace_source` in manage.rs copy `dv.invoker_grant`
@@ -2477,7 +2639,7 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
-                Some(Err(DeployError::InvalidAccessor(m))) => {
+                Some(Err(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
                 }
                 Some(Err(DeployError::InvalidCallGraph(m))) => {
@@ -2586,6 +2748,7 @@ fn property_op_locked(
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
+                Some(Err(DeployError::InvalidInput(m))) => problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
                 Some(Err(DeployError::ValidationTimeout)) => {
                     crate::http_util::validation_timeout_problem(route)
                 }
@@ -2740,6 +2903,16 @@ fn property_op_locked(
                     route,
                 );
             }
+            if resolved_info.as_ref().is_some_and(|i| i.http.as_ref().is_some_and(|h| h.verify.is_some()))
+                && !Subject::Owner.matches(principal, &policy.owner)
+            {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' is verify-gated; only the owner may roll back its code"),
+                    route,
+                );
+            }
             let resolved_invoker_grant =
                 resolved_info.as_ref().map(|i| i.invoker_grant).unwrap_or(false);
             if resolved_invoker_grant && !Subject::Owner.matches(principal, &policy.owner) {
@@ -2814,7 +2987,7 @@ fn property_op_locked(
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
-                Some(Err(DeployError::InvalidAccessor(m))) => {
+                Some(Err(DeployError::InvalidAccessor(m) | DeployError::InvalidInput(m))) => {
                     problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
                 }
                 Some(Err(DeployError::InvalidCallGraph(m))) => {

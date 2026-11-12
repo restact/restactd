@@ -110,6 +110,20 @@ pub struct VerbDescriptor {
     /// Verb-declared schemas (ADR-0137, feature `verb-schemas`); advisory.
     pub input_schema: Option<Value>,
     pub output_schema: Option<Value>,
+    /// The HTTP shape of a verb declared with `http=true` (ADR-0161 D24); absent otherwise.
+    pub http_verb: Option<HttpVerbDescriptor>,
+}
+
+/// `httpVerb` in a verb's discovery entry: the request headers it declares, the media types it
+/// answers in and its redirect policy.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpVerbDescriptor {
+    #[serde(default)]
+    pub request_headers: Vec<String>,
+    #[serde(default)]
+    pub produces: Vec<String>,
+    pub redirects: Option<String>,
 }
 
 // `Hash`: a route table keyed by `(String, VerbKind)` needs it, so

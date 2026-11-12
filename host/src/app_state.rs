@@ -290,7 +290,7 @@ pub(crate) struct AppState {
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here
-    /// so ADR-0094's splice — `resolve()`'s first and only caller — can reach it
+    /// so ADR-0094's splice and the deploy-time verify check — `resolve()`'s two callers — can reach it
     /// from the server process WITHOUT a value-returning method on the
     /// `Executor` seam. Present only in the parent: an `AppState` exists only
     /// where the HTTP plane is served, which is exactly D2.2's "one execution
@@ -298,6 +298,19 @@ pub(crate) struct AppState {
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
+    /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
+    pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
+    /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
+    pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
+    pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
+}
+
+/// One store ping, awaited by every concurrent readiness probe until `done`. `Err(None)` is a ping task
+/// that failed to run.
+pub(crate) struct ReadyPing {
+    pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {

@@ -139,7 +139,23 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone())?;
-    let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
+    // The replay guard's store follows the store type: a file under the data directory on a filesystem
+    // store, memory otherwise (ADR-0161 D21). A bad cap refuses boot.
+    let replay_cfg = match webhook_replay::ReplayConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    let clock = Arc::new(webhook_replay::SystemClock);
+    let shared: Arc<dyn SharedState> = match fs_dir {
+        Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
+            Ok(s) => Arc::new(s),
+            Err(e) => return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}"))),
+        },
+        None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
+    };
     let quotas = Arc::new(Quotas::from_env());
     Ok(Backends {
         store,
@@ -357,12 +373,47 @@ pub(crate) fn single_bind_address(setting: &str, resolved: &[std::net::SocketAdd
     }
 }
 
+/// `RESTACT_PG_OP_TIMEOUT_MS`, defaulting to the statement timeout plus five seconds.
+pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
+    env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000))
+}
+
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.
 pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default)
+}
+
+/// Parse a `u64` env var that refuses to start on a malformed value instead of falling back:
+/// unset is `default`, a whole number (surrounding whitespace allowed) is itself.
+pub(crate) fn env_u64_strict(key: &str, default: u64) -> Result<u64, String> {
+    parse_u64_strict(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()).as_deref(), default)
+}
+
+pub(crate) fn parse_u64_strict(key: &str, raw: Option<&str>, default: u64) -> Result<u64, String> {
+    let Some(raw) = raw else { return Ok(default) };
+    let v = raw.trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    Err(format!("{key}='{}' is not a whole number; refusing to start", crate::egress::escape_field(raw)))
+}
+
+/// A strict count that sizes a semaphore: above tokio's permit ceiling is a refusal, not a panic.
+pub(crate) fn env_count_strict(key: &str, default: u64) -> Result<usize, String> {
+    parse_count_strict(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()).as_deref(), default)
+}
+
+pub(crate) fn parse_count_strict(key: &str, raw: Option<&str>, default: u64) -> Result<usize, String> {
+    let n = parse_u64_strict(key, raw, default)?;
+    match usize::try_from(n) {
+        Ok(n) if n <= tokio::sync::Semaphore::MAX_PERMITS => Ok(n),
+        _ => Err(format!("{key}={n} is above {}, the most permits a limit can hold; refusing to start", tokio::sync::Semaphore::MAX_PERMITS)),
+    }
 }
 
 /// Is the boolean env var `key` truthy (`1`/`true`, case-insensitive)? The single source

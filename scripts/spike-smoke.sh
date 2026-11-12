@@ -989,6 +989,10 @@ rm -f "$CAPMOD" "$CAPBODY" "$CAPMOD.at"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
 check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
+# A grant parameter takes only allow or deny: any other value is refused, never read as a grant.
+check_code "object=no is refused, not a grant"       400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_body "the refusal names the parameter"         "object must be 'allow' or 'deny'" -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:no&kind=action&object=no&$WALL"
+check_code "object=allow is accepted"                201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=strictgrant:yes&kind=action&object=allow&$WALL"
 # Review M-sec1: a property name declared by one verb cannot be re-declared by a
 # different verb on the same object (deterministic ACL resolution).
 check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action&$WALL"
