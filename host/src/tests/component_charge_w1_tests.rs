@@ -1,17 +1,21 @@
 //! The charge of a loaded component holds against hostile component shapes.
 //!
-//! Each cell runs in a child process (this test binary, re-executed on `w1_child_cell`), so no other
-//! test's allocations move the numbers. The parent compiles and seals the component; the child opens
-//! it the way a reload does, builds the `InstancePre` with an empty linker, forces the copy-on-write
-//! images, and measures three things apart: the code (`image_range` length), the
-//! `memfd:wasm-memory-image` sizes, and the heap (`RssAnon` plus `VmSwap` growth, less the code;
-//! `mallinfo2` needs `unsafe`, which the workspace forbids). Their sum must stay within the charge
-//! computed from the image and the census the shape declares. A shape the charge refuses (over the
-//! artifact cap or the ceiling) is checked against the refusal predicate instead.
+//! Each cell runs in a child process (this test binary, re-executed on `w1_child_cell`), so no other test's
+//! allocations move the numbers. The parent compiles and seals the component; the child turns off transparent
+//! huge pages, reads the sealed entry into a buffer it keeps, takes its baseline, opens the entry as a reload does,
+//! builds the `InstancePre` with an empty linker, forces the copy-on-write images, and measures three things apart:
+//! the code (`image_range` length), the `memfd:wasm-memory-image` sizes, and the heap (`RssAnon` plus `VmSwap`
+//! growth, less the code; `mallinfo2` needs `unsafe`, which the workspace forbids). The charge is computed from the
+//! image and `census_of` on the shape's own artifact; the sum must stay within it. A shape the charge refuses (over
+//! the artifact cap or the ceiling) is checked against the refusal predicate instead, and every refusal cell has
+//! an accepted twin at the largest count the ceiling takes.
 //!
-//! Sizes: N is one past a power of two, where vectors hold the most spare room per item. The regular
-//! run scales the shapes down; `RESTACT_W1_FULL=1` runs them at full size. Linux with glibc only.
-use crate::wasm_exec::component_charge::{component_charge, exceeds_ceiling, Census, MAX_ARTIFACT_BYTES};
+//! Sizes: N is one past a power of two, where vectors hold the most spare room per item. The regular run scales
+//! the shapes down; `RESTACT_W1_FULL=1` runs them at full size, twins included. Linux with glibc only.
+//! `RESTACT_W1_ONLY=<substring>` runs the cells whose name contains it.
+use crate::wasm_exec::component_charge::{
+    census_of, component_charge, exceeds_ceiling, Census, MAX_ARTIFACT_BYTES,
+};
 use restact_cwasm::{open, seal, CacheKey, Fingerprint};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -39,20 +43,26 @@ fn full() -> bool {
 enum Outcome {
     /// Accepted: measured, and within its charge.
     Accept,
-    /// Over the ceiling: the refusal predicate fires and nothing is measured.
-    RefuseCeiling,
+    /// Over the artifact cap or the ceiling: the refusal predicate fires and nothing is measured.
+    Refuse,
 }
 
 struct Shape {
     name: String,
     wasm: Vec<u8>,
-    census: Census,
     outcome: Outcome,
+    /// For a refusal cell, the name of its accepted twin.
+    twin: Option<String>,
 }
 
-fn shape(name: impl Into<String>, wat: String, census: Census) -> Shape {
-    let wasm = wat::parse_str(&wat).expect("fixture is valid WAT");
-    Shape { name: name.into(), wasm, census, outcome: Outcome::Accept }
+fn shape(name: impl Into<String>, wat: String) -> Shape {
+    let wasm = wat::parse_str(&wat).unwrap_or_else(|e| panic!("fixture is valid WAT: {e}"));
+    Shape { name: name.into(), wasm, outcome: Outcome::Accept, twin: None }
+}
+
+/// A refusal cell, paired with the name of the accepted twin that must also run.
+fn refusal(name: impl Into<String>, wat: String, twin: &str) -> Shape {
+    Shape { outcome: Outcome::Refuse, twin: Some(twin.to_string()), ..shape(name, wat) }
 }
 
 fn core_module_component(body: &str) -> String {
@@ -95,108 +105,124 @@ fn dense(m: usize) -> String {
         .collect()
 }
 
-fn c(f: impl FnOnce(&mut Census)) -> Census {
-    let mut x = Census::default();
-    f(&mut x);
-    x
+/// `t` tables of 1,048,576 funcrefs, each with one index-encoded active segment of one entry at `offset`, addressed to its own table.
+fn sparse_tables(t: usize, size: usize, offset: usize) -> String {
+    format!("(func) {}", (0..t).map(|i| format!("(table {size} funcref) (elem (table {i}) (i32.const {offset}) func 0)")).collect::<String>())
 }
 
-/// The hostile shapes at size `n` (items), `m` (sparse memories) and the type/segment sizes of this run.
+/// Instance exports of `k` names at each of three levels, as D1's fan-out: `leaf` is one leaf export of the
+/// first instance, `names` makes the name of export `i` at level `l`, and `ascription` follows the root's export.
+fn fan_out(k: usize, lifted: bool, ascription: &str, versioned: bool) -> String {
+    let leaf = |i: usize| {
+        if lifted {
+            format!(r#"(export "t{i}" (func $f))"#)
+        } else {
+            format!(r#"(export "t{i}" (type $t))"#)
+        }
+    };
+    let name = |l: usize, i: usize| if versioned { format!("w{l}:p{i}/i@1.{i}.0") } else { format!("{}{i}", ["a", "b"][l - 2]) };
+    let first: String = (0..k).map(leaf).collect();
+    let l2: String = (0..k).map(|i| format!(r#"(export "{}" (instance $i1))"#, name(2, i))).collect();
+    let l3: String = (0..k).map(|i| format!(r#"(export "{}" (instance $i2))"#, name(3, i))).collect();
+    let prelude = if lifted {
+        r#"(core module $m (func (export "f"))) (core instance $ci (instantiate $m))
+           (type $ft (func)) (func $f (type $ft) (canon lift (core func $ci "f")))"#
+    } else {
+        r#"(type $t (record (field "x" u32)))"#
+    };
+    format!(
+        r#"(component {prelude} (instance $i1 {first}) (instance $i2 {l2}) (instance $i3 {l3})
+            (export "root" (instance $i3) {ascription}))"#
+    )
+}
+
+/// The hostile shapes at the sizes of this run.
 fn hostile_shapes() -> Vec<Shape> {
     let full = full();
     let (n, m) = if full { (65_537usize, 63usize) } else { (4_097, 8) };
     let big_types = if full { 400 } else { 33 };
     let modules = if full { 999 } else { 101 };
-    let instances = if full { 2_048 } else { 129 };
     let long_names = if full { 4_000 } else { 65 };
-    let records = if full { 100 } else { 9 };
     let mut v = Vec::new();
 
-    v.push(shape("tiny", core_module_component("(func)"), c(|k| (k.functions, k.types) = (1, 1))));
-    v.push(shape(format!("funcs-{n}"), core_module_component(&funcs(n, false)), c(|k| (k.functions, k.types) = (n as u64, 1))));
-    v.push(shape(
-        format!("exported-funcs-{n}"),
-        core_module_component(&funcs(n, true)),
-        c(|k| (k.functions, k.exports, k.types) = (n as u64, n as u64, 1)),
-    ));
-    v.push(shape(
-        format!("exported-globals-{n}"),
-        core_module_component(&globals(n, true)),
-        c(|k| (k.globals, k.exports) = (n as u64, n as u64)),
-    ));
-    v.push(shape(format!("globals-{n}"), core_module_component(&globals(n, false)), c(|k| k.globals = n as u64)));
-    v.push(shape(format!("passive-data-{n}"), core_module_component(&passive_data(n)), c(|k| k.data_segments = n as u64)));
+    v.push(shape("tiny", core_module_component("(func)")));
+    v.push(shape(format!("funcs-{n}"), core_module_component(&funcs(n, false))));
+    v.push(shape(format!("exported-funcs-{n}"), core_module_component(&funcs(n, true))));
+    v.push(shape(format!("exported-globals-{n}"), core_module_component(&globals(n, true))));
+    v.push(shape(format!("globals-{n}"), core_module_component(&globals(n, false))));
+    v.push(shape(format!("passive-data-{n}"), core_module_component(&passive_data(n))));
 
-    // Sixteen valtypes a type: accepted when scaled; at full size it is charged over the ceiling.
-    let mut t16 = shape(
-        format!("types16-{n}"),
-        core_module_component(&format!("{} (func (type 0))", types(n, 16, 0))),
-        c(|k| (k.types, k.valtypes, k.functions) = (n as u64, 16 * n as u64, 1)),
-    );
+    // Sixteen valtypes a type: accepted when scaled; at full size it is charged over the ceiling, with the largest
+    // count under it as the twin.
+    let t16 = |count: usize| core_module_component(&format!("{} (func (type 0))", types(count, 16, 0)));
     if full {
-        t16.outcome = Outcome::RefuseCeiling;
+        v.push(refusal(format!("types16-{n}"), t16(n), "types16-32769"));
+        v.push(shape("types16-32769", t16(32_769)));
+    } else {
+        v.push(shape(format!("types16-{n}"), t16(n)));
     }
-    v.push(t16);
     // The two type coefficients apart: one valtype a type, and the most a type may have.
-    v.push(shape(
-        format!("types1-{n}"),
-        core_module_component(&format!("{} (func (type 0))", types(n, 1, 0))),
-        c(|k| (k.types, k.valtypes, k.functions) = (n as u64, n as u64, 1)),
-    ));
+    // Each type takes the one before as its one parameter, so all `n` are distinct (identical ones intern once).
+    let chain: String = (0..n)
+        .map(|i| if i == 0 { "(type $t0 (func))".to_string() } else { format!("(type $t{i} (func (param (ref null $t{}))))", i - 1) })
+        .collect();
+    v.push(shape(format!("types1-{n}"), core_module_component(&format!("{chain} (func (type $t0))"))));
     v.push(shape(
         format!("types1000x1000-{big_types}"),
         core_module_component(&format!("{} (func)", types(big_types, 1000, 1000))),
-        c(|k| (k.types, k.valtypes, k.functions) = (big_types as u64 + 1, 2000 * big_types as u64, 1)),
     ));
-
-    // As many of those types as the 10 MiB upload cap allows: charged far over the ceiling.
     if full {
-        let mut most = shape(
+        // As many of those types as the 10 MiB upload cap allows; the 400-type cell above is its twin.
+        v.push(refusal(
             "types1000x1000-2000",
             core_module_component(&format!("{} (func)", types(2_000, 1000, 1000))),
-            c(|k| (k.types, k.valtypes, k.functions) = (2_001, 4_000_000, 1)),
-        );
-        most.outcome = Outcome::RefuseCeiling;
-        v.push(most);
+            "types1000x1000-400",
+        ));
     }
 
-    v.push(shape(format!("dense-{m}"), core_module_component(&dense(m)), c(|k| (k.memories_and_tables, k.data_segments) = (m as u64, 2 * m as u64))));
+    v.push(shape(format!("dense-{m}"), core_module_component(&dense(m))));
     let (dm, df) = if full { (32usize, 32_769usize) } else { (8, n) };
-    v.push(shape(
-        format!("dense-{dm}+exported-funcs-{df}"),
-        core_module_component(&format!("{} {}", dense(dm), funcs(df, true))),
-        c(|k| (k.memories_and_tables, k.data_segments, k.functions, k.exports, k.types) = (dm as u64, 2 * dm as u64, df as u64, df as u64, 1)),
-    ));
+    v.push(shape(format!("dense-{dm}+exported-funcs-{df}"), core_module_component(&format!("{} {}", dense(dm), funcs(df, true)))));
 
     // Active data that folds into one static image, and active data spread past the dense guarantee.
     let folded: String = (0..n).map(|i| format!(r#"(data (i32.const {i}) "x")"#)).collect();
-    v.push(shape(
-        format!("active-data-folded-{n}"),
-        core_module_component(&format!("(memory 2) {folded}")),
-        c(|k| (k.memories_and_tables, k.data_segments) = (1, n as u64)),
-    ));
+    v.push(shape(format!("active-data-folded-{n}"), core_module_component(&format!("(memory 2) {folded}"))));
     let spread: String = (0..n).map(|i| format!(r#"(data (i32.const {}) "x")"#, i * 60)).collect();
-    v.push(shape(
-        format!("active-data-spread-{n}"),
-        core_module_component(&format!("(memory 64) {spread}")),
-        c(|k| (k.memories_and_tables, k.data_segments) = (1, n as u64)),
-    ));
+    v.push(shape(format!("active-data-spread-{n}"), core_module_component(&format!("(memory 64) {spread}"))));
 
-    // Element segments, both encodings, and tables (a module may declare at most 100).
-    let elem_idx: String = (0..n).map(|_| "(elem func 0)".to_string()).collect();
-    v.push(shape(
-        format!("elem-index-{n}"),
-        core_module_component(&format!("(table 1 funcref) (func) {elem_idx}")),
-        c(|k| (k.memories_and_tables, k.functions, k.types) = (1, 1, 1)),
-    ));
-    let elem_expr: String = (0..n).map(|_| "(elem funcref (ref.func 0))".to_string()).collect();
-    v.push(shape(
-        format!("elem-expr-{n}"),
-        core_module_component(&format!("(table 1 funcref) (func) {elem_expr}")),
-        c(|k| (k.memories_and_tables, k.functions, k.types) = (1, 1, 1)),
-    ));
+    // Element segments (I1): the contents are startup code, so the loaded heap must not follow the entry count.
+    // One passive segment per encoding at the upload cap, and 100,000 one-entry segments.
+    // At 18 B of code an entry, ten million indices are over the artifact cap, so that cell is a refusal and the
+    // twin is the count that fits.
+    let index_cell = |entries: usize| {
+        let idx: String = " 0".repeat(entries);
+        core_module_component(&format!("(table 1 funcref) (func) (elem func{idx})"))
+    };
+    let expr_cell = |entries: usize| {
+        let expr: String = " (ref.func 0)".repeat(entries);
+        core_module_component(&format!("(table 1 funcref) (func) (elem funcref{expr})"))
+    };
+    if full {
+        v.push(refusal("elem-index-passive-10000000", index_cell(10_000_000), "elem-index-passive-3500000"));
+        v.push(shape("elem-index-passive-3500000", index_cell(3_500_000)));
+        v.push(shape("elem-expr-passive-3500000", expr_cell(3_500_000)));
+    } else {
+        v.push(shape("elem-index-passive-100000", index_cell(100_000)));
+        v.push(shape("elem-expr-passive-100000", expr_cell(100_000)));
+    }
+    let one_each: String = (0..100_000).map(|_| "(elem func 0)").collect();
+    v.push(shape("elem-100000-one-entry-segments", core_module_component(&format!("(table 1 funcref) (func) {one_each}"))));
+
+    // Sparse precomputed slots: one one-entry segment at the top of each table of 1,048,576 funcrefs.
+    // Scaled, the offset is 4,096 and the tables are that size.
+    if full {
+        v.push(refusal("sparse-slots-100-tables", core_module_component(&sparse_tables(100, 1_048_576, 1_048_575)), "sparse-slots-6-tables"));
+        v.push(shape("sparse-slots-6-tables", core_module_component(&sparse_tables(6, 1_048_576, 1_048_575))));
+    } else {
+        v.push(shape("sparse-slots-100-tables-4096", core_module_component(&sparse_tables(100, 4_097, 4_096))));
+    }
     let tables: String = (0..100).map(|_| "(table 1 funcref)".to_string()).collect();
-    v.push(shape("tables-100", core_module_component(&tables), c(|k| k.memories_and_tables = 100)));
+    v.push(shape("tables-100", core_module_component(&tables)));
 
     // Imports satisfied inside the component: module B imports what module A exports.
     let a_exports = funcs(n, true);
@@ -206,60 +232,139 @@ fn hostile_shapes() -> Vec<Shape> {
         format!(
             "(component (core module $a {a_exports}) (core module $b {b_imports}) (core instance $ia (instantiate $a)) (core instance (instantiate $b (with \"a\" (instance $ia)))))"
         ),
-        c(|k| (k.functions, k.exports, k.types) = (n as u64, n as u64, 2)),
     ));
 
-    // Exports with long names.
+    // Exports with long names, and a large names section.
     let name = "n".repeat(1000);
     let long: String = (0..long_names).map(|i| format!(r#"(func (export "{name}{i}"))"#)).collect();
-    v.push(shape(
-        format!("long-export-names-{long_names}"),
-        core_module_component(&long),
-        c(|k| (k.functions, k.exports, k.types) = (long_names as u64, long_names as u64, 1)),
-    ));
-
-    // Many modules, a nested component instantiated many times, record types, lifts and lowers, a names section.
-    let mods: String = (0..modules).map(|_| "(core module (func))".to_string()).collect();
-    v.push(shape(
-        format!("modules-{modules}"),
-        format!("(component {mods})"),
-        c(|k| (k.functions, k.types) = (modules as u64, modules as u64)),
-    ));
-    let insts: String = (0..instances).map(|_| "(instance (instantiate $c))".to_string()).collect();
-    v.push(shape(
-        format!("nested-instances-{instances}"),
-        format!("(component (component $c (core module $m (func)) (core instance (instantiate $m))) {insts})"),
-        c(|k| (k.functions, k.types) = (1, 1)),
-    ));
-    let fields: String = (0..1000).map(|i| format!(r#" (field "field{i}" u32)"#)).collect();
-    let recs: String = (0..records).map(|_| format!("(type (record{fields}))")).collect();
-    v.push(shape(format!("records-{records}x1000"), format!("(component {recs})"), Census::default()));
-    let lifts: String = (0..n)
-        .map(|i| format!(r#"(func $l{i} (type $t) (canon lift (core func $i "f{i}"))) (core func $w{i} (canon lower (func $l{i})))"#))
-        .collect();
-    v.push(shape(
-        format!("lifts-lowers-{n}"),
-        format!("(component (type $t (func)) (core module $m {}) (core instance $i (instantiate $m)) {lifts})", funcs(n, true)),
-        c(|k| (k.functions, k.exports, k.types) = (n as u64, n as u64, 1)),
-    ));
+    v.push(shape(format!("long-export-names-{long_names}"), core_module_component(&long)));
     let named: String = (0..n).map(|i| format!("(func $a_rather_long_function_name_for_the_names_section_{i})")).collect();
+    v.push(shape(format!("names-section-{n}"), core_module_component(&named)));
+
+    // Module type duplicates: one module declaring `n` identical types.
+    let dup: String = (0..n).map(|_| "(type (func))").collect();
+    v.push(shape(format!("module-type-duplicates-{n}"), core_module_component(&format!("{dup} (func (type 0))"))));
+
+    // Many modules (up to 1,000 may be declared), and many fused adapter modules: a chain of instances of one
+    // component, each lowering the previous one's lifted function, so each adapter depends on the one before.
+    let mods: String = (0..modules).map(|_| "(core module (func))".to_string()).collect();
+    v.push(shape(format!("modules-{modules}"), format!("(component {mods})")));
+    let depth = if full { 400 } else { 40 };
+    let chain: String = (1..=depth).map(|i| format!(r#"(instance $i{i} (instantiate $c (with "f" (func $i{} "f"))))"#, i - 1)).collect();
     v.push(shape(
-        format!("names-section-{n}"),
-        core_module_component(&named),
-        c(|k| (k.functions, k.types) = (n as u64, 1)),
+        format!("adapters-{depth}"),
+        format!(
+            r#"(component
+                (component $base (core module $m (func (export "f") (param i32) (result i32) local.get 0))
+                  (core instance $i (instantiate $m))
+                  (func (export "f") (param "x" u32) (result u32) (canon lift (core func $i "f"))))
+                (component $c (import "f" (func $f (param "x" u32) (result u32)))
+                  (core func $low (canon lower (func $f)))
+                  (core module $m (import "" "f" (func (param i32) (result i32)))
+                    (func (export "f") (param i32) (result i32) local.get 0 call 0))
+                  (core instance $i (instantiate $m (with "" (instance (export "f" (func $low))))))
+                  (func (export "f") (param "x" u32) (result u32) (canon lift (core func $i "f"))))
+                (instance $i0 (instantiate $base)) {chain})"#
+        ),
     ));
+
+    // Export fan-out: about 2 KB of upload, k^3 leaves. Refused at full size with k = 70 (the parser caps effective type size at 1,000,000); scaled to k = 16.
+    // The twin has the most a kept entry carries: versioned interface names and a leaf annotation.
+    let k = if full { 70 } else { 16 };
+    let (kt, kl) = (40, 40);
+    for (label, lifted, asc) in [("type", false, ""), ("lifted", true, ""), ("type-ascribed", false, "(instance)")] {
+        if full {
+            let twin = format!("fan-out-{label}-twin");
+            v.push(refusal(format!("fan-out-{label}-{k}"), fan_out(k, lifted, asc, false), &twin));
+            let kk = if lifted { kl } else { kt };
+            v.push(shape(twin, fan_out(kk, lifted, asc, true)));
+        } else {
+            v.push(shape(format!("fan-out-{label}-{k}"), fan_out(k, lifted, asc, false)));
+        }
+    }
+
+    // Nested instantiation: a module importing 1,000 functions, in a nested component instantiated many times.
+    let (imports, reps) = if full { (1_000, 2_000) } else { (100, 129) };
+    let provided = funcs(imports, true);
+    let wanted: String = (0..imports).map(|i| format!(r#"(import "a" "f{i}" (func))"#)).collect();
+    let nested = |count: usize| -> String {
+        let insts: String = (0..count).map(|_| "(instance (instantiate $c))").collect();
+        format!(
+            r#"(component (component $c (core module $a {provided}) (core module $b {wanted})
+                 (core instance $ia (instantiate $a)) (core instance (instantiate $b (with "a" (instance $ia)))))
+               {insts})"#
+        )
+    };
+    if full {
+        v.push(refusal(format!("nested-instantiation-{reps}"), nested(reps), "nested-instantiation-500"));
+        v.push(shape("nested-instantiation-500", nested(500)));
+    } else {
+        v.push(shape(format!("nested-instantiation-{reps}"), nested(reps)));
+    }
+    // No arguments: a module of no imports instantiated 2,048 times (field 15 alone), and the most the parser allows.
+    let none = |count: usize| -> String {
+        let insts: String = (0..count).map(|_| "(instance (instantiate $c))").collect();
+        format!("(component (component $c (core module $m (func)) (core instance (instantiate $m))) {insts})")
+    };
+    v.push(shape("nested-no-arguments-2048", none(2_048)));
+    // The parser caps a component at 4,096 instances, so the count past serde's preallocation step is out of reach;
+    // the largest buildable count stands in.
+    if full {
+        v.push(shape("nested-no-arguments-4000", none(4_000)));
+    }
+
+    // Component types with one-character names: exported functions of 700 parameters each, so each function type
+    // is hundreds of one- and two-character names (a locally defined record cannot be exported unnamed, and naming
+    // each would charge the export tables instead). The parameters spill into memory, so each function lifts with a
+    // memory and a realloc. Each type is distinct, since the type tables intern identical ones.
+    let kinds = ["u8", "u16", "u32", "u64", "s8", "s16", "string", "(list u8)", "(option u8)"];
+    let name = |p: usize| -> String {
+        let l = |x: usize| (b'a' + (x % 26) as u8) as char;
+        if p < 26 { l(p).to_string() } else { format!("{}{}", l(p / 26 - 1), l(p)) }
+    };
+    let build = |funcs_n: usize| -> String {
+        let fs: String = (0..funcs_n).map(|i| format!(r#"(func (export "f{i}") (param i32))"#)).collect();
+        let mut comp = format!(
+            r#"(component (core module $m (memory (export "m") 1) (func (export "r") (param i32 i32 i32 i32) (result i32) i32.const 0) {fs})
+                (core instance $i (instantiate $m)) (alias core export $i "m" (core memory $mem))
+                (alias core export $i "r" (core func $realloc)) "#
+        );
+        for i in 0..funcs_n {
+            let params: String = (0..700).map(|p| format!(r#" (param "{}" {})"#, name(p), kinds[(i / 3usize.pow((p % 9) as u32 / 2)) % 9])).collect();
+            comp.push_str(&format!(r#"(func (export "g{i}") {params} (canon lift (core func $i "f{i}") (memory $mem) (realloc $realloc))) "#));
+        }
+        comp.push(')');
+        comp
+    };
+    // The parser caps effective type size at 1,000,000, which bounds the refusal at 1,100 functions.
+    if full {
+        v.push(refusal("component-type-names-1100", build(1_100), "component-type-names-300"));
+        v.push(shape("component-type-names-300", build(300)));
+    } else {
+        v.push(shape("component-type-names-100", build(100)));
+    }
+
+    // Canonical lifts and lowers: refused at 65,537 pairs (hostile only: the runners have 43 and 47 lowerings);
+    // the twin is the largest count the ceiling takes, 32,769.
+    let lifts = |count: usize| -> String {
+        let items: String = (0..count)
+            .map(|i| format!(r#"(core func $p{i} (alias core export $i "p{i}")) (func $l{i} (type $t) (canon lift (core func $i "f{i}") (post-return $p{i}))) (export "l{i}" (func $l{i})) (core func $w{i} (canon lower (func $l{i})))"#))
+            .collect();
+        let imports: String = (0..count).map(|i| format!(r#"(import "" "w{i}" (func))"#)).collect();
+        let args: String = (0..count).map(|i| format!(r#"(export "w{i}" (func $w{i}))"#)).collect();
+        format!(
+            r#"(component (type $t (func)) (core module $m {}) (core instance $i (instantiate $m)) {items}
+                (core module $n {imports}) (core instance (instantiate $n (with "" (instance {args})))))"#,
+            (0..count).map(|i| format!(r#"(func (export "f{i}")) (func (export "p{i}"))"#)).collect::<String>()
+        )
+    };
+    if full {
+        v.push(refusal(format!("lifts-lowers-{n}"), lifts(n), "lifts-lowers-15000"));
+        v.push(shape("lifts-lowers-15000", lifts(15_000)));
+    } else {
+        v.push(shape(format!("lifts-lowers-{n}"), lifts(n)));
+    }
     v
-}
-
-/// TODO(design Revision 4): the cells below are in doubt until it lands. They cover the census kinds not
-/// counted yet (elements, imports, module and instance counts, component-level items, lifts and lowers,
-/// names) and the refusal cells. Findings so far: modules-999 and nested-instances-2048 exceed their
-/// charge (1.05x and 2.19x); lifts-lowers at 65,537 is itself over the ceiling.
-const TODO_REVISION_4: [&str; 9] =
-    ["elem-", "imports-", "long-export-names-", "modules-", "nested-instances-", "records-", "lifts-lowers-", "names-section-", "types1000x1000-2000"];
-
-fn is_todo(s: &Shape) -> bool {
-    s.outcome == Outcome::RefuseCeiling || TODO_REVISION_4.iter().any(|p| s.name.starts_with(p))
 }
 
 fn rss_fields_bytes() -> u64 {
@@ -288,52 +393,25 @@ fn memory_image_bytes() -> u64 {
     total
 }
 
-const FIELD_NAMES: [&str; 7] = ["functions", "exports", "globals", "types", "valtypes", "data_segments", "memories_and_tables"];
-
-fn census_to_arg(k: &Census) -> String {
-    let v = [k.functions, k.exports, k.globals, k.types, k.valtypes, k.data_segments, k.memories_and_tables];
-    FIELD_NAMES.iter().zip(v).map(|(n, x)| format!("{n}={x}")).collect::<Vec<_>>().join(",")
-}
-
-fn census_from_arg(s: &str) -> Census {
-    let mut k = Census::default();
-    for kv in s.split(',') {
-        let (n, x) = kv.split_once('=').expect("name=value");
-        let x: u64 = x.parse().expect("count");
-        match n {
-            "functions" => k.functions = x,
-            "exports" => k.exports = x,
-            "globals" => k.globals = x,
-            "types" => k.types = x,
-            "valtypes" => k.valtypes = x,
-            "data_segments" => k.data_segments = x,
-            "memories_and_tables" => k.memories_and_tables = x,
-            other => panic!("unknown census field {other}"),
-        }
-    }
-    k
-}
-
 /// Runs inside the child. A plain run of the test binary (no env) does nothing.
 #[cfg(target_os = "linux")]
 #[test]
 fn w1_child_cell() {
     let Ok(arg) = std::env::var(CHILD_ENV) else { return };
-    let mut parts = arg.splitn(3, '|');
-    let (hex, census, sealed_path) = (
-        parts.next().expect("digest"),
-        census_from_arg(parts.next().expect("census")),
-        parts.next().expect("path").to_string(),
-    );
+    let mut parts = arg.splitn(2, '|');
+    let (hex, sealed_path) = (parts.next().expect("digest"), parts.next().expect("path").to_string());
     let mut digest = [0u8; 32];
     for (i, b) in digest.iter_mut().enumerate() {
         *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex digest");
     }
+    // One 2 MiB fault would move a slope by more than the smallest coefficient.
+    rustix::thread::disable_transparent_huge_pages(true).expect("PR_SET_THP_DISABLE");
     let engine = engine();
     let key = CacheKey::from_bytes(&KEY).expect("key");
     let fp = Fingerprint::of(&engine);
     let linker: Linker<()> = Linker::new(&engine);
-    // The file buffer stays alive across the measurement, so it is in the baseline, not the load.
+    // The buffer stays alive across the measurement, and the baseline comes after the read, so the load cannot
+    // reuse pages freed before the baseline.
     let entry = std::fs::read(&sealed_path).expect("read sealed artifact");
     let before = rss_fields_bytes();
     let component: Component = open(&engine, &key, &fp, &digest, &entry).expect("open");
@@ -347,8 +425,10 @@ fn w1_child_cell() {
     let heap = rss_fields_bytes().saturating_sub(before).saturating_sub(code);
     // The figures print before the charge, so they survive a charge that cannot be computed.
     eprintln!("W1-FIGURES code={code} memimg={memimg} heap={heap}");
-    let charged = component_charge(&component, &census);
-    eprintln!("W1-CHARGE {charged}");
+    // After the measurement: serializing allocates.
+    let census: Census = census_of(&component.serialize().expect("serialize")).expect("census_of the shape's own artifact");
+    eprintln!("W1-CENSUS {census:?}");
+    eprintln!("W1-CHARGE {}", component_charge(&component, &census));
     eprintln!("W1-EXCEEDS {}", u8::from(exceeds_ceiling(code, &census)));
     drop(pre);
     drop(entry);
@@ -372,14 +452,15 @@ fn run_cell(s: &Shape, dir: &Path) {
         let r = component.image_range();
         (r.end as usize - r.start as usize) as u64
     };
-    if s.outcome == Outcome::RefuseCeiling {
+    if s.outcome == Outcome::Refuse {
+        // The charge comes from the shape's own artifact, as the compile's refusal computes it.
+        let census = census_of(&component.serialize().expect("serialize")).expect("census_of the shape's own artifact");
         assert!(
-            exceeds_ceiling(image_len, &s.census) || image_len > MAX_ARTIFACT_BYTES,
-            "cell {}: a shape charged over the ceiling must meet the refusal (image {image_len}, census {:?})",
-            s.name,
-            s.census
+            image_len > MAX_ARTIFACT_BYTES || exceeds_ceiling(image_len, &census),
+            "cell {}: a shape charged over the ceiling must meet the refusal (image {image_len}, census {census:?})",
+            s.name
         );
-        eprintln!("W1 {}: refused (image {image_len})", s.name);
+        eprintln!("W1 {}: refused (image {image_len}, census {census:?})", s.name);
         return;
     }
     let digest: [u8; 32] = Sha256::digest(&s.wasm).into();
@@ -391,7 +472,7 @@ fn run_cell(s: &Shape, dir: &Path) {
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let out = std::process::Command::new(std::env::current_exe().expect("current exe"))
         .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD_ENV, format!("{hex}|{}|{}", census_to_arg(&s.census), file.display()))
+        .env(CHILD_ENV, format!("{hex}|{}", file.display()))
         .output()
         .expect("spawn child");
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -404,12 +485,13 @@ fn run_cell(s: &Shape, dir: &Path) {
     ) else {
         panic!("cell {}: the child measured nothing (status {:?}): {}", s.name, out.status, head())
     };
+    let census_line = text.lines().find(|l| l.starts_with("W1-CENSUS")).unwrap_or("W1-CENSUS none");
     let Some(charged) = parse_figure(&text, "W1-CHARGE", "") else {
         panic!("cell {}: the child computed no charge (code={code} memimg={memimg} heap={heap}): {}", s.name, head())
     };
     let total = code + memimg + heap;
     eprintln!(
-        "W1 {}: code={code} memimg={memimg} heap={heap} total={total} charge={charged} total/charge={:.3}",
+        "W1 {}: code={code} memimg={memimg} heap={heap} total={total} charge={charged} total/charge={:.3} {census_line}",
         s.name,
         total as f64 / charged.max(1) as f64
     );
@@ -426,8 +508,8 @@ fn run_cell(s: &Shape, dir: &Path) {
 #[test]
 fn charge_holds_against_hostile_shapes() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let shapes: Vec<Shape> = hostile_shapes().into_iter().filter(|s| !is_todo(s)).collect();
-    assert!(shapes.len() >= 12, "every counted kind is a cell");
+    let shapes = hostile_shapes();
+    assert!(shapes.len() >= 30, "every counted kind is a cell");
     let filter = std::env::var("RESTACT_W1_ONLY").ok();
     for s in &shapes {
         if filter.as_deref().is_some_and(|f| !s.name.contains(f)) {
@@ -437,27 +519,20 @@ fn charge_holds_against_hostile_shapes() {
     }
 }
 
-/// TODO(design Revision 4): the uncounted-kind cells, run on request until the census kinds are settled.
-#[cfg(target_os = "linux")]
+/// Every refusal cell has an accepted twin that runs in the same pass.
 #[test]
-#[ignore = "TODO: awaiting design Revision 4 (census kinds)"]
-fn charge_holds_for_the_census_kinds_not_counted_yet() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let shapes: Vec<Shape> = hostile_shapes().into_iter().filter(is_todo).collect();
-    assert!(!shapes.is_empty());
-    for s in &shapes {
-        run_cell(s, dir.path());
-    }
-}
-
-/// TODO(design Revision 4): the full-size refusal cells.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "TODO: awaiting design Revision 4 (refusal cells)"]
-fn the_oversized_shapes_are_refusal_cells_at_full_size() {
+fn every_refusal_cell_has_an_accepted_twin() {
     if !full() {
         return;
     }
-    let refused: Vec<_> = hostile_shapes().into_iter().filter(|s| s.outcome == Outcome::RefuseCeiling).collect();
-    assert_eq!(refused.len(), 2, "the sixteen-valtype types shape and the largest 1000-by-1000 types shape are the full-size refusal cells");
+    let shapes = hostile_shapes();
+    let refusals: Vec<&Shape> = shapes.iter().filter(|s| s.outcome == Outcome::Refuse).collect();
+    for want in ["types16-", "types1000x1000-2000", "fan-out-type-", "fan-out-lifted-", "fan-out-type-ascribed-", "sparse-slots", "lifts-lowers-"] {
+        assert!(refusals.iter().any(|s| s.name.starts_with(want)), "a refusal cell for {want}");
+    }
+    for r in refusals {
+        let twin = r.twin.as_deref().unwrap_or_else(|| panic!("{} has no twin", r.name));
+        let t = shapes.iter().find(|s| s.name == twin).unwrap_or_else(|| panic!("{}: twin {twin} is not a cell", r.name));
+        assert_eq!(t.outcome, Outcome::Accept, "{twin} is accepted");
+    }
 }

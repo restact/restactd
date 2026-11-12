@@ -156,3 +156,7 @@ rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Stable `set_linger`; already in the tree, adds no crate.
 socket2 = "0.6"
+
+# The W1 measurement child turns off transparent huge pages so a heap figure is not rounded to 2 MiB.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["thread"] }
