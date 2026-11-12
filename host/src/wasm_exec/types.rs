@@ -567,9 +567,12 @@ pub struct Limits {
     pub wall_clock_ms: u64,
 }
 
+/// A verb's default fuel budget; the webhook account's fuel default is a count of these.
+pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
+
 impl Default for Limits {
     fn default() -> Self {
-        Limits { fuel: 200_000_000, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
+        Limits { fuel: DEFAULT_VERB_FUEL, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
     }
 }
 
@@ -583,6 +586,11 @@ impl Default for Limits {
 /// metering-game/overflow surface), so an epoch-dominant verb that requests lots of
 /// fuel to let the wall deadline fire first still works.
 pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200M
+/// The webhook account's default per-window caps (ADR-0161 D20), for each of calls and fuel the operator leaves
+/// unset: 65536 calls, and 65536 default verbs' worth of fuel, over a day.
+pub const DEFAULT_WEBHOOK_ACCOUNT_CALLS: u64 = 65_536;
+pub const DEFAULT_WEBHOOK_ACCOUNT_FUEL: u64 = DEFAULT_WEBHOOK_ACCOUNT_CALLS * DEFAULT_VERB_FUEL;
+pub const DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
 

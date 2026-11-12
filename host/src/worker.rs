@@ -164,7 +164,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                         Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false),
                         Ok(mut entry) => {
                             if let Some(a) = &h.cost_account {
-                                entry = entry.with_cost_account(a);
+                                entry = entry.with_account(a.clone());
                             }
                             let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
                             (r, f, p, http, false)

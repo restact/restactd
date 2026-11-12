@@ -29,6 +29,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::auth::Principal;
+use crate::http_verb::webhook::account::CostAccount;
 use crate::coordinator::Coordinator;
 use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
@@ -2113,13 +2114,14 @@ impl rest_act::plugin::types::Host for HostState {}
 // not `escape_for_audit` — a deployed pattern needs no control byte to
 // carry fake `n=`/`reason=` text into the drop marker built from this same
 // `route_pattern` (`guest_log.rs`'s `emit_marker`), so the route field must
-// be exactly one token, never merely newline-safe. The cap (fix round R6)
-// is measured on the WHOLE resulting line, prefix included, not just the
-// message. The escaped, capped line is then admitted or dropped by the
-// process-wide ceiling + per-tenant token bucket (`ctx.guest_log_limiter`),
-// keyed on `invoker.label()` — the tree's ROOT principal, unchanged by a
-// `runs_as_owner` switch — never on `principal`, which IS reassigned on
-// such a switch (see the field doc above). A dropped line is never printed
+// be exactly one token, never merely newline-safe. The cap is measured on
+// the WHOLE resulting line, prefix included, not just the message. The
+// escaped, capped line is then admitted or dropped by the process-wide
+// ceiling + per-tenant token bucket (`ctx.guest_log_limiter`), keyed on the
+// tree's billing account (the root invoker's label, or the owner's webhook
+// account for a delivery, ADR-0161 D20) — unchanged by a `runs_as_owner`
+// switch — never on `principal`, which IS reassigned on such a switch (see
+// the field doc above). A dropped line is never printed
 // here at all; it is only recorded, and reported later (batched, per
 // request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
@@ -2135,8 +2137,8 @@ impl rest_act::plugin::host::Host for HostState {
             LogLevel::Error => "error",
         };
         let line = format!("[guest {escaped_route} log {level}] {escaped_message}");
-        let tenant = self.invoker.label();
-        match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
+        let tenant = self.call_stack.billing(&self.invoker).quota_key();
+        match self.ctx.guest_log_limiter.admit(&tenant, &self.route_pattern, &line) {
             crate::guest_log::GuestLogAdmit::Admitted => {
                 tracing::info!(target: crate::telemetry::facade::TARGET_GUEST, "{line}");
             }
@@ -3847,10 +3849,11 @@ impl HostState {
             max_output_tokens: req.max_output_tokens,
             temperature: req.temperature,
         };
-        match crate::llm::complete(
+        match crate::llm::complete_for(
             &self.ctx,
             &self.principal,
             &self.invoker,
+            &self.call_stack.billing(&self.invoker),
             &self.verb,
             converted,
         ) {
@@ -5607,7 +5610,7 @@ impl WasmtimeExecutor {
         input: Vec<u8>,
         entry: Option<&crate::http_verb::frame::HttpEntry>,
     ) -> std::result::Result<Vec<u8>, InvokeError> {
-        let tenant = entry.map_or(principal.label(), |e| e.cost_account(principal.label())).to_string();
+        let tenant = entry.map_or_else(|| CostAccount::principal(principal.label()), |e| e.cost_account(principal.label()));
         let (object_path, verb) = split_route(route);
         // `resolve_def_route` (not `resolve`): the DEFINITION path is what the
         // `restact.invoke` span below records as `restact.verb.route`
@@ -5678,7 +5681,7 @@ impl WasmtimeExecutor {
             }
         }
         // Per-tenant quota: fail-closed BEFORE dispatch (C-3).
-        if let Some(mut hit) = self.ctx.quotas.exceeded(&tenant) {
+        if let Some(mut hit) = self.ctx.quotas.exceeded_account(&tenant) {
             hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             record_outcome(&result);
@@ -5722,7 +5725,7 @@ impl WasmtimeExecutor {
             entry,
         );
         // Debit the whole tree's compute against the caller's tenant.
-        self.ctx.quotas.debit(&tenant, consumed);
+        self.ctx.quotas.debit_account(&tenant, consumed);
         // ADR-0100 D6: flush any guest-log drops accrued anywhere in the
         // pending map, batched as (at most) two markers per (tenant, route,
         // reason) rather than one per dropped line — see `guest_log.rs`'s
@@ -5843,7 +5846,7 @@ fn run_tree(
     let _deadline_scope = DeadlineScope::enter(&tree_deadline);
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let _tree_scope = TreeScope::enter(&delegation_refusal);
-    let call_stack = Arc::new(CallStack::new());
+    let call_stack = Arc::new(CallStack::new().billed_to(entry.and_then(|e| e.account().cloned())));
     // Every blob this tree wrote through and did not commit is reclaimed when the tree ends, however it ends.
     let _pins = PinRelease { store: ctx.store.clone(), stack: call_stack.clone() };
     // The request root has no calling frame — `None` caller kind, full capability
@@ -5882,6 +5885,8 @@ pub(crate) struct CallStack {
     pinned: std::sync::atomic::AtomicBool,
     /// The tree's in-flight binary bytes, for the advisory storage check (ADR-0152 D3).
     inflight: Mutex<InflightBytes>,
+    /// Who pays the tree's fuel, calls, egress and guest log (ADR-0161 D20); `None` is the root caller.
+    account: Option<CostAccount>,
 }
 
 /// Per tree, never touching the store. `through` is every byte the tree pinned that is not the committed
@@ -5918,7 +5923,18 @@ impl CallStack {
             pin: crate::store::BlobPin::new_tree(),
             pinned: std::sync::atomic::AtomicBool::new(false),
             inflight: Mutex::new(InflightBytes::default()),
+            account: None,
         }
+    }
+
+    fn billed_to(mut self, account: Option<CostAccount>) -> Self {
+        self.account = account;
+        self
+    }
+
+    /// The account this tree pays: the entry's, else `invoker`'s own label.
+    fn billing(&self, invoker: &Principal) -> CostAccount {
+        self.account.clone().unwrap_or_else(|| CostAccount::principal(invoker.label()))
     }
 
     /// `through(o) - credit(o)`, and whether the tree already accounts `path`'s committed blob (staged
@@ -6474,6 +6490,22 @@ mod llm_call_site_tests {
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
+    /// (a delivery's invoker is `anonymous` or the verifying principal).
+    #[test]
+    fn a_deliverys_llm_call_bills_the_trees_webhook_account() {
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        let account = CostAccount::webhook("owner");
+        state.call_stack = Arc::new(CallStack::new().billed_to(Some(account.clone())));
+        state.invoker = Principal::default();
+        state.complete_inner(false, one_message_req()).expect("admitted");
+        let q = exec.ctx().quotas();
+        assert_eq!(q.account_egress_usage(&account).0, 1, "the account paid the call");
+        assert_eq!(q.egress_usage("anonymous").0, 0, "the anonymous invoker paid nothing");
+    }
+
     /// Billing wiring: `complete_inner` passes the frame's `invoker` (the real caller) as the
     /// billed principal. Under a `runs_as=owner` frame (principal alice, invoker bob) with bob
     /// already at the egress cap, the call is refused `quota` before any connection, even though
@@ -6935,6 +6967,9 @@ pub(crate) mod invoke_http_tests;
 
 #[cfg(test)]
 pub(crate) mod http_isolation_tests;
+
+#[cfg(test)]
+pub(crate) mod webhook_account_tests;
 
 #[cfg(test)]
 pub(crate) mod http_script_isolation_tests;

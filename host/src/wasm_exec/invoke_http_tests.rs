@@ -89,11 +89,11 @@ pub(crate) fn guest(http: bool, body: &str) -> Vec<u8> {
 }
 
 /// Returns the constant `plain-bytes`.
-const PLAIN: &str = "(i32.store (i32.const 64) (i32.const 176)) (i32.store (i32.const 68) (i32.const 11))";
+pub(crate) const PLAIN: &str = "(i32.store (i32.const 64) (i32.const 176)) (i32.store (i32.const 68) (i32.const 11))";
 /// Returns the request method it sees.
 const ECHO_METHOD: &str = "(call $method (i32.const 64))";
 /// Echoes the method, then writes `x` on `hk/obj`, which fires that object's `onChange` hook.
-const ECHO_THEN_WRITE: &str = "(call $method (i32.const 64))
+pub(crate) const ECHO_THEN_WRITE: &str = "(call $method (i32.const 64))
       (call $setat (i32.const 148) (i32.const 6) (i32.const 160) (i32.const 1) (i32.const 0) (i32.const 164) (i32.const 1) (i32.const 96))";
 /// The hook: records the method it sees as `m` on `hk/probe`.
 pub(crate) const HOOK_RECORDS_METHOD: &str = "(call $method (i32.const 64))
@@ -101,6 +101,11 @@ pub(crate) const HOOK_RECORDS_METHOD: &str = "(call $method (i32.const 64))
 
 /// Register `bytes` as the verb `object:verb`, owned by alice, with the data capability.
 fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8]) {
+    install_as(exec, object, verb, kind, bytes, "alice")
+}
+
+/// [`install`] with `owner` as the verb's owner (a lifecycle hook's registrant).
+pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8], owner: &str) {
     let component = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the fixture uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
@@ -118,7 +123,7 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
                 "rest-act:plugin/object@0.1.0".to_string(),
             ],
             allowed_calls: Default::default(),
-            policy: Policy::owner_only("alice"),
+            policy: Policy::owner_only(owner),
             granted_compose: false,
             granted_data: true,
             granted_event: false,
@@ -140,7 +145,7 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
     );
 }
 
-fn seed(exec: &WasmtimeExecutor, path: &str) {
+pub(crate) fn seed(exec: &WasmtimeExecutor, path: &str) {
     exec.object_put(path, &who("alice"), crate::store::Attrs::new(), None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
 }
 
@@ -218,7 +223,7 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     assert!(quotas.exceeded("acct-x").is_none(), "control: the account is untouched so far");
 
     // A caller no earlier call debited, so a debit to the caller's own label would show.
-    let o = pe.invoke_http("ih/plainp:run", None, &who("erin"), Vec::new(), entry("POST").with_cost_account("acct-x")).expect("invoke_http");
+    let o = pe.invoke_http("ih/plainp:run", None, &who("erin"), Vec::new(), entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("invoke_http");
     assert_eq!((o.status, o.body.as_slice()), (200, &b"plain-bytes"[..]));
     assert!(quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(quotas.exceeded("erin").is_none(), "the caller's own label is not debited at all");
@@ -288,14 +293,14 @@ fn the_entrys_cost_account_is_the_one_the_quota_check_and_debit_see() {
     e.deploy("ih/q:run", &guest(false, PLAIN), opts).expect("deploys");
     assert!(e.ctx.quotas.exceeded("acct-x").is_none() && e.ctx.quotas.exceeded("alice").is_none(), "control: nothing is debited yet");
 
-    http(&e, "ih/q:run", None, "alice", entry("POST").with_cost_account("acct-x")).expect("the first call runs");
+    http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("the first call runs");
     assert!(e.ctx.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(e.ctx.quotas.exceeded("alice").is_none(), "the caller's own label was not debited");
 
-    match http(&e, "ih/q:run", None, "alice", entry("POST").with_cost_account("acct-x")) {
+    match http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))) {
         Err(InvokeError::Quota(hit)) => assert!(hit.pre_run, "refused before the verb runs"),
         other => panic!("an account at its cap must refuse the next call: {other:?}"),
     }
-    http(&e, "ih/q:run", None, "alice", entry("POST").with_cost_account("acct-y")).expect("control: another account is unaffected");
+    http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-y"))).expect("control: another account is unaffected");
     e.invoke("ih/q:run", None, &who("alice"), Vec::new()).expect("control: plain invoke still bills the caller and alice has room");
 }
