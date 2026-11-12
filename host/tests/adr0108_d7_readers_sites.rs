@@ -27,7 +27,7 @@
 //!   process_exec.rs      x1  observability pre-check (real enforcement runs in the worker's wasm_exec.rs)
 //!   registrations.rs     x1  `validate_target` (registrant's attenuated authority, create time)
 //!   wasm_exec.rs         x2  `invoke_core` execute gate (direct + every compose hop + firings); observability pre-check
-//!   wasm_exec/data.rs    x3  object-DELETE cascade `write` precheck; `accessor_read_advisory` read-or-manage gate on the verb's policy (x2)
+//!   wasm_exec/data.rs    x3  object-DELETE cascade `manage` precheck; `accessor_read_advisory` read-or-manage gate on the verb's policy (x2)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
