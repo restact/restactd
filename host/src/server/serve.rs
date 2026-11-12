@@ -670,10 +670,7 @@ pub(crate) async fn serve(
     let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
     let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
     let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
-    let body_budget = body_budget::from_env().map_err(|e| {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        BootError::refused(e)
-    })?;
+    let body_budget = body_budget::from_env().map_err(boot_fatal)?;
     match &body_budget {
         Some(b) => {
             tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: {} bytes", b.cap());
@@ -687,10 +684,7 @@ pub(crate) async fn serve(
         }
     }
     // restact#1026: junk in either per-principal cap refuses boot.
-    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        BootError::refused(e)
-    })?;
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
