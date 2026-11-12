@@ -1381,3 +1381,182 @@ mod interrupt_tests {
         assert_eq!(validate(b"while(true){}").unwrap(), b"", "validate compiles, never runs");
     }
 }
+
+/// The embedder-set interrupt cap: `RESTACT_JS_MAX_TICKS` can only lower the built-in cap, and a
+/// value that is not a plain positive integer fails the frame instead of being ignored.
+#[cfg(test)]
+mod tick_cap_tests {
+    use super::{tick_cap, MAX_INTERRUPT_TICKS};
+    use std::ffi::OsStr;
+
+    const VAR: &str = "RESTACT_JS_MAX_TICKS";
+
+    fn cap(raw: &str) -> Result<u32, super::InvocationError> {
+        tick_cap(Some(OsStr::new(raw)))
+    }
+
+    #[test]
+    fn unset_and_blank_use_the_built_in_cap() {
+        assert_eq!(tick_cap(None).unwrap(), MAX_INTERRUPT_TICKS);
+        assert_eq!(cap("").unwrap(), MAX_INTERRUPT_TICKS);
+        assert_eq!(cap("  ").unwrap(), MAX_INTERRUPT_TICKS);
+    }
+
+    #[test]
+    fn a_positive_integer_at_or_below_the_cap_is_taken_as_is() {
+        assert_eq!(cap("1").unwrap(), 1);
+        assert_eq!(cap("20").unwrap(), 20);
+        assert_eq!(cap(" 20 ").unwrap(), 20);
+        assert_eq!(cap("007").unwrap(), 7);
+        assert_eq!(cap("4000000").unwrap(), MAX_INTERRUPT_TICKS);
+    }
+
+    #[test]
+    fn a_value_above_the_cap_clamps_and_never_raises_it() {
+        assert_eq!(cap("4000001").unwrap(), MAX_INTERRUPT_TICKS);
+        assert_eq!(cap("18446744073709551616").unwrap(), MAX_INTERRUPT_TICKS);
+        assert_eq!(cap("123456789012345678901234567890").unwrap(), MAX_INTERRUPT_TICKS);
+    }
+
+    #[test]
+    fn anything_else_is_refused_as_internal_without_echoing_the_value() {
+        let bad = [
+            "0", "-5", "+5", "1e3", "0x10", "1_000", "12abc", "abc", "1.5", "\u{0663}\u{0662}", "9x9secret",
+        ];
+        for raw in bad {
+            let e = cap(raw).expect_err(raw);
+            assert_eq!(e.code, "internal", "{raw:?}");
+            assert!(e.message.contains(VAR), "{raw:?}: the message must name the variable: {}", e.message);
+            if raw.len() >= 2 {
+                assert!(!e.message.contains(raw), "{raw:?}: the message must not echo the value: {}", e.message);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_value_is_refused_as_internal() {
+        use std::os::unix::ffi::OsStrExt;
+        let e = tick_cap(Some(OsStr::from_bytes(&[0xff, 0xfe, b'1']))).expect_err("non-UTF-8");
+        assert_eq!(e.code, "internal");
+        assert!(e.message.contains(VAR), "{}", e.message);
+    }
+}
+
+/// The cap through the real `Guest::invoke` entry, with the environment the way an embedder sets
+/// it. Each case runs in a child process with an explicit environment, so no test touches this
+/// process's own.
+#[cfg(test)]
+mod tick_env_tests {
+    use super::{Component, Guest, FRAME_RUN, FRAME_VALIDATE};
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    const VAR: &str = "RESTACT_JS_MAX_TICKS";
+    /// About 200 ticks (measured), ten times the 20-tick cap used below.
+    const BUSY: &str = "function invoke(i){ var s = 0; for (var k = 0; k < 1000000; k++) s += k; return s; }";
+    const BUSY_OUT: &str = "499999500000";
+    const SPIN: &str = "function invoke(i){ while(true){} }";
+
+    fn frame(mode: u8, script: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x52, 0x41, mode];
+        f.extend_from_slice(&(script.len() as u32).to_le_bytes());
+        f.extend_from_slice(script);
+        f
+    }
+
+    /// Child half: one frame through `Guest::invoke`, the outcome on a marked stdout line.
+    #[test]
+    #[ignore]
+    fn env_child() {
+        let Ok(script) = std::env::var("TICK_SCRIPT") else { return };
+        let mode = if std::env::var("TICK_MODE").as_deref() == Ok("validate") { FRAME_VALIDATE } else { FRAME_RUN };
+        let line = match Component::invoke(frame(mode, script.as_bytes())) {
+            Ok(b) => format!("ok\t{}", String::from_utf8_lossy(&b)),
+            Err(e) => format!("err\t{}\t{}", e.code, e.message),
+        };
+        println!("RESULT\t{line}");
+        std::process::exit(0);
+    }
+
+    /// Run one frame in a child whose only `RESTACT_JS_MAX_TICKS` is `ticks` (None removes it).
+    /// Returns the child's `ok\t<out>` or `err\t<code>\t<message>` line.
+    fn frame_in_child(ticks: Option<&str>, mode: &str, script: &str) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "tick_env_tests::env_child", "--ignored", "--nocapture"])
+            .env("TICK_SCRIPT", script)
+            .env("TICK_MODE", mode)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        match ticks {
+            Some(v) => cmd.env(VAR, v),
+            None => cmd.env_remove(VAR),
+        };
+        let mut child = cmd.spawn().unwrap();
+        let start = Instant::now();
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{VAR}={ticks:?}: the frame was not cut off or answered within 10 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        out.lines()
+            .find_map(|l| l.strip_prefix("RESULT\t"))
+            .unwrap_or_else(|| panic!("{VAR}={ticks:?}: the child printed no result (it died): {out:?}"))
+            .to_string()
+    }
+
+    fn run_in_child(ticks: Option<&str>, script: &str) -> String {
+        frame_in_child(ticks, "run", script)
+    }
+
+    #[test]
+    fn a_lowered_cap_cuts_a_spinning_script_with_cpu_budget() {
+        assert_eq!(
+            run_in_child(Some("20"), SPIN),
+            "err\tcpu-budget\tscript CPU budget exhausted"
+        );
+    }
+
+    /// The same script, differing only in the variable: it finishes without one and trips under 20.
+    #[test]
+    fn the_variable_alone_decides_whether_the_busy_script_finishes() {
+        assert_eq!(run_in_child(None, BUSY), format!("ok\t{BUSY_OUT}"), "control: no variable");
+        assert_eq!(
+            run_in_child(Some("20"), BUSY),
+            "err\tcpu-budget\tscript CPU budget exhausted"
+        );
+    }
+
+    /// Pin: a larger or blank value changes nothing (the clamp's number is asserted in the seam table).
+    #[test]
+    fn a_larger_or_blank_value_is_not_refused() {
+        for raw in ["4000001", "123456789012345678901234567890", "", "  "] {
+            assert_eq!(run_in_child(Some(raw), BUSY), format!("ok\t{BUSY_OUT}"), "{raw:?}");
+        }
+    }
+
+    /// A bad value fails every frame, run and validate alike, and the script is never evaluated.
+    #[test]
+    fn an_invalid_value_fails_every_frame_with_internal() {
+        for raw in ["abc", "0", "-1"] {
+            for mode in ["run", "validate"] {
+                let r = frame_in_child(Some(raw), mode, "function invoke(i){ return 1; }");
+                let mut parts = r.splitn(3, '\t');
+                assert_eq!(parts.next(), Some("err"), "{raw:?} {mode}: {r}");
+                assert_eq!(parts.next(), Some("internal"), "{raw:?} {mode}: {r}");
+                let msg = parts.next().unwrap_or_default();
+                assert!(msg.contains(VAR), "{raw:?} {mode}: the message must name the variable: {msg}");
+            }
+            let r = run_in_child(Some(raw), "throw new Error('evaluated'); function invoke(i){}");
+            assert!(r.starts_with("err\tinternal\t"), "{raw:?}: the script must never be evaluated: {r}");
+        }
+    }
+}

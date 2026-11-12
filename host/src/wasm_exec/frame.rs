@@ -202,9 +202,25 @@ mod tests {
             "{ticks} ticks x {fuel} fuel/tick is below DEFAULT_MAX_VERB_FUEL ({DEFAULT_MAX_VERB_FUEL}): \
              the runner's cap would preempt the host fuel ceiling"
         );
+        // The embedder's value can only lower the cap: the unset and empty arm yields the pinned
+        // constant, and the parsed value is bounded above by it. Together with the empty guest
+        // environment pin, restactd's effective cap is always `MAX_INTERRUPT_TICKS`.
+        let seam = JS
+            .split_once("fn tick_cap(")
+            .unwrap_or_else(|| panic!("the js-runner must define the `tick_cap` seam"))
+            .1;
+        let seam = seam.split("\n}\n").next().unwrap_or(seam);
         assert!(
-            JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
-            "js-runner `run` must pass MAX_INTERRUPT_TICKS, the constant the host pins"
+            seam.contains("MAX_INTERRUPT_TICKS"),
+            "`tick_cap` must fall back to MAX_INTERRUPT_TICKS when the variable is unset or empty"
+        );
+        assert!(
+            seam.contains("min(MAX_INTERRUPT_TICKS"),
+            "`tick_cap` must bound the parsed value above by MAX_INTERRUPT_TICKS so it can only lower the cap"
+        );
+        assert!(
+            !JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
+            "js-runner `run` must take its cap from `tick_cap`, not the constant directly"
         );
     }
 
