@@ -329,3 +329,37 @@ async fn r9_the_classifier_stays_prompt_while_a_fetch_stalls() {
         assert!(started.elapsed() < Duration::from_millis(500), "call {i} took {:?} while a fetch stalled", started.elapsed());
     }
 }
+
+/// A key source that counts lookups and holds each one for a while.
+struct Stalls {
+    calls: AtomicUsize,
+}
+
+impl JwksProvider for Stalls {
+    fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<jsonwebtoken::jwk::Jwk>, crate::oidc::JwksError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2000));
+        Ok(None)
+    }
+}
+
+/// Misses during a stalled lookup start one detached refresh, not one blocked thread per miss.
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_concurrent_misses_during_a_stalled_fetch_start_one_refresh() {
+    let key = OidcKey::generate();
+    let provider = Arc::new(Stalls { calls: AtomicUsize::new(0) });
+    let verifier = OidcVerifier::new(&config("http://unused.invalid/jwks", 3600), provider.clone());
+    let tok = key.token("alice");
+    verifier.refresh_detached(&tok, now_unix());
+    for _ in 0..250 {
+        if provider.calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..20 {
+        verifier.refresh_detached(&tok, now_unix());
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "a miss during the stalled lookup started another");
+}

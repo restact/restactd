@@ -303,8 +303,8 @@ impl HttpJwksProvider {
         // don't stampede the network: a fresh cached key returns immediately;
         // otherwise exactly one caller per MIN_REFETCH window claims the fetch
         // slot (by stamping `last_attempt`) and the rest serve what's cached. A caller that
-        // arrives while a fetch runs waits for it, so a detached refresh never leaves the identity
-        // chain with a throttled miss for a key that is about to land.
+        // arrives while a fetch runs and lacks its key waits for it, so a detached refresh never
+        // leaves the identity chain with a throttled miss for a key that is about to land.
         let mut c = self.lock();
         loop {
             let fresh = now.saturating_sub(c.fetched_at) < self.ttl;
