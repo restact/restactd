@@ -154,10 +154,12 @@ fn p7_head_envelope_stays_within_seven_eighths_of_the_limit() {
     const HYPER_MAX_URI_LEN: usize = 65_534;
     const REQUEST_LINE_FRAMING: usize = 20;
     const HEADER_BLOCK_BUDGET: usize = 36 * 1024;
-    assert!(
-        HYPER_MAX_URI_LEN + REQUEST_LINE_FRAMING + HEADER_BLOCK_BUDGET + 2 <= MAX_REQUEST_HEAD_BYTES * 7 / 8,
-        "the largest servable head must stay within 7/8 of the head limit"
-    );
+    const {
+        assert!(
+            HYPER_MAX_URI_LEN + REQUEST_LINE_FRAMING + HEADER_BLOCK_BUDGET + 2 <= MAX_REQUEST_HEAD_BYTES * 7 / 8,
+            "the largest servable head must stay within 7/8 of the head limit"
+        )
+    };
 }
 
 #[test]
@@ -337,10 +339,8 @@ async fn spawn_srv(l: ConnLimits) -> Srv {
 }
 
 /// A shutdown future that resolves once the watch holds `true`; the sender's drop also ends it.
-fn when_stopped(mut rx: watch::Receiver<bool>) -> impl Future<Output = ()> + Send + 'static {
-    async move {
-        let _ = rx.wait_for(|v| *v).await;
-    }
+async fn when_stopped(mut rx: watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
 }
 
 struct Conn {

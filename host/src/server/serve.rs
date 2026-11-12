@@ -1,5 +1,6 @@
 //! The serve loop: boot wiring, listeners, background tasks and graceful shutdown.
 
+use crate::server::listen;
 use crate::*;
 
 /// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
@@ -685,6 +686,13 @@ pub(crate) async fn serve(
     }
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
+    // before the listener binds.
+    let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
+        0 => 0,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -1015,25 +1023,31 @@ pub(crate) async fn serve(
     // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
     // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
     let stopping_lock = data_dir_lock.clone();
-    // Connect info: the delegation token endpoints rate-limit per source address
-    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    axum::serve(
+    // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
+    // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let main_loop = listen::serve_with_limits(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        app,
+        conn_limits,
+        Arc::new(listen::ConnStats::default()),
+        listen::when_stopped(stop_tx.subscribe()),
+    );
+    let ended = listen::serve_listeners(main_loop, None::<std::future::Ready<()>>, stop_tx, shutdown_signal(), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
-        .await?;
+    .await;
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
-    Ok(())
+    match ended.faulted {
+        Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
+        None => Ok(()),
+    }
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /

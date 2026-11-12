@@ -3,9 +3,8 @@
 /// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
 #[cfg(test)]
 pub(crate) mod listen_hyper_cap_tests;
-/// The owned accept loop's bounds. Gated off until `server::listen` exists; the implementer
-/// replaces `any()` with `test`.
-#[cfg(any())]
+/// The owned accept loop's bounds.
+#[cfg(test)]
 pub(crate) mod listen_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_http_tests;
