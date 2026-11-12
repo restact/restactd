@@ -18,6 +18,12 @@ of request bodies the host has buffered, and the silent fallback of three limit 
 value. **No `wit/`, x-restact schema, registry, draft or discovery change.** `unavailable` is a
 registered code with this meaning.
 
+**Amended by ADR-0170 (2026-11-12).** The anonymous share this ADR left for later now exists: under
+authentication, anonymous requests hold at most a share of the budget (half by default) and are refused `429`
+`quota` past it. The alternative "A per-principal or anonymous share" below is split accordingly: the anonymous
+half is ADR-0170, the per-principal half is still open, and the first residual bullet holds for authenticated
+callers only.
+
 ## Context
 
 Every `/v1` handler takes its body as an axum `Bytes` extractor, so the whole body is buffered before
