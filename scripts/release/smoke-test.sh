@@ -123,4 +123,10 @@ c="$( ( cd "$tmp" && PATH="$nb" /usr/bin/env bash "$SMOKE" "$t" --flavour slim >
 [ "$c" = 1 ] && ok "without sha256sum on PATH the smoke still fails cleanly (exit 1)" || bad "no-sha256sum run exited $c"
 grep -qi 'sha256sum.*not found' "$tmp/out2" && bad "smoke depends on sha256sum" || ok "no 'sha256sum: not found' in the output"
 
+# build-target.sh runs `bash scripts/release/smoke.sh` from the repo root, so $0 is relative; once smoke.sh has
+# changed directory, `dirname "$0"` no longer resolves. Every $0 lookup must come before the first top-level cd.
+first_cd="$(grep -n '^cd ' "$SMOKE" | head -1 | cut -d: -f1)"
+late0="$(awk -v n="${first_cd:-0}" 'NR>n && /dirname "\$0"/ {print NR}' "$SMOKE")"
+[ -n "$first_cd" ] && [ -z "$late0" ] && ok "smoke.sh resolves its own path before its first cd" || bad "smoke.sh reads \$0 after its first cd (line ${late0:-?}); a relative \$0 then breaks"
+
 [ "$fail" = 0 ] && echo "smoke-test: PASS" || { echo "smoke-test: FAIL"; exit 1; }
