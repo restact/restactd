@@ -15629,6 +15629,30 @@ impl crate::shared_state::SharedState for ListFailsShared {
     fn reset(&self) {
         self.0.reset()
     }
+    fn webhook_claim(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        owner: &crate::webhook_replay::OwnerTag,
+        retention: crate::webhook_replay::Retention,
+    ) -> crate::webhook_replay::WebhookClaim {
+        self.0.webhook_claim(id, owner, retention)
+    }
+    fn webhook_start(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> crate::webhook_replay::WebhookStart {
+        self.0.webhook_start(id, token)
+    }
+    fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_accept(id, token)
+    }
+    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_release(id, token)
+    }
+    fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
+        self.0.webhook_replay_fill(owner)
+    }
 }
 
 /// #1097: a store error while listing is `503 unavailable`, never `200` with an
@@ -28117,7 +28141,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7);
+        st.event_bus.signal_gap(7, 0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28140,7 +28164,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4);
+        st.event_bus.signal_gap(4, 0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28159,7 +28183,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5);
+        st.event_bus.signal_gap(5, 0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"

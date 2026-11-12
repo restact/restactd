@@ -52,6 +52,9 @@ otel = [
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # HTTP surface.
 axum = "0.8"
+# The owned accept loop (`server/listen.rs`): HTTP/1 only, so enabling axum's `http2` feature cannot turn h2 on by accident. Both are in the tree through axum; adds no crate.
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "service", "server-graceful", "http1"] }
 # `Frame` and the `Body` trait for the request-body byte budget; already in the tree, adds no crate.
 http-body = "1"
 http-body-util = "0.1"
@@ -158,3 +161,5 @@ rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Stable `set_linger`; already in the tree, adds no crate.
 socket2 = "0.6"
+# Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
+tokio = { version = "1", features = ["test-util"] }

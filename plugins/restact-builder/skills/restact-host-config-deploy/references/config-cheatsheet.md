@@ -67,6 +67,10 @@ tokens `401`).
 | `RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES` | `4096` | Max bytes one `blocking-write-and-flush` carries. 1..=4096; bad value = fatal boot. |
 | `RESTACT_WASM_MAX_TABLE_ELEMENTS` | `100000` | Table elements one verb store's tables hold in total (also sizes the pool's table slots). Below ~770 (JS runner) or ~1020 (Python runner) every call in that tier fails. Integer >= 1; bad value = fatal boot. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables (buffered body bytes stay bounded by the next row). A non-numeric value refuses boot. |
+| `RESTACT_MAX_CONNECTIONS` | `1024` | Cap on open connections to the main listener (idle, streaming and queued all count). A connection over it is reset at accept, before any byte. `off`/`0` removes it. The host raises the soft open-file limit to fit, or clamps the cap with a boot warning. Junk refuses boot. |
+| `RESTACT_HEADER_READ_TIMEOUT_MS` | `75000` | Time allowed to send a request head; also closes idle keep-alive connections, so keep it above any fronting proxy's idle timeout, and above about 60 s so the `restact` CLI and bridge (50 s idle pool) never reuse a connection as it closes. `off`/`0` removes it. `1000` to `86400000` ms; anything else refuses boot. |
+| `RESTACT_SEND_TIMEOUT_MS` | `60000` | A response write with no progress for this long (a client that stopped reading) resets the connection. `off`/`0` removes it. Same range as the header timeout. |
+| `RESTACT_PROBE_BIND` | unset (off); the image sets `127.0.0.1:8081` | A second listener for `/healthz` and `/readyz` only, on a literal loopback IP and a nonzero port (`127.0.0.1:8081`, `[::1]:8081`). It has its own 8 connections and 5 s deadlines, outside `RESTACT_MAX_CONNECTIONS` and `RESTACT_MAX_INFLIGHT`, so a flood on the main port cannot fail the health check. `restactd healthcheck` probes it when set. `off` (or unset) disables it. A non-loopback address, a host name, port 0, junk, or the port of `RESTACT_BIND` refuses boot, and so does a bind failure. ADR-0166. |
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES` | `268435456` (256 MiB) | Per-node budget for buffered request bodies, charged as bytes arrive and returned at the response head (an async operation's input stays charged until it ends). A body that does not fit → `503` `unavailable` + `Retry-After: 1`, nothing done. Minimum `12582912`; `off`/`0` removes it. Anything else refuses boot. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` | `64` | Per-principal share of that cap (a quarter, min 1); over it `429` `quota`. `0`/`off` disables. |
@@ -199,6 +203,7 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
 - [ ] `RESTACT_QUOTA_OBJECTS` (for example `10000`) when untrusted principals can write; needs auth to be per-user.
 - [ ] `RESTACT_QUOTA_VERBS` (for example `200`) when untrusted principals or agents can deploy verbs.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_MAX_INFLIGHT_BODY_BYTES` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_MAX_CONNECTIONS` sized for SSE streams + in-flight requests + idle proxy connections, and `RESTACT_HEADER_READ_TIMEOUT_MS` above any fronting proxy's idle timeout; liveness probes through `RESTACT_PROBE_BIND`.
 - [ ] `RESTACT_BIND` deliberate, behind TLS termination.
 - [ ] Management plane reachable only by trusted principals.
 - [ ] Postgres: `sslmode=verify-full` (not `RESTACT_PG_ALLOW_PLAINTEXT`); `/readyz` readiness +

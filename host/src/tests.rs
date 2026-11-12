@@ -1,5 +1,11 @@
 //! The host's unit-test modules. Declared here so the crate root holds production code only.
 
+/// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
+#[cfg(test)]
+pub(crate) mod listen_hyper_cap_tests;
+/// The owned accept loop's bounds.
+#[cfg(test)]
+pub(crate) mod listen_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_http_tests;
 #[cfg(test)]
@@ -45,9 +51,14 @@ pub(crate) mod store_checkpoint_tests;
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod budget_read_fault_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) mod webhook_replay_tests;
 
 #[cfg(test)]
 pub(crate) mod require_artifact;
