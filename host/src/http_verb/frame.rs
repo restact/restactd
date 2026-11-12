@@ -58,7 +58,8 @@ pub(crate) struct HttpOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct FrameRules {
     pub kind: VerbKind,
-    pub accessor: Option<String>,
+    /// The verb's own name, which the status table keys an accessor's answers on.
+    pub verb_name: Option<String>,
     pub grant: RedirectGrant,
     pub listed_origins: Vec<String>,
     pub declared_types: Vec<String>,
@@ -66,13 +67,66 @@ pub(crate) struct FrameRules {
 
 impl FrameRules {
     fn as_rules<'a>(&'a self, listed: &'a [&'a str], declared: &'a [&'a str]) -> ResponseRules<'a> {
-        ResponseRules { kind: self.kind, accessor: self.accessor.as_deref(), grant: self.grant, listed_origins: listed, declared_types: declared }
+        ResponseRules { kind: self.kind, accessor: self.verb_name.as_deref(), grant: self.grant, listed_origins: listed, declared_types: declared }
     }
+}
+
+/// How the verb's own language spells the calls the frame refuses, so a detail names the call the
+/// author wrote (ADR-0161 D6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Spelling {
+    Component,
+    JavaScript,
+    Python,
+}
+
+/// The calls whose refusal details name the caller's spelling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HttpCall {
+    SetStatus,
+    SetHeader,
+    SetContentType,
+    RequestHeader,
+}
+
+impl Spelling {
+    pub(crate) fn call(self, call: HttpCall) -> &'static str {
+        use HttpCall::*;
+        match (self, call) {
+            (Self::Component, SetStatus) => "response.set-status",
+            (Self::Component, SetHeader) => "response.set-header",
+            (Self::Component, SetContentType) => "response.set-content-type",
+            (Self::JavaScript, SetStatus) => "response.setStatus",
+            (Self::JavaScript, SetHeader) => "response.setHeader",
+            (Self::JavaScript, SetContentType) => "response.setContentType",
+            (Self::Python, SetStatus) => "response.set_status",
+            (Self::Python, SetHeader) => "response.set_header",
+            (Self::Python, SetContentType) => "response.set_content_type",
+            (_, RequestHeader) => "request.header",
+        }
+    }
+}
+
+/// An `event.publish` an HTTP frame holds until its commit (ADR-0161 D10).
+#[derive(Debug)]
+pub(crate) struct BufferedEvent {
+    pub topic: String,
+    pub name: String,
+    pub data: String,
+}
+
+/// The marks an HTTP frame takes when it starts, so a late publish is judged against the moment the
+/// frame began (ADR-0161 D10, ADR-0158 D7): the deletion mark and the reserved dispatch value `S0`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameMarks {
+    pub deletion: u64,
+    pub s0: u64,
 }
 
 /// One frame's HTTP state, carried on its `HostState`.
 #[derive(Debug)]
 pub(crate) struct HttpFrame {
+    spelling: Spelling,
     root: bool,
     method: String,
     headers: Vec<(String, String)>,
@@ -85,6 +139,10 @@ pub(crate) struct HttpFrame {
     response_headers: Vec<(String, String)>,
     /// The fields to send, as the assembled check stored them.
     sent_headers: Vec<(String, String)>,
+    /// The events the verb published, in call order, held until the commit.
+    events: Vec<BufferedEvent>,
+    /// Taken at frame start for a frame that may publish; `None` for one that cannot.
+    marks: Option<FrameMarks>,
 }
 
 impl HttpFrame {
@@ -104,6 +162,7 @@ impl HttpFrame {
 
     fn blank() -> Self {
         Self {
+            spelling: Spelling::Component,
             root: false,
             method: String::new(),
             headers: Vec::new(),
@@ -113,6 +172,8 @@ impl HttpFrame {
             status: None,
             response_headers: Vec::new(),
             sent_headers: Vec::new(),
+            events: Vec::new(),
+            marks: None,
         }
     }
 
@@ -120,6 +181,43 @@ impl HttpFrame {
     pub(crate) fn with_rules(mut self, rules: Option<FrameRules>) -> Self {
         self.rules = rules;
         self
+    }
+
+    pub(crate) fn with_spelling(mut self, spelling: Spelling) -> Self {
+        self.spelling = spelling;
+        self
+    }
+
+    pub(crate) fn spelling(&self) -> Spelling {
+        self.spelling
+    }
+
+    /// Whether this frame belongs to a verb deployed with `http=true` (ADR-0161 D9).
+    pub(crate) fn is_http(&self) -> bool {
+        self.rules.is_some()
+    }
+
+    /// A status of 400 or more is an error return for the commit: nothing persists and the buffered
+    /// events are dropped, while the body is still served (ADR-0161 D9).
+    pub(crate) fn discards_commit(&self) -> bool {
+        self.is_http() && self.status.is_some_and(|s| s >= 400)
+    }
+
+    pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
+        self.marks = Some(marks);
+    }
+
+    pub(crate) fn marks(&self) -> Option<FrameMarks> {
+        self.marks
+    }
+
+    /// Hold an event the call checked, to publish after the commit (ADR-0161 D10).
+    pub(crate) fn buffer_event(&mut self, topic: String, name: String, data: String) {
+        self.events.push(BufferedEvent { topic, name, data });
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<BufferedEvent> {
+        std::mem::take(&mut self.events)
     }
 
     pub(crate) fn method(&self) -> &str {
@@ -153,9 +251,9 @@ impl HttpFrame {
 
     /// `response.setStatus`: check at the call, store, or refuse (sticky). Returns the detail on refusal.
     pub(crate) fn call_set_status(&mut self, status: u16) -> Result<(), String> {
-        let call = "response.setStatus";
+        let call = self.spelling.call(HttpCall::SetStatus);
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
-        match response::check_status(r.kind, r.accessor.as_deref(), r.grant, status) {
+        match response::check_status(r.kind, r.verb_name.as_deref(), r.grant, status) {
             Ok(()) => {
                 self.status = Some(status);
                 Ok(())
@@ -166,7 +264,8 @@ impl HttpFrame {
 
     /// `response.setHeader`: the field is checked at the call and replaces an earlier one by name.
     pub(crate) fn call_set_header(&mut self, name: &str, value: &str) -> Result<(), String> {
-        let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain("response.setHeader")) };
+        let call = self.spelling.call(HttpCall::SetHeader);
+        let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         let (listed, declared) = (strs(&r.listed_origins), strs(&r.declared_types));
         match response::validate_header(&r.as_rules(&listed, &declared), name, value) {
             Ok(_) => {
@@ -178,14 +277,14 @@ impl HttpFrame {
                 Ok(())
             }
             Err(e) => {
-                Err(self.reject(&format!("response.setHeader('{}'): {}", response::printable(name), e.detail)))
+                Err(self.reject(&format!("{call}('{}'): {}", response::printable(name), e.detail)))
             }
         }
     }
 
     /// `response.setContentType`: must be one the verb declares.
     pub(crate) fn call_set_content_type(&mut self, value: &str) -> Result<(), String> {
-        let call = "response.setContentType";
+        let call = self.spelling.call(HttpCall::SetContentType);
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         let declared = strs(&r.declared_types);
         match response::check_content_type(value, &declared) {
