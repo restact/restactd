@@ -1757,6 +1757,36 @@ mod tests {
         assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
     }
 
+    #[test]
+    fn the_worker_request_carries_the_cache_bound() {
+        // ADR-0172 D5: a worker enforces the parent's cap and keeps the parent's runners, so the
+        // request carries both, and whether the parent's lock probe failed. Built from JSON so this
+        // pins the wire names.
+        let pin = "ab".repeat(32);
+        let json = format!(
+            r#"{{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{{}},
+            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz",
+            "compile_cache_max_bytes":123456,"compile_cache_pins":["{pin}","not-a-sha"],"compile_cache_read_only":true}}"#
+        );
+        let req: WireRequest = serde_json::from_str(&json).unwrap();
+        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(again["compile_cache_max_bytes"], 123456, "the cap survives a round trip: {again}");
+        assert_eq!(again["compile_cache_pins"], serde_json::json!([pin, "not-a-sha"]), "the pin set survives, undecided");
+        assert_eq!(again["compile_cache_read_only"], true, "the read-only flag survives");
+        let back: WireRequest = serde_json::from_value(again).unwrap();
+        let twice = serde_json::to_value(&back).unwrap();
+        assert_eq!(twice["compile_cache_max_bytes"], 123456);
+        assert_eq!(twice["compile_cache_read_only"], true);
+
+        // A payload without them is the default cap, no pins and a writable cache.
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
+            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
+        assert!(v.get("compile_cache_max_bytes").is_none_or(|x| x.is_null()), "no cap on the wire means the default: {v}");
+        assert!(v.get("compile_cache_pins").is_none_or(|x| x.is_null() || x == &serde_json::json!([])), "no pins: {v}");
+        assert!(v.get("compile_cache_read_only").is_none_or(|x| x == &serde_json::json!(false)), "writable: {v}");
+    }
+
     /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
     /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
     /// the type: this stops compiling if the field goes back to a plain `String`.

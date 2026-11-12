@@ -2475,6 +2475,612 @@ mod needs_new_api {
 }
 
 // ==========================================================================================
+// ADR-0172 wiring: the bound reaches the callers that load components (the executor's lazy
+// load, runner registration, record indexing) and the worker's wire. Cells here run on names
+// that exist; `needs_wiring` below holds the ones that need an API the wiring adds.
+// ==========================================================================================
+
+mod wiring {
+    use super::bound::*;
+    use super::*;
+    use crate::compile_cache::StageGate;
+    use crate::tests::link_at_deploy_tests::verb_component;
+
+    /// A distinct stand-in script runner: its `invoke` answers ok(empty) from zeroed memory, so a
+    /// source upload validates against it. The input lands at 4096, clear of the answer at 0.
+    pub(super) fn runner(i: usize) -> Vec<u8> {
+        let wat = format!(
+            r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "u{i:03}"))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (func (export "invoke") (param i32 i32) (result i32) i32.const 0))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#
+        );
+        wat::parse_str(wat).expect("fixture is valid WAT")
+    }
+
+    /// A valid plugin-world verb, distinct bytes per `i`, cheap to compile.
+    pub(super) fn verb(i: usize) -> Vec<u8> {
+        verb_component(&format!(r#"(core module $u (func (export "u{i:03}")))"#))
+    }
+
+    /// One real entry's rounded size, measured, so every cap below is a multiple of it.
+    pub(super) fn unit(engine: &wasmtime::Engine, bytes: &[u8]) -> u64 {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = server(&cfg_cap(tmp.path(), 1 << 30), engine);
+        crate::compile_cache::load_component(Some(&cache), engine, bytes).expect("compiles");
+        round_up(std::fs::metadata(path_of(&fpd(&cache), bytes)).expect("the scratch entry was written").len())
+    }
+
+    /// A stand-in entry of `len` bytes, `age_secs` old. The bound counts and evicts by name, size and time.
+    pub(super) fn plant(dir: &Path, n: u8, len: u64, age_secs: u64) -> PathBuf {
+        let p = dir.join(format!("{}.cwasm", format!("{n:02x}").repeat(32)));
+        std::fs::write(&p, vec![n; len as usize]).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        aged_secs(&p, age_secs);
+        p
+    }
+
+    /// Make `oldest` the least recently used entry, add six older-than-now stand-ins of `e` bytes, and
+    /// forget the running total so the next write scans. The directory then holds `e` + 6e.
+    pub(super) fn crowd(dir: &Path, e: u64, oldest: &Path) -> Vec<PathBuf> {
+        aged_secs(oldest, 3000);
+        let planted = (0..6u8).map(|n| plant(dir, n + 1, e, 2000 - 100 * u64::from(n))).collect();
+        drop_bound(dir);
+        planted
+    }
+
+    /// Three more distinct compiles through the executor: the last one needs a pass under a cap of 8e.
+    pub(super) fn flood(exec: &WasmtimeExecutor, from: usize) {
+        for i in from..from + 3 {
+            exec.compile(&verb(i)).expect("a bound never fails the call");
+        }
+    }
+
+    pub(super) fn invoke_ignoring_output(exec: &WasmtimeExecutor, route: &str) {
+        let _ = exec.invoke(route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+    }
+
+    // -------------------------------------------------------------------------- recency (U4)
+
+    #[test]
+    fn a_call_served_from_memory_keeps_its_entry_recent() {
+        let engine = engine();
+        let v = verb(0);
+        let e = unit(&engine, &v);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), 8 * e);
+        let data = tempfile::tempdir().unwrap();
+        let exec = executor(data.path(), &cfg);
+        exec.deploy("cc:probe", &v, opts()).expect("deploy");
+        let dir = fp_dir(cfg.root());
+        let entry = path_of(&dir, &v);
+        assert!(entry.is_file(), "the deploy wrote V's entry");
+        let planted = crowd(&dir, e, &entry);
+
+        let before = stats(&exec);
+        invoke_ignoring_output(&exec, "cc:probe");
+        assert_eq!(stats(&exec).hits, before.hits, "the call came from memory: no disk load happened");
+        assert!(
+            within(mtime(&entry), SystemTime::now(), 60),
+            "a call served from the loaded-component cache is a use: V's entry time was left {:?} ago",
+            SystemTime::now().duration_since(mtime(&entry)).unwrap_or_default()
+        );
+
+        flood(&exec, 1);
+        assert!(stats(&exec).evicted >= 1, "the flood ran a pass: {:?}", stats(&exec));
+        assert!(present(&dir, &v), "V, in use, outlives entries nobody has called");
+        assert!(!planted[0].exists(), "the oldest unused entry went first");
+    }
+
+    // ----------------------------------------------------------------------- pins (U7, U21)
+
+    #[test]
+    fn the_registered_runner_survives_a_flood() {
+        let engine = engine();
+        let runner = verb(900);
+        let e = unit(&engine, &runner);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), 8 * e);
+        let data = tempfile::tempdir().unwrap();
+        let exec = executor(data.path(), &cfg);
+        exec.register_script_runtime("text/javascript", &runner).expect("registers");
+        let dir = fp_dir(cfg.root());
+        let entry = path_of(&dir, &runner);
+        assert!(entry.is_file(), "registration wrote the runner's entry");
+        let planted = crowd(&dir, e, &entry);
+
+        flood(&exec, 1);
+        assert!(stats(&exec).evicted > 0, "the flood ran a pass that deleted entries: {:?}", stats(&exec));
+        assert!(present(&dir, &runner), "the registered runner is the oldest entry and is never evicted");
+        assert!(!planted[0].exists(), "an unpinned entry went in its place");
+    }
+
+    #[test]
+    fn a_runner_a_record_names_is_pinned_though_another_is_registered() {
+        let engine = engine();
+        let (r1, r2) = (runner(910), runner(911));
+        let e = unit(&engine, &r1);
+        for role in ROLES {
+            let tmp = tempfile::tempdir().unwrap();
+            let big = cfg_cap(tmp.path(), 1 << 30);
+            let data = tempfile::tempdir().unwrap();
+            {
+                // The earlier boot: runner R1 registered, a script verb deployed on it.
+                let first = executor(data.path(), &big);
+                first.register_script_runtime("text/javascript", &r1).expect("R1 registers");
+                let mut o = opts();
+                o.source_media_type = "text/javascript".to_string();
+                first.deploy_source("cc:script", b"function invoke(i){ return i; }", o).expect("a script verb on R1");
+            }
+            // The restart: another runner build is registered, and the record still names R1.
+            let cap_cfg = cfg_cap(tmp.path(), 10 * e);
+            let cfg = match role {
+                Role::Server => cap_cfg,
+                Role::Worker => {
+                    let (root, key) = cap_cfg.for_worker();
+                    CompileCacheConfig::from_parent(&root, &key).expect("root and key").with_max_bytes(10 * e)
+                }
+            };
+            let exec = executor(data.path(), &cfg);
+            exec.register_script_runtime("text/javascript", &r2).expect("R2 registers");
+            let dir = fp_dir(cfg.root());
+            let entry = path_of(&dir, &r1);
+            assert!(entry.is_file(), "{role:?}: R1's entry is on disk from the earlier boot");
+            let planted = crowd(&dir, e, &entry);
+
+            flood(&exec, 1);
+            assert!(stats(&exec).evicted > 0, "{role:?}: the flood ran a pass: {:?}", stats(&exec));
+            assert!(present(&dir, &r1), "{role:?}: R1 is named by a stored record, so its entry survives");
+            assert!(!planted[0].exists(), "{role:?}: an unpinned entry went instead");
+        }
+    }
+
+    // ------------------------------------------------------------- the lazy load's waits (U22, U23)
+
+    pub(super) struct ColdWorld {
+        _tmp: tempfile::TempDir,
+        _data: tempfile::TempDir,
+        exec: Arc<WasmtimeExecutor>,
+        dir: PathBuf,
+    }
+
+    /// A store holding the cold verb `cc:cold` (deployed with no cache), and a cached executor over it
+    /// that has not loaded it: its first call is a disk miss and a compile. Returns the bound lock's
+    /// file once the warm verb `cc:warm` has made the cache directory.
+    fn cold_world(cap: u64) -> ColdWorld {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), cap);
+        let data = tempfile::tempdir().unwrap();
+        {
+            let store = Arc::new(FsStore::open(data.path()).unwrap());
+            let pre = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
+            pre.deploy("cc:cold", &verb(1), opts()).expect("deploy the cold verb with no cache");
+            pre.deploy("cc:coldTwo", &verb(3), opts()).expect("deploy a second cold verb");
+        }
+        let exec = executor(data.path(), &cfg);
+        exec.deploy("cc:warm", &verb(2), opts()).expect("deploy the warm verb");
+        let dir = fp_dir(cfg.root());
+        assert!(dir.join("bound").is_file(), "the warm deploy made the bound file");
+        ColdWorld { _tmp: tmp, _data: data, exec: Arc::new(exec), dir }
+    }
+
+    #[test]
+    fn no_bound_wait_runs_under_the_pre_cache_guard() {
+        let world = cold_world(1 << 30);
+        let (exec, dir) = (world.exec.clone(), world.dir.clone());
+        let lock = hold_flock(&dir.join("bound"));
+        let misses = stats(&exec).misses;
+
+        let a = {
+            let exec = exec.clone();
+            std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                invoke_ignoring_output(&exec, "cc:cold");
+                t.elapsed()
+            })
+        };
+        // A is past the lookup and compiling; give it time to reach its store.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while stats(&exec).misses == misses {
+            assert!(std::time::Instant::now() < end, "the cold call never reached the disk cache: {:?}", stats(&exec));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+
+        let t = std::time::Instant::now();
+        invoke_ignoring_output(&exec, "cc:warm");
+        let warm = t.elapsed();
+        let cold = a.join().unwrap();
+        drop(lock);
+
+        // A waits on the bound lock for its store; a warm call must not queue behind that wait.
+        assert!(warm < Duration::from_secs(1), "a warm call waited {warm:?} behind a cold load's lock wait");
+        assert!(cold >= Duration::from_millis(200), "the cold load did wait on the held lock ({cold:?}), so the cell exercised it");
+        assert!(!present(&dir, &verb(1)), "and gave up without writing");
+    }
+
+    #[test]
+    fn a_lazy_loads_lock_wait_is_the_call_budget_not_the_deploy_budget() {
+        let world = cold_world(1 << 30);
+        let dir = world.dir.clone();
+        let lock = hold_flock(&dir.join("bound"));
+        let t = std::time::Instant::now();
+        invoke_ignoring_output(&world.exec, "cc:cold");
+        let took = t.elapsed();
+        drop(lock);
+        // The call budget is 250 ms (the deploy budget is 2 s): at least that long was spent waiting,
+        // and well short of the deploy budget.
+        assert!(took >= Duration::from_millis(240), "the lazy load waited on the held lock ({took:?})");
+        assert!(took < Duration::from_millis(1500), "a lazy load waits at most the call budget, took {took:?}");
+        assert!(!present(&dir, &verb(1)), "nothing was written while the lock was held");
+    }
+
+    #[test]
+    fn a_worker_cache_gives_up_at_its_deadline() {
+        let engine = engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = cache_for(Role::Worker, &cfg_cap(tmp.path(), 1 << 30), &engine);
+        load(&cache, &engine, &comp(0));
+        let dir = fpd(&cache);
+        let lock = hold_flock(&dir.join("bound"));
+        // The compile is part of the call; time it apart so only the lock wait is judged.
+        let t = std::time::Instant::now();
+        wasmtime::component::Component::from_binary(&engine, &comp(1)).unwrap();
+        let compile = t.elapsed();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        cache.set_deadline(now + 60);
+        let t = std::time::Instant::now();
+        load(&cache, &engine, &comp(1));
+        let took = t.elapsed();
+        drop(lock);
+        assert!(
+            took < compile + Duration::from_millis(180),
+            "the write stopped waiting at the deadline, not the 250 ms budget: {took:?} for a {compile:?} compile"
+        );
+        assert!(!present(&dir, &comp(1)), "nothing was written");
+        assert!(skipped_n(&cache, "busy") >= 1, "{:?}", cache.skipped_by_reason());
+    }
+
+    #[test]
+    fn a_deploy_waits_up_to_its_own_two_second_budget() {
+        let world = cold_world(1 << 30);
+        let dir = world.dir.clone();
+        let lock = hold_flock(&dir.join("bound"));
+        let t = std::time::Instant::now();
+        world.exec.deploy("cc:fresh", &verb(4), opts()).expect("a deploy whose cache write is skipped still succeeds");
+        let took = t.elapsed();
+        drop(lock);
+        assert!(took >= Duration::from_millis(1800), "a deploy waits its 2 s budget for the lock: {took:?}");
+        assert!(!present(&dir, &verb(4)), "and then skips the write");
+    }
+
+    #[test]
+    fn a_settle_that_times_out_leaves_no_file_in_flight_and_never_undercounts() {
+        let engine = engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(server(&cfg_cap(tmp.path(), 1 << 30), &engine));
+        let dir = make_fp_dir(&cache);
+        write_bound(&dir, 0);
+        let gate = StageGate::new();
+        gate.hold();
+        cache.bound_seams().set_pause(gate.clone());
+        let writer = {
+            let (cache, engine) = (cache.clone(), engine.clone());
+            std::thread::spawn(move || load(&cache, &engine, &comp(0)))
+        };
+        wait_entered(&gate, 1, true);
+        let lock = hold_flock(&dir.join("bound"));
+        cache.bound_seams().set_budget(Duration::from_millis(100));
+        gate.release();
+        writer.join().unwrap();
+        drop(lock);
+        assert!(inflight_files(&dir).is_empty(), "a writer whose settle gave up unlinks its file: {:?}", inflight_files(&dir));
+        let total = stored_total(&dir).expect("the reservation was written");
+        assert!(total >= entries_sum(&dir), "the total never undercounts: {total} < {}", entries_sum(&dir));
+    }
+}
+
+// ==========================================================================================
+// Cells that need names the wiring adds (ADR-0172 D9):
+//   * `CompileCacheConfig::from_parent_with(root, key_b64, max_bytes: Option<u64>, pins: &[String],
+//     read_only: bool) -> Option<Self>`: the worker's side of the wire (a worker takes the parent's
+//     cap, its whole pin set and its read-only flag);
+//   * `WasmtimeExecutor::hold_compile_cache(&self) -> Option<_>` and
+//     `WasmtimeExecutor::boot_compile_cache_pass(&self, Option<_>)`: the server's hold and the boot
+//     pass that consumes it (replacing `sweep_compile_cache`);
+//   * `WasmtimeExecutor::compile_cache_handle(&self) -> Option<Arc<CompileCache>>` (test seam);
+//   * `WasmtimeExecutor::compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)>`:
+//     the cap, the pinned shas and the read-only flag the parent puts on a worker's request.
+// The module does not compile until they exist.
+// ==========================================================================================
+
+mod needs_wiring {
+    use super::bound::*;
+    use super::wiring::*;
+    use super::*;
+
+    use crate::compile_cache::{CompileCache, FailPoint};
+
+    /// A worker's cache as the wire builds it from what the parent hands over.
+    fn worker_of(cfg: &CompileCacheConfig, engine: &wasmtime::Engine, wire: (u64, Vec<String>, bool)) -> CompileCache {
+        let (root, key) = cfg.for_worker();
+        let wcfg = CompileCacheConfig::from_parent_with(&root, &key, Some(wire.0), &wire.1, wire.2).expect("the parent's root and key");
+        CompileCache::for_engine(wcfg, engine)
+    }
+
+    // ------------------------------------------------------------------------------ U8
+
+    #[test]
+    fn runners_over_the_cap_warn_stay_and_are_rewritten() {
+        let engine = engine();
+        let (r1, r2) = (verb(920), verb(921));
+        let e = unit(&engine, &r1);
+
+        // A cap below the runner's entry: the pinned write is still made, the boot pass warns, and a
+        // distinct compile is skipped without failing the call.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = cfg_cap(tmp.path(), e / 2);
+            let data = tempfile::tempdir().unwrap();
+            let exec = executor(data.path(), &cfg);
+            let hold = exec.hold_compile_cache();
+            exec.register_script_runtime("text/javascript", &r1).expect("registers");
+            let dir = fp_dir(cfg.root());
+            let entry = path_of(&dir, &r1);
+            assert!(entry.is_file(), "a pinned write is never refused room");
+            let ((), layer) = capturing(|| exec.boot_compile_cache_pass(hold));
+            let warned = messages(&layer, "WARN");
+            assert!(
+                warned.iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES") && m.contains("pinned")),
+                "the boot pass warns that the runners exceed the cap, naming the variable: {warned:?}"
+            );
+            assert!(entry.is_file(), "the runner's entry stays");
+            let (c, layer) = capturing(|| exec.compile(&verb(1)));
+            c.expect("a write that cannot fit still serves its call");
+            let skipped = layer
+                .events()
+                .into_iter()
+                .filter(|ev| {
+                    let m = ev.fields.get("message").cloned().unwrap_or_default();
+                    m.contains("larger than the cap") || m.contains("no room beside the pinned runners")
+                })
+                .count();
+            assert!(skipped >= 1, "the skipped write is reported");
+            assert!(!present(&dir, &verb(1)), "nothing was written");
+            assert!(entry.is_file() && stats(&exec).evicted == 0, "and nothing was deleted: {:?}", stats(&exec));
+
+            // The runner's entry is gone: a worker built from the parent's wire rewrites it over the cap.
+            std::fs::remove_file(&entry).unwrap();
+            let wire = exec.compile_cache_bound_for_worker().expect("a cache");
+            assert_eq!(wire.1, vec![sha_hex(&r1)], "the parent hands over its pinned runner");
+            let worker = worker_of(&cfg, &engine, wire);
+            load(&worker, &engine, &r1);
+            assert!(entry.is_file(), "a runner's entry is rewritten when it is missing, whatever the cap");
+        }
+
+        // Two runners over a cap that holds one entry: after the boot warning, "no room" is a debug line.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = cfg_cap(tmp.path(), e);
+            let data = tempfile::tempdir().unwrap();
+            let exec = executor(data.path(), &cfg);
+            let hold = exec.hold_compile_cache();
+            exec.register_script_runtime("text/javascript", &r1).expect("registers");
+            exec.register_script_runtime("text/x-python", &r2).expect("registers");
+            let ((), layer) = capturing(|| exec.boot_compile_cache_pass(hold));
+            assert!(messages(&layer, "WARN").iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES")), "the boot warning");
+            let dir = fp_dir(cfg.root());
+            let (c, layer) = capturing(|| exec.compile(&verb(1)));
+            c.expect("Ok");
+            assert!(!present(&dir, &verb(1)) && present(&dir, &r1) && present(&dir, &r2), "only the runners are cached");
+            assert!(
+                messages(&layer, "DEBUG").iter().any(|m| m.contains("no room beside the pinned runners")),
+                "no room beside the pinned runners, at debug: {:?}",
+                layer.events().into_iter().map(|ev| ev.fields.get("message").cloned().unwrap_or_default()).collect::<Vec<_>>()
+            );
+            assert!(messages(&layer, "WARN").is_empty(), "and not a warning once the boot pass has warned");
+        }
+
+        // C = 0 caches the runners only.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = cfg_cap(tmp.path(), 0);
+            let data = tempfile::tempdir().unwrap();
+            let exec = executor(data.path(), &cfg);
+            exec.register_script_runtime("text/javascript", &r1).expect("registers");
+            exec.compile(&verb(1)).expect("Ok");
+            let dir = fp_dir(cfg.root());
+            assert!(present(&dir, &r1), "a runner is written under a zero cap");
+            assert!(!present(&dir, &verb(1)), "and nothing else is");
+        }
+    }
+
+    // ------------------------------------------------------------------------------ U9
+
+    #[test]
+    fn a_worker_cache_uses_its_parents_cap_and_pins() {
+        let engine = engine();
+        let runner = verb(950);
+        let e = unit(&engine, &runner);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), 8 * e);
+        let data = tempfile::tempdir().unwrap();
+        let parent = executor(data.path(), &cfg);
+        parent.register_script_runtime("text/javascript", &runner).expect("registers");
+        let wire = parent.compile_cache_bound_for_worker().expect("a cache");
+        assert_eq!(wire, (8 * e, vec![sha_hex(&runner)], false), "the parent hands over its cap, its pins and a writable cache");
+
+        let dir = fp_dir(cfg.root());
+        let entry = path_of(&dir, &runner);
+        crowd(&dir, e, &entry);
+        let worker = worker_of(&cfg, &engine, wire);
+        for i in 1..=3 {
+            load(&worker, &engine, &comp(i));
+        }
+        assert!(worker.stats().evicted > 0, "the worker's pass ran at the parent's cap: {:?}", worker.stats());
+        assert!(dir_sum(&dir) <= 8 * e, "the sum stopped at the parent's cap, not at 2 GiB: {}", dir_sum(&dir));
+        assert!(present(&dir, &runner), "the entry the parent pinned is kept by the worker's pass");
+
+        // Without a cap on the wire the default is the 2 GiB one; a malformed pin names nothing.
+        let (root, key) = cfg.for_worker();
+        let bare = CompileCacheConfig::from_parent_with(&root, &key, None, &["not-a-sha".into(), "../../etc/passwd".into(), sha_hex(&runner)], false)
+            .expect("the root and key");
+        assert_eq!(bare.max_bytes(), 1 << 31, "an absent cap is the default");
+        assert_eq!(CompileCache::for_engine(bare, &engine).pins(), vec![sha_hex(&runner)], "a malformed pin is ignored");
+    }
+
+    // ------------------------------------------------------------------------------ U13
+
+    #[test]
+    fn the_hold_evicts_nothing_and_the_boot_pass_rearms() {
+        let engine = engine();
+        let (r1, r2) = (verb(930), verb(931));
+        let e = unit(&engine, &r1);
+        let cap = 6 * e;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), cap);
+        let data = tempfile::tempdir().unwrap();
+        let exec = executor(data.path(), &cfg);
+        let hold = exec.hold_compile_cache();
+        let dir = fp_dir(cfg.root());
+        let planted: Vec<PathBuf> = (1..=3u8).map(|n| plant(&dir, n, e, 100 * u64::from(n))).collect();
+        exec.register_script_runtime("text/javascript", &r1).expect("registers");
+        exec.compile(&verb(1)).expect("Ok");
+        exec.compile(&verb(2)).expect("Ok");
+        exec.compile(&verb(3)).expect("Ok");
+        assert!(present(&dir, &verb(1)) && present(&dir, &verb(2)), "an unpinned write that fits is written while held");
+        assert!(!present(&dir, &verb(3)), "one that does not fit is skipped while held");
+        exec.register_script_runtime("text/x-python", &r2).expect("registers");
+        assert!(present(&dir, &r2), "a pinned write past the cap is written while held");
+        assert_eq!(stats(&exec).evicted, 0, "nothing is evicted while held: {:?}", stats(&exec));
+        assert!(planted.iter().all(|p| p.exists()), "and no entry is gone");
+
+        aged_secs(&path_of(&dir, &r1), 5000);
+        aged_secs(&path_of(&dir, &r2), 5000);
+        exec.boot_compile_cache_pass(hold);
+        assert!(stats(&exec).evicted > 0, "the boot pass evicts: {:?}", stats(&exec));
+        assert!(dir_sum(&dir) <= cap / 4 * 3, "down to three quarters of the cap: {}", dir_sum(&dir));
+        assert!(present(&dir, &r1) && present(&dir, &r2), "the runners registered during the hold are pinned, however old");
+        let evicted = stats(&exec).evicted;
+        for i in 10..16 {
+            exec.compile(&verb(i)).expect("Ok");
+        }
+        assert!(stats(&exec).evicted > evicted, "after the boot pass writes evict again: {:?}", stats(&exec));
+        assert!(dir_sum(&dir) <= cap, "and the sum stays under the cap: {}", dir_sum(&dir));
+
+        // A guard dropped without a boot pass re-arms eviction too.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let cfg2 = cfg_cap(tmp2.path(), cap);
+        let data2 = tempfile::tempdir().unwrap();
+        let exec2 = executor(data2.path(), &cfg2);
+        let hold2 = exec2.hold_compile_cache();
+        let dir2 = fp_dir(cfg2.root());
+        for n in 1..=6u8 {
+            plant(&dir2, n, e, 100 * u64::from(n));
+        }
+        drop(hold2);
+        exec2.compile(&verb(1)).expect("Ok");
+        assert!(present(&dir2, &verb(1)) && stats(&exec2).evicted >= 1, "eviction is on once the guard is gone: {:?}", stats(&exec2));
+    }
+
+    // ------------------------------------------------------------------------------ U26
+
+    #[test]
+    fn a_failed_probe_makes_the_cache_read_only() {
+        let engine = engine();
+        let old = verb(940);
+        let e = unit(&engine, &old);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        executor(tempfile::tempdir().unwrap().path(), &cfg).compile(&old).expect("an entry from an earlier run");
+        let dir = fp_dir(cfg.root());
+        aged_secs(&path_of(&dir, &old), 3000);
+        let old_time = mtime(&path_of(&dir, &old));
+
+        let exec = executor(tempfile::tempdir().unwrap().path(), &cfg);
+        let cache = exec.compile_cache_handle().expect("a cache");
+        cache.bound_seams().force(FailPoint::Flock, errno(rustix::io::Errno::NOLCK));
+        let (hold, layer) = capturing(|| exec.hold_compile_cache());
+        let warned: Vec<String> = messages(&layer, "WARN").into_iter().filter(|m| m.contains("cannot lock")).collect();
+        assert_eq!(warned.len(), 1, "one warning at the probe: {:?}", messages(&layer, "WARN"));
+        assert!(warned[0].contains(&dir.display().to_string()) && warned[0].contains("read-only"), "it names the directory: {}", warned[0]);
+        let fired = cache.bound_seams().fired(&FailPoint::Flock);
+        assert!(fired >= 1, "the forced lock error fired at the probe");
+
+        exec.compile(&verb(941)).expect("Ok");
+        assert!(!present(&dir, &verb(941)), "a read-only cache writes nothing");
+        assert_eq!(cache.bound_seams().fired(&FailPoint::Flock), fired, "and never takes the lock again");
+        let before = stats(&exec);
+        exec.compile(&old).expect("Ok");
+        assert_eq!(stats(&exec).hits, before.hits + 1, "existing entries still load");
+        assert_eq!(mtime(&path_of(&dir, &old)), old_time, "without a refresh");
+        let wire = exec.compile_cache_bound_for_worker().expect("a cache");
+        assert!(wire.2, "a worker is told the cache is read-only");
+        exec.boot_compile_cache_pass(hold);
+
+        // A worker built read-only over a directory past its cap writes, refreshes and deletes nothing.
+        let planted: Vec<PathBuf> = (1..=4u8).map(|n| plant(&dir, n, e, 100 * u64::from(n))).collect();
+        let worker = worker_of(&cfg, &engine, (2 * e, wire.1, true));
+        load(&worker, &engine, &verb(942));
+        load(&worker, &engine, &old);
+        assert!(!present(&dir, &verb(942)), "nothing is written");
+        assert_eq!(mtime(&path_of(&dir, &old)), old_time, "nothing is refreshed");
+        assert!(planted.iter().all(|p| p.exists()) && present(&dir, &old), "nothing is deleted");
+    }
+
+    // ------------------------------------------------------------------------------ U28
+
+    #[test]
+    fn bound_skips_log_at_debug_in_workers_and_after_the_boot_warning() {
+        let engine = engine();
+        let e = unit(&engine, &comp(0));
+
+        // A worker's skipped write: debug only, so a request per process does not warn per request.
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), e / 2);
+        let worker = worker_of(&cfg, &engine, (e / 2, Vec::new(), false));
+        let (_, layer) = capturing(|| load(&worker, &engine, &comp(0)));
+        let loud: Vec<String> = ["WARN", "INFO"].iter().flat_map(|l| messages(&layer, l)).filter(|m| m.contains("compile cache")).collect();
+        assert!(loud.is_empty(), "a worker's skipped write is not a warning or an info line: {loud:?}");
+        assert!(
+            messages(&layer, "DEBUG").iter().any(|m| m.contains("larger than the cap")),
+            "it is a debug line: {:?}",
+            layer.events().into_iter().map(|ev| ev.fields.get("message").cloned().unwrap_or_default()).collect::<Vec<_>>()
+        );
+        assert!(!present(&fpd(&worker), &comp(0)), "nothing was written");
+
+        // The server warns about the same skip, so the cell would notice a worker that stopped being quiet.
+        let tmp = tempfile::tempdir().unwrap();
+        let server_cache = server(&cfg_cap(tmp.path(), e / 2), &engine);
+        let (_, layer) = capturing(|| load(&server_cache, &engine, &comp(0)));
+        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("larger than the cap")), "the server's first skip warns");
+
+        // The server, once the boot pass has warned that the runners exceed the cap.
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = server(&cfg_cap(tmp.path(), e), &engine);
+        cache.pin(&sha_hex(&comp(0)));
+        cache.pin(&sha_hex(&comp(1)));
+        let hold = cache.hold();
+        load(&cache, &engine, &comp(0));
+        load(&cache, &engine, &comp(1));
+        let (_, layer) = capturing(|| cache.boot_pass(hold));
+        assert!(messages(&layer, "WARN").iter().any(|m| m.contains("RESTACT_COMPILE_CACHE_MAX_BYTES")), "the boot warning");
+        let (_, layer) = capturing(|| load(&cache, &engine, &comp(2)));
+        assert!(messages(&layer, "WARN").is_empty(), "no warning after it: {:?}", messages(&layer, "WARN"));
+        assert!(messages(&layer, "DEBUG").iter().any(|m| m.contains("no room beside the pinned runners")), "a debug line says why");
+    }
+}
+
+// ==========================================================================================
 // Figures (ADR-0172 F1, F2): measurements with stop rules, not assertions of the protocol. Run
 // with `cargo test -p restactd --lib compile_cache_tests::figures -- --ignored --nocapture`.
 // ==========================================================================================
