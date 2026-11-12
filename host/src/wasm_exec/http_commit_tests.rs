@@ -888,7 +888,7 @@ fn owner_change(e: &WasmtimeExecutor, topic: &str) {
 }
 
 /// What a subscriber on `topic` saw after the frame: the live frames, as `(seq, name)`, and the retained names.
-fn live(rx: &mut tokio::sync::broadcast::Receiver<crate::events::Event>) -> Vec<(u64, String)> {
+fn live(rx: &mut crate::events::LiveReceiver) -> Vec<(u64, String)> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         out.push((ev.seq, ev.name));
