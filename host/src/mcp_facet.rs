@@ -716,9 +716,9 @@ impl RestactMcpServer {
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             if kind == VerbKind::Function {
-                crate::invoke::invoke_http_function(&self.state, &route, principal, body, crate::Preconditions::default(), Vec::new(), actor).await
+                crate::invoke::invoke_http_function(&self.state, &route, "GET", principal, body, crate::Preconditions::default(), Vec::new(), actor).await
             } else {
-                crate::invoke::invoke_http_action(&self.state, &route, principal, None, body, Vec::new(), actor).await
+                crate::invoke::invoke_http_action(&self.state, &route, "POST", principal, None, body, Vec::new(), actor).await
             }
         } else if kind == VerbKind::Function {
             invoke_op(

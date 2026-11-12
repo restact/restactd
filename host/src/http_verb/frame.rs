@@ -202,6 +202,20 @@ impl HttpFrame {
         self.is_http() && self.status.is_some_and(|s| s >= 400)
     }
 
+    /// The failure a frame that is not the entry's root answers with a status of 400 or more: the
+    /// draft's composition table maps the status to a code, and the header fields and content type
+    /// are dropped (ADR-0161 D15). The root keeps its status for the edge.
+    pub(crate) fn failed_outcome(&self) -> Option<InvokeError> {
+        let status = self.status.filter(|s| *s >= 400 && self.is_http() && !self.root)?;
+        let code = match status {
+            403 => "forbidden",
+            404 | 410 => "not-found",
+            409 => "conflict",
+            _ => "invalid-input",
+        };
+        Some(InvokeError::Guest { code: code.to_string(), message: format!("the verb answered {status}") })
+    }
+
     pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
         self.marks = Some(marks);
     }

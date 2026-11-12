@@ -635,25 +635,25 @@ async fn run_http_verb(
     state: &Arc<AppState>,
     route: &str,
     kind: VerbKind,
+    method: &str,
     principal: Principal,
     body: Bytes,
     headers: Vec<(String, String)>,
     actor: Option<String>,
     mut claim: Option<IdemClaim>,
 ) -> Result<(HttpRun, Arc<crate::request::RequestContext>, Principal), Box<Response>> {
-    let method = if kind == VerbKind::Function { "GET" } else { "POST" };
     let origins = state.http_verbs.as_ref().map(|c| c.redirect_origins.clone()).unwrap_or_default();
     let reqctx = Arc::new(crate::request::RequestContext::new(method, headers).with_redirect_origins(origins));
     let reqctx2 = reqctx.clone();
     let requesting_principal = principal.clone();
     let slot = state.principal_inflight.try_acquire(state, &principal, route).map_err(Box::new)?;
-    let (st, route2, input) = (state.clone(), route.to_string(), body.to_vec());
+    let (st, route2, input, method2) = (state.clone(), route.to_string(), body.to_vec(), method.to_string());
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    st.exec.invoke_http(&route2, Some(kind), &principal, input, crate::http_verb::frame::HttpEntry::new(method))
+                    st.exec.invoke_http(&route2, Some(kind), &principal, input, crate::http_verb::frame::HttpEntry::new(&method2))
                 })
             })
         });
@@ -700,17 +700,19 @@ fn http_run_response(
     }
 }
 
-/// `GET` of a deployed HTTP function (ADR-0161 D14).
+/// `GET` of a deployed HTTP function (ADR-0161 D14), or the method an accessor dispatch carries (D15).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_http_function(
     state: &Arc<AppState>,
     route: &str,
+    method: &str,
     principal: Principal,
     body: Bytes,
     pre: Preconditions,
     headers: Vec<(String, String)>,
     actor: Option<String>,
 ) -> Response {
-    match run_http_verb(state, route, VerbKind::Function, principal, body, headers, actor, None).await {
+    match run_http_verb(state, route, VerbKind::Function, method, principal, body, headers, actor, None).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
         Err(resp) => *resp,
     }
@@ -719,9 +721,11 @@ pub(crate) async fn invoke_http_function(
 /// `POST` of a deployed HTTP action (ADR-0161 D14, D21): the verb's own response whatever `Prefer`
 /// says, with the `Idempotency-Key` claim settled by the execution's outcome. An anonymous caller's key
 /// is ignored, as on any action.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_http_action(
     state: &Arc<AppState>,
     route: &str,
+    method: &str,
     principal: Principal,
     idem: Option<String>,
     body: Bytes,
@@ -737,7 +741,7 @@ pub(crate) async fn invoke_http_action(
         }
         None => None,
     };
-    match run_http_verb(state, route, VerbKind::Action, principal, body, headers, actor, claim).await {
+    match run_http_verb(state, route, VerbKind::Action, method, principal, body, headers, actor, claim).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
         Err(resp) => *resp,
     }

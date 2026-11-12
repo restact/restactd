@@ -4848,6 +4848,12 @@ fn invoke_core_resolved(
                 });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
                 let (mut r, mut store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                // A composed or registered HTTP verb answering 400 or more is a failure, not a body (ADR-0161 D15).
+                if r.is_ok() {
+                    if let Some(e) = store.data().http.as_ref().and_then(|h| h.failed_outcome()) {
+                        r = Err(e);
+                    }
+                }
                 // A status of 400 or more is an error return for the commit; the body is still served (ADR-0161 D9).
                 let discarded = store.data().http.as_ref().is_some_and(|h| h.discards_commit());
                 // Persist buffered object-data writes only on success. The lifecycle
