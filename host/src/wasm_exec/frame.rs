@@ -230,10 +230,26 @@ mod tests {
             seam.contains("min(MAX_INTERRUPT_TICKS"),
             "`tick_cap` must bound the parsed value above by MAX_INTERRUPT_TICKS so it can only lower the cap"
         );
-        assert!(
-            JS.lines().any(|l| l.trim() == "FRAME_RUN | FRAME_HTTP => run_with_tick_cap(script, input, cap),"),
-            "js-runner `invoke` must run the frame under the cap from `tick_cap`, not the constant"
-        );
+        // Every run arm of `invoke` takes the cap from `tick_cap`; an HTTP verb's `handle` is no
+        // exception. Scoped to `invoke`'s body, so a guard arm, an extra arm or a shadowed `cap` shows.
+        let body = JS
+            .split_once("fn invoke(payload")
+            .unwrap_or_else(|| panic!("the js-runner must define `Guest::invoke`"))
+            .1;
+        let body = body.split("\n    }\n").next().unwrap_or(body);
+        assert_eq!(body.matches("let cap").count(), 1, "`invoke` must bind `cap` once");
+        assert!(body.contains("let cap = tick_cap("), "`invoke` must read `cap` from `tick_cap`");
+        assert!(!body.contains("MAX_INTERRUPT_TICKS"), "`invoke` must not run a frame under the constant");
+        let arms: Vec<&str> = body.lines().map(str::trim).filter(|l| l.contains("=> run")).collect();
+        for arm in &arms {
+            assert!(arm.contains("input, cap"), "js-runner `invoke` must run every frame under `cap`: {arm}");
+        }
+        for arm in [
+            "FRAME_RUN => run_with_tick_cap(script, input, cap),",
+            "FRAME_HTTP => run_mode(script, input, cap, SCRIPT_HEAP_BYTES, true),",
+        ] {
+            assert!(arms.contains(&arm), "js-runner `invoke` must keep the arm {arm}");
+        }
     }
 
     /// ADR-0126 D5: the script heap is decided in one place (the host), and both runners must

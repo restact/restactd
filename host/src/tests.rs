@@ -195,6 +195,9 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// The JavaScript runner's `handle`, `request` and `response` over HTTP.
+#[cfg(test)]
+pub(crate) mod http_verb_js_tests;
 // The Python tier's `handle`, `request` and `response` (ADR-0161 D16).
 #[cfg(test)]
 pub(crate) mod http_verb_py_tests;

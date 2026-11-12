@@ -9401,6 +9401,8 @@ async fn js_runner_verb_globals_are_exactly_the_pinned_allowlist() {
         "ReferenceError",
         "Reflect",
         "RegExp",
+        "request",
+        "response",
         "Set",
         "SharedArrayBuffer",
         "String",
