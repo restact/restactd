@@ -32,6 +32,7 @@ use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::{config_from_values, EnvValues};
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{FsStore, Store};
+use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{token, token_with, uniq, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 use crate::webhook_replay::{ReplayCaps, ReplayConfig, SystemClock};
@@ -129,11 +130,15 @@ struct Opts {
     /// A worker executable and its kill deadline, for the cells that stand in for a lost worker.
     worker: Option<(WorkerMaker, u64)>,
     mcp: bool,
+    /// Wrap the filesystem store in a [`FaultStore`] so a cell can fail a commit.
+    fault: bool,
+    /// Commit a plain (non-HTTP) verb's writes at the end of the invocation too.
+    atomic: bool,
 }
 
 impl Opts {
     fn new(be: Be) -> Self {
-        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false }
+        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false }
     }
 }
 
@@ -142,6 +147,8 @@ struct Rig {
     backend: Arc<Counting>,
     quotas: Arc<crate::quota::Quotas>,
     dir: tempfile::TempDir,
+    /// The injected-fault wrapper around the store, when the cell asked for one.
+    fault: Option<Arc<FaultStore>>,
     /// Held for the PostgreSQL leg's database lease.
     _keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -154,14 +161,21 @@ impl Rig {
     fn open(o: Opts) -> Option<Rig> {
         let js = runner()?;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("store"));
+        let fs: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("store"));
+        let fault = o.fault.then(|| FaultStore::new(fs.clone()));
+        let store: Arc<dyn Store> = match &fault {
+            Some(f) => f.clone(),
+            None => fs,
+        };
         let shared = crate::shared_state::InProcessSharedState::with_replay_fs(
             dir.path(),
             ReplayConfig { caps: o.caps, lease_secs: 95, count_refresh_secs: 0 },
             Arc::new(SystemClock),
         )
         .expect("the replay log opens");
-        Some(Self::assemble(o, js, dir, store, Arc::new(shared), Vec::new()))
+        let mut rig = Self::assemble(o, js, dir, store, Arc::new(shared), Vec::new());
+        rig.fault = fault;
+        Some(rig)
     }
 
     fn assemble(o: Opts, js: String, dir: tempfile::TempDir, store: Arc<dyn Store>, shared: Arc<dyn crate::shared_state::SharedState>, keep: Vec<Box<dyn std::any::Any>>) -> Rig {
@@ -174,6 +188,7 @@ impl Rig {
         };
         let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         inner.set_quotas(o.quotas.0, o.quotas.1);
+        inner.set_atomic_invocation(o.atomic);
         inner.set_egress_config(egress.clone());
         let quotas = inner.ctx().quotas().clone();
         inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
@@ -211,7 +226,7 @@ impl Rig {
         let mut feats = crate::discovery::advertised_features(&st);
         feats.insert(crate::http_verb::TOKEN_WEBHOOK.to_string());
         st.exec.set_advertised_features(Arc::new(feats));
-        Rig { st, backend, quotas, dir, _keep: keep }
+        Rig { st, backend, quotas, dir, fault: None, _keep: keep }
     }
 
     #[cfg(feature = "postgres")]
@@ -308,6 +323,8 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct
 
 /// What a verb run leaves: `n` counts its commits on the bound object.
 const RUN: &str = r#"function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }"#;
+/// `RUN` for a plain (non-HTTP) verb, whose entry point is `invoke`.
+const RUN_PLAIN: &str = r#"function invoke(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return "ran:" + n; }"#;
 const RUN_422: &str = r#"function handle(i){ return {status: 422, body: "no"}; }"#;
 const WHO: &str = r#"function handle(i){ var a = null; try { a = typeof caller.actor === "function" ? (caller.actor() || null) : null; } catch (e) {} return {status: 200, body: JSON.stringify({anon: caller.isAnonymous(), sub: caller.subject() || null, actor: a, scopes: caller.scopes()})}; }"#;
 
@@ -701,6 +718,134 @@ async fn a_worker_killed_after_its_commit_leaves_the_delivery_accepted() {
     assert_eq!(again.header("restact-webhook-replay"), Some("1"), "{:?}", again.headers);
     assert_eq!(rig.spawns(), 1, "the resend ran nothing");
     assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "exactly one write persists");
+}
+
+/// The audit lines the capture layer has seen on the webhook audit target.
+fn audit_lines(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String> {
+    layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect()
+}
+
+/// D21 and the draft's "MUST NOT release a claim ... when it cannot tell whether the verb committed": a store
+/// fault at the commit leaves the host unable to say which writes landed (a filesystem batch is best-effort per
+/// key; a PostgreSQL COMMIT can be lost in flight), so the delivery is accepted as unknown and a redelivery never
+/// runs the verb a second time. The fault fires after the verb ran, on the HTTP frame's atomic commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_fault_at_the_commit_leaves_the_delivery_accepted_and_the_redelivery_runs_nothing() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(Be::InProc) }) else { return };
+    let fault = rig.fault.clone().expect("the rig wraps its store");
+    let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+    let body = br#"{"d":1}"#;
+    fault.fail_put_attrs(&g.object);
+    let first = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert!(fault.injected() > 0, "the fault fired at the commit, so the cell is not vacuous");
+    assert!(!first.status.is_success(), "a faulted commit answers an error: {} {}", first.status, first.text);
+    assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE, "{}", first.text);
+    let lines = audit_lines(&layer);
+    let want = format!("webhook-audit: outcome=unknown scheme=github route={}", g.route);
+    assert!(lines.contains(&want), "a commit the host cannot vouch for is audited as {want:?}: {lines:?}");
+    assert_eq!(rig.held("alice"), 1, "the claim stays held");
+
+    fault.heal();
+    let again = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+    assert_eq!(again.status, StatusCode::OK, "the identity was accepted: {}", again.text);
+    assert_eq!(again.header("restact-webhook-replay"), Some("1"), "{:?}", again.headers);
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "the verb did not run again: nothing was written");
+}
+
+/// A plain atomic action under an Idempotency-Key, faulted at the commit: the key stays taken with the stored
+/// unknown answer, so a retry with the same key is a 409 and runs nothing (invoke.rs stores the unknown envelope).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_retry_runs_nothing() {
+    let Some(rig) = Rig::open(Opts { fault: true, atomic: true, ..Opts::new(Be::InProc) }) else { return };
+    let fault = rig.fault.clone().expect("the rig wraps its store");
+    let route = format!("{}:run", uniq("t21b"));
+    plain(&rig.st, "alice", &route, "action", RUN_PLAIN, "").await;
+    let object = route.split(':').next().unwrap().to_string();
+    let tok = token("alice");
+    let key = ("idempotency-key".to_string(), uniq("idem"));
+    fault.fail_put_attrs(&object);
+    let first = send(&rig.st, "POST", &path_of(&route), Some(&tok), "application/json", b"{}".to_vec(), std::slice::from_ref(&key)).await;
+    assert!(fault.injected() > 0, "the fault fired at the commit, so the cell is not vacuous: {} {}", first.status, first.text);
+    assert!(!first.status.is_success(), "a faulted commit answers an error: {} {}", first.status, first.text);
+    fault.heal();
+    let retry = send(&rig.st, "POST", &path_of(&route), Some(&tok), "application/json", b"{}".to_vec(), std::slice::from_ref(&key)).await;
+    assert_eq!(retry.status, StatusCode::CONFLICT, "the stored unknown answer, not a second run: {} {}", retry.status, retry.text);
+    assert_eq!(count(&rig.st, "alice", &object).await, 0, "the action did not run again: nothing was written");
+}
+
+/// Under isolation the worker reports that it cannot vouch for its commit as a decodable `ok:false` carrying
+/// `unknown_outcome: true`; the parent must accept the claim on that word. A plain 503 from the worker (the
+/// control, a refusal made before any write) is still released. The stand-in answers with a hand-written reply, so
+/// the only thing that differs between the two runs is the new field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    for unknown in [false, true] {
+        let make = Box::new(move |dir: &Path| {
+            let p = dir.join("faulted-commit.sh");
+            let reply = format!(r#"{{"ok":false,"status":503,"code":"unavailable","detail":"store unavailable","outcome":"worker-failed","unknown_outcome":{unknown}}}"#);
+            let text = format!("#!/bin/sh\necho x >> '{}'\ncat > /dev/null\nprintf '%s' '{reply}'\n", dir.join("spawns.log").display());
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        });
+        let Some(rig) = Rig::open(Opts { worker: Some((make, 10_000)), ..Opts::new(Be::Proc) }) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let body = br#"{"d":1}"#;
+        let first = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(!first.status.is_success(), "[unknown={unknown}] the worker's refusal is an error: {} {}", first.status, first.text);
+        assert_eq!(rig.spawns(), 1, "[unknown={unknown}] the stand-in ran: the intercept fired");
+        let lines = audit_lines(&layer);
+        let released = format!("webhook-audit: outcome=released scheme=github route={}", g.route);
+        let unknown_line = format!("webhook-audit: outcome=unknown scheme=github route={}", g.route);
+        let again = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        if unknown {
+            assert!(lines.contains(&unknown_line), "[unknown=true] audited as {unknown_line:?}: {lines:?}");
+            assert_eq!(rig.held("alice"), 1, "[unknown=true] the claim stays held");
+            assert_eq!(again.status, StatusCode::OK, "[unknown=true] the identity was accepted: {}", again.text);
+            assert_eq!(again.header("restact-webhook-replay"), Some("1"), "[unknown=true] {:?}", again.headers);
+            assert_eq!(rig.spawns(), 1, "[unknown=true] the resend ran nothing");
+        } else {
+            assert!(lines.contains(&released), "[unknown=false] a plain refusal is released: {lines:?}");
+            assert_eq!(rig.spawns(), 2, "[unknown=false] the redelivery ran: the control is not vacuous");
+        }
+    }
+}
+
+/// D17: step 5 (the reference read, before any MAC) is reachable by an anonymous sender holding only a
+/// well-formed forged signature header, so it must not hold a reactor thread for the store's round trip. The
+/// runtime has ONE worker; the store parks that read; a second request must still be served meanwhile. The
+/// watchdog is a std channel, never a tokio timer, which a blocked only-worker could not fire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn step_5s_reference_read_does_not_hold_the_reactor() {
+    let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(Be::InProc) }) else { return };
+    let fault = rig.fault.clone().expect("the rig wraps its store");
+    let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+    let park = fault.park_next_get_attrs(&g.reference);
+    let forged = vec![("x-hub-signature-256".to_string(), format!("sha256={}", "0".repeat(64))), ("x-github-event".to_string(), "push".to_string())];
+    let (st, route) = (rig.st.clone(), g.route.clone());
+    let delivery = tokio::spawn(async move { deliver(&st, &route, br#"{"d":1}"#, &forged).await });
+    // This thread is the test's own, not the runtime's worker, so blocking it is fine.
+    let reached = park.wait_reached(Duration::from_secs(20));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let st = rig.st.clone();
+    tokio::spawn(async move {
+        let r = send(&st, "GET", "/healthz", None, "application/json", Vec::new(), &[]).await;
+        let _ = tx.send(r.status);
+    });
+    let served = rx.recv_timeout(Duration::from_secs(5));
+    park.release();
+    assert!(reached, "the forged delivery reached step 5's reference read: the intercept fired");
+    assert!(served.is_ok(), "/healthz was not served while step 5's read was parked: the read holds a reactor thread");
+    let r = delivery.await.expect("the delivery task");
+    assert_signature_invalid(&r, "does not match", "the forged delivery is refused once the read returns");
 }
 
 // ---- capacity -----------------------------------------------------------------------------------------
