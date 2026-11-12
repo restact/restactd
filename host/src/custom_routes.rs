@@ -6,7 +6,7 @@ use crate::*;
 /// (ADR-0052 Phase 2). Deliberately a NARROW facade: it surfaces the principal-gated
 /// data-plane + query + verb-invocation methods, and **not** the `Executor`
 /// control-plane methods (`reset`/`remove`/`set_policy`/`replace_code`/…) the `/v1` HTTP
-/// plane gates — so a custom route can't reach them by construction (review Sec-M1). Every
+/// plane gates — so a custom route can't reach them by construction. Every
 /// method takes an explicit `&Principal`: there is no ambient authority, and the handler
 /// resolves identity itself (e.g. from a verified HTTP signature, or `Principal::anonymous`
 /// for a public read). The in-flight slot is billed to the request's caller; the call and
@@ -252,8 +252,11 @@ impl RouteContext {
 /// so the 0.x embedding surface can grow additively.
 #[non_exhaustive]
 pub struct RouteResponse {
+    /// The HTTP status code.
     pub status: u16,
+    /// The `Content-Type` value.
     pub content_type: String,
+    /// The response body bytes.
     pub body: Vec<u8>,
     /// Extra response headers beyond `Content-Type`.
     pub headers: Vec<(String, String)>,
@@ -302,11 +305,14 @@ impl RouteResponse {
 /// `application/problem+json` body instead of hand-building each error response.
 #[non_exhaustive]
 pub struct RouteError {
+    /// The HTTP status code of the problem response.
     pub status: u16,
+    /// The human-readable problem detail.
     pub detail: String,
 }
 
 impl RouteError {
+    /// A refusal with `status` and `detail`.
     pub fn new(status: u16, detail: impl Into<String>) -> Self {
         Self { status, detail: detail.into() }
     }

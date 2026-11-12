@@ -259,6 +259,10 @@ check-rust-snippets: ## Compile the verb-templates and the whole-crate blocks in
 sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds)
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
 
+.PHONY: host-doc
+host-doc: ## cargo doc for the restactd library with every optional feature, warnings and missing docs are errors
+	RUSTDOCFLAGS='-D warnings' cargo doc -p restactd --no-deps --features postgres,otel,openbao
+
 .PHONY: check-wit-contract
 check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update
 	./scripts/check-wit-contract-selftest.sh
@@ -391,6 +395,9 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 # A static gate added apart from the STATIC_GATES list, so this line and a pull request that
 # extends the list do not conflict.
 STATIC_GATES += check-c4
+
+# Compiles restactd, so it is a lint-test gate, not a static one.
+ci: host-doc
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker

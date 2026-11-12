@@ -124,14 +124,20 @@ pub fn resolve_object_binding(
 }
 
 /// A verb's authorization policy: each action is an OR-list of canonical subject
-/// matchers ([`Subject`]). `public`/`owner` remain the common case (and the
-/// default), now generalized to the full matcher vocabulary (ADR-0007).
+/// matchers (`Subject`). `public`/`owner` are the common case and the
+/// default; any matcher in the vocabulary may appear (ADR-0007).
 #[derive(Clone, Debug)]
 pub struct Policy {
     /// The owning subject; `"anonymous"` for a verb uploaded without auth.
     pub owner: String,
+    /// Subjects allowed to read the verb's code, policy, metadata and declared properties.
+    /// Discovery lists the verb to these subjects, to `execute`'s, and to the owner (ADR-0139 D1).
     pub read: Vec<Subject>,
+    /// Subjects allowed to execute the verb.
     pub execute: Vec<Subject>,
+    /// Subjects allowed to change the verb's code (a redeploy included) and declared properties,
+    /// roll it back, and read its deployment history. Replacing its policy and removing it are
+    /// owner-only (ADR-0060 D3).
     pub write: Vec<Subject>,
 }
 
@@ -175,7 +181,7 @@ impl Policy {
     ///
     /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
     /// against the live object store, fresh on every call (no cache).
-    pub fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
+    pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
             _ => self
@@ -187,7 +193,7 @@ impl Policy {
 
     /// ADR-0139 D1: whether discovery lists this verb to `p` -- the policy admits `p` for read or
     /// execute, or `p` owns it. A path-scoped sub-token reaches no verb route, so it sees none.
-    pub fn visible_to(&self, p: &Principal, readers: &dyn ReadersResolver) -> bool {
+    pub(crate) fn visible_to(&self, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         if p.sub_scope.is_some() {
             return false;
         }
@@ -207,7 +213,9 @@ impl Policy {
 pub enum Subject {
     /// Anyone (including anonymous).
     Public,
-    /// The resource owner (the verb's `policy.owner`).
+    /// The resource owner: the verb's `owner` in a [`Policy`]; in a [`PropAcl`] or an object
+    /// `$policy`, the object's `$owner` (the writer, on a creating write), except that a
+    /// `shared` property's ACL takes the declaring verb's owner (ADR-0112 D5).
     Owner,
     /// A specific token subject (`sub:` claim).
     Sub(String),
@@ -227,11 +235,11 @@ pub enum Subject {
     /// management path rejects it outright.
     Prop(String),
     /// `readers:<path>` (ADR-0108 D7): admits whoever may `read` the concrete
-    /// object at `<path>`. VERB POLICY ONLY, and produced only by
+    /// object at `<path>`. VERB POLICY ONLY; the parsers produce it only through
     /// [`Subject::parse_verb`] / [`Subject::try_parse_verb`] — the shared lenient
     /// [`Subject::parse`] still returns `Never` for it, so object `$policy` and
     /// property ACLs (which load through `parse_subjects`) stay deny-all.
-    /// Evaluated live, only via [`Subject::matches_verb`] at the verb-policy
+    /// Evaluated live, only via `Subject::matches_verb` at the verb-policy
     /// enforcement sites; every other evaluation path treats it as a non-match.
     Readers(String),
     /// A malformed/unknown matcher — admits no one (fail closed).
@@ -301,7 +309,7 @@ impl Subject {
     /// Verb-policy parse (ADR-0108 D7): [`Subject::parse`] plus the verb-only
     /// `readers:<path>` matcher. The prefix is case-sensitive and exact (no
     /// surrounding whitespace); the path must be a concrete object path
-    /// ([`crate::egress::valid_object_path`]) with no wildcard (`*`) or `{…}`
+    /// (`crate::egress::valid_object_path`) with no wildcard (`*`) or `{…}`
     /// segment. Anything malformed fails closed (`Never`).
     pub fn parse_verb(s: &str) -> Subject {
         match s.strip_prefix("readers:") {
@@ -355,7 +363,7 @@ impl Subject {
     /// `readers:<path>` matcher, which admits `p` exactly when `readers` says
     /// `p` can read that object right now. The ONLY evaluation path for
     /// `Subject::Readers`; object `$policy` and property ACLs never reach it.
-    pub fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> bool {
+    pub(crate) fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> bool {
         match self {
             Subject::Readers(path) => readers.principal_can_read(path, p),
             other => other.matches(p, owner),
@@ -495,8 +503,8 @@ pub(crate) fn parse_reown_matchers(raw: Option<&str>, auth_configured: bool) -> 
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {
-    /// Stored on the concrete object the verb is invoked on (default; today's
-    /// behavior). Each entity instance has independent state.
+    /// Stored on the concrete object the verb is invoked on (the default). Each entity
+    /// instance has independent state.
     Instance,
     /// Stored on the object the property is DECLARED on (the definition
     /// pattern/ancestor) — one value shared across all instances.
@@ -504,12 +512,16 @@ pub enum PropScope {
 }
 
 impl PropScope {
+    /// The wire token (`instance` or `shared`) used in declared properties.
     pub fn as_str(self) -> &'static str {
         match self {
             PropScope::Instance => "instance",
             PropScope::Shared => "shared",
         }
     }
+    /// Parse a scope token; anything other than `shared` is `Instance`.
+    // Infallible, so not the fallible `std::str::FromStr` contract.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "shared" => PropScope::Shared,
@@ -522,7 +534,9 @@ impl PropScope {
 /// principal; an empty list denies (but the defaults below grant sensibly).
 #[derive(Clone, Debug)]
 pub struct PropAcl {
+    /// Subjects allowed to read the property.
     pub read: Vec<Subject>,
+    /// Subjects allowed to write the property.
     pub write: Vec<Subject>,
 }
 
@@ -550,6 +564,8 @@ impl PropAcl {
     ) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
+    /// Whether the write ACL admits `p`; `attrs` and `owner` resolve `prop:` and `owner`
+    /// matchers as for reads.
     pub fn allows_write_ctx(
         &self,
         p: &Principal,
@@ -563,7 +579,9 @@ impl PropAcl {
 /// A declared data property on an object (data-properties profile, ADR-0020).
 #[derive(Clone, Debug)]
 pub struct PropertyDef {
+    /// The property's name, unique within the object.
     pub name: String,
+    /// Whether the value is held per object instance or once for the declaring object.
     pub scope: PropScope,
     /// Write-once: a write to an already-set value MUST fail.
     pub final_: bool,
@@ -575,9 +593,10 @@ pub struct PropertyDef {
     /// Value inheritance (ADR-0031). When true, reading a concrete object that
     /// lacks this property falls back to the nearest ANCESTOR object's stored
     /// value (walking the path hierarchy), then to `default`. When false (the
-    /// default) the property never inherits a value — exactly today's behavior,
-    /// so plain REST is unaffected. Only meaningful for `instance` scope.
+    /// default) the property never inherits a value, so plain REST is unaffected.
+    /// Only meaningful for `instance` scope.
     pub inherit: bool,
+    /// Who may read and write this property, checked on top of the object's own policy.
     pub acl: PropAcl,
 }
 

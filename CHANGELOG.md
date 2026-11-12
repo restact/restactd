@@ -9,6 +9,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- `Subject`, `PropScope` and `PropAcl` are re-exported at the crate root, so the types of `Policy`'s and `PropertyDef`'s public fields can be named and their values built.
 - An object path is at most 1024 bytes, the same bound as an event topic. A longer path answers `400 invalid-input` naming the cap on the data plane, `:verb` routes, deploys and a verb's writes. An object already stored at a longer path becomes unreachable: it is no longer listed, read or deletable over HTTP.
 - Deploying a `get` or `list` accessor, or narrowing its `execute` policy, answers with a `Restact-Warning` header when that policy is narrower than the read it fronts, because an accessor's policy does not guard the object's other read paths. The `restact` command line and the `restact mcp` bridge show it.
 - A client calls a function with `GET /v1/<object>:<verb>` and an action with `POST /v1/<object>:<verb>`, reads and writes an object's data with `GET` and `PUT /v1/<object>`, and learns what a server offers from the discovery document at `/.well-known/restact`. Discovery and `/openapi.json` list only the verbs the caller may read, invoke or manage. Errors are problem documents. Optional features are advertised in discovery and a client uses only what it finds there. A long action can run asynchronously when the client sends `Prefer: respond-async`, and a presentation verb returns a declarative UI document (`application/vnd.restact.ui+json`) that a client renders. The host serves a generated OpenAPI 3.1 document of its live surface at `/openapi.json` and can merge an operator-written base document into it.
@@ -64,6 +65,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Security
 
+- Deleting an object in a coupled binding mode removes a bound verb only for a caller who may manage it, the owner-only authority that removing the verb directly needs. A `write` grantee of a verb could remove it by deleting the object.
 - Only an object's owner sets its `$policy`, and no `write` grant admits it. An ownerless object is owned by `anonymous`, and under policy inheritance a governed object takes its anchor's owner. A caller who may read the object and is not the owner gets `403`, and one who may not read it gets `404`.
 - `GET /v1/<object>?meta=policy` answers only the caller who may set the policy, and never an anonymous caller once authentication is configured. Everyone else gets `404`. It no longer answers a caller who merely holds `write`.
 - A caller who may write an object but not read it is sent no `ETag`, and their `If-Match` (a tag list or `*`) is always `412`. Before, `If-Match: *` let such a caller write.
