@@ -88,7 +88,7 @@ fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
 #[test]
 fn a_setter_refusal_detail_names_the_callers_spelling() {
     use crate::http_verb::response::RedirectGrant;
-    let rules = || FrameRules { kind: VerbKind::Action, accessor: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new() };
+    let rules = || FrameRules { kind: VerbKind::Action, verb_name: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new() };
     for (sp, [status, header, ctype, _]) in spellings() {
         let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[..3].to_vec()).collect();
 

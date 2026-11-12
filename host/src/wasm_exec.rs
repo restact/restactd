@@ -1071,6 +1071,19 @@ struct HostState {
     http: Option<crate::http_verb::frame::HttpFrame>,
 }
 
+/// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
+/// executor's consistency level asks for it, or the frame is an HTTP frame, which is always atomic
+/// so a status of 400 or more can discard its writes (ADR-0161 D9).
+fn frame_atomic(ctx: &ExecCtx, http: Option<&crate::http_verb::frame::HttpFrame>) -> bool {
+    ctx.atomic_invocation || http.is_some_and(crate::http_verb::frame::HttpFrame::is_http)
+}
+
+impl HostState {
+    fn atomic(&self) -> bool {
+        frame_atomic(&self.ctx, self.http.as_ref())
+    }
+}
+
 /// Loaded object-data state for one component invocation (ADR-0023).
 struct ObjData {
     /// The concrete bound object (`this`) — the instance-attr storage key.
@@ -1141,10 +1154,11 @@ struct ForeignBuf {
 /// the buffers pin. Generous for legitimate verbs.
 const MAX_FOREIGN_PATHS: usize = 32;
 
-/// [`persist_object_data_checked`] for the unit tests that drive a commit and read the store.
+/// [`persist_object_data_checked`] at the executor's own consistency level, for the unit tests that
+/// drive a commit and read the store.
 #[cfg(test)]
 fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
-    let _ = persist_object_data_checked(ctx, d, principal);
+    let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation);
 }
 
 /// Defence in depth for the capability layer's refusal (restact#784): every buffered tombstone
@@ -1176,12 +1190,12 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
 /// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
 /// governing policy cannot be resolved fails the commit with `Unavailable`.
-fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal, atomic: bool) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
     refuse_reserved_tombstones(d)?;
     // Atomic-invocation (ADR-0046): the whole write set commits together.
-    if ctx.atomic_invocation {
+    if atomic {
         return persist_atomic(ctx, d, principal);
     }
     let mut claim: Option<InvokeError> = None;
@@ -2224,7 +2238,7 @@ impl HostState {
         let d = self.data.as_ref()?;
         let (mut attrs, pending_create) = if d.object_path == path {
             d.wrote_instance.contains("$blob").then(|| (d.instance_attrs.clone(), d.pending_create))?
-        } else if self.ctx.atomic_invocation {
+        } else if self.atomic() {
             let b = d.foreign.get(path).filter(|b| b.wrote.contains("$blob"))?;
             (b.attrs.clone(), b.pending_create)
         } else {
@@ -2257,6 +2271,12 @@ impl HostState {
                 "not-declared",
                 format!("verb '{}' is not declared to call '{verb}'", self.verb),
             ));
+        }
+        // An HTTP verb composes functions only (ADR-0161 D7): a callee admitted only by a `*:` pattern could
+        // be an action, so it is refused whatever it is.
+        let http_frame = self.http.as_ref().is_some_and(|h| h.is_http());
+        if http_frame && !self.allowed_calls.contains(&verb) {
+            return Err(ie("forbidden-side-effect", http_compose_detail(&verb, "is reached through a '*:' pattern")));
         }
         // Fan-out cap for this instance (a composition bound → composition-cycle/508).
         if self.fan_out >= MAX_FANOUT {
@@ -2333,6 +2353,7 @@ impl HostState {
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
+                under_http: http_frame,
             },
         );
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
@@ -2485,7 +2506,7 @@ impl HostState {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view.
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
                 return self
                     .ctx
@@ -2538,7 +2559,7 @@ impl HostState {
         // trap discards everything. The write-check runs NOW against the buffered
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             return self.buffer_foreign_set(path, name, value);
         }
         // Default (`conditional`) level: the foreign write runs as the caller and
@@ -2593,6 +2614,15 @@ impl HostState {
         // into the atomic write set. Discovery withdraws the `object-cas`
         // token at this same level (`discovery.rs`, same `consistency_from_env()`
         // seam) so the incompatibility is discoverable before any call.
+        // ADR-0161 D9: the same refusal for an HTTP frame, named for the frame and not for a level.
+        if self.http.as_ref().is_some_and(|h| h.is_http()) {
+            return Err(ie(
+                "unsupported-consistency",
+                "set-at-if is not available in an HTTP verb's call tree: its writes commit together \
+                 when the root returns"
+                    .to_string(),
+            ));
+        }
         if self.ctx.atomic_invocation {
             return Err(ie(
                 "unsupported-consistency",
@@ -2667,7 +2697,7 @@ impl HostState {
         let sha = crate::store::sha256_hex(&data);
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
-        } else if ctx.atomic_invocation {
+        } else if self.atomic() {
             self.buffer_foreign_blob(&target, ct, data, sha)?;
         } else {
             // Default (`conditional`) level: the foreign write runs as the caller and commits
@@ -3307,7 +3337,7 @@ impl rest_act::plugin::object::Host for HostState {
         if is_bound {
             return self.remove(name);
         }
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             return self.buffer_foreign_remove(path, name);
         }
         self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
@@ -3545,6 +3575,11 @@ impl rest_act::plugin::event::Host for HostState {
         if !self.ctx.events_enabled {
             return Ok(());
         }
+        // An HTTP frame's event waits for the commit, so a 4xx drops it with the writes (ADR-0161 D10).
+        if let Some(h) = self.http.as_mut().filter(|h| h.is_http()) {
+            h.buffer_event(topic, name, data);
+            return Ok(());
+        }
         self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
         Ok(())
     }
@@ -3693,6 +3728,14 @@ fn spelling_for(dv: &DeployedVerb) -> crate::http_verb::frame::Spelling {
     }
 }
 
+/// D7's refusal text for a compose from an HTTP frame, naming what to do instead.
+fn http_compose_detail(callee: &str, why: &str) -> String {
+    format!(
+        "an HTTP verb may call only functions in this version; '{callee}' {why}. To start work, write a work item \
+         that a schedule drains (see the webhook guide), or publish an event for a best-effort subscription"
+    )
+}
+
 /// The response rules a deployed HTTP verb's record fixes (ADR-0161 D11).
 fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::HttpDecl) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
@@ -3700,7 +3743,7 @@ fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::Htt
     crate::http_verb::frame::FrameRules {
         kind: dv.kind,
         // The verb's own name: an accessor-named verb gets the accessor's status subset whatever entry invoked it.
-        accessor: Some(split_route(route_pattern).1.to_string()),
+        verb_name: Some(split_route(route_pattern).1.to_string()),
         grant: match h.redirects {
             Redirects::None => RedirectGrant::None,
             Redirects::SameOrigin => RedirectGrant::SameOrigin,
@@ -4379,6 +4422,8 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
 struct CallerCtx {
     caps: CapSet,
     kind: Option<VerbKind>,
+    /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
+    under_http: bool,
 }
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
@@ -4511,7 +4556,7 @@ fn invoke_core_resolved(
     // representation; a composed sub-verb gets `None`.
     let is_root = call_stack.lock_safe().is_empty();
     let request = if is_root { crate::request::current() } else { None };
-    let http_frame = match entry {
+    let mut http_frame = match entry {
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
     }
@@ -4527,6 +4572,12 @@ fn invoke_core_resolved(
         return Err(InvokeError::FunctionSideEffect(format!(
             "a function may not invoke the action '{route}'"
         )));
+    }
+
+    // D7 is decided here, on the record that runs, so a callee redeployed as an action between a
+    // caller's read and this one cannot run beneath an HTTP frame.
+    if caller.under_http && dv.kind == VerbKind::Action {
+        return Err(InvokeError::FunctionSideEffect(http_compose_detail(route, "is an action")));
     }
 
     // Effective authority = caller's effective set ∩ this verb's GRANTED
@@ -4703,6 +4754,15 @@ fn invoke_core_resolved(
                 call_stack.lock_safe().pop();
                 return Err(InvokeError::BudgetExhausted);
             }
+            // An HTTP frame that can publish dates itself before it reads anything (ADR-0161 D10): the dispatch value is
+            // reserved so no event ever takes it, and the deletion mark bounds the topics deleted meanwhile.
+            // A capturing bus (an isolation worker) leaves the verdicts to the parent, which dated the run.
+            if http_frame.is_http() && effective.event && dv.kind != VerbKind::Function && ctx.events_enabled && !ctx.event_bus.is_capturing() {
+                http_frame.set_marks(crate::http_verb::frame::FrameMarks {
+                    deletion: ctx.event_bus.deletion_mark(),
+                    s0: ctx.event_bus.dispatch_mark(),
+                });
+            }
             // Load the object-data snapshot ONLY for a verb granted `object`
             // (ADR-0023). Lock both keys briefly to read a consistent
             // snapshot, then release — no lock is held across the guest run
@@ -4772,20 +4832,29 @@ fn invoke_core_resolved(
                     left_ms.div_ceil(ctx.tick_ms.max(1)).max(1)
                 });
                 let deadline = clamp_to_worker_deadline(frame_ticks.min(tree_ticks), ctx.tick_ms);
-                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                let (mut r, mut store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, grant, input);
+                // A status of 400 or more is an error return for the commit; the body is still served (ADR-0161 D9).
+                let discarded = store.data().http.as_ref().is_some_and(|h| h.discards_commit());
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
-                if r.is_ok() {
+                if r.is_ok() && !discarded {
                     if let Some(d) = store.data().data.as_ref() {
-                        if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                        if let Err(e) = persist_object_data_checked(ctx, d, principal, frame_atomic(ctx, store.data().http.as_ref())) {
                             r = Err(e);
                         }
                     }
                 }
                 if let Some(d) = store.data().data.as_ref() {
                     // A failed frame landed nothing, so there is nothing to read back.
-                    let landed = if r.is_ok() { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
+                    let landed = if r.is_ok() && !discarded { landed_blobs(ctx, &d.blob_holds) } else { HashSet::new() };
                     call_stack.end_frame(&d.blob_holds, &landed);
+                }
+                // An HTTP frame's events go out after its commit, and only a successful one (ADR-0161 D10).
+                if r.is_ok() && !discarded {
+                    if let Some(h) = store.data_mut().http.as_mut() {
+                        let (events, marks) = (h.take_events(), h.marks());
+                        ctx.publish_frame_events(events, marks);
+                    }
                 }
                 // The one channel the edge reads for a response content type (D8).
                 if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
@@ -5129,7 +5198,7 @@ fn invoke_native(
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
-                if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                if let Err(e) = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation) {
                     result = Err(match e {
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),
@@ -5162,6 +5231,67 @@ pub struct WasmtimeExecutor {
     store: Arc<dyn VerbStore>,
 }
 
+impl ExecCtx {
+    /// See [`WasmtimeExecutor::late_verdicts`].
+    fn late_verdicts(
+        &self,
+        topics: &[String],
+        deletion_mark: u64,
+        dated: u64,
+    ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
+        use crate::replay_floor::{withheld_by_floor, LateVerdict};
+        let deleted = self.event_bus.topics_deleted_since(topics, deletion_mark);
+        topics
+            .iter()
+            .map(|t| {
+                let v = if deleted.contains(t) {
+                    LateVerdict::Deleted
+                } else if withheld_by_floor(self.replay_floor_marked(t).map_err(drop), dated) {
+                    LateVerdict::Withheld
+                } else {
+                    LateVerdict::Deliver
+                };
+                (t.clone(), v)
+            })
+            .collect()
+    }
+
+    /// Publish what an HTTP frame buffered, in call order, after its commit (ADR-0161 D10). Each topic gets
+    /// ADR-0158's late verdict against the marks the frame took at its start: a deleted topic's events are
+    /// dropped, a topic whose authorization changed since is dropped with one sequence-0 `gap`, and the rest
+    /// go out. A frame with no marks (a capturing bus, where the parent judges the republish) publishes as is.
+    fn publish_frame_events(&self, events: Vec<crate::http_verb::frame::BufferedEvent>, marks: Option<crate::http_verb::frame::FrameMarks>) {
+        use crate::replay_floor::LateVerdict;
+        let bus = &self.event_bus;
+        let Some(marks) = marks else {
+            for e in &events {
+                bus.publish_by_verb(&e.topic, &e.name, &e.data);
+            }
+            return;
+        };
+        let mut topics: Vec<String> = events.iter().map(|e| e.topic.clone()).collect();
+        topics.sort();
+        topics.dedup();
+        let verdicts = self.late_verdicts(&topics, marks.deletion, marks.s0);
+        let mut gapped: HashSet<&str> = HashSet::new();
+        for e in &events {
+            match verdicts.get(&e.topic) {
+                Some(LateVerdict::Deliver) => {
+                    // The deletion check is decided again where the event takes its seq.
+                    bus.publish_unless_deleted_since(&e.topic, &e.name, &e.data, marks.deletion);
+                }
+                Some(LateVerdict::Deleted) => {}
+                // Every topic has a verdict; a missing one withholds rather than delivers.
+                Some(LateVerdict::Withheld) | None => {
+                    if gapped.insert(e.topic.as_str()) {
+                        bus.signal_topic_gap(&e.topic);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl WasmtimeExecutor {
     /// Test-only: warm (released, still resident) pooled memory slots of this executor's engine.
     #[cfg(test)]
@@ -5184,21 +5314,7 @@ impl WasmtimeExecutor {
         deletion_mark: u64,
         dated: u64,
     ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
-        use crate::replay_floor::{withheld_by_floor, LateVerdict};
-        let deleted = self.ctx.event_bus.topics_deleted_since(topics, deletion_mark);
-        topics
-            .iter()
-            .map(|t| {
-                let v = if deleted.contains(t) {
-                    LateVerdict::Deleted
-                } else if withheld_by_floor(self.ctx.replay_floor_marked(t).map_err(drop), dated) {
-                    LateVerdict::Withheld
-                } else {
-                    LateVerdict::Deliver
-                };
-                (t.clone(), v)
-            })
-            .collect()
+        self.ctx.late_verdicts(topics, deletion_mark, dated)
     }
 
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
@@ -5677,6 +5793,7 @@ fn run_tree(
     let root = CallerCtx {
         caps: CapSet::all(),
         kind: None,
+        under_http: false,
     };
     let result = invoke_core_resolved(
         ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
