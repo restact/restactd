@@ -212,6 +212,10 @@ pub(crate) mod http_verb_off_switch_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_discovery_tests;
 
+// Webhook verification at deployment.
+#[cfg(test)]
+pub(crate) mod http_verb_verify_deploy_tests;
+
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
 pub(crate) mod requires_features_1159_tests;

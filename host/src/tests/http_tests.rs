@@ -30995,11 +30995,11 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     let (s, h, b) = adv_deploy(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(adv_warn(&h).as_deref(), Some(ADV_INSTANCE_GET), "born-private get must warn");
-    // The 201 body is unchanged: no new member.
+    // The advisory is a header, not a body member: the body is the deploy's own members.
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["imports", "kind", "sha256", "verb"], "{b}");
+    assert_eq!(keys, ["imports", "kind", "sha256", "verb", "warnings"], "{b}");
     assert!(h.get(header::LOCATION).is_some());
 
     // Control: exec=public admits everyone the object read admits.
