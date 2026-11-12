@@ -169,7 +169,9 @@ JS_BUSY='function invoke(i){ var s = 0; for (var k = 0; k < 1000000; k++) s += k
 host_env_cap_cell() {
   local p="$1/envcap" body st
   [ -f "$JS_RUNNER" ] || { [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && bad "[$p] $JS_RUNNER missing but the js tier is required"; return; }
-  if tr '\0' '\n' <"/proc/$HOST/environ" 2>/dev/null | grep -qx 'RESTACT_JS_MAX_TICKS=1'; then
+  if [ ! -r "/proc/$HOST/environ" ]; then
+    echo "  note: [$p] /proc/$HOST/environ unreadable here; the host-environment check is skipped"
+  elif tr '\0' '\n' <"/proc/$HOST/environ" 2>/dev/null | grep -qx 'RESTACT_JS_MAX_TICKS=1'; then
     ok "[$p] the host runs with RESTACT_JS_MAX_TICKS=1 in its environment"
   else bad "[$p] RESTACT_JS_MAX_TICKS=1 is not in the host's environment"; fi
   curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_BUSY" \

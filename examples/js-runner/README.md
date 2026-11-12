@@ -15,10 +15,11 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 
 | Value | Result |
 |---|---|
-| unset, or empty after trimming whitespace | the built-in cap (4,000,000 ticks) |
+| unset, or empty after trimming ASCII whitespace | the built-in cap (4,000,000 ticks) |
 | a positive integer (`[0-9]+`, leading zeros fine) | the lower of the value and the built-in cap; a value above it is clamped, never raised |
 | `0`, a sign, a decimal point, an exponent, a hex prefix, a non-ASCII digit, or anything else | every frame, run and validate, fails with `internal`; the script is never evaluated |
 
+- Set the value at most once; with duplicates the libc takes the first.
 - A trip is reported as `cpu-budget`, as for the built-in cap.
 - The value is read on each frame, but the WASI libc caches the environment per instance, so present the
   same environment for an instance's whole life. A fresh instance per invocation satisfies this.

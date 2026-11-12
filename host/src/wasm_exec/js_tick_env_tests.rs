@@ -1,9 +1,9 @@
 //! The JS runner's interrupt cap is lowered by the embedder through the WASI environment, and
 //! restactd never presents a guest any environment, so the variable cannot apply here.
 //!
-//! * H1 pins that every guest context restactd builds has an empty environment and no arguments
+//! * One test pins that every guest context restactd builds has an empty environment and no arguments
 //!   (both executor backends build theirs through `verb_wasi_ctx`).
-//! * H2 runs the built runner with `RESTACT_JS_MAX_TICKS` in the guest's WASI context and checks
+//! * Another runs the built runner with `RESTACT_JS_MAX_TICKS` in the guest's WASI context and checks
 //!   the runner honours it, with host fuel far above the script's cost so only the runner can trip.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,7 +16,7 @@ use wasmtime_wasi::cli::WasiCliCtxView;
 const BUSY: &str = "function invoke(i){ var s = 0; for (var k = 0; k < 1000000; k++) s += k; return s; }";
 const BUSY_OUT: &[u8] = b"499999500000";
 
-/// H1: the context `verb_wasi_ctx` builds carries no environment and no arguments, so nothing in
+/// The context `verb_wasi_ctx` builds carries no environment and no arguments, so nothing in
 /// restactd's own environment (or a verb's request) can reach a guest's `RESTACT_JS_MAX_TICKS`.
 #[test]
 fn verb_wasi_ctx_presents_an_empty_environment_and_no_arguments() {
@@ -56,9 +56,9 @@ fn limits() -> crate::wasi_limits::WasiLimits {
     crate::wasi_limits::WasiLimits::default()
 }
 
-/// H2: a guest context that carries `RESTACT_JS_MAX_TICKS=20` makes the shipped runner cut a
+/// A guest context that carries `RESTACT_JS_MAX_TICKS=20` makes the shipped runner cut a
 /// script of about 200 ticks with its own `cpu-budget`; the same script under restactd's
-/// empty environment finishes. Red until the runner is rebuilt with the variable read.
+/// empty environment finishes. Needs a runner built from this source (`scripts/build-js-runner.sh`).
 #[test]
 fn the_built_runner_honours_the_wasi_environment_cap() {
     let Some(control) = run_runner(clocks::verb_wasi_ctx(&limits()), BUSY) else { return };

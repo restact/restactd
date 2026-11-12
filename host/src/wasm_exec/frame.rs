@@ -211,16 +211,16 @@ mod tests {
             .1;
         let seam = seam.split("\n}\n").next().unwrap_or(seam);
         assert!(
-            seam.contains("MAX_INTERRUPT_TICKS"),
-            "`tick_cap` must fall back to MAX_INTERRUPT_TICKS when the variable is unset or empty"
+            seam.lines().any(|l| l.trim() == "let Some(raw) = raw else { return Ok(MAX_INTERRUPT_TICKS) };"),
+            "`tick_cap` must yield MAX_INTERRUPT_TICKS when the variable is unset"
         );
         assert!(
             seam.contains("min(MAX_INTERRUPT_TICKS"),
             "`tick_cap` must bound the parsed value above by MAX_INTERRUPT_TICKS so it can only lower the cap"
         );
         assert!(
-            !JS.lines().any(|l| l.trim() == "run_with_tick_cap(script, input, MAX_INTERRUPT_TICKS)"),
-            "js-runner `run` must take its cap from `tick_cap`, not the constant directly"
+            JS.lines().any(|l| l.trim() == "FRAME_RUN => run_with_tick_cap(script, input, cap),"),
+            "js-runner `invoke` must run the frame under the cap from `tick_cap`, not the constant"
         );
     }
 
