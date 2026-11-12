@@ -341,9 +341,15 @@ fn a_header_outside_the_allowed_set_is_refused_and_an_allowed_one_is_sent() {
         let d = refused(run(&e, &r, vec![hdr(name, "v")]));
         assert!(d.contains("response.setHeader") && d.contains(name), "{name}: {d}");
     }
-    let o = ok(run(&e, &r, vec![hdr("content-language", "en"), hdr("cache-control", "no-store")]));
+    let o = ok(run(&e, &r, vec![hdr("content-language", "en")]));
     assert_eq!(header(&o, "content-language"), Some("en"), "control: {:?}", o.headers);
-    assert!(header(&o, "cache-control").is_some(), "control: {:?}", o.headers);
+
+    // Cache-Control is a function's alone: an action's is refused, a function's is sent.
+    let d = refused(run(&e, &r, vec![hdr("cache-control", "no-store")]));
+    assert!(d.contains("response.setHeader") && d.contains("cache-control") && d.contains("action"), "{d}");
+    put(&e, "pb/hdf", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    let o = ok(run(&e, "pb/hdf:get", vec![hdr("cache-control", "no-store")]));
+    assert_eq!(header(&o, "cache-control"), Some("no-store"), "control: {:?}", o.headers);
 }
 
 /// A value the rules refuse is refused at the call, and what is sent for `Content-Disposition` is the
