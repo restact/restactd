@@ -236,6 +236,8 @@ async fn response_to_tool_result(
 ) -> CallToolResult {
     let status = resp.status();
     let undeclared = resp.extensions().get::<crate::invoke::UndeclaredMediaType>().is_some();
+    let http_verb = resp.extensions().get::<crate::invoke::HttpVerbResponse>().is_some();
+    let location = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
     let content_type = resp
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -244,6 +246,9 @@ async fn response_to_tool_result(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
+    if http_verb {
+        return http_verb_result(status, location, content_type.filter(|_| !undeclared), &bytes);
+    }
     if status.is_success() {
         return success_result(&bytes, content_type.as_deref(), undeclared, version, uri);
     }
@@ -254,6 +259,53 @@ async fn response_to_tool_result(
             String::from_utf8_lossy(&bytes)
         ))]),
     }
+}
+
+/// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
+/// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
+/// as text.
+fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8]) -> CallToolResult {
+    let code = status.as_u16();
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = &location {
+        envelope.insert("location".into(), serde_json::json!(l));
+    }
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if !bytes.is_empty() {
+        let is_json = content_type.as_deref().is_some_and(|c| {
+            let essence = c.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            essence == "application/json" || essence.ends_with("+json")
+        });
+        let body = if is_json { serde_json::from_slice::<Value>(bytes).ok() } else { None };
+        envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.clone())));
+    }
+    let error = code >= 400;
+    let mut lead = format!("the verb answered {code}");
+    if let Some(l) = &location {
+        lead.push_str(&format!("; Location: {l}"));
+    }
+    if error {
+        lead.push_str("; its content follows (the verb's own, not a refusal of the server)");
+    }
+    let mut content = vec![ContentBlock::text(lead)];
+    if !bytes.is_empty() {
+        content.push(ContentBlock::text(text));
+    }
+    let mut result = if error { CallToolResult::error(content) } else { CallToolResult::success(content) };
+    result.structured_content = Some(Value::Object(envelope));
+    let mut meta = serde_json::Map::new();
+    meta.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = location {
+        meta.insert("location".into(), serde_json::json!(l));
+    }
+    if let Some(c) = content_type {
+        meta.insert("contentType".into(), serde_json::json!(c));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("restact/http-response".into(), Value::Object(meta));
+    result.meta = Some(rmcp::model::MetaObject(m));
+    result
 }
 
 fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
@@ -655,7 +707,16 @@ impl RestactMcpServer {
         // above); it is threaded so that relaxing that refusal (#265, the single
         // /mcp program) cannot hand a native verb the raw delegated bearer.
         let header_vec = crate::collect_request_headers(&headers, &deleg);
-        let resp = if kind == VerbKind::Function {
+        // An HTTP verb runs through its own path and sees none of this request's header fields: the
+        // synthetic request carries only the kind's method (ADR-0161 D15).
+        let resp = if crate::invoke::is_http_route(&self.state, &route) {
+            let actor = deleg.as_ref().map(|d| d.actor.clone());
+            if kind == VerbKind::Function {
+                crate::invoke::invoke_http_function(&self.state, &route, principal, body, crate::Preconditions::default(), Vec::new(), actor).await
+            } else {
+                crate::invoke::invoke_http_action(&self.state, &route, principal, None, body, Vec::new(), actor).await
+            }
+        } else if kind == VerbKind::Function {
             invoke_op(
                 &self.state,
                 &route,

@@ -537,6 +537,7 @@ fn http_verb_response(
     let body = Bytes::from(body);
     let mut resp = produced_response_with_read_set(state, Vec::new(), chosen, read_set);
     *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    resp.extensions_mut().insert(HttpVerbResponse);
     let (mut verb_disposition, mut verb_cache) = (None, None);
     for (n, v) in fields {
         let Ok(hv) = HeaderValue::from_str(v) else { continue };
@@ -1074,6 +1075,11 @@ fn decode_replay(stored: Vec<u8>) -> Option<(Option<String>, Vec<u8>)> {
 /// not the verb's word. The `/mcp` facet classifies such a body by content.
 #[derive(Clone, Copy)]
 pub(crate) struct UndeclaredMediaType;
+
+/// Response marker: the response is an HTTP verb's own (status, fields, body), so the `/mcp` facet
+/// answers it with the draft's envelope (ADR-0161 D15). Crate-private, never a header.
+#[derive(Clone, Copy)]
+pub(crate) struct HttpVerbResponse;
 
 /// A successful invocation response carrying the chosen media type
 /// (the verb's negotiated type, else the `produces` of the definition that ran; ADR-0023), falling back to `application/octet-stream`
