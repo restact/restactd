@@ -1,10 +1,10 @@
 ---
 status: accepted
 summary: >-
-  The engine pins six wasm proposals off (gc, function-references, exception-handling, wide-arithmetic,
-  component-model-async, threads) plus GC support; an upload using one is refused invalid-component (400),
-  as is one over a compile-cost limit. New proposals enter by an ADR plus a config flip, never by a
-  wasmtime dependency bump.
+  The engine config pins six wasm proposals off (gc, function-references, exception-handling,
+  wide-arithmetic, component-model-async, threads) and GC reference types (externref); an upload using
+  one is refused invalid-component (400), as is one over a compile-cost limit.
+  New proposals enter by an ADR plus a config flip, never by a wasmtime dependency bump.
 ---
 # ADR-0082 — The accepted wasm proposal surface is pinned, not inherited
 
@@ -36,11 +36,13 @@ fails only later, at instantiation or call time, with a much less accountable er
 
 **Pin the accepted wasm proposal surface explicitly in the engine config.** The host disables the
 six proposals it has not decided to support (`wasm_gc`, `wasm_function_references`,
-`wasm_exceptions`, `wasm_wide_arithmetic`, `wasm_component_model_async`, `wasm_threads`):
+`wasm_exceptions`, `wasm_wide_arithmetic`, `wasm_component_model_async`, `wasm_threads`) and GC reference
+types (`gc_support`):
 
 ~~~rust
 config.wasm_gc(false);
 config.wasm_function_references(false); // gc's prerequisite; its own default — both are pinned
+config.gc_support(false);                 // externref; see the amendment of 2026-11-12
 config.wasm_exceptions(false);
 config.wasm_wide_arithmetic(false);      // on by default since wasmtime 49
 config.wasm_component_model_async(false); // the host's linker/bindgen are fully synchronous
@@ -57,17 +59,18 @@ change this host's accepted surface.
 ## Consequences
 
 - A hostile or merely modern upload using GC, typed function references, exceptions, wide
-  arithmetic, shared memories or atomics, or an async-lifted component gets a clean `invalid-component` deploy refusal, not a novel runtime
+  arithmetic, shared memories or atomics, GC reference types (`externref`), or an async-lifted component gets a clean `invalid-component` deploy refusal, not a novel runtime
   surface. Pinned by the in-crate probe test (`wasm_proposal_surface_is_pinned`, one WAT-built
-  probe component per pinned-off core proposal; `wasm_threads_tests.rs` for threads) and a black-box spike-smoke check (an embedded base64 GC probe → 400
+  probe component per pinned-off core proposal; `wasm_threads_tests.rs` for threads) and a black-box spike-smoke check (an embedded base64 GC probe and an `externref` probe → 400
   `invalid-component`).
 - The guest toolchains this project supports (Rust `wasm32-wasip2`, the QuickJS and monty runner
   components) emit none of the pinned-off features; nothing deployable today is affected.
 - SDK/verb authors who someday *want* a pinned-off feature (e.g. a Rust guest compiled with
   wasm-gc) will get the 400 up front; the unlock is a deliberate ADR, which is the point.
 - The pin lists proposals *newly enabled since the surface was last reviewed*; long-stable defaults
-  the deployed corpus relies on (bulk memory, SIMD, multi-value, funcref reference types) stay at
-  wasmtime's defaults; GC reference types (`externref`) are off with GC support. If a later review wants a fully-enumerated allowlist instead, that is an extension of
+  the deployed corpus relies on (reference types, bulk memory, SIMD, multi-value) stay at wasmtime's
+  defaults, apart from `externref` (see the amendments of 2026-11-11 and 2026-11-12): funcref tables and
+  `ref.func` stay on. If a later review wants a fully-enumerated allowlist instead, that is an extension of
   this decision, not a reversal.
 
 ## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off
@@ -82,3 +85,7 @@ Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinne
 - **A fixed cap on flattened component instances.** Nested instantiation also costs roughly the square of the instance count in compile memory, which the unit count alone does not bound for a graph of small components. A constant host limit, `MAX_COMPONENT_INSTANCES` = 2048 (not configurable, like wasmparser's own limits), refuses a component whose instantiation graph flattens to more instances, the root counting one. Real components instantiate a handful of nested components once each.
 - **What the defaults hold.** Measured on a debug build with the compile cache off, one fresh process per shape: empty functions cost about 310 MiB at 49,600 units, function types about 380 MiB, canonical entries over a 10,000-field record (one to six distinct lowerings, up to 45,600 units) 9.4 KiB per unit, 421 MiB at the top, and a graph at the instance cap about 350 MiB. These figures cover only the shapes measured: the count refuses some costly shapes early but does not bound memory, which the compile child's ceiling does (ADR-0164). A shape of lowerings over a large record that was 8,000 counted units and 2.4 GiB under the flat weight (32 lowerings of one lifted function) now counts over 240,000 and is refused. The QuickJS runner counts about 3,500 and the monty runner about 8,900; the largest runner signature weighs 23.
 - **Where it applies.** An upload over either limit is refused `400 invalid-component` before any compile, naming which limit fired and both numbers (a refused construct is named instead), on every upload path (`POST /v1/modules`, `PUT :code`, runner registration at boot). Stored modules are not re-checked at boot.
+
+## Amendment (2026-11-12): GC reference types
+
+Accepted by Chris Byrd. GC reference types (`externref`) are refused at deploy as `invalid-component`. Instantiating a component that uses them sets up a GC store, which takes a second memory slot from the pool and makes the collector's paths reachable by an upload. No component toolchain needs them: the canonical ABI never lowers a WIT type to a reference type. The `gc*` Cargo features stay compiled in: removing them would amend ADR-0119 D1 and gain nothing. The engine fingerprint changes with the setting, so cached compiled entries recompile once.
