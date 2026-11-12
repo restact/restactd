@@ -586,6 +586,15 @@ fn child_compile(
         tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
         CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
     };
+    // An artifact the engine's pooling allocator cannot hold is the upload's shape, not a host fault.
+    let opened = |e: restact_cwasm::Error| {
+        let text = e.to_string();
+        if text.contains("pooling allocator") {
+            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail: text }
+        } else {
+            crash(&text)
+        }
+    };
     let mut raw = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut raw[..]).map_err(|e| crash(&format!("random source: {e}")))?;
     let per_compile = CacheKey::from_bytes(&raw[..]).map_err(|e| crash(&e.to_string()))?;
@@ -605,9 +614,9 @@ fn child_compile(
             Some((cache, path, hex)) => {
                 restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
                 cache.store(path, hex, &entry);
-                restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(|e| crash(&e.to_string()))
+                restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(opened)
             }
-            None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(|e| crash(&e.to_string())),
+            None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(opened),
         }
     })
 }
