@@ -6712,6 +6712,9 @@ mod http_world_tests;
 mod invoke_http_tests;
 
 #[cfg(test)]
+mod http_response_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 

@@ -1,0 +1,499 @@
+//! The `response` setters and the assembled response through a real guest (ADR-0161 D8, D9, D11).
+//!
+//! The guest is `examples/http-probe` (world `plugin-object-compose-event-http-handler`). Its input
+//! is a JSON array of ops, run in order; one op per entry:
+//!
+//! * `{"op":"set-status","value":<u16>}`, `{"op":"set-header","name":..,"value":..}` and
+//!   `{"op":"set-content-type","value":..}` call the matching `response` setter. A setter that
+//!   returns an error does not stop the script: the probe appends `ERR:<code>:<message>;` to the
+//!   body and goes on.
+//! * `{"op":"body","value":<string>}` appends the text to the body the verb returns.
+//! * `{"op":"compose","route":<route>,"input":<string>}` calls `compose.invoke`, and appends the
+//!   callee's output, or `ERR:<code>:<message>;` when it fails, to the body.
+//! * `{"op":"trap"}` is a Wasm trap (`unreachable`).
+//! * `{"op":"fail","code":..,"message":..}` returns an `invocation-error` from `invoke`.
+//!
+//! The returned payload is the appended body, empty when nothing appended. Each cell that expects a
+//! refusal has a control that runs the same shape of call and is admitted.
+//!
+//! The fixtures are installed straight into the registry and the pre-instantiation cache, the way
+//! `invoke_http_tests` does: deploy refuses the `request` and `response` imports until the handler
+//! feature is on, and the carrier is what is under test.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::http_verb::frame::HttpOutcome;
+use crate::http_verb::frame_tests::entry;
+use crate::http_verb::{HttpDecl, Redirects};
+use crate::policy::Policy;
+use crate::request::{with_request, RequestContext};
+use crate::store::MemStore;
+use serde_json::{json, Value};
+
+const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
+const SHA: &str = "http-response-test:probe";
+
+fn who(s: &str) -> Principal {
+    Principal { subject: Some(s.into()), ..Default::default() }
+}
+
+/// The probe's bytes. A missing build is a failure, never a skip: every cell here needs it.
+fn probe_bytes() -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
+    std::fs::read(&p).unwrap_or_else(|e| {
+        panic!(
+            "examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh` \
+             (cargo component build --release in examples/http-probe)",
+            p.display()
+        )
+    })
+}
+
+/// An executor with the probe compiled and cached under one sha every verb below shares.
+fn rig() -> WasmtimeExecutor {
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let e = WasmtimeExecutor::new(store).expect("executor");
+    let component = crate::compile_cache::load_component(None, &e.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let ip = e.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
+    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    e.ctx.pre_cache.lock_safe().insert(SHA.to_string(), pre);
+    e
+}
+
+fn decl(produces: &[&str], redirects: Redirects) -> HttpDecl {
+    HttpDecl { request_headers: Vec::new(), produces: produces.iter().map(|s| s.to_string()).collect(), redirects }
+}
+
+/// Register the probe as `object:verb`, owned by alice, with the data and compose capabilities and an
+/// edge to each of `calls`. `http` is the deployment's declaration; `None` is a verb that is not an
+/// HTTP verb.
+fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Option<HttpDecl>, produces: Option<&str>, calls: &[&str]) {
+    e.object_put(object, &who("alice"), crate::store::Attrs::new(), None).unwrap_or_else(|er| panic!("seed {object}: {er:?}"));
+    e.ctx.registry.insert(
+        object,
+        verb,
+        DeployedVerb {
+            sha256: SHA.to_string(),
+            kind,
+            limits: Limits::default(),
+            imports: [
+                "rest-act:plugin/request@0.1.0",
+                "rest-act:plugin/response@0.1.0",
+                "rest-act:plugin/object@0.1.0",
+                "rest-act:plugin/compose@0.1.0",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            allowed_calls: calls.iter().map(|s| s.to_string()).collect(),
+            policy: Policy::owner_only("alice"),
+            granted_compose: true,
+            granted_data: true,
+            granted_event: false,
+            granted_llm: false,
+            source_media_type: "application/wasm".into(),
+            source_sha256: None,
+            produces: produces.map(str::to_string),
+            description: None,
+            requires: Vec::new(),
+            http,
+            schemas: Default::default(),
+            data_properties: vec![],
+            runs_as_owner: false,
+            invoker_grant: false,
+            elevated: None,
+            paused: false,
+            native: None,
+        },
+    );
+}
+
+/// An action that is an HTTP verb, with no redirect grant and no extra content type.
+fn http_action(e: &WasmtimeExecutor, object: &str) -> String {
+    put(e, object, "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
+    format!("{object}:run")
+}
+
+fn run(e: &WasmtimeExecutor, route: &str, ops: Vec<Value>) -> Result<HttpOutcome, InvokeError> {
+    let method = if route.ends_with(":get") { "GET" } else { "POST" };
+    e.invoke_http(route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry(method))
+}
+
+fn ok(r: Result<HttpOutcome, InvokeError>) -> HttpOutcome {
+    r.unwrap_or_else(|e| panic!("expected an outcome, got {e:?}"))
+}
+
+/// The detail of a `500 invalid-verb-response`; any other result fails the test.
+fn refused(r: Result<HttpOutcome, InvokeError>) -> String {
+    match r {
+        Err(InvokeError::Refused { code, detail }) => {
+            assert_eq!(code, "invalid-verb-response", "{detail}");
+            detail
+        }
+        other => panic!("expected a refusal (invalid-verb-response), got {other:?}"),
+    }
+}
+
+fn header<'a>(o: &'a HttpOutcome, name: &str) -> Option<&'a str> {
+    o.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+fn status(v: u16) -> Value {
+    json!({"op": "set-status", "value": v})
+}
+fn hdr(n: &str, v: &str) -> Value {
+    json!({"op": "set-header", "name": n, "value": v})
+}
+fn ctype(v: &str) -> Value {
+    json!({"op": "set-content-type", "value": v})
+}
+fn body(v: &str) -> Value {
+    json!({"op": "body", "value": v})
+}
+
+// ---- the fixture, before anything depends on a setter ----
+
+/// Control for every cell below: the probe links, runs and returns its body, so a red cell is the
+/// setters' gap and not a broken guest.
+#[test]
+fn the_probe_runs_and_a_verb_that_sets_nothing_answers_200() {
+    let e = rig();
+    let r = http_action(&e, "pb/plain");
+    let o = ok(run(&e, &r, vec![body("hello")]));
+    assert_eq!((o.status, o.body.as_slice()), (200, &b"hello"[..]));
+    assert!(o.headers.is_empty(), "{:?}", o.headers);
+    assert_eq!(o.content_type, None);
+}
+
+// ---- status ----
+
+#[test]
+fn the_status_a_verb_sets_is_the_one_returned() {
+    let e = rig();
+    let r = http_action(&e, "pb/st");
+    let o = ok(run(&e, &r, vec![status(201), body("made")]));
+    assert_eq!(o.status, 201);
+    assert_eq!(o.body, b"made", "the body is the payload, untouched by the status");
+    // A status of 400 or more is still served with the verb's body (ADR-0161 D9).
+    let o = ok(run(&e, &r, vec![status(404), body("nope")]));
+    assert_eq!((o.status, o.body.as_slice()), (404, &b"nope"[..]));
+}
+
+#[test]
+fn a_later_setter_call_replaces_the_earlier_one() {
+    let e = rig();
+    put(&e, "pb/rep", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), Some("text/plain"), &[]);
+    let o = ok(run(
+        &e,
+        "pb/rep:run",
+        vec![
+            status(202),
+            status(201),
+            hdr("content-language", "en"),
+            hdr("content-language", "fr"),
+            ctype("text/plain"),
+            ctype("text/csv"),
+        ],
+    ));
+    assert_eq!(o.status, 201, "the second status replaces the first");
+    let langs: Vec<_> = o.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-language")).collect();
+    assert_eq!(langs.len(), 1, "a field is set at most once: {:?}", o.headers);
+    assert_eq!(langs[0].1, "fr");
+    assert_eq!(o.content_type.as_deref(), Some("text/csv"));
+}
+
+/// A status the table refuses is a `500 invalid-verb-response` whose detail names the call and the
+/// rule. Controls: the same call shape with an admitted status.
+#[test]
+fn a_status_outside_the_table_is_refused_and_an_admitted_one_is_not() {
+    let e = rig();
+    let r = http_action(&e, "pb/bad");
+    for s in [500u16, 429, 304, 101, 301, 999] {
+        let d = refused(run(&e, &r, vec![status(s)]));
+        assert!(d.contains("response.setStatus") && d.contains(&s.to_string()), "{s}: {d}");
+    }
+    for s in [200u16, 201, 202, 204, 400, 404, 422] {
+        assert_eq!(ok(run(&e, &r, vec![status(s)])).status, s, "control: {s} is in an action's baseline");
+    }
+}
+
+/// A function's table has no `201` or `202`; the same calls from an action are admitted.
+#[test]
+fn a_function_may_not_answer_201_and_an_action_may() {
+    let e = rig();
+    put(&e, "pb/fn", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    let d = refused(run(&e, "pb/fn:get", vec![status(201)]));
+    assert!(d.contains("response.setStatus") && d.contains("201"), "{d}");
+    assert_eq!(ok(run(&e, "pb/fn:get", vec![status(200)])).status, 200, "control: a function answers 200");
+    let r = http_action(&e, "pb/ac");
+    assert_eq!(ok(run(&e, &r, vec![status(201)])).status, 201, "control: an action answers 201");
+}
+
+// ---- the sticky refusal ----
+
+/// The first refused call decides the outcome, even when the verb then sets a valid status and
+/// returns normally; its detail names that call, and a later refusal never replaces it.
+#[test]
+fn a_refused_setter_makes_the_outcome_500_with_the_first_refusals_detail() {
+    let e = rig();
+    let r = http_action(&e, "pb/sticky");
+    let d = refused(run(&e, &r, vec![hdr("x-foo", "1"), status(500), status(201), body("ignored")]));
+    assert!(d.contains("response.setHeader") && d.contains("x-foo"), "names the first refused call and field: {d}");
+    assert!(!d.contains("setStatus"), "a later refusal never replaces the first: {d}");
+
+    let d = refused(run(&e, &r, vec![status(500), status(201), hdr("x-foo", "1")]));
+    assert!(d.contains("response.setStatus") && d.contains("500") && !d.contains("x-foo"), "{d}");
+
+    // Control: the same script without the refused calls is the verb's own answer.
+    let o = ok(run(&e, &r, vec![status(201), hdr("content-language", "en"), body("fine")]));
+    assert_eq!((o.status, o.body.as_slice()), (201, &b"fine"[..]));
+}
+
+/// A guest that returns its own `invocation-error` after a refusal still answers the refusal. A
+/// control with no refusal passes the guest's error through.
+#[test]
+fn a_guest_error_after_a_refused_setter_is_still_the_refusal() {
+    let e = rig();
+    let r = http_action(&e, "pb/gerr");
+    let fail = json!({"op": "fail", "code": "invalid-input", "message": "my own"});
+    match run(&e, &r, vec![fail.clone()]) {
+        Err(InvokeError::Guest { code, message }) => assert_eq!((code.as_str(), message.as_str()), ("invalid-input", "my own")),
+        other => panic!("control: with nothing refused the guest's error stands: {other:?}"),
+    }
+    let d = refused(run(&e, &r, vec![status(500), fail]));
+    assert!(d.contains("response.setStatus"), "{d}");
+}
+
+/// A trap, or a limit failure, wins over the refusal. Control: the trap alone is the same outcome.
+#[test]
+fn a_trap_after_a_refused_setter_is_the_traps_outcome() {
+    let e = rig();
+    let r = http_action(&e, "pb/trap");
+    let alone = run(&e, &r, vec![json!({"op": "trap"})]).expect_err("control: the probe traps");
+    assert!(matches!(alone, InvokeError::Trap(_)), "{alone:?}");
+    let got = run(&e, &r, vec![status(500), json!({"op": "trap"})]).expect_err("trap");
+    assert!(matches!(got, InvokeError::Trap(_)), "a trap wins over a refusal: {got:?}");
+}
+
+// ---- the assembled response ----
+
+#[test]
+fn a_204_with_a_body_is_refused_and_a_204_without_one_is_not() {
+    let e = rig();
+    let r = http_action(&e, "pb/nc");
+    let d = refused(run(&e, &r, vec![status(204), body("x")]));
+    assert!(d.contains("204") && d.contains("body"), "{d}");
+    let o = ok(run(&e, &r, vec![status(204)]));
+    assert_eq!((o.status, o.body.len()), (204, 0), "control");
+    // The body is never cut silently: the same body under 200 is served whole.
+    assert_eq!(ok(run(&e, &r, vec![status(200), body("x")])).body, b"x");
+}
+
+/// Redirects: the status is refused without the grant, a function redirects with 302 and an action
+/// with 303 (each refused from the other), and a redirect needs its `Location`.
+#[test]
+fn a_redirect_needs_the_grant_the_right_status_for_its_kind_and_a_location() {
+    let e = rig();
+    put(&e, "pb/fn0", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/fn1", "get", VerbKind::Function, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
+    put(&e, "pb/ac0", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/ac1", "run", VerbKind::Action, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
+    let go = |s: u16| vec![status(s), hdr("location", "/v1/x")];
+
+    // 302 without the grant.
+    let d = refused(run(&e, "pb/fn0:get", go(302)));
+    assert!(d.contains("302") && d.contains("grant"), "{d}");
+    // 303 from a function, grant or not: the detail says which status applies.
+    for r in ["pb/fn0:get", "pb/fn1:get"] {
+        let d = refused(run(&e, r, go(303)));
+        assert!(d.contains("303") && d.contains("302"), "{r}: {d}");
+    }
+    // 302 from an action, grant or not.
+    for r in ["pb/ac0:run", "pb/ac1:run"] {
+        let d = refused(run(&e, r, go(302)));
+        assert!(d.contains("302") && d.contains("303"), "{r}: {d}");
+    }
+    // 303 from an action without the grant.
+    let d = refused(run(&e, "pb/ac0:run", go(303)));
+    assert!(d.contains("303") && d.contains("grant"), "{d}");
+
+    // Controls: with the grant and a Location each kind redirects with its own status.
+    for (r, s) in [("pb/fn1:get", 302u16), ("pb/ac1:run", 303)] {
+        let o = ok(run(&e, r, go(s)));
+        assert_eq!(o.status, s, "{r}");
+        assert_eq!(header(&o, "location"), Some("/v1/x"), "{r}: the Location the server sends");
+    }
+
+    // The granted redirect still needs its Location, and a Location needs a status that carries one.
+    let d = refused(run(&e, "pb/ac1:run", vec![status(303)]));
+    assert!(d.contains("303") && d.contains("Location"), "{d}");
+    let d = refused(run(&e, "pb/ac1:run", vec![status(200), hdr("location", "/v1/x")]));
+    assert!(d.contains("Location"), "{d}");
+}
+
+// ---- header fields ----
+
+#[test]
+fn a_header_outside_the_allowed_set_is_refused_and_an_allowed_one_is_sent() {
+    let e = rig();
+    let r = http_action(&e, "pb/hd");
+    for name in ["x-foo", "set-cookie", "etag", "content-length"] {
+        let d = refused(run(&e, &r, vec![hdr(name, "v")]));
+        assert!(d.contains("response.setHeader") && d.contains(name), "{name}: {d}");
+    }
+    let o = ok(run(&e, &r, vec![hdr("content-language", "en"), hdr("cache-control", "no-store")]));
+    assert_eq!(header(&o, "content-language"), Some("en"), "control: {:?}", o.headers);
+    assert!(header(&o, "cache-control").is_some(), "control: {:?}", o.headers);
+}
+
+/// A value the rules refuse is refused at the call, and what is sent for `Content-Disposition` is the
+/// host's own rebuild: no other parameter survives.
+#[test]
+fn a_header_value_is_checked_at_the_call_and_a_disposition_is_rebuilt() {
+    let e = rig();
+    let r = http_action(&e, "pb/hv");
+    let d = refused(run(&e, &r, vec![hdr("content-language", "en\r\nx-evil: 1")]));
+    assert!(d.contains("response.setHeader") && d.contains("content-language"), "{d}");
+    let d = refused(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"../x\"")]));
+    assert!(d.contains("response.setHeader"), "{d}");
+
+    let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=report.csv")]));
+    let cd = header(&o, "content-disposition").expect("sent");
+    assert!(cd.starts_with("attachment") && cd.contains("report.csv"), "{cd}");
+}
+
+// ---- content type ----
+
+#[test]
+fn a_content_type_must_be_one_the_verb_declares() {
+    let e = rig();
+    put(&e, "pb/ct", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), Some("text/plain"), &[]);
+    let route = "pb/ct:run";
+    for bad in ["text/html", "application/problem+json", "text/event-stream", "text/csv, text/plain", "text/csv\r\nx: y"] {
+        let d = refused(run(&e, route, vec![ctype(bad)]));
+        assert!(d.contains("response.setContentType"), "{bad}: {d}");
+    }
+    // Controls: the produces type, an http_produces type, and one with a parameter.
+    for good in ["text/plain", "text/csv", "text/csv; charset=utf-8"] {
+        assert_eq!(ok(run(&e, route, vec![ctype(good)])).content_type.as_deref(), Some(good));
+    }
+    assert_eq!(ok(run(&e, route, vec![body("x")])).content_type, None, "control: a verb that sets none leaves the declared default to the edge");
+}
+
+// ---- what a verb that fails discards ----
+
+/// The content-type channel `RequestContext` carries is written only by a frame that returns: a
+/// trap, an `invocation-error` and a refusal leave it empty. Control: a successful return writes it.
+#[test]
+fn a_failed_frame_leaves_the_content_type_channel_empty() {
+    let e = rig();
+    put(&e, "pb/ch", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
+    let channel = |ops: Vec<Value>| {
+        let ctx = Arc::new(RequestContext::new("POST", vec![]));
+        let r = with_request(ctx.clone(), || run(&e, "pb/ch:run", ops));
+        (r, ctx.response_content_type())
+    };
+
+    let (r, ct) = channel(vec![ctype("text/csv"), body("x")]);
+    ok(r);
+    assert_eq!(ct.as_deref(), Some("text/csv"), "control: a successful return writes the channel");
+
+    let (r, ct) = channel(vec![ctype("text/csv"), json!({"op": "trap"})]);
+    assert!(matches!(r, Err(InvokeError::Trap(_))), "{r:?}");
+    assert_eq!(ct, None, "a trap discards what the verb set");
+
+    let (r, ct) = channel(vec![ctype("text/csv"), json!({"op": "fail", "code": "invalid-input", "message": "m"})]);
+    assert!(matches!(r, Err(InvokeError::Guest { .. })), "{r:?}");
+    assert_eq!(ct, None, "an invocation-error discards what the verb set");
+
+    let (r, ct) = channel(vec![ctype("text/csv"), status(500)]);
+    refused(r);
+    assert_eq!(ct, None, "a refused frame discards what the verb set");
+}
+
+/// The same discard through `invoke_http`'s outcome: no part of a failed frame's response is
+/// returned, so a trap after a valid status leaves nothing to read.
+#[test]
+fn a_failed_frame_returns_no_outcome() {
+    let e = rig();
+    let r = http_action(&e, "pb/fo");
+    assert!(run(&e, &r, vec![status(201), json!({"op": "trap"})]).is_err());
+    assert!(run(&e, &r, vec![status(201), json!({"op": "fail", "code": "invalid-input", "message": "m"})]).is_err());
+    assert_eq!(ok(run(&e, &r, vec![status(201)])).status, 201, "control");
+}
+
+// ---- a verb that is not an HTTP verb ----
+
+/// A setter called by a verb deployed without `http=true` is refused, and the detail names the call
+/// and the declaration it needs. Control: the same call from an `http=true` deployment is admitted.
+#[test]
+fn a_plain_verb_calling_a_setter_is_refused_naming_the_call_and_the_declaration() {
+    let e = rig();
+    put(&e, "pb/plain", "run", VerbKind::Action, None, None, &[]);
+    put(&e, "pb/http", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
+    let cases: [(&str, Value, &str); 3] = [
+        ("setStatus", status(201), "response.setStatus"),
+        ("setHeader", hdr("content-language", "en"), "response.setHeader"),
+        ("setContentType", ctype("text/csv"), "response.setContentType"),
+    ];
+    for (what, op, call) in cases {
+        let d = refused(run(&e, "pb/plain:run", vec![op.clone()]));
+        assert!(d.contains(call) && d.contains("http=true"), "{what}: {d}");
+        // Sticky: the verb then returning normally changes nothing.
+        refused(run(&e, "pb/plain:run", vec![op.clone(), body("fine")]));
+        // Control.
+        ok(run(&e, "pb/http:run", vec![op, body("fine")]));
+    }
+}
+
+// ---- frames ----
+
+/// Each frame keeps its own response state: a composed child's setters, admitted or refused, never
+/// reach the root's outcome. Controls: the root's own setters do, and the child's output is the body.
+#[test]
+fn a_composed_childs_setter_calls_never_reach_the_roots_outcome() {
+    let e = rig();
+    put(&e, "pb/kid", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
+    put(&e, "pb/root", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid:run"]);
+    let child = json!({"op": "compose", "route": "pb/kid:run", "input": serde_json::to_string(&json!([
+        status(201), hdr("content-language", "fr"), ctype("text/csv"), body("kid-body")
+    ])).unwrap()});
+
+    let o = ok(run(&e, "pb/root:run", vec![child.clone()]));
+    assert_eq!(o.body, b"kid-body", "control: the child ran and its output is the root's body");
+    assert_eq!(o.status, 200, "the child's status is its own");
+    assert!(o.headers.is_empty(), "the child's header fields are its own: {:?}", o.headers);
+    assert_eq!(o.content_type, None, "the child's content type is its own");
+
+    // Control: the root's own setters, beside the child's call, are the outcome.
+    let o = ok(run(&e, "pb/root:run", vec![status(202), child]));
+    assert_eq!((o.status, o.body.as_slice()), (202, &b"kid-body"[..]));
+}
+
+/// A child whose own setter is refused fails in its own frame; the root sees an error from its
+/// `compose.invoke`, the child's detail reaches it, and the root's outcome is not refused for it.
+#[test]
+fn a_childs_refused_setter_does_not_poison_the_roots_response() {
+    let e = rig();
+    put(&e, "pb/kid2", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/root2", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid2:run"]);
+    let bad_child = json!({"op": "compose", "route": "pb/kid2:run", "input": serde_json::to_string(&json!([status(500)])).unwrap()});
+    let o = ok(run(&e, "pb/root2:run", vec![status(202), bad_child]));
+    assert_eq!(o.status, 202, "the root's own status stands");
+    let text = String::from_utf8_lossy(&o.body).to_string();
+    assert!(text.starts_with("ERR:") && text.contains("response.setStatus"), "the root saw the child's refusal: {text}");
+}
+
+/// A non-HTTP child calling a setter is refused with the declaration it lacks, and that does not
+/// reach an HTTP root. Control: the root's own admitted setter is its outcome.
+#[test]
+fn a_plain_child_calling_a_setter_is_refused_in_its_own_frame_only() {
+    let e = rig();
+    put(&e, "pb/kid3", "run", VerbKind::Action, None, None, &[]);
+    put(&e, "pb/root3", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid3:run"]);
+    let child = json!({"op": "compose", "route": "pb/kid3:run", "input": serde_json::to_string(&json!([status(201)])).unwrap()});
+    let o = ok(run(&e, "pb/root3:run", vec![status(202), child]));
+    assert_eq!(o.status, 202);
+    let text = String::from_utf8_lossy(&o.body).to_string();
+    assert!(text.contains("ERR:") && text.contains("response.setStatus") && text.contains("http=true"), "{text}");
+}
