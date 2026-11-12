@@ -19,7 +19,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `404` | `not-found` | no such object/operation — or a resource you may not see (operations are owner-scoped); `POST /v1/subscriptions` on a topic that is absent or unreadable | verify the route via `restact discover`; check whose token you're using |
 | `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, POST on a plain data object, or PATCH on one without an accessor | switch method (the `Allow` header lists the valid ones); functions=GET, actions=POST |
 | `408` | — | the request body did not arrive before the body deadline | send it faster, or raise `RESTACT_REQUEST_TIMEOUT_MS` |
-| `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
+| `409` | — | idempotency-key conflict (in flight, or under process isolation a worker lost before it answered), or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
 | `409` | `ancestor-claim` | creating an object that sits above another principal's object or verb definition (the guard is on only when the host advertises `ancestor-creation-guard`) | create it under your own path; the owner (or the host operator) creates the parent |
 | `412` | — | `If-Match` precondition failed (someone else wrote), or `If-None-Match: *` on an object that already exists | re-GET, re-apply, retry with the fresh ETag |
 | `413` | `payload-too-large`, `object-too-large` | module/request body/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |

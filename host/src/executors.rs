@@ -186,8 +186,6 @@ pub(crate) trait Executor: Send + Sync {
     /// `RESTACT_ISOLATION=process` the cost account is only the parent's quota key and never reaches
     /// the worker, whose root sees its kind's method; the outcome is status `200`, no header
     /// fields and content type `None`, and no assembled check runs.
-    // Consumer: the HTTP edge's verb dispatch (ADR-0161 D8).
-    #[allow(dead_code)]
     fn invoke_http(
         &self,
         route: &str,

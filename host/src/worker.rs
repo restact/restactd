@@ -166,7 +166,6 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        let deadline_stop = matches!(result, Err(wasm_exec::InvokeError::Timeout)) && wasm_exec::worker_deadline_reached();
         let resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
@@ -181,7 +180,6 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
                 ran_produces,
-                deadline_stop: false,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -202,7 +200,6 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     hook_usage,
                     unlinkable,
                     ran_produces,
-                    deadline_stop,
                 }
             }
         };

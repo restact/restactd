@@ -188,10 +188,6 @@ pub struct WireResponse {
     /// response with this type, never a later lookup's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_produces: Option<String>,
-    /// The worker stopped itself at the parent's kill deadline, so what it wrote before then may have
-    /// landed. Set from the worker's own clock, never from the guest.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deadline_stop: bool,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -903,10 +899,6 @@ impl ProcessExecutor {
             // HOST-side failures — spawn/decode/timeout, all of which pass
             // `None` here explicitly, never reaching this arm — from
             // `result` directly) is never reached for this arm.
-            if resp.deadline_stop {
-                // The run ended at the deadline, so its writes may have landed (ADR-0161 D21).
-                crate::request::mark_unknown_outcome();
-            }
             let wire_outcome = Some(
                 resp.outcome
                     .and_then(WireOutcomeTag::to_invoke_outcome)
@@ -4752,7 +4744,6 @@ mod tests {
             hook_usage: Vec::new(),
             unlinkable: Vec::new(),
             ran_produces: None,
-            deadline_stop: false,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");

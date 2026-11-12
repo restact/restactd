@@ -4889,12 +4889,6 @@ fn worker_deadline_passed() -> bool {
     deadline_passed(WORKER_DEADLINE.get().copied(), std::time::Instant::now())
 }
 
-/// Did a stop just now land on the worker's wasm deadline, within an epoch tick's slack? Such a stop is
-/// the parent's kill arriving early, so the run's writes may have landed.
-pub(crate) fn worker_deadline_reached() -> bool {
-    WORKER_DEADLINE.get().is_some_and(|at| std::time::Instant::now() + std::time::Duration::from_millis(250) >= *at)
-}
-
 /// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
 fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
     match WORKER_DEADLINE.get() {
