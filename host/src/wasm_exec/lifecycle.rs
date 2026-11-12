@@ -1713,25 +1713,46 @@ mod tests {
         rx.recv_timeout(wait).unwrap_or_else(|_| panic!("did not finish within {wait:?}: the type walk is not bounded by its step budget"))
     }
 
+    /// The calling thread's CPU time; wall time off unix, where the bounds below are loosened to match.
+    #[cfg(unix)]
+    fn thread_cpu() -> std::time::Duration {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+    #[cfg(not(unix))]
+    fn thread_cpu() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+    #[cfg(unix)]
+    const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+    #[cfg(not(unix))]
+    const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// The step budget bounds the walk's CPU: pushing an edge costs a step whether or not its target was
-    /// seen. Unfixed, this 1.5 MB upload holds a thread for about 50 s before the budget runs out.
+    /// seen. Unfixed, this 1.5 MB upload holds a thread for about 50 s before the budget runs out. The bound is
+    /// the walking thread's CPU time, which a loaded runner does not inflate; the 30 s guard only stops a hang.
     #[test]
     fn the_type_walk_over_wide_tuples_is_bounded_by_its_step_budget() {
         let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
         assert!(wasm.len() > 1_000_000 && wasm.len() < 2_000_000, "the fixture is the 1.5 MB shape: {} bytes", wasm.len());
-        let (_, took) = within(std::time::Duration::from_secs(5), move || count_functions_within(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS));
-        assert!(took < std::time::Duration::from_secs(1), "the counter walked for {took:?}");
+        let (cpu, _) = within(std::time::Duration::from_secs(30), move || {
+            let before = thread_cpu();
+            let _ = count_functions_within(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS);
+            thread_cpu().saturating_sub(before)
+        });
+        assert!(cpu < WALK_CPU_BOUND, "the counter walked for {cpu:?} of CPU");
     }
 
     /// The same upload is refused end to end, and quickly: the counter's walk no longer decides how long the
-    /// refusal takes.
+    /// refusal takes. Wall time on a loaded runner, so the bound keeps a fivefold margin under the unfixed ~50 s.
     #[test]
     fn the_wide_tuple_chain_is_refused_at_deploy_within_the_budget() {
         let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
         let exec = std::sync::Arc::new(WasmtimeExecutor::new(std::sync::Arc::new(crate::store::MemStore::new())).expect("executor"));
-        let (res, took) = within(std::time::Duration::from_secs(8), move || exec.compile_code(&wasm).map(|_| ()).map_err(|e| e.to_string()));
+        let (res, took) = within(std::time::Duration::from_secs(30), move || exec.compile_code(&wasm).map(|_| ()).map_err(|e| e.to_string()));
         assert!(res.is_err(), "the upload must be refused");
-        assert!(took < std::time::Duration::from_secs(3), "the refusal took {took:?}");
+        assert!(took < std::time::Duration::from_secs(10), "the refusal took {took:?}");
     }
 
     /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space

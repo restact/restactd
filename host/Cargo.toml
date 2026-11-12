@@ -153,6 +153,10 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+# The type-walk tests time the walking thread's CPU, which load does not inflate.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.
 tower = { version = "0.5", features = ["util"] }
