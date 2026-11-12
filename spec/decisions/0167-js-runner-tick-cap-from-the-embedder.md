@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [24]
 summary: >-
   The JS runner reads one WASI environment value, RESTACT_JS_MAX_TICKS, that lowers its interrupt-tick
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0167 — The JS runner's interrupt-tick cap, lowered by the embedder
 
-**Status.** Proposed 2026-11-12. The design's recommendations are adopted: the name, the fail-closed rule
+**Status.** Accepted 2026-11-12 by Chris Byrd, with the design's recommendations: the name, the fail-closed rule
 for a bad value or `0`, Python as a separate follow-up, and this ADR as a new record rather than an
 in-place amendment. **Amends:** ADR-0024 (sub-decision 4). **Feature token:** none (D4). **Driven by:**
 embedders that run the runner without wasm fuel, such as a jco host on Node, Cloudflare Workers, Deno or a
