@@ -11,7 +11,7 @@
 # Requires cargo-component + the wasm32-wasip2 target (see scripts/bootstrap.sh).
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 # Warn (never fail) when the local cargo-component differs from the release pin: the shipped runner
 # bytes come from `make release-runners`, which uses release/versions.env's exact toolchain.
 if [ -f "$ROOT/release/versions.env" ]; then
@@ -31,29 +31,26 @@ cd "$ROOT/examples/js-runner"
 # so it is at least VISIBLE in every build log, not silently unpinned.
 cargo component --version
 rustc --version
-# QuickJS's __FILE__ and debug info would bake the checkout path into the runner, so a pinned runner hash
-# would reproduce only from the same path. cc uses the first set of CFLAGS_wasm32-wasip2, CFLAGS_wasm32_wasip2,
-# TARGET_CFLAGS, CFLAGS, so fold the winner into one value (keeping the operator's flags) and drop the hyphenated name.
-hyphen_flags="$(printenv 'CFLAGS_wasm32-wasip2' || true)"
-CFLAGS_wasm32_wasip2="${hyphen_flags:-${CFLAGS_wasm32_wasip2:-${TARGET_CFLAGS:-${CFLAGS:-}}}}"
+# QuickJS's __FILE__ embeds the checkout path. cc joins every set CFLAGS form and rquickjs-sys replaces plain
+# CFLAGS for wasi, so appending to the target form keeps the operator's flags and never lets host CFLAGS in.
 case "$ROOT" in
   *[[:space:]]*) echo "warning: $ROOT contains whitespace, so the build root cannot be mapped out of the C compile; this build embeds the path and is not byte-identical across checkouts" >&2 ;;
-  *) CFLAGS_wasm32_wasip2="$CFLAGS_wasm32_wasip2 -ffile-prefix-map=$ROOT=." ;;
+  *) export CFLAGS_wasm32_wasip2="${CFLAGS_wasm32_wasip2:+$CFLAGS_wasm32_wasip2 }-ffile-prefix-map=$ROOT=." ;;
 esac
-export CFLAGS_wasm32_wasip2
-# rquickjs panic locations embed the registry path under CARGO_HOME, which differs between a dev box and the
-# release image; map it to one canonical value. CARGO_ENCODED_RUSTFLAGS, when set, takes precedence over RUSTFLAGS.
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+# rquickjs panic locations embed the registry path under CARGO_HOME; map it to one canonical value. Setting
+# RUSTFLAGS switches off cargo-config rustflags, deliberate for a pinned build; CARGO_ENCODED_RUSTFLAGS wins over it.
+cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
 case "$cargo_home" in
+  "") ;;
   *[[:space:]]*) echo "warning: CARGO_HOME $cargo_home contains whitespace, so it cannot be mapped; this build embeds the path and is not byte-identical across machines" >&2 ;;
   *)
-    if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
-      export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS"$'\x1f'"--remap-path-prefix=$cargo_home=/cargo"
+    if [ -n "${CARGO_ENCODED_RUSTFLAGS+set}" ]; then
+      export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--remap-path-prefix=$cargo_home=/cargo"
     else
       export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$cargo_home=/cargo"
     fi ;;
 esac
-env -u 'CFLAGS_wasm32-wasip2' cargo component build --locked --release --target wasm32-wasip2
+cargo component build --locked --release --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/js_runner.wasm"
 echo "built: examples/js-runner/$WASM"
 # Printed so two CI runs (cache hit vs cold) can be compared; a missing file fails the build.
