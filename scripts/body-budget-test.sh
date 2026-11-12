@@ -17,6 +17,19 @@
 #   C9 a malformed budget value refuses boot; C10 so does a malformed limit variable;
 #   C11 a chunked body with no Content-Length is refused 503 part-way and returns its charge;
 # on both executor backends (C9 and C10 once: no request is served).
+#
+# The anonymous shares (ADR-0170), with RESTACT_JWT_SECRET set and a budget of twice the floor:
+#   S1 a stalled anonymous 9 MB body keeps a second anonymous one out (429 quota, before any byte under Expect), and an
+#      authenticated 9 MB POST is still admitted;
+#   S2 a junk bearer is classed anonymous, so it gets the same 429;
+#   S3 an open host has no shares (boot line `anonymous shares: inactive`; two anonymous holders both hold);
+#   S4 RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS=off: both hold (control);
+#   S5 with RESTACT_MAX_INFLIGHT=4 two anonymous requests hold slots, the next two get 429 at once, and an authenticated
+#      POST and /healthz are answered at once;
+#   S6 RESTACT_MAX_INFLIGHT_ANONYMOUS=off: all four hold (control);
+#   S7 a malformed share variable refuses boot (once);
+#   S8 RESTACT_ACCESS_LOG=1: a refused or cut authenticated body logs `body-incomplete` with its subject and the path
+#      without its query; a completed body and an anonymous drop log none.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,7 +42,8 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 FLOOR=12582912
 BODY=9000000
 TMO_MS=6000
-PASS=0; FAIL=0; HOST=; DATA=; HOLDER=
+SECRET="body-budget-secret-$$-padding-to-32-bytes"
+PASS=0; FAIL=0; HOST=; DATA=; HOLDER=; HP=()
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-body-budget.XXXXXX")"
 LOG="$WORK/host.log"
 
@@ -38,19 +52,21 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 stop_holder() { [ -n "$HOLDER" ] && { pkill -P "$HOLDER" 2>/dev/null; kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null; }; HOLDER=; }
+stop_holders() { local p; for p in "${HP[@]}"; do pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done; HP=(); }
 cleanup() {
-  stop_holder; stop_host; test_host_kill_port
+  stop_holders; stop_holder; stop_host; test_host_kill_port
   [ "$FAIL" -gt 0 ] && { echo "--- host log (tail) ---"; grep -niE "fail|error|panic|budget" "$LOG" | tail -40; }
   rm -rf "$WORK" "${DATA:-}"
 }
 trap cleanup EXIT
 
+command -v openssl >/dev/null 2>&1 || { echo "FAIL: openssl is needed to mint JWTs"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 is needed for the raw-socket client"; exit 1; }
 
 # bb.py hold|post|sse ... (raw sockets, so a body can be sent part-way and left open).
 PY="$WORK/bb.py"
 cat >"$PY" <<'PYEOF'
-import select, socket, sys, time
+import os, select, socket, sys, time
 
 def conn(port):
     return socket.create_connection(("127.0.0.1", port))
@@ -81,15 +97,31 @@ def report(buf):
 mode = sys.argv[1]
 port = int(sys.argv[2])
 
+def options(args):
+    # path=P, hdr=Name: value (repeatable), close=FILE (hold only)
+    o = {"path": "/v1/bb-none:act", "hdr": "", "close": None}
+    for a in args:
+        if a.startswith("path="): o["path"] = a[5:]
+        elif a.startswith("hdr="): o["hdr"] += a[4:] + "\r\n"
+        elif a.startswith("close="): o["close"] = a[6:]
+    return o
+
 if mode == "hold":
-    # hold PORT DECLARED SENT SECS SENTFILE : send SENT of DECLARED body bytes, then stall.
+    # hold PORT DECLARED SENT SECS SENTFILE [path=P] [hdr=H]... [close=FILE]
+    # Send SENT of DECLARED body bytes, then stall; close the socket when FILE appears.
     declared, sent, secs, flag = int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
+    o = options(sys.argv[7:])
     s = conn(port)
-    s.sendall(head("POST", "/v1/bb-none:act", port, f"Content-Type: text/plain\r\nContent-Length: {declared}\r\n"))
-    s.sendall(b"x" * sent)
+    try:
+        s.sendall(head("POST", o["path"], port, f"Content-Type: text/plain\r\nContent-Length: {declared}\r\n" + o["hdr"]))
+        s.sendall(b"x" * sent)
+    except OSError:
+        pass  # refused before the upload finished; the reply is read below
     open(flag, "w").write("sent")
     t0 = time.time(); buf = b""
     while time.time() - t0 < secs:
+        if o["close"] and os.path.exists(o["close"]):
+            s.close(); print(f"CLOSED-BY-US {time.time()-t0:.1f}"); sys.exit(0)
         if readable(s, 0.25):
             d = recv(s)
             if not d:
@@ -103,7 +135,7 @@ elif mode == "post":
     # post PORT PATH SIZE PREFIX [expect] [async] : a complete request of SIZE bytes (PREFIX then 'x').
     path, size, prefix = sys.argv[3], int(sys.argv[4]), sys.argv[5].encode()
     flags = sys.argv[6:]
-    extra = f"Content-Type: text/plain\r\nContent-Length: {size}\r\n"
+    extra = f"Content-Type: text/plain\r\nContent-Length: {size}\r\n" + options(flags)["hdr"]
     if "expect" in flags: extra += "Expect: 100-continue\r\n"
     if "async" in flags: extra += "Prefer: respond-async\r\n"
     body = prefix + b"x" * (size - len(prefix))
@@ -208,6 +240,32 @@ hold_start() {
   sleep 1
 }
 
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { # mint <subject> -> HS256 JWT signed with $SECRET
+  local exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+
+# hold_n IDX DECLARED SENT SECS [bb.py hold options] : one more stalled body in the background; returns once sent.
+hold_n() {
+  local i="$1"; shift
+  rm -f "$WORK/sent$i" "$WORK/h$i.out"
+  py hold "$1" "$2" "$3" "$WORK/sent$i" "${@:4}" >"$WORK/h$i.out" 2>&1 &
+  HP[i]=$!
+  for _ in $(seq 1 100); do [ -f "$WORK/sent$i" ] && break; sleep 0.1; done
+  [ -f "$WORK/sent$i" ] || { bad "holder $i never sent its body"; return 1; }
+}
+# anon_host [ENV=VAL...] : an authenticated host (or, with RESTACT_JWT_SECRET= given empty, an open one) at twice the floor.
+anon_host() {
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_MAX_INFLIGHT_BODY_BYTES=$((FLOOR*2)) "$@"
+}
+AUTH() { printf 'hdr=Authorization: Bearer %s' "$1"; }
+
 # refuse_boot NAME VALUE... : the host must exit non-zero within 10 s with a line naming NAME.
 refuse_boot() {
   local name="$1" val="$2" want_tail="${3:-}" pid rc=-1 d rl
@@ -288,6 +346,103 @@ matrix() {
   [ "$(status_of "$out")" = 404 ] && ok "C5 the input's charge is returned: the POST is admitted (404)" || bad "C5 wanted 404 after the operation, got: $out"
 }
 
+anon_matrix() {
+  local label="$1"; shift
+  local alice bob out i n h
+  alice="$(mint alice)"; bob="$(mint bob)"
+
+  say "[$label] S1/S2: a stalled anonymous body keeps a second anonymous body out; authenticated callers are not affected"
+  anon_host "$@" || return
+  hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
+  sleep 1
+  out="$(py post /v1/bb-none:act "$BODY" '' expect)"
+  [ "$(status_of "$out")" = 429 ] && ok "S1 a second anonymous 9 MB POST is 429" || bad "S1 wanted 429, got: $out"
+  has "$out" '"restact_code": *"quota"' && ok "S1 restact_code quota" || bad "S1 lacks restact_code quota: $out"
+  has "$out" '^RETRY-AFTER 1$' && ok "S1 Retry-After: 1" || bad "S1 lacks Retry-After: 1: $out"
+  has "$out" '^CONTINUE no$' && ok "S1 refused before any 100 Continue" || bad "S1 the host invited the body: $out"
+  # alice's POST runs while the second anonymous holder is still in flight, so a missing share shows as a 503 here
+  hold_n 2 10000000 "$BODY" 5 || return
+  sleep 1
+  out="$(py post /v1/bb-none:act "$BODY" '' "$(AUTH "$alice")")"
+  [ "$(status_of "$out")" = 404 ] && ok "S1 alice's 9 MB POST is admitted (404 verb-not-deployed)" || bad "S1 wanted 404 for alice, got: $out"
+  has "$(cat "$WORK/h2.out")" '^STATUS HTTP/1.1 429' && ok "S1 a second anonymous holder is refused, not held" || bad "S1 the second holder was not refused: $(cat "$WORK/h2.out")"
+  stop_holders; sleep 0.5
+  hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
+  sleep 1
+  out="$(py post /v1/bb-none:act "$BODY" '' expect 'hdr=Authorization: Bearer junk.junk.junk')"
+  [ "$(status_of "$out")" = 429 ] && ok "S2 a junk bearer is classed anonymous: 429" || bad "S2 wanted 429, got: $out"
+  has "$out" '^CONTINUE no$' && ok "S2 refused before any 100 Continue" || bad "S2 the host invited the body: $out"
+  stop_holders
+
+  say "[$label] S4: RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS=off keeps both anonymous holders (control)"
+  anon_host RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS=off "$@" || return
+  hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
+  sleep 1
+  hold_n 2 10000000 "$BODY" 2 || return
+  wait "${HP[2]}" 2>/dev/null
+  has "$(cat "$WORK/h2.out")" '^HELD' && ok "S4 =off: the second anonymous holder holds" || bad "S4 =off: the second holder did not hold: $(cat "$WORK/h2.out")"
+  stop_holders
+
+  say "[$label] S3: an open host has no anonymous shares"
+  start_host RESTACT_MAX_INFLIGHT_BODY_BYTES=$((FLOOR*2)) "$@" || return
+  grep -q 'anonymous shares: inactive' "$LOG" && ok "S3 the boot line says anonymous shares: inactive" || bad "S3 no 'anonymous shares: inactive' boot line"
+  hold_n 1 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
+  sleep 1
+  hold_n 2 10000000 "$BODY" 2 || return
+  wait "${HP[2]}" 2>/dev/null
+  has "$(cat "$WORK/h2.out")" '^HELD' && ok "S3 two anonymous 9 MB holders both hold on an open host" || bad "S3 the second holder did not hold: $(cat "$WORK/h2.out")"
+  stop_holders
+
+  for n in on off; do
+    say "[$label] S5/S6: RESTACT_MAX_INFLIGHT=4, the anonymous slot share ($n)"
+    if [ "$n" = on ]; then anon_host RESTACT_MAX_INFLIGHT=4 "$@" || return
+    else anon_host RESTACT_MAX_INFLIGHT=4 RESTACT_MAX_INFLIGHT_ANONYMOUS=off "$@" || return; fi
+    for i in 1 2 3 4; do hold_n "$i" 1024 512 $((TMO_MS/1000 + 12)) || return; done
+    sleep 1
+    if [ "$n" = on ]; then
+      for i in 1 2; do [ ! -s "$WORK/h$i.out" ] && ok "S5 anonymous holder $i holds a slot" || bad "S5 holder $i was answered: $(cat "$WORK/h$i.out")"; done
+      for i in 3 4; do
+        h="$(cat "$WORK/h$i.out")"
+        has "$h" '^STATUS HTTP/1.1 429' && has "$h" '"restact_code": *"quota"' && has "$h" '^RETRY-AFTER 1$' \
+          && ok "S5 anonymous request $i is 429 quota at once" || bad "S5 request $i wanted 429 quota with Retry-After: 1, got: $h"
+      done
+      out="$(curl -s -o /dev/null -m 2 -w '%{http_code}' -X POST -H "Authorization: Bearer $alice" -H 'Content-Type: text/plain' -d x "$B/v1/bb-none:act")"
+      [ "$out" = 404 ] && ok "S5 alice's POST is answered within 2 s (404)" || bad "S5 alice wanted 404 within 2 s, got $out"
+      out="$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$B/healthz")"
+      [ "$out" = 200 ] && ok "S5 /healthz is answered within 2 s (200)" || bad "S5 /healthz wanted 200 within 2 s, got $out"
+    else
+      for i in 1 2 3 4; do [ ! -s "$WORK/h$i.out" ] && ok "S6 =off: anonymous holder $i holds" || bad "S6 =off: holder $i was answered: $(cat "$WORK/h$i.out")"; done
+    fi
+    stop_holders
+  done
+
+  say "[$label] S8: body-incomplete lines name the authenticated subject and the path without its query"
+  anon_host RESTACT_ACCESS_LOG=1 "$@" || return
+  out="$(py post /v1/bb-none:act 1024 '' "$(AUTH "$alice")")"
+  [ "$(status_of "$out")" = 404 ] && ok "S8 alice's completed 1 KB POST is 404" || bad "S8 wanted 404, got: $out"
+  for i in 1 2; do hold_n "$i" 10000000 "$BODY" $((TMO_MS/1000 + 12)) "$(AUTH "$bob")" 'path=/v1/bb-none:act?input=marker' || return; done
+  sleep 1
+  out="$(py post /v1/bb-none:act "$BODY" '' "$(AUTH "$alice")")"
+  [ "$(status_of "$out")" = 503 ] && ok "S8 alice's 9 MB POST beside bob's holders is 503 (the intercept fired)" || bad "S8 wanted 503, got: $out"
+  rm -f "$WORK/close3"
+  hold_n 3 2000000 1000000 $((TMO_MS/1000 + 12)) "close=$WORK/close3" || return
+  sleep 1; : >"$WORK/close3"
+  wait "${HP[3]}" 2>/dev/null
+  has "$(cat "$WORK/h3.out")" '^CLOSED-BY-US' && ok "S8 the anonymous holder closed its socket" || bad "S8 the anonymous holder did not close: $(cat "$WORK/h3.out")"
+  for i in 1 2; do
+    wait "${HP[i]}" 2>/dev/null
+    has "$(cat "$WORK/h$i.out")" '^STATUS HTTP/1.1 408' && ok "S8 bob's holder $i was cut with 408" || bad "S8 bob's holder $i was not cut: $(cat "$WORK/h$i.out")"
+  done
+  sleep 0.5
+  h="$(grep 'body-incomplete' "$LOG")"
+  [ "$(printf '%s\n' "$h" | grep -c 'subject=alice')" = 1 ] && ok "S8 one body-incomplete line names alice (the refusal, not the completed POST)" || bad "S8 wanted one subject=alice line, got: $h"
+  [ "$(printf '%s\n' "$h" | grep -c 'subject=bob')" = 2 ] && ok "S8 two body-incomplete lines name bob" || bad "S8 wanted two subject=bob lines, got: $h"
+  [ "$(printf '%s\n' "$h" | grep -c 'subject=anonymous')" = 0 ] && ok "S8 no body-incomplete line for the anonymous holder" || bad "S8 an anonymous drop was logged: $h"
+  [ "$(printf '%s\n' "$h" | grep -c 'path=[^ ?]\+ ')" = 3 ] && ! printf '%s\n' "$h" | grep -qE '\?|input|marker' \
+    && ok "S8 each line carries a path with no query" || bad "S8 a line lacks a path or carries the query: $h"
+  stop_holders
+}
+
 say "boot refusals (a malformed value is fatal, never a silent default)"
 for v in "12MiB" "" "12582911" "-1"; do refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES "$v" "refusing to start"; done
 # C10: a malformed limit variable refuses boot.
@@ -297,8 +452,18 @@ done
 # a count above tokio's permit ceiling is a refusal naming the variable, not a panic
 for n in RESTACT_MAX_INFLIGHT RESTACT_MAX_WASM_INFLIGHT; do refuse_boot "$n" 9223372036854775807 "refusing to start"; done
 
+# S7: a malformed share variable refuses boot, naming it.
+for n in RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS RESTACT_MAX_INFLIGHT_ANONYMOUS; do
+  for v in "" -1 1e3; do refuse_boot "$n" "$v" "refusing to start"; done
+done
+refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS 12MiB "refusing to start"
+refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS 12582911 "refusing to start"
+refuse_boot RESTACT_MAX_INFLIGHT_ANONYMOUS OFF "refusing to start"
+
 matrix inproc
 matrix isolation RESTACT_ISOLATION=process
+anon_matrix inproc
+anon_matrix isolation RESTACT_ISOLATION=process
 
 say "[inproc] RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0: the budget still bounds the bytes"
 start_host RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0 && {
