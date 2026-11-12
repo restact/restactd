@@ -156,5 +156,145 @@ if [ "$RC" -eq 2 ] && [ -z "$OUT" ]; then ok "no arguments is a usage error (exi
 pf "$R" --tag v0.1.0 --dispatch-version 0.1.0
 if [ "$RC" -eq 2 ] && [ -z "$OUT" ]; then ok "--tag together with --dispatch-version is a usage error (exit 2)"; else bad "both modes" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
 
+# ---- nightly: preflight.sh --nightly --ref REF [--skip-unchanged] [--date YYYYMMDD] -----------------
+# A nightly is a prerelease of main: it keeps the lockstep check and, for refs/heads/main, the ancestry check;
+# it skips the CHANGELOG section, the exact-version rule and the tag-only release gate. Tags come from the
+# local repository (nightly-D, then nightly-D.2, nightly-D.3, ...).
+GIT_T=(git -c user.name=t -c user.email=t@example.invalid)
+tag_at() { # tag_at REPO TAG [REV] [annotated]
+  if [ "${4:-}" = annotated ]; then "${GIT_T[@]}" -C "$1" tag -a -m nightly "$2" "${3:-HEAD}"; else "${GIT_T[@]}" -C "$1" tag "$2" "${3:-HEAD}"; fi
+}
+advance() { # advance REPO : a new commit on main, pushed
+  ( cd "$1" && echo "$RANDOM" >> bump.txt && git add bump.txt && "${GIT_T[@]}" commit -qm more && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+}
+# expect_nightly DESC REPO VERSION TAG ARGS... : exit 0, stdout exactly the four lines, in order
+expect_nightly() {
+  local desc="$1" d="$2" ver="$3" tag="$4"; shift 4
+  pf "$d" --nightly "$@"
+  if [ "$RC" -eq 0 ] && [ "$OUT" = "$(printf 'version=%s\nprerelease=true\ntag=%s\nskip=false' "$ver" "$tag")" ]; then ok "$desc"
+  else bad "$desc" "rc=$RC stdout=[$OUT] want version=$ver prerelease=true tag=$tag skip=false; stderr=[$ERR]"; fi
+}
+expect_skip() { # expect_skip DESC REPO TAGWORD ARGS... : exit 0, stdout exactly skip=true, stderr names the tag
+  local desc="$1" d="$2" tag="$3"; shift 3
+  pf "$d" --nightly "$@"
+  if [ "$RC" -eq 0 ] && [ "$OUT" = "skip=true" ] && printf '%s' "$ERR" | grep -q -- "$tag"; then ok "$desc"
+  else bad "$desc" "rc=$RC stdout=[$OUT] (want exactly skip=true) stderr=[$ERR] (want it to name $tag)"; fi
+}
+expect_usage() { # expect_usage DESC REPO ARGS... : exit 2, nothing on stdout
+  local desc="$1" d="$2"; shift 2
+  pf "$d" "$@"
+  # The usage text must list the new mode: otherwise an old script, which refuses every unknown option, would pass.
+  if [ "$RC" -eq 2 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q -- '--nightly'; then ok "$desc"; else bad "$desc" "rc=$RC (want 2) stdout=[$OUT] stderr=[$ERR] (want the usage text to name --nightly)"; fi
+}
+D=20261112 MAIN=refs/heads/main
+
+N="$(fx_repo "$TMP" n-none 0.1.0 rc-empty)"
+expect_nightly "nightly: no earlier tag gives the bare tag, version = workspace version + -nightly.D" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+if [ -z "$(cd "$N" && git status --porcelain)" ] && [ -z "$(cd "$N" && git tag -l 'nightly-*')" ]; then ok "nightly: preflight creates no tag and leaves the tree untouched"; else bad "nightly: preflight wrote a tag or edited the tree"; fi
+expect_nightly "nightly: an empty [Unreleased] and no [X.Y.Z] section does not fail it (the CHANGELOG is not checked)" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+
+N="$(fx_repo "$TMP" n-2 0.1.0 rc-empty)"; tag_at "$N" "nightly-$D"
+expect_nightly "nightly: the bare tag exists, the next is .2" "$N" "0.1.0-nightly.$D.2" "nightly-$D.2" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-3 0.1.0 rc-empty)"; tag_at "$N" "nightly-$D"; tag_at "$N" "nightly-$D.2"
+expect_nightly "nightly: bare and .2 exist, the next is .3" "$N" "0.1.0-nightly.$D.3" "nightly-$D.3" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-only2 0.1.0 rc-empty)"; tag_at "$N" "nightly-$D.2"
+expect_nightly "nightly: only .2 exists, the next is .3 (largest N + 1)" "$N" "0.1.0-nightly.$D.3" "nightly-$D.3" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-ten 0.1.0 rc-empty)"; for n in 2 3 4 5 6 7 8 9 10; do tag_at "$N" "nightly-$D.$n"; done
+expect_nightly "nightly: N is compared as a number (.10 is larger than .9)" "$N" "0.1.0-nightly.$D.11" "nightly-$D.11" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-other 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261111"; tag_at "$N" "nightly-20261111.4"; tag_at "$N" "nightly-20261113"
+expect_nightly "nightly: tags of other dates do not number today's" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-bad 0.1.0 rc-empty)"
+for t in nightly-2026111x nightly-2026111 nightly-$D.0 nightly-$D.01 nightly-$D.x nightly-$D.2.3 nightly-$D-extra xnightly-$D nightly-foo v0.1.0 "nightly-${D}x"; do tag_at "$N" "$t"; done
+expect_nightly "nightly: malformed nightly-* tags and other tags are ignored" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-badnext 0.1.0 rc-empty)"; tag_at "$N" "nightly-$D"; tag_at "$N" "nightly-$D.9x"; tag_at "$N" "nightly-$D.99999x"
+expect_nightly "nightly: a malformed .Nx tag does not move the counter" "$N" "0.1.0-nightly.$D.2" "nightly-$D.2" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-annot 0.1.0 rc-empty)"; tag_at "$N" "nightly-$D" HEAD annotated
+expect_nightly "nightly: an annotated tag counts like a lightweight one" "$N" "0.1.0-nightly.$D.2" "nightly-$D.2" --ref $MAIN --date $D
+N="$(fx_repo "$TMP" n-date 0.1.0 rc-empty)"
+t0="$(date -u +%Y%m%d)"; pf "$N" --nightly --ref $MAIN; t1="$(date -u +%Y%m%d)"
+if [ "$RC" -eq 0 ] && { [ "$OUT" = "$(printf 'version=0.1.0-nightly.%s\nprerelease=true\ntag=nightly-%s\nskip=false' "$t0" "$t0")" ] || [ "$OUT" = "$(printf 'version=0.1.0-nightly.%s\nprerelease=true\ntag=nightly-%s\nskip=false' "$t1" "$t1")" ]; }; then ok "nightly: --date defaults to today in UTC"; else bad "nightly: --date defaults to today in UTC" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
+
+# --skip-unchanged: the newest nightly tag (date, then N, bare = 1; never creation order) on HEAD means nothing new.
+N="$(fx_repo "$TMP" s-same 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110"
+expect_skip "skip-unchanged: HEAD at the newest nightly prints exactly skip=true and names the tag" "$N" nightly-20261110 --ref $MAIN --skip-unchanged --date $D
+expect_nightly "skip-unchanged absent: a nightly at HEAD still builds (the next number)" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+advance "$N"
+expect_nightly "skip-unchanged: HEAD moved since the newest nightly, it builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-none 0.1.0 rc-empty)"
+expect_nightly "skip-unchanged: no nightly tag at all builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-annot 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110" HEAD annotated
+expect_skip "skip-unchanged: an annotated tag is peeled to its commit" "$N" nightly-20261110 --ref $MAIN --skip-unchanged --date $D
+# Creation order is not recency: the newest by name is on HEAD, an older name was created last on an older commit.
+N="$(fx_repo "$TMP" s-order 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
+tag_at "$N" "nightly-20261112.3" HEAD; tag_at "$N" "nightly-20261112.2" "$A"; tag_at "$N" "nightly-20261111" "$A"
+expect_skip "skip-unchanged: the newest is chosen by date then N, not by when the tag was created" "$N" "nightly-20261112.3" --ref $MAIN --skip-unchanged --date 20261113
+N="$(fx_repo "$TMP" s-num 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
+tag_at "$N" "nightly-20261112.10" HEAD; tag_at "$N" "nightly-20261112.9" "$A"
+expect_skip "skip-unchanged: N is compared as a number (.10 is newer than .9)" "$N" "nightly-20261112.10" --ref $MAIN --skip-unchanged --date 20261113
+N="$(fx_repo "$TMP" s-bare 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
+tag_at "$N" "nightly-20261112" HEAD; tag_at "$N" "nightly-20261112.2" "$A"
+expect_nightly "skip-unchanged: the bare tag counts as 1, so .2 on an older commit is newest and it builds" "$N" "0.1.0-nightly.20261113" "nightly-20261113" --ref $MAIN --skip-unchanged --date 20261113
+N="$(fx_repo "$TMP" s-mal 0.1.0 rc-empty)"; tag_at "$N" "nightly-2026111x"; tag_at "$N" "nightly-foo"
+expect_nightly "skip-unchanged: malformed nightly-* tags at HEAD are not nightlies" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-mal2 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"; tag_at "$N" "nightly-2026111x"; tag_at "$N" "nightly-20261110" "$A"
+expect_nightly "skip-unchanged: a malformed tag at HEAD does not hide that the newest real nightly is older" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+
+# The ref rule: only refs/heads/main publishes, so only it must be an ancestor of origin/main.
+N="$(fx_repo "$TMP" r-main 0.1.0 rc-empty)"
+( cd "$N" && git checkout -q -b side && echo x > extra.txt && git add extra.txt && "${GIT_T[@]}" commit -qm side ) >/dev/null 2>&1
+expect_refused "nightly: refs/heads/main on a commit that is not an ancestor of origin/main is refused" "$N" 'main' --nightly --ref $MAIN --date $D
+pf "$N" --nightly --ref refs/heads/feature --date $D
+if [ "$RC" -eq 0 ] && [ "$OUT" = "$(printf 'version=0.1.0-nightly.%s\nprerelease=true\ntag=nightly-%s\nskip=false' "$D" "$D")" ] \
+   && printf '%s\n' "$ERR" | grep -qxF 'preflight: refs/heads/feature is not main: built, never published'; then ok "nightly: another ref off main builds, with a one-line stderr note that it is never published"
+else bad "nightly: another ref off main builds, with a stderr note" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
+pf "$N" --nightly --ref refs/tags/v9 --date $D
+if [ "$RC" -eq 0 ] && printf '%s\n' "$ERR" | grep -qxF 'preflight: refs/tags/v9 is not main: built, never published'; then ok "nightly: the note names whichever ref was given"; else bad "nightly: the note names the ref" "rc=$RC stderr=[$ERR]"; fi
+N="$(fx_repo "$TMP" r-ok 0.1.0 rc-empty)"
+pf "$N" --nightly --ref $MAIN --date $D
+if [ "$RC" -eq 0 ] && ! printf '%s' "$ERR" | grep -q 'never published'; then ok "nightly: refs/heads/main on main prints no never-published note"; else bad "nightly: main prints no note" "rc=$RC stderr=[$ERR]"; fi
+pf "$N" --nightly --ref refs/heads/feature --date $D
+if [ "$RC" -eq 0 ] && printf '%s\n' "$ERR" | grep -qxF 'preflight: refs/heads/feature is not main: built, never published'; then ok "nightly: another ref that IS on main still gets the note (it never publishes)"; else bad "nightly: note on a non-main ref" "rc=$RC stderr=[$ERR]"; fi
+# Every other check still runs for a non-main ref.
+N="$(fx_repo "$TMP" r-lock 0.1.0 rc-empty)"
+( cd "$N" && sed 's/^version = "0.1.0"$/version = "0.0.9"/;' Cargo.lock > Cargo.lock.new && mv Cargo.lock.new Cargo.lock \
+  && "${GIT_T[@]}" commit -qam drift && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_refused "nightly: lockstep drift is refused (bump-version.sh --check still runs)" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref $MAIN --date $D
+expect_refused "nightly: lockstep drift is refused for a non-main ref too" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref refs/heads/feature --date $D
+# The tag-only release gate is skipped: a tree a tag refuses is still nightly-able.
+N="$(fx_repo "$TMP" r-gate 0.1.0 rc-empty)"
+mkdir -p "$N/wit" "$N/host/src/http_verb"
+printf 'interface request {}\n' > "$N/wit/http.wit"
+printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\n' > "$N/host/src/http_verb/mod.rs"
+( cd "$N" && git add -A && "${GIT_T[@]}" commit -qm wit && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+expect_nightly "nightly: the tag-only release gate is not run" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+# A candidate or -dev workspace version is not an error either: no exact-version rule applies.
+N="$(fx_repo "$TMP" r-ws 0.0.0 missing)"
+expect_nightly "nightly: a 0.0.0 workspace gives 0.0.0-nightly.D" "$N" "0.0.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+# Stdout stays empty on every failure (a half-written GITHUB_OUTPUT must not be possible).
+N="$(fx_repo "$TMP" r-nomain 0.1.0 rc-empty)"
+( cd "$N" && git update-ref -d refs/remotes/origin/main ) >/dev/null 2>&1
+expect_refused "nightly: an unfetched origin/main is refused for refs/heads/main" "$N" 'origin/main' --nightly --ref $MAIN --date $D
+
+# Usage errors (exit 2, nothing on stdout).
+N="$(fx_repo "$TMP" u-n 0.1.0 rc-empty)"
+expect_usage "nightly usage: --nightly without --ref" "$N" --nightly --date $D
+expect_usage "nightly usage: --ref without a value" "$N" --nightly --ref
+expect_usage "nightly usage: --nightly with --tag" "$N" --nightly --ref $MAIN --tag v0.1.0
+expect_usage "nightly usage: --tag then --nightly" "$N" --tag v0.1.0 --nightly --ref $MAIN
+expect_usage "nightly usage: --nightly with --dispatch-version" "$N" --nightly --ref $MAIN --dispatch-version 0.1.0
+expect_usage "nightly usage: --dispatch-version then --nightly" "$N" --dispatch-version 0.1.0 --nightly --ref $MAIN
+expect_usage "nightly usage: --ref without --nightly" "$N" --tag v0.1.0 --ref $MAIN
+expect_usage "nightly usage: --skip-unchanged without --nightly" "$N" --tag v0.1.0 --skip-unchanged
+expect_usage "nightly usage: --skip-unchanged with --dispatch-version" "$N" --dispatch-version 0.1.0 --skip-unchanged
+expect_usage "nightly usage: --date without --nightly" "$N" --tag v0.1.0 --date $D
+for bd in 2026111 202611123 2026111x abcdefgh "" "2026-11-12"; do
+  expect_usage "nightly usage: --date '$bd' is not 8 digits" "$N" --nightly --ref $MAIN --date "$bd"
+done
+expect_usage "nightly usage: --nightly twice" "$N" --nightly --nightly --ref $MAIN
+expect_usage "nightly usage: an unknown option next to --nightly" "$N" --nightly --ref $MAIN --bogus
+# The existing modes still print exactly two lines (the nightly lines belong to --nightly alone).
+R="$(fx_repo "$TMP" two 0.1.0 final)"
+expect_ok "a tag run still prints exactly two lines" "$R" --tag v0.1.0 -- 0.1.0 false
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
