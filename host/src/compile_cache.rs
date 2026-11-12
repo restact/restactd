@@ -691,8 +691,12 @@ fn write_entry(root: &Path, fp: &str, hex: &str, sealed: &[u8]) -> std::io::Resu
 
 /// What the deploy's cheap pre-checks decided, before any work is spent.
 pub(crate) enum Free {
-    /// Nothing refuses the upload yet: resolve the component.
+    /// Nothing refuses the upload yet: resolve the component from the bytes the request carries.
     Go,
+    /// Resolve the component from stored code the plan named by its digest (a rollback or a policy write).
+    Stored(StoredDigest, StoredReader),
+    /// The write's code is source: nothing to compile here, its validation run stays in the commit.
+    Source,
     /// The gate will answer without a prepared component (a malformed precondition, an anonymous caller).
     Skip,
     /// A refusal that cost nothing, answered after the authorization checks.
@@ -705,9 +709,41 @@ pub(crate) enum Resolved {
     Failed(CompileFailure),
     Free(crate::wasm_exec::DeployError),
     Skip,
+    /// The write's code is source: nothing was compiled.
+    Source,
+    /// The stored bytes the plan named were gone once the slot was held. Nothing ran.
+    Gone,
     /// The scheduler turned the request away; nothing ran.
     Turned(sched::Admission),
 }
+
+/// The sha256 of a stored blob, read from a deployment record or a history entry and never from a request:
+/// the by-digest paths open a cache entry or read a blob only for a value of this type, so no request value
+/// reaches them (ADR-0164 D4). It restates [`load_component_with`]'s invariant that the digest is taken from
+/// the bytes it names.
+#[derive(Clone, Copy)]
+pub(crate) struct StoredDigest([u8; 32]);
+
+impl StoredDigest {
+    /// For the readers of a deployment record or a history entry only.
+    pub(crate) fn from_record_sha(hex: &str) -> Option<Self> {
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        Some(StoredDigest(out))
+    }
+
+    pub(crate) fn hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Reads the stored blob a plan named; it runs on the driver's thread once the slot is held.
+pub(crate) type StoredReader = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 /// Everything a deploy needs to get its component without holding a wasm permit or a lock (ADR-0164 D4):
 /// the cache, the scheduler, the negative cache and the compile child's configuration.
@@ -773,18 +809,35 @@ impl DeployCompiler {
         charge: &ChargeHandle,
         free: impl FnOnce() -> Free + Send + 'static,
     ) -> Resolved {
+        self.resolve_digest(key, bytes, deadline, charge, free).await.0
+    }
+
+    /// [`Self::resolve`], also giving the sha256 of the bytes that were resolved (when it got that far).
+    pub(crate) async fn resolve_digest(
+        &self,
+        key: &str,
+        bytes: axum::body::Bytes,
+        deadline: Option<std::time::Instant>,
+        charge: &ChargeHandle,
+        free: impl FnOnce() -> Free + Send + 'static,
+    ) -> (Resolved, Option<[u8; 32]>) {
         let hop = {
             let this = self.clone();
             let bytes = bytes.clone();
             let mut charge = charge.share();
             tokio::task::spawn_blocking(move || {
                 charge.mark_inline();
-                match free() {
-                    Free::Go => {}
-                    Free::Skip => return Err(Resolved::Skip),
-                    Free::Refuse(e) => return Err(Resolved::Free(e)),
-                }
-                let digest: [u8; 32] = Sha256::digest(&bytes[..]).into();
+                let mut reader = None;
+                let digest: [u8; 32] = match free() {
+                    Free::Go => Sha256::digest(&bytes[..]).into(),
+                    Free::Stored(d, r) => {
+                        reader = Some(r);
+                        d.0
+                    }
+                    Free::Source => return Err((Resolved::Source, None)),
+                    Free::Skip => return Err((Resolved::Skip, None)),
+                    Free::Refuse(e) => return Err((Resolved::Free(e), None)),
+                };
                 if let Some(cache) = &this.cache {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
@@ -795,29 +848,29 @@ impl DeployCompiler {
                         }
                         deploy_hit_pause();
                         charge.arm();
-                        return Err(Resolved::Component(c));
+                        return Err((Resolved::Component(c), Some(digest)));
                     }
                 }
-                Ok(digest)
+                Ok((digest, reader))
             })
             .await
         };
-        let digest = match hop {
-            Ok(Ok(digest)) => digest,
+        let (digest, mut reader) = match hop {
+            Ok(Ok(found)) => found,
             Ok(Err(done)) => return done,
-            Err(_) => return Resolved::Failed(crash_failure()),
+            Err(_) => return (Resolved::Failed(crash_failure()), None),
         };
         let tuple = self.tuple(&digest);
         let remembered = self.negative.lock_safe().get(tuple, std::time::Instant::now());
         if let Some(detail) = remembered {
             charge.arm();
-            return Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail });
+            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail }), Some(digest));
         }
         // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
         let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
         let lease = match self.sched.acquire(key, deadline.map(left)).await {
             Ok(l) => l,
-            Err(a) => return Resolved::Turned(a),
+            Err(a) => return (Resolved::Turned(a), Some(digest)),
         };
         let deadline = deadline.map(left);
         let cancel = sched::CancelHandle::new();
@@ -827,6 +880,16 @@ impl DeployCompiler {
             let mut charge = charge.share();
             tokio::task::spawn_blocking(move || {
                 charge.mark_inline();
+                // Stored code is read only now that the slot is held, and a pooled connection the read took is
+                // back before the child spawns. Blobs are content-addressed, so these are the bytes the plan named.
+                let stored = match reader.take() {
+                    Some(read) => match read() {
+                        Some(b) if <[u8; 32]>::from(Sha256::digest(&b)) == digest => Some(b),
+                        _ => return Err(None),
+                    },
+                    None => None,
+                };
+                let bytes: &[u8] = stored.as_deref().unwrap_or(&bytes[..]);
                 let mut opts = this.cfg.drive_options();
                 if let Some(d) = deadline {
                     opts.deadline = opts.deadline.min(d);
@@ -858,24 +921,26 @@ impl DeployCompiler {
                     fp,
                     &this.engine,
                     &digest,
-                    &bytes,
+                    bytes,
                     opts,
                     Some(flag),
                 )
+                .map_err(Some)
             })
         };
         let outcome = match job.await {
             Ok(r) => r,
-            Err(_) => Err(crash_failure()),
+            Err(_) => Err(Some(crash_failure())),
         };
         drop(cancel);
         match outcome {
-            Ok(c) => Resolved::Component(c),
-            Err(f) => {
+            Ok(c) => (Resolved::Component(c), Some(digest)),
+            Err(None) => (Resolved::Gone, Some(digest)),
+            Err(Some(f)) => {
                 if matches!(f.class, Class::Refused | Class::Memory) {
                     self.negative.lock_safe().record_with(tuple, f.class, f.detail.clone(), std::time::Instant::now());
                 }
-                Resolved::Failed(f)
+                (Resolved::Failed(f), Some(digest))
             }
         }
     }

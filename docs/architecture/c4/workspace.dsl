@@ -293,10 +293,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_budget = restactd.host.llm -> restactd.host.budget "uses" "" "Minor"
         r_llm_egress = restactd.host.llm -> restactd.host.egress "uses"
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
-        r_management_compile_cache = restactd.host.management -> restactd.host.compile_cache "uses" "" "Minor"
+        r_management_compile_cache = restactd.host.management -> restactd.host.compile_cache "uses"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
+        r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
         r_mcp_facet_auth = restactd.host.mcp_facet -> restactd.host.auth "uses" "" "Minor"
         r_mcp_facet_data_plane = restactd.host.mcp_facet -> restactd.host.data_plane "uses" "" "Minor"
@@ -503,6 +504,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.grants
             include restactd.host.http_verb
             include restactd.host.llm
+            include restactd.host.management
             include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
@@ -535,6 +537,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostHttpSurface2" {
             include restactd.host.app_state
+            include restactd.host.compile_cache
             include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.management
@@ -563,6 +566,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.executors
             include restactd.host.http_verb
+            include restactd.host.management
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.registrations
@@ -576,6 +580,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_policy
             exclude r_executors_registry
             exclude r_executors_store
+            exclude r_http_verb_management
+            exclude r_management_policy
             exclude r_process_exec_executors
             exclude r_process_exec_policy
             exclude r_process_exec_registry
@@ -584,6 +590,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registry_policy
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
+            exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
             autoLayout tb
         }
@@ -643,6 +650,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.compile_child
             include restactd.host.datadir_lock
+            include restactd.host.management
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -654,6 +662,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
+            exclude r_wasm_exec_management
             autoLayout tb
         }
         component restactd.host "HostSupport2" {

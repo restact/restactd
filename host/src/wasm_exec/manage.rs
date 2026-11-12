@@ -169,6 +169,10 @@ impl WasmtimeExecutor {
     /// slow half runs outside them. `media_type` is `None` for a wasm component, else the
     /// source language. `None` when the verb does not exist.
     pub fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
+        // A component compiles under the scheduler when a child does the work, never here.
+        if media_type.is_none() && self.deploy_compiler().is_some() {
+            return None;
+        }
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
         let opts = Self::replace_options(
@@ -193,6 +197,9 @@ impl WasmtimeExecutor {
         let plan = self
             .rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, None, None)?
             .ok()?;
+        if plan.want_wasm && self.deploy_compiler().is_some() {
+            return None;
+        }
         Some(self.prepare_for_replace(route, &plan.bytes, plan.want_wasm, &plan.opts))
     }
 
@@ -207,6 +214,20 @@ impl WasmtimeExecutor {
         policy: Policy,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+    ) -> Option<std::result::Result<(), DeployError>> {
+        self.set_policy_hinted(route, policy, deployed_by, via, None)
+    }
+
+    /// [`Self::set_policy`] with the component its plan compiled under the scheduler. With a plan the stored
+    /// code is neither read nor compiled here: the carried component is checked against the record's digest,
+    /// and a mismatch is the write's race.
+    pub fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -259,38 +280,84 @@ impl WasmtimeExecutor {
                 .map(|_| ()),
             );
         }
+        let opts = DeployOptions {
+            kind: dv.kind,
+            limits: dv.limits,
+            allowed_calls: dv.allowed_calls.clone(),
+            source_media_type: dv.source_media_type.clone(),
+            policy,
+            grant_compose: dv.granted_compose,
+            grant_data: dv.granted_data,
+            grant_event: dv.granted_event,
+            grant_llm: dv.granted_llm,
+            produces: dv.produces.clone(),
+            description: dv.description.clone(),
+            requires: dv.requires.clone(),
+            schemas: dv.schemas.clone(),
+            runs_as_owner: dv.runs_as_owner,
+            invoker_grant: dv.invoker_grant,
+            paused: dv.paused,
+            deployed_by,
+            http: dv.http.clone(),
+            stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
+        };
+        let planned_hint = hint.as_ref().is_some_and(PreparedReplace::planned);
+        if let Some(h) = hint.filter(PreparedReplace::planned) {
+            let prepared = match self.prepared_for_stored(route, &dv.sha256, &opts, h) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            return Some(self.commit_deploy_stored(route, &dv.sha256, prepared, opts).map(|_| ()));
+        }
+        // A verb that turned from source to component after the plan would compile here, under the locks.
+        if self.deploy_compiler().is_some() && dv.source_sha256.is_none() && planned_hint {
+            return Some(Err(DeployError::Busy(super::deploy::WRITE_RACE_DETAIL.to_string())));
+        }
         let bytes = match self.store.get_blob(&dv.sha256) {
             Ok(Some(b)) => b,
             _ => return Some(Err(DeployError::Io("code blob missing".into()))),
         };
-        Some(
-            self.deploy(
-                route,
-                &bytes,
-                DeployOptions {
-                    kind: dv.kind,
-                    limits: dv.limits,
-                    allowed_calls: dv.allowed_calls.clone(),
-                    source_media_type: dv.source_media_type.clone(),
-                    policy,
-                    grant_compose: dv.granted_compose,
-                    grant_data: dv.granted_data,
-                    grant_event: dv.granted_event,
-                    grant_llm: dv.granted_llm,
-                    produces: dv.produces.clone(),
-                    description: dv.description.clone(),
-                    requires: dv.requires.clone(),
-                    schemas: dv.schemas.clone(),
-                    runs_as_owner: dv.runs_as_owner,
-                    invoker_grant: dv.invoker_grant,
-                    paused: dv.paused,
-                    deployed_by,
-                    http: dv.http.clone(),
-                    stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
-                },
-            )
-            .map(|_| ()),
-        )
+        Some(self.deploy(route, &bytes, opts).map(|_| ()))
+    }
+
+    /// The digest of the stored code a policy write on `route` would re-validate, for the plan to compile or
+    /// open by digest. `None` for a verb that is absent or source-backed (its policy write compiles nothing).
+    pub(crate) fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        if dv.source_sha256.is_some() {
+            return None;
+        }
+        crate::compile_cache::StoredDigest::from_record_sha(&dv.sha256)
+    }
+
+    /// The digest of the history entry a rollback names, for the plan. The entry's own field is used, never the
+    /// caller's text, so a sha outside this verb's history yields nothing: no cache entry opened, no blob read.
+    /// `None` also for a source target, whose validation runs in the commit.
+    pub(crate) fn plan_rollback_digest(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<crate::compile_cache::StoredDigest> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve(op, v)?;
+        let rec = self.store.deployment(&crate::registry::canonical_route(route)).ok().flatten()?;
+        let entry = rec.history.iter().find(|e| {
+            e.sha256 == target_sha256
+                && e.source_sha256.as_deref() == target_source_sha256
+                && e.source_media_type.as_deref() == target_source_media_type
+        })?;
+        if entry.source_sha256.is_some() {
+            return None;
+        }
+        crate::compile_cache::StoredDigest::from_record_sha(&entry.sha256)
+    }
+
+    /// The stored blob a plan named, read once the compile slot is held.
+    pub(crate) fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        self.store.get_blob(&digest.hex()).ok().flatten()
     }
 
     /// The full deployment record at EXACT `route` — current triple, owner,
@@ -331,8 +398,12 @@ impl WasmtimeExecutor {
         via: Option<crate::store::DelegatedWrite>,
         hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        let planned = hint.as_ref().is_some_and(PreparedReplace::planned);
         let plan = match self.rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, deployed_by, via)? {
             Ok(p) => p,
+            // A planned rollback whose target is no longer there lost a race with another write; the
+            // retry plans again. Without a plan this is the caller's stale echo, a 409 as ever.
+            Err(DeployError::Conflict(_)) if planned => return Some(Err(DeployError::Busy(super::deploy::WRITE_RACE_DETAIL.to_string()))),
             Err(e) => return Some(Err(e)),
         };
         Some(self.deploy_hinted(route, &plan.bytes, plan.want_wasm, plan.opts, hint))

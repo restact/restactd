@@ -299,6 +299,45 @@ pub(crate) trait Executor: Send + Sync {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
+    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4).
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
+    ) -> Option<Result<(), DeployError>> {
+        let _ = hint;
+        self.set_policy(route, policy, deployed_by, via)
+    }
+
+    /// The compile scheduler, when compiles run in a child (ADR-0164). `None` compiles in this process.
+    fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        None
+    }
+
+    /// The stored code a policy write would re-validate, by digest, for a write's plan.
+    fn plan_policy_digest(&self, _route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        None
+    }
+
+    /// The Wasm history entry a rollback names, by the entry's own digest, for a write's plan.
+    fn plan_rollback_digest(
+        &self,
+        _route: &str,
+        _target_sha256: &str,
+        _target_source_sha256: Option<&str>,
+        _target_source_media_type: Option<&str>,
+    ) -> Option<crate::compile_cache::StoredDigest> {
+        None
+    }
+
+    /// The stored blob a plan named, read once its compile slot is held.
+    fn read_stored_blob(&self, _digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        None
+    }
+
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>>;
 

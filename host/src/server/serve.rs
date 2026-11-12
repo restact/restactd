@@ -897,8 +897,10 @@ pub(crate) async fn serve(
                 });
                 // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
                 // should get the real result; the body deadline above still applies.
+                // The reset waits for its compile lease up to one backstop and then reseeds, so it is exempt
+                // too (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
-                    && req.uri().path() == "/admin/checkpoint";
+                    && matches!(req.uri().path(), "/admin/checkpoint" | "/admin/reset");
                 let mut req = req;
                 if !(exempt_checkpoint || (events_on && is_sse_subscribe(&req))) {
                     // The deploy sizes its wait for a compile slot and its child to what is left of this.

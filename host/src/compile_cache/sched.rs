@@ -75,6 +75,8 @@ struct State {
     queues: HashMap<String, VecDeque<Waiter>>,
     /// The keys whose queues are not empty, in turn order.
     ring: VecDeque<String>,
+    /// The priority class: served before every deploy queue, in arrival order. Not counted in `waiting`.
+    priority: VecDeque<Waiter>,
 }
 
 pub struct Scheduler {
@@ -114,6 +116,12 @@ impl Scheduler {
     /// gone is skipped; its guard owns the receiver, so this is defensive.
     fn dispatch(st: &mut State, slots: usize) {
         while st.running < slots {
+            if let Some(w) = st.priority.pop_front() {
+                if w.grant.send(()).is_ok() {
+                    st.running += 1;
+                }
+                continue;
+            }
             let Some(key) = st.ring.pop_front() else { return };
             let Some(q) = st.queues.get_mut(&key) else { continue };
             let Some(w) = q.pop_front() else {
@@ -142,9 +150,11 @@ impl Scheduler {
     /// so the wait is at most the CPU limit). A free slot with nobody ahead starts at once, whatever the
     /// deadline. Dropping the returned future leaves the queue.
     pub async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission> {
+        #[cfg(debug_assertions)]
+        assert!(!reseed_lease_held(), "ADR-0164 D4: a compile site asked the scheduler for its own turn while the reseed held the lease");
         let (rx, id) = {
             let mut st = self.state.lock_safe();
-            if st.running < self.slots && st.waiting == 0 {
+            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {
                 st.running += 1;
                 return Ok(Lease { sched: self.clone() });
             }
@@ -170,7 +180,7 @@ impl Scheduler {
             st.waiting += 1;
             (rx, id)
         };
-        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true };
+        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true, priority: false };
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
         let wait = match deadline {
             Some(d) => d.saturating_sub(cpu),
@@ -190,6 +200,69 @@ impl Scheduler {
     }
 }
 
+impl Scheduler {
+    /// The longest the priority class waits for a slot: one compile's wall backstop (`2 x CPU limit + 1 s`).
+    pub fn backstop(&self) -> Duration {
+        Duration::from_secs(2 * u64::from(self.cpu_seconds) + 1)
+    }
+
+    /// A slot in the priority class: ahead of every deploy queue, behind nobody but earlier priority waiters,
+    /// waiting at most one backstop and past the queue bounds. `None`: no slot in time, nothing was taken.
+    pub async fn acquire_priority(self: &Arc<Self>) -> Option<Lease> {
+        let (rx, id) = {
+            let mut st = self.state.lock_safe();
+            if st.running < self.slots && st.priority.is_empty() {
+                st.running += 1;
+                return Some(Lease { sched: self.clone() });
+            }
+            let (tx, rx) = oneshot::channel();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.priority.push_back(Waiter { id, grant: tx });
+            (rx, id)
+        };
+        let mut guard = WaitGuard { sched: self.clone(), key: String::new(), id, rx, armed: true, priority: true };
+        let granted = match tokio::time::timeout(self.backstop(), &mut guard.rx).await {
+            Ok(Ok(())) => true,
+            _ => matches!(guard.rx.try_recv(), Ok(())),
+        };
+        if granted {
+            guard.armed = false;
+            return Some(Lease { sched: self.clone() });
+        }
+        None
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static RESEED_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(debug_assertions)]
+fn reseed_lease_held() -> bool {
+    RESEED_LEASE.with(std::cell::Cell::get)
+}
+
+/// Marks the current thread as running the reseed under the held lease, so a debug build fails a compile site
+/// that asks the scheduler for a turn of its own (it would wait behind the reset's own lease).
+pub(crate) struct ReseedLeaseMark;
+
+impl ReseedLeaseMark {
+    pub(crate) fn set() -> Self {
+        #[cfg(debug_assertions)]
+        RESEED_LEASE.with(|c| c.set(true));
+        ReseedLeaseMark
+    }
+}
+
+impl Drop for ReseedLeaseMark {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        RESEED_LEASE.with(|c| c.set(false));
+    }
+}
+
 /// Removes a waiter whose future ended before it took its lease; a grant already made goes back.
 struct WaitGuard {
     sched: Arc<Scheduler>,
@@ -198,6 +271,8 @@ struct WaitGuard {
     /// Owned here so it outlives the check in `drop`: a grant sent in the gap before the lock is seen.
     rx: oneshot::Receiver<()>,
     armed: bool,
+    /// The waiter is in the priority class, not a key's queue.
+    priority: bool,
 }
 
 impl Drop for WaitGuard {
@@ -209,7 +284,12 @@ impl Drop for WaitGuard {
         run_drop_hook();
         let mut st = self.sched.state.lock_safe();
         let mut found = false;
-        if let Some(q) = st.queues.get_mut(&self.key) {
+        if self.priority {
+            if let Some(pos) = st.priority.iter().position(|w| w.id == self.id) {
+                st.priority.remove(pos);
+                return;
+            }
+        } else if let Some(q) = st.queues.get_mut(&self.key) {
             if let Some(pos) = q.iter().position(|w| w.id == self.id) {
                 q.remove(pos);
                 found = true;

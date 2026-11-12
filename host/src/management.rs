@@ -402,7 +402,8 @@ fn prepared_from(
     use crate::compile_cache::sched::{AdmissionKind, BUSY_DETAIL};
     use crate::compile_cache::Resolved;
     Some(match resolved {
-        Resolved::Skip => return None,
+        Resolved::Skip | Resolved::Source => return None,
+        Resolved::Gone => Err(GateOrDeploy::Busy(BUSY_DETAIL.to_string())),
         Resolved::Free(e) => Err(GateOrDeploy::Deploy(e)),
         Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, c).map_err(GateOrDeploy::Deploy),
         Resolved::Turned(a) => Err(match a.kind {
@@ -717,6 +718,22 @@ fn object_binding_gate_decide(
         },
         None => absent_object_decision(binding, obj),
     }
+}
+
+/// The scheduler's refusals as HTTP answers: busy or a raced write is a retryable 503, a full per-caller queue
+/// a 429, a compile past the request's deadline a 504 (ADR-0164 D6).
+fn scheduler_refusal(e: DeployError, route: &str) -> Response {
+    let (status, code, detail) = match e {
+        DeployError::Busy(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),
+        DeployError::QueueFull(m) => (StatusCode::TOO_MANY_REQUESTS, "quota", m),
+        DeployError::CompileTimeout(m) => (StatusCode::GATEWAY_TIMEOUT, "timeout", m),
+        other => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", other.to_string()),
+    };
+    let mut resp = problem(status, code, detail, route);
+    if status != StatusCode::GATEWAY_TIMEOUT {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
 }
 
 /// Outcome of the upload `spawn_blocking`: either a deploy error, or a gate
@@ -1735,6 +1752,7 @@ async fn upload_module_inner(
             crate::http_util::validation_timeout_problem(&p.verb)
         }
         Err(GateOrDeploy::Deploy(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb),
+        Err(GateOrDeploy::Deploy(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(&p.verb, &m),
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
@@ -1767,6 +1785,7 @@ pub(crate) fn property_op(
     deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
+    planned: Option<crate::wasm_exec::PreparedReplace>,
 ) -> Response {
     // ADR-0100 D4 (facade.rs's doc comments on `verb_property_span`/
     // `verb_rollback_span`): `restact.verb.property` wraps every non-rollback
@@ -1798,7 +1817,7 @@ pub(crate) fn property_op(
             .map(|i| i.route)
             .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
     });
-    let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
+    let mut resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body, planned);
     // After the verb-key and anchor locks are released: the advisory reads several objects.
     if prop == "policy" && *method == Method::PUT && resp.status() == StatusCode::NO_CONTENT && state.accessor_dispatch {
         let adv = state.exec.accessor_read_advisory(route, principal, !state.auth_configured());
@@ -1832,6 +1851,7 @@ fn property_op_inner(
     deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
+    planned: Option<crate::wasm_exec::PreparedReplace>,
 ) -> Response {
     let mutates = matches!(
         (prop, method),
@@ -1875,7 +1895,7 @@ fn property_op_inner(
     // write gate reads the refreshed registry): it depends only on the uploaded bytes and the
     // registration, and must not hold the object lock (or a pooled connection). The locked half
     // uses it only if the registration is unchanged.
-    let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
+    let hint = commit_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body, planned);
     // A definition a peer creates or changes during the lock wait is not seen (single-node parity;
     // only the exact key's deletion is, by the check below).
     let run = || {
@@ -1897,6 +1917,167 @@ fn property_op_inner(
     match verb_section(&*state.coordinator, Some(&*state.exec), &held, route, run) {
         Ok(r) => r,
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", section_detail(e), route),
+    }
+}
+
+/// The hint the locked half runs with. A write planned under the scheduler carries its own; one that carries
+/// nothing keeps the pre-lock preparation for source code. When a child compiles, the commit never compiles a
+/// component itself, so a write with no carried result answers the race instead (ADR-0164 D4).
+#[allow(clippy::too_many_arguments)]
+fn commit_hint(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    delegated: bool,
+    headers: &HeaderMap,
+    body: &Bytes,
+    planned: Option<crate::wasm_exec::PreparedReplace>,
+) -> Option<crate::wasm_exec::PreparedReplace> {
+    if state.exec.deploy_compiler().is_none() {
+        return replace_hint(state, route, prop, method, principal, delegated, headers, body);
+    }
+    if !is_validating_write(prop, method) {
+        return None;
+    }
+    // A rollback the plan found no component for names a source entry or a sha outside the history: the
+    // locked half answers that itself (a source target validates there, anything else is the 409).
+    if prop == "rollback" && planned.is_none() {
+        return None;
+    }
+    planned
+        .or_else(|| replace_hint(state, route, prop, method, principal, delegated, headers, body))
+        .or_else(|| Some(crate::wasm_exec::PreparedReplace::no_plan()))
+}
+
+/// The three verb-property writes that validate their code: a code replace, a rollback and a policy write.
+pub(crate) fn is_validating_write(prop: &str, method: &Method) -> bool {
+    matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST))
+}
+
+/// ADR-0164 D4: the plan and the compile of a code replace, rollback or policy write on a Wasm verb, before any
+/// wasm permit and any lock. One blocking hop runs the multi-node refresh, the cheap gates in `replace_hint`'s
+/// order and the cache lookup; then the compile queues under the caller's key like a deploy's. `None`: the
+/// write is not compiled here (a host that compiles in-process, or code that is source).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_property_write(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
+    headers: &HeaderMap,
+    body: &Bytes,
+    deadline: Option<crate::compile_cache::sched::RequestDeadline>,
+    charge: &crate::compile_cache::ChargeHandle,
+) -> Option<crate::wasm_exec::PreparedReplace> {
+    use crate::compile_cache::Resolved;
+    use crate::wasm_exec::PreparedReplace;
+    let dc = state.exec.deploy_compiler()?;
+    if !is_validating_write(prop, method) {
+        return None;
+    }
+    let put_code = prop == "code";
+    if put_code {
+        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+        let media = ct.split(';').next().unwrap_or(ct).trim();
+        if !(media.is_empty() || media == "application/wasm") {
+            return None;
+        }
+    }
+    let free = {
+        let (st, route, prop, principal, headers, body) =
+            (state.clone(), route.to_string(), prop.to_string(), principal.clone(), headers.clone(), body.clone());
+        let delegated = deleg.is_some();
+        move || plan_gates(&st, &route, &prop, &principal, delegated, &headers, &body)
+    };
+    let bytes = if put_code { body.clone() } else { Bytes::new() };
+    let left = deadline.map(|d| d.0);
+    let (resolved, digest) = dc.resolve_digest(principal.label(), bytes, left, charge, free).await;
+    let sha = digest.map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default();
+    let carried = |outcome| Some(PreparedReplace::compiled(sha.clone(), outcome));
+    match resolved {
+        Resolved::Component(c) => carried(Ok(c)),
+        Resolved::Failed(f) => carried(Err(match f.class.deploy_status() {
+            503 => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
+            504 => DeployError::CompileTimeout("the compile did not finish before the request deadline".to_string()),
+            _ => crate::wasm_exec::deploy_error_of(f),
+        })),
+        Resolved::Turned(a) => carried(Err(match a.kind {
+            crate::compile_cache::sched::AdmissionKind::QueueFull => DeployError::QueueFull(a.detail),
+            _ => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
+        })),
+        Resolved::Gone => carried(Err(DeployError::Busy(crate::wasm_exec::WRITE_RACE_DETAIL.to_string()))),
+        Resolved::Skip | Resolved::Free(_) => Some(PreparedReplace::no_plan()),
+        Resolved::Source => None,
+    }
+}
+
+/// The plan hop's gates: `replace_hint`'s, in its order, then what a write of this kind adds. A refusal here
+/// yields no plan, so nothing compiles for a caller the locked half would refuse.
+#[allow(clippy::too_many_arguments)]
+fn plan_gates(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    principal: &Principal,
+    delegated: bool,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> crate::compile_cache::Free {
+    use crate::compile_cache::{Free, StoredDigest};
+    // Multi-node: the exact key, when stored, is the most specific definition; otherwise every definition
+    // that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before any lock
+    // (restact#1167); a failure is the locked half's to answer.
+    if state.coordinator.spans_nodes() {
+        match state.store.deployment(&crate::registry::canonical_route(route)) {
+            Err(_) => return Free::Skip,
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if state.exec.refresh_definitions(route).is_err() {
+                    return Free::Skip;
+                }
+            }
+        }
+    }
+    let put_code = prop == "code";
+    let policy_write = prop == "policy";
+    if non_canonical_object_path(route)
+        || ((put_code || policy_write) && route_too_long(state, route).is_some())
+        || (principal.is_anonymous() && state.auth_configured())
+        || parse_if_match(headers).is_err()
+        || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
+        || state.exec.quota_exceeded(principal.label()).is_some()
+    {
+        return Free::Skip;
+    }
+    let Some(policy) = state.exec.verb_policy(route) else { return Free::Skip };
+    let action = if policy_write { policy::Action::Manage } else { policy::Action::Write };
+    if deny(state, &policy, action, principal, route).is_some() {
+        return Free::Skip;
+    }
+    let reader = |d: StoredDigest| -> crate::compile_cache::StoredReader {
+        let exec = state.exec.clone();
+        Box::new(move || exec.read_stored_blob(&d))
+    };
+    if put_code {
+        return Free::Go;
+    }
+    if policy_write {
+        if parse_policy_body(body, &policy).is_err() || verb_cap_refusal(state, route, &policy).is_some() {
+            return Free::Skip;
+        }
+        return match state.exec.plan_policy_digest(route) {
+            Some(d) => Free::Stored(d, reader(d)),
+            None => Free::Source,
+        };
+    }
+    let Ok(target) = parse_rollback_body(body) else { return Free::Skip };
+    match state.exec.plan_rollback_digest(route, &target.sha256, target.source_sha256.as_deref(), target.source_media_type.as_deref()) {
+        Some(d) => Free::Stored(d, reader(d)),
+        None => Free::Source,
     }
 }
 
@@ -2289,6 +2470,7 @@ fn property_op_locked(
                     crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
+                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
@@ -2393,7 +2575,7 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            match state.exec.set_policy(route, np.clone(), deployed_by.clone(), via.clone()) {
+            match state.exec.set_policy_hinted(route, np.clone(), deployed_by.clone(), via.clone(), hint) {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
@@ -2406,6 +2588,14 @@ fn property_op_locked(
                     crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
+                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
+                // The stored code no longer compiles under the current limits: the same refusal as re-uploading it.
+                Some(Err(DeployError::InvalidComponent(e))) => problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-component",
+                    format!("{}{e}", crate::wasm_exec::INVALID_COMPONENT_LEAD),
+                    route,
+                ),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -2617,6 +2807,7 @@ fn property_op_locked(
                     crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(DeployError::Unavailable(m))) => problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, route),
+                Some(Err(e @ (DeployError::Busy(_) | DeployError::QueueFull(_) | DeployError::CompileTimeout(_)))) => scheduler_refusal(e, route),
                 Some(Err(DeployError::Internal(m))) => crate::http_util::validation_internal_problem(route, &m),
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
@@ -3206,6 +3397,7 @@ mod store_error_tests {
             &None,
             &HeaderMap::new(),
             Bytes::new(),
+            None,
         );
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();

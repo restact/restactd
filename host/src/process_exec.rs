@@ -1109,6 +1109,34 @@ impl Executor for ProcessExecutor {
     ) -> Option<Result<(), DeployError>> {
         self.inner.set_policy(route, policy, deployed_by, via)
     }
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<(), DeployError>> {
+        self.inner.set_policy_hinted(route, policy, deployed_by, via, hint)
+    }
+    fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        self.inner.compile_scheduler()
+    }
+    fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        self.inner.plan_policy_digest(route)
+    }
+    fn plan_rollback_digest(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<crate::compile_cache::StoredDigest> {
+        self.inner.plan_rollback_digest(route, target_sha256, target_source_sha256, target_source_media_type)
+    }
+    fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        self.inner.read_stored_blob(digest)
+    }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
         self.inner.verb_props(route)
     }
