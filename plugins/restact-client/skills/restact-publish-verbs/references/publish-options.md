@@ -64,7 +64,7 @@ not accept deployment this way, and do not retry.
 - `strict`: deploy requires the object to exist AND be owned by the deployer
   (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to every
   verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
-  if any is not yours to remove.
+  unless you may manage (own) every one.
 
 ## Requesting limits sensibly
 

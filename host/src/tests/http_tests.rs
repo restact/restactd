@@ -20744,10 +20744,11 @@ async fn readers_in_write_policy_gates_verb_replacement_live() {
     assert_eq!(replace(&bob).await, StatusCode::FORBIDDEN, "revoked, live");
 }
 
-/// D7 write site (object DELETE cascade precheck, wasm_exec/data.rs): the
-/// caller must be able to write every verb bound to the object.
+/// The object DELETE cascade precheck asks for `manage` (owner-only), so a `readers:` entry in the
+/// verb's `write` list neither gates nor widens it: the owner cascades even when she cannot read the
+/// list's gate object, and a delete-authorised reader the entry admits to `write` does not.
 #[tokio::test]
-async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
+async fn readers_in_write_policy_do_not_gate_the_object_delete_cascade() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
@@ -20770,17 +20771,24 @@ async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
         serde_json::json!({"read":["owner"],"execute":["owner"],"write":["readers:rdx/gate"]}),
     )
     .await;
+    // Bob may read and delete `rdx`, and `readers:rdx/gate` admits him to the verb's write list.
+    let body = serde_json::json!({
+        "n": "1",
+        "$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner", "sub:bob"]}
+    })
+    .to_string();
+    let s = put_json_as(&st, "/v1/rdx", &alice, body.as_bytes()).await;
+    assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "PUT rdx: {s}");
     assert_eq!(
-        delete_as(&st, "/v1/rdx", &alice).await,
+        delete_as(&st, "/v1/rdx", &bob).await,
         StatusCode::FORBIDDEN,
-        "alice cannot read rdx/gate, so she may not cascade-remove the verb"
+        "bob passes the verb's write list but does not own it, so he may not cascade-remove it"
     );
     assert_eq!(get_as(&st, "/v1/rdx:v/meta", &alice).await.0, StatusCode::OK, "verb survived");
-    rd_put_object(&st, "rdx/gate", &bob, &["owner", "sub:alice"]).await;
     assert_eq!(
         delete_as(&st, "/v1/rdx", &alice).await,
         StatusCode::NO_CONTENT,
-        "granted read on the gate: the cascade is allowed"
+        "alice owns the verb, so she may manage and cascade-remove it whatever its write list says"
     );
 }
 
