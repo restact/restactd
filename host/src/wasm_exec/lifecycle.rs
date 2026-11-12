@@ -864,6 +864,12 @@ impl WasmtimeExecutor {
         self.ctx.compile_cache.as_ref().map(|c| crate::compile_cache::CacheHold::new(c.clone()))
     }
 
+    /// The disk cache, so a test can reach its bound seams.
+    #[cfg(test)]
+    pub(crate) fn compile_cache_for_test(&self) -> Option<Arc<crate::compile_cache::CompileCache>> {
+        self.ctx.compile_cache.clone()
+    }
+
     /// The boot pass (ADR-0172 D6), which consumes the hold. Server process only, never a worker.
     #[cfg(test)]
     pub(crate) fn boot_compile_cache_pass(&self, hold: Option<crate::compile_cache::CacheHold>) {

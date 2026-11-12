@@ -2970,35 +2970,34 @@ mod wiring {
     fn no_bound_wait_runs_under_the_pre_cache_guard() {
         let world = cold_world(1 << 30);
         let (exec, dir) = (world.exec.clone(), world.dir.clone());
+        // A wait this long under the guard would hold the warm call past any scheduling delay.
+        let budget = Duration::from_secs(30);
+        exec.compile_cache_for_test().expect("a cached executor").bound_seams().set_budget(budget);
         let lock = hold_flock(&dir.join("bound"));
         let misses = stats(&exec).misses;
 
         let a = {
             let exec = exec.clone();
-            std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                invoke_ignoring_output(&exec, "cc:cold");
-                t.elapsed()
-            })
+            std::thread::spawn(move || invoke_ignoring_output(&exec, "cc:cold"))
         };
-        // A is past the lookup and compiling; give it time to reach its store.
+        // A missed on disk and compiles under the guard. The warm call waits for that compile at most,
+        // then runs while A's store waits on the held lock.
         let end = std::time::Instant::now() + Duration::from_secs(10);
         while stats(&exec).misses == misses {
             assert!(std::time::Instant::now() < end, "the cold call never reached the disk cache: {:?}", stats(&exec));
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(100));
 
         let t = std::time::Instant::now();
         invoke_ignoring_output(&exec, "cc:warm");
         let warm = t.elapsed();
-        let cold = a.join().unwrap();
+        let cold_still_waiting = !a.is_finished();
         drop(lock);
+        a.join().unwrap();
 
-        // A waits on the bound lock for its store; a warm call must not queue behind that wait.
-        assert!(warm < Duration::from_secs(1), "a warm call waited {warm:?} behind a cold load's lock wait");
-        assert!(cold >= Duration::from_millis(200), "the cold load did wait on the held lock ({cold:?}), so the cell exercised it");
-        assert!(!present(&dir, &verb(1)), "and gave up without writing");
+        assert!(warm < budget / 2, "a warm call waited {warm:?} behind a cold load's lock wait");
+        assert!(cold_still_waiting, "the cold load was still waiting on the held lock when the warm call returned");
+        assert!(present(&dir, &verb(1)), "and stored its entry once the lock freed");
     }
 
     #[test]
