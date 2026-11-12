@@ -245,8 +245,8 @@ mod tests {
             assert!(arm.contains("input, cap"), "js-runner `invoke` must run every frame under `cap`: {arm}");
         }
         for arm in [
-            "FRAME_RUN => run_with_limits(&f.script, &f.input, cap, heap),",
-            "FRAME_HTTP => run_mode(&f.script, &f.input, cap, heap, true),",
+            "FRAME_RUN => run_with_limits(f.script, f.input, cap, heap),",
+            "FRAME_HTTP => run_mode(f.script, f.input, cap, heap, true),",
         ] {
             assert!(arms.contains(&arm), "js-runner `invoke` must keep the arm {arm}");
         }

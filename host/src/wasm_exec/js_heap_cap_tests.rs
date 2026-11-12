@@ -37,8 +37,13 @@ fn uncapped_frame(mode: u8, script: &str) -> Vec<u8> {
 
 type Outcome = std::result::Result<Vec<u8>, InvokeError>;
 
-/// Run each payload in turn on the one pre-instantiated runner. None when the runner is not built.
+/// Run each payload in turn, each on a fresh instance of the one pre-instantiated runner. None when the runner is not built.
 fn run_frames(payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
+    run_frames_in(64 * MIB, payloads)
+}
+
+/// `run_frames` under a store memory limit of `max_memory` bytes.
+fn run_frames_in(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
@@ -56,6 +61,7 @@ fn run_frames(payloads: Vec<Vec<u8>>) -> Option<Vec<Outcome>> {
         let mut state = super::store_read_fault_tests::frame(&exec, "alice");
         state.wasi = clocks::verb_wasi_ctx(&crate::wasi_limits::WasiLimits::default());
         state.pool = Arc::new(AtomicU64::new(fuel));
+        state.max_memory = max_memory;
         let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
         let left = store.get_fuel().unwrap_or(0);
         assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
@@ -72,7 +78,7 @@ fn guest_code(r: &Outcome) -> (String, String) {
 }
 
 /// Heap exhaustion answers what it answers with no cap: the engine's `script-error`, out of memory.
-fn assert_memory_limit(r: &Outcome, what: &str) {
+fn assert_out_of_memory(r: &Outcome, what: &str) {
     let (code, message) = guest_code(r);
     assert_eq!(code, "script-error", "{what}: {message}");
     assert!(message.contains("out of memory"), "{what}: not an out-of-memory error: {message}");
@@ -80,13 +86,13 @@ fn assert_memory_limit(r: &Outcome, what: &str) {
 
 fn assert_frame_error(r: &Outcome, what: &str) {
     let (code, message) = guest_code(r);
-    assert_eq!(code, "internal", "{what}: a malformed frame is a host fault, not memory-limit: {message}");
+    assert_eq!(code, "internal", "{what}: a malformed frame is a host fault, not a heap error: {message}");
 }
 
 /// A call that retains about 8 MiB succeeds with no cap and fails out of memory under a 4 MiB cap,
-/// on the same runner.
+/// with a fresh instance per call.
 #[test]
-fn a_cap_below_what_the_script_retains_is_memory_limit() {
+fn a_cap_below_what_the_script_retains_is_out_of_memory() {
     let script = retains(8);
     let Some(r) = run_frames(vec![
         uncapped_frame(frame::FRAME_RUN, &script),
@@ -95,7 +101,7 @@ fn a_cap_below_what_the_script_retains_is_memory_limit() {
         return;
     };
     assert_eq!(r[0].as_ref().expect("control: 8 MiB fits the built-in heap"), b"8");
-    assert_memory_limit(&r[1], "a 4 MiB cap over an 8 MiB script");
+    assert_out_of_memory(&r[1], "a 4 MiB cap over an 8 MiB script");
 }
 
 /// A cap above the built-in heap is not an error and does not raise it: 30 MiB still fails.
@@ -108,7 +114,7 @@ fn a_cap_above_the_built_in_heap_does_not_raise_it() {
     ]) else {
         return;
     };
-    assert_memory_limit(&r[0], "a 64 MiB cap leaves the 24 MiB heap");
+    assert_out_of_memory(&r[0], "a 64 MiB cap leaves the 24 MiB heap");
     assert_eq!(r[1].as_ref().expect("a cap above 24 MiB is accepted, not refused"), b"8");
 }
 
@@ -142,10 +148,10 @@ fn http_mode_honours_the_cap() {
         return;
     };
     assert_eq!(r[0].as_ref().expect("control: 8 MiB fits the built-in heap in mode 0x03"), b"8");
-    assert_memory_limit(&r[1], "a 4 MiB cap in mode 0x03");
+    assert_out_of_memory(&r[1], "a 4 MiB cap in mode 0x03");
 }
 
-/// A capped call leaves nothing behind: the next uncapped call on the same runner has the full heap.
+/// A capped call leaves nothing behind: the next uncapped call has the full heap (the same-instance case is the runner's own unit test).
 #[test]
 fn a_capped_call_does_not_shrink_the_next_call() {
     let script = retains(20);
@@ -156,9 +162,9 @@ fn a_capped_call_does_not_shrink_the_next_call() {
     ]) else {
         return;
     };
-    assert_memory_limit(&r[0], "the capped call");
+    assert_out_of_memory(&r[0], "the capped call");
     assert_eq!(r[1].as_ref().expect("the next uncapped call gets the full 24 MiB again"), b"20");
-    assert_memory_limit(&r[2], "a capped call after an uncapped one is capped again");
+    assert_out_of_memory(&r[2], "a capped call after an uncapped one is capped again");
 }
 
 /// Validate mode accepts the flag and compiles under the cap.
@@ -197,4 +203,36 @@ fn malformed_flagged_frames_fail_closed() {
     assert_frame_error(&r[1], "unknown mode under the flag");
     assert_frame_error(&r[2], "a frame too short for its cap field");
     assert_frame_error(&r[3], "a script length past the end after the cap");
+}
+
+/// A compile that needs more than a low cap fails under it: a ~2 MiB string literal does not fit a
+/// 1 MiB heap, so a validate frame that dropped the cap would pass it. The same source unflagged
+/// compiles under the built-in heap.
+#[test]
+fn validate_mode_applies_the_cap_to_its_compile() {
+    let big = format!("var s = '{}'; function invoke(i) {{ return i; }}", "x".repeat(2 * MIB));
+    let Some(r) = run_frames(vec![
+        capped_frame(frame::FRAME_VALIDATE, FLOOR, &big, b""),
+        uncapped_frame(frame::FRAME_VALIDATE, &big),
+    ]) else {
+        return;
+    };
+    let (code, message) = guest_code(&r[0]);
+    assert_eq!(code, "syntax-error", "{message}");
+    assert!(message.contains("out of memory"), "not an out-of-memory failure: {message}");
+    assert_eq!(r[1].as_ref().expect("uncapped, the same source compiles"), b"");
+}
+
+/// The runner holds a call's payload once, not twice, so restactd's default 32 MiB store limit still
+/// takes a large input. Sized by measurement: with one copy of the payload, inputs up to 10 MiB run
+/// and 11 MiB do not; with a second copy of the payload, 7 MiB runs and 8 MiB does not. 9 MiB sits
+/// in the band that tells the two apart.
+#[test]
+fn a_large_input_fits_the_default_store_limit() {
+    let script = "function invoke(i) { return String(i.length); }";
+    let input = vec![b'a'; 9 * MIB];
+    let Some(r) = run_frames_in(32 * MIB, vec![frame::frame(frame::FRAME_RUN, script.as_bytes(), &input)]) else {
+        return;
+    };
+    assert_eq!(r[0].as_ref().expect("a 9 MiB input runs under the default limit"), (9 * MIB).to_string().as_bytes());
 }
