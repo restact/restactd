@@ -11,6 +11,7 @@ sources:
   - path: host/src/wasm_exec/types.rs
   - path: host/src/wasm_exec/clocks.rs
   - path: host/src/wasm_exec/native.rs
+  - path: host/src/wasm_exec/component_charge.rs
   - path: host/src/registry.rs
   - path: wit/world.wit
   - path: wit/types.wit

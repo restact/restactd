@@ -57,8 +57,6 @@ mod clocks;
 // Charged-bytes rule for the loaded-component cache; no caller until the cache uses it.
 #[allow(dead_code)]
 pub(crate) mod component_charge;
-#[cfg(test)]
-mod component_charge_tests;
 mod data;
 mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
@@ -6848,3 +6846,7 @@ mod tree_deadline_unit_tests {
         assert!(!d.passed(), "no deadline never passes");
     }
 }
+
+// Last, so the production-source scan in `blob_gc_tests` sees every code line above it.
+#[cfg(test)]
+mod component_charge_tests;

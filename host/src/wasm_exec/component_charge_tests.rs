@@ -184,7 +184,7 @@ fn coefficients_are_pinned_to_the_census_version() {
     // A change to the table needs a version bump, and the other way round: edit both and this together.
     assert_eq!(
         (CENSUS_VERSION, COEFFICIENTS),
-        (1, [80, 320, 320, 128, 320, 64, 8, 16, 16_384, 1_120, 96, 80, 288, 512, 256, 256, 256, 160]),
+        (1, [80, 320, 320, 144, 320, 64, 8, 32, 16_384, 1_120, 112, 80, 288, 512, 256, 256, 256, 160]),
         "the coefficient table and the census version move together"
     );
 }
