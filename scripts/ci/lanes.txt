@@ -55,6 +55,7 @@ B|egress|./scripts/egress-test.sh
 B|oidc|./scripts/oidc-test.sh
 B|release-gate|./scripts/release-gate-test.sh
 B|http-verbs|./scripts/http-verbs-test.sh
+B|webhook|RESTACT_REQUIRE_JS=1 ./scripts/webhook-test.sh
 
 # --- lane C: the restact CLI, the mcp bridge, Python --------------------------------------------
 C|cli-test|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh

@@ -470,6 +470,10 @@ object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DEL
 http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
 	./scripts/http-verbs-test.sh
 
+.PHONY: webhook-test
+webhook-test: ## Webhook verification (ADR-0161): signed deliveries, replay, claims, refusals, limits, key rotation, both backends; needs the JS runner
+	./scripts/webhook-test.sh
+
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
 	./scripts/accessor-test.sh
