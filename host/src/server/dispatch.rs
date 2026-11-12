@@ -136,6 +136,7 @@ pub(crate) async fn handle_v1(
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
+#[allow(clippy::too_many_arguments)]
 async fn handle_v1_inner(
     method: Method,
     is_head: bool,
