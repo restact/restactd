@@ -703,31 +703,25 @@ impl SharedState for PgSharedState {
     }
 }
 
-/// Cross-node cumulative quota over PostgreSQL (ADR-0050).
+/// Cross-node cumulative quota over PostgreSQL (ADR-0050). The accounting window arrives with each call
+/// (ADR-0057, ADR-0161 D20), already bounded to 100 years by `quota.rs`'s one reader, so the `as i64`
+/// cast can't wrap and the interval math can't overflow; expiry is judged by the DB clock
+/// (`now() - window_start`), so every node agrees on the rollover.
 pub struct PgQuotaStore {
     backend: Arc<PgBackend>,
-    /// Accounting window (`RESTACT_QUOTA_WINDOW_SECS`, ADR-0057; unset/`0` → lifetime).
-    /// Expiry is judged by the DB clock (`now() - window_start`), not a node's, so
-    /// every node agrees on the rollover. Parsed by the ONE shared reader in
-    /// `quota.rs` (bounded ≤ 100 years, so the `as i64` cast can't wrap and the
-    /// interval math can't overflow) so this backend and the in-process tally can
-    /// never disagree on the window.
-    window_secs: Option<i64>,
 }
 
 impl PgQuotaStore {
     pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        let window_secs =
-            crate::quota::window_secs_from_env().ok().flatten().map(|s| s as i64);
-        Self { backend, window_secs }
+        Self { backend }
     }
 }
 
 impl QuotaStore for PgQuotaStore {
-    fn usage(&self, tenant: &str) -> (u64, u64) {
+    fn usage(&self, tenant: &str, window_secs: Option<u64>) -> (u64, u64) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r: io::Result<(u64, u64)> = self.backend.block(async move {
             // An expired window reads as zero (the row simply doesn't match); the
             // next debit does the actual reset — lazy, like the in-process tally.
@@ -759,10 +753,10 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn usage_many(&self, tenants: &[String]) -> std::collections::HashMap<String, (u64, u64)> {
+    fn usage_many(&self, tenants: &[String], window_secs: Option<u64>) -> std::collections::HashMap<String, (u64, u64)> {
         let pool = self.backend.pool();
         let tenants_v = tenants.to_vec();
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r: io::Result<std::collections::HashMap<String, (u64, u64)>> = self.backend.block(async move {
             // The same expiry rule as `usage`, for every tenant at once.
             let rows: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -789,11 +783,11 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
-    fn debit(&self, tenant: &str, fuel: u64) {
+    fn debit(&self, tenant: &str, fuel: u64, window_secs: Option<u64>) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let fuel_i = fuel as i64;
-        let window = self.window_secs;
+        let window = window_secs.map(|s| s as i64);
         let r = self.backend.block(async move {
             // Atomic cumulative upsert: one round-trip, cluster-wide. With a window
             // configured, a debit landing after the window elapsed restarts the tally
@@ -837,10 +831,10 @@ impl QuotaStore for PgQuotaStore {
         }
     }
 
-    fn window_remaining_secs(&self, tenant: &str) -> Option<u64> {
+    fn window_remaining_secs(&self, tenant: &str, window_secs: Option<u64>) -> Option<u64> {
         // Advisory Retry-After for an already-refused caller (cold path, one
         // round-trip). Judged by the same DB clock as the rollover itself.
-        let window = self.window_secs?;
+        let window = window_secs? as i64;
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();
         let r: io::Result<Option<i64>> = self.backend.block(async move {

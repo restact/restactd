@@ -691,6 +691,9 @@ http_globals_matrix() {
   dep "[$p] deploys hg:hdr reading a request header" 'hg:hdr' action 'def invoke(i):
     return str(request.header("x-a"))' '&exec=public'
   body "[$p] request.header names the call" 'request.header' -X POST --data x "$B/v1/hg:hdr"
+  # A guest that lets the host-handed invalid-input escape is a guest-raised invalid-input: 422 (ADR-0147), not the host's 400.
+  code "[$p] request.header in a plain verb is 422" 422 -X POST --data x "$B/v1/hg:hdr"
+  body "[$p] request.header names http=true" 'http=true' -X POST --data x "$B/v1/hg:hdr"
 
   dep "[$p] deploys hg:shadow assigning both globals" 'hg:shadow' action 'response = "mine"
 request = "also"

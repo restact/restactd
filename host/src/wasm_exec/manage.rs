@@ -6,6 +6,7 @@
 //! registered script languages) and the per-tenant quota shims.
 
 use super::*;
+use crate::http_verb::webhook::account::CostAccount;
 
 /// The bytes and options a rollback deploys.
 struct RollbackPlan {
@@ -30,6 +31,7 @@ impl WasmtimeExecutor {
             policy: dv.policy.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
+            http: dv.http.clone(),
         })
     }
 
@@ -694,6 +696,16 @@ impl WasmtimeExecutor {
     /// e.g. the process-isolation backend that runs the verb in a worker).
     pub fn quota_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
         self.ctx.quotas.exceeded(principal)
+    }
+
+    /// [`Self::quota_exceeded`] for a typed account (ADR-0161 D20).
+    pub(crate) fn quota_exceeded_account(&self, account: &CostAccount) -> Option<crate::quota::QuotaHit> {
+        self.ctx.quotas.exceeded_account(account)
+    }
+
+    /// [`Self::quota_debit`] for a typed account.
+    pub(crate) fn quota_debit_account(&self, account: &CostAccount, fuel: u64) {
+        self.ctx.quotas.debit_account(account, fuel);
     }
 
     /// Debit a tenant's quota by `fuel` compute units (and one invocation).

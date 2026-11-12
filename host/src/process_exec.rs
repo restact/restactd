@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::http_verb::webhook::account::CostAccount;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -93,9 +94,9 @@ pub struct WireHttpEntry {
     /// The verified webhook mark. Reserved; the parent sends none until webhook verification fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
-    /// The account the entry bills instead of the caller's own. Reserved; the parent sends none until a webhook entry bills a named account.
+    /// The account the entry bills instead of the caller's own, so the worker rebuilds the same typed account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_account: Option<String>,
+    pub cost_account: Option<CostAccount>,
     /// SHA-256 of the whole resolved deployment record (see [`deployment_pin`]); absent when the
     /// route has no stored record (a native verb).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +104,10 @@ pub struct WireHttpEntry {
     /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_origins: Vec<String>,
+    /// The header field pairs the parent extracted for a route entry (ADR-0161 D12, D13). The worker
+    /// does not filter them again: the pin guarantees it runs the record the parent resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<(String, String)>,
 }
 
 /// The response a worker's root frame assembled, which the parent checks again against its own record
@@ -179,12 +184,36 @@ pub(crate) struct HttpRun {
     rules: Option<crate::http_verb::frame::FrameRules>,
     /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
     pub produces: Option<String>,
+    /// The `400` or `501` extraction refused with, answered once the quota check has passed.
+    refusal: Option<InvokeError>,
     pub answer: Option<WireHttp>,
 }
 
 impl HttpRun {
-    pub(crate) fn new(exec: &WasmtimeExecutor, route: &str, entry: &crate::http_verb::frame::HttpEntry) -> Result<Self, InvokeError> {
+    /// The declared header fields are selected only for a caller the pinned record's execute policy
+    /// admits and only when `required` matches the record's kind, so a `501` or `400` is never answered
+    /// where the run would answer `401`, `403` or `405`. The parent's gate and the worker's check read the
+    /// one pinned record. A refusal is held in `refusal` for the caller to answer after the quota check,
+    /// the order the in-process backend uses.
+    pub(crate) fn new(
+        exec: &WasmtimeExecutor,
+        route: &str,
+        entry: &crate::http_verb::frame::HttpEntry,
+        required: Option<VerbKind>,
+        principal: &Principal,
+    ) -> Result<Self, InvokeError> {
         let pinned = deployment_pin(exec, route)?;
+        let may_execute = pinned
+            .as_ref()
+            .is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &crate::executors::ExecutorReaders(exec)));
+        let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
+            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl),
+            _ => entry.extracted(&crate::http_verb::HttpDecl::default()),
+        };
+        let (entry, refusal) = match selected {
+            Ok(e) => (e, None),
+            Err(r) => (entry.extracted(&crate::http_verb::HttpDecl::default()).map_err(InvokeError::from)?, Some(InvokeError::from(r))),
+        };
         let rules = pinned.as_ref().and_then(|p| {
             let h = p.rec.http.as_ref()?;
             Some(crate::wasm_exec::record_frame_rules(VerbKind::from_str(&p.rec.kind), &p.rec.route, p.rec.produces.as_ref(), h))
@@ -195,12 +224,14 @@ impl HttpRun {
                 method: entry.method().to_string(),
                 kind: entry.wire_kind().to_string(),
                 mark: None,
-                cost_account: None,
+                cost_account: entry.account().cloned(),
                 pin: pinned.map(|p| p.digest),
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
+                fields: entry.fields().to_vec(),
             },
             rules,
             produces,
+            refusal,
             answer: None,
         })
     }
@@ -1557,7 +1588,7 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
-        self.invoke_keyed(route, required, principal, input, principal.label(), None)
+        self.invoke_keyed(route, required, principal, input, &CostAccount::principal(principal.label()), None)
     }
 
     // The entry's account keys the parent-side quota; the worker runs the same tree as `invoke`.
@@ -1569,8 +1600,8 @@ impl Executor for ProcessExecutor {
         input: Vec<u8>,
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
-        let account = entry.cost_account(principal.label()).to_string();
-        let mut run = HttpRun::new(&self.inner, route, &entry)?;
+        let account = entry.cost_account(principal.label());
+        let mut run = HttpRun::new(&self.inner, route, &entry, required, principal)?;
         let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
         // The response is what the parent checked, never what the worker's reply claims.
         let a = run.answer.take().unwrap_or(WireHttp { status: 200, headers: Vec::new(), content_type: None });
@@ -1586,10 +1617,9 @@ impl ProcessExecutor {
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-        account: &str,
-        http: Option<&mut HttpRun>,
+        account: &CostAccount,
+        mut http: Option<&mut HttpRun>,
     ) -> Result<Vec<u8>, InvokeError> {
-        let label = account.to_string();
         // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
         // seam — under process isolation THIS impl IS that seam (the
         // wasmtime backend's own `invoke` never runs for a process-isolated
@@ -1650,7 +1680,7 @@ impl ProcessExecutor {
         let _entered = span.as_ref().map(tracing::Span::enter);
         let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
-        if let Some(mut hit) = self.inner.quota_exceeded(&label) {
+        if let Some(mut hit) = self.inner.quota_exceeded_account(account) {
             hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             if let Some(span) = &span {
@@ -1658,6 +1688,25 @@ impl ProcessExecutor {
                     span,
                     crate::telemetry::facade::invoke_outcome(&result),
                 );
+            }
+            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
+                crate::telemetry::facade::record_invoke_duration_metric(
+                    route,
+                    kind,
+                    tier,
+                    crate::telemetry::facade::invoke_outcome(&result),
+                    caller_kind,
+                    metric_start.elapsed().as_secs_f64(),
+                );
+            }
+            return result;
+        }
+        // A declared header the request got wrong is answered after the quota check and recorded like any
+        // other refusal, the order and the telemetry the in-process backend has.
+        if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
+            let result = Err(refusal);
+            if let Some(span) = &span {
+                crate::telemetry::facade::record_invoke_outcome(span, crate::telemetry::facade::invoke_outcome(&result));
             }
             if let Some((route, kind, tier, caller_kind)) = &metric_labels {
                 crate::telemetry::facade::record_invoke_duration_metric(
@@ -1695,7 +1744,7 @@ impl ProcessExecutor {
         // The span and the fuel metric keep reporting what the worker measured (nothing, here):
         // the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
-        self.inner.quota_debit(&label, charged_fuel);
+        self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.

@@ -34,6 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +59,8 @@ pub(crate) const DEFAULT_JWKS_TTL_SECS: u64 = 3600;
 /// Minimum seconds between JWKS (re)fetch attempts. Bounds the unknown-`kid`
 /// refetch path so attacker-supplied bogus `kid`s can't amplify into a fetch DoS.
 const MIN_REFETCH_SECS: u64 = 60;
+/// How long a caller waits for a fetch another caller started (the fetch's own timeout is 8 s).
+const FETCH_WAIT: Duration = Duration::from_secs(10);
 
 /// Static OIDC verifier configuration, parsed from `RESTACT_OIDC_*` env vars.
 #[derive(Clone, Debug)]
@@ -89,7 +92,7 @@ impl OidcConfig {
 
 /// Why a JWKS lookup failed (network/parse). Distinct from a *missing* key, which
 /// is `Ok(None)`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct JwksError(pub String);
 
 /// Why an OIDC token was rejected. Mapped to a 401 at the HTTP layer; messages
@@ -153,6 +156,13 @@ pub(crate) trait JwksProvider: Send + Sync {
     /// the key is genuinely absent; `Err` means the source itself failed (the
     /// caller fails closed either way).
     fn jwk_for_kid(&self, kid: &str, now: u64) -> Result<Option<Jwk>, JwksError>;
+
+    /// The key for `kid` if it is held now, never fetching: the pre-permit classifier's lookup, so a
+    /// slow key endpoint cannot hold an unclassified connection (ADR-0170 D2). A source that holds
+    /// no keys itself keeps this default and so never classifies anyone.
+    fn cached_jwk_for_kid(&self, _kid: &str, _now: u64) -> Option<Jwk> {
+        None
+    }
 }
 
 /// HTTPS-backed JWKS provider with a TTL cache and throttled refetch.
@@ -161,6 +171,8 @@ pub(crate) struct HttpJwksProvider {
     ttl: u64,
     agent: ureq::Agent,
     cache: Mutex<JwksCache>,
+    /// Signalled when a fetch ends.
+    settled: std::sync::Condvar,
 }
 
 #[derive(Default)]
@@ -171,6 +183,11 @@ struct JwksCache {
     fetched_at: u64,
     /// When a fetch was last *attempted* (Unix secs) — for refetch throttling.
     last_attempt: u64,
+    /// The last attempt's failure, kept until a fetch succeeds, so a throttled caller reports "jwks
+    /// unavailable" rather than "no signing key matches" when the source is what is wrong.
+    last_error: Option<JwksError>,
+    /// A fetch is running.
+    fetching: bool,
 }
 
 /// The operator-facing text of a failed JWKS request: the URL (the caller redacts
@@ -209,7 +226,7 @@ impl HttpJwksProvider {
             .timeout_global(Some(Duration::from_secs(8)))
             .build()
             .into();
-        Self { url, ttl, agent, cache: Mutex::new(JwksCache::default()) }
+        Self { url, ttl, agent, cache: Mutex::new(JwksCache::default()), settled: std::sync::Condvar::new() }
     }
 
     /// Recover the guard even if a prior holder panicked (poisoned): the cache is
@@ -285,25 +302,61 @@ impl HttpJwksProvider {
         // Fast path + throttle decision under one lock so concurrent callers
         // don't stampede the network: a fresh cached key returns immediately;
         // otherwise exactly one caller per MIN_REFETCH window claims the fetch
-        // slot (by stamping `last_attempt`) and the rest serve what's cached.
-        {
-            let mut c = self.lock();
+        // slot (by stamping `last_attempt`) and the rest serve what's cached. A caller that
+        // arrives while a fetch runs and lacks its key waits for it, so a detached refresh never
+        // leaves the identity chain with a throttled miss for a key that is about to land.
+        let mut c = self.lock();
+        loop {
             let fresh = now.saturating_sub(c.fetched_at) < self.ttl;
             if fresh {
                 if let Some(j) = c.keys.get(kid) {
                     return Ok(Some(j.clone()));
                 }
             }
+            if c.fetching {
+                // A held key is served as the throttled branch does; only a key not held is worth the wait.
+                if let Some(j) = c.keys.get(kid) {
+                    return Ok(Some(j.clone()));
+                }
+                let (g, timeout) = self.settled.wait_timeout(c, FETCH_WAIT).unwrap_or_else(|e| e.into_inner());
+                c = g;
+                if timeout.timed_out() && c.fetching {
+                    return Ok(c.keys.get(kid).cloned());
+                }
+                continue;
+            }
             if now.saturating_sub(c.last_attempt) < MIN_REFETCH_SECS {
                 // Throttled: don't hit the network. Serve a cached key if we have
-                // one; otherwise the caller treats `None` as unknown-kid.
-                return Ok(c.keys.get(kid).cloned());
+                // one; else repeat the last failure, else the caller sees unknown-kid.
+                return match (c.keys.get(kid), &c.last_error) {
+                    (Some(j), _) => Ok(Some(j.clone())),
+                    (None, Some(e)) => Err(e.clone()),
+                    (None, None) => Ok(None),
+                };
             }
             c.last_attempt = now;
+            c.fetching = true;
+            break;
         }
+        drop(c);
+        // Clears `fetching` and wakes the waiters however the fetch ends.
+        struct Settle<'a>(&'a HttpJwksProvider);
+        impl Drop for Settle<'_> {
+            fn drop(&mut self) {
+                self.0.lock().fetching = false;
+                self.0.settled.notify_all();
+            }
+        }
+        let _settle = Settle(self);
         // Fetch outside the lock (blocking I/O). On error, fail closed: propagate
         // the JwksError (the caller rejects the token) — never serve absent keys.
-        let set = fetch()?;
+        let set = match fetch() {
+            Ok(set) => set,
+            Err(e) => {
+                self.lock().last_error = Some(e.clone());
+                return Err(e);
+            }
+        };
         let mut keys = HashMap::new();
         for jwk in set.keys {
             if let Some(id) = jwk.common.key_id.clone() {
@@ -315,12 +368,18 @@ impl HttpJwksProvider {
             let mut c = self.lock();
             c.keys = keys;
             c.fetched_at = now;
+            c.last_error = None;
         }
         Ok(found)
     }
 }
 
 impl JwksProvider for HttpJwksProvider {
+    fn cached_jwk_for_kid(&self, kid: &str, now: u64) -> Option<Jwk> {
+        let c = self.lock();
+        (now.saturating_sub(c.fetched_at) < self.ttl).then(|| c.keys.get(kid).cloned()).flatten()
+    }
+
     fn jwk_for_kid(&self, kid: &str, now: u64) -> Result<Option<Jwk>, JwksError> {
         self.jwk_for_kid_with(kid, now, || self.fetch())
     }
@@ -339,6 +398,8 @@ pub(crate) struct OidcVerifier {
     subject_claim: String,
     header: String,
     provider: Arc<dyn JwksProvider>,
+    /// A detached refresh is running (see [`Self::refresh_detached`]).
+    refreshing: Arc<AtomicBool>,
     /// Parsed keys by `kid`, each stored with the exact JWK it was built from. A cached key is
     /// reused only while the provider still returns an identical JWK, so a rotated or replaced
     /// key is never served stale and a removed one is never reached (the provider is asked first).
@@ -354,6 +415,7 @@ impl OidcVerifier {
             subject_claim: cfg.subject_claim.clone(),
             header: cfg.header.to_ascii_lowercase(),
             provider,
+            refreshing: Arc::new(AtomicBool::new(false)),
             keys: Mutex::new(std::collections::HashMap::new()),
             rs256: build_validation(Algorithm::RS256, &cfg.issuer, &cfg.audience),
             es256: build_validation(Algorithm::ES256, &cfg.issuer, &cfg.audience),
@@ -428,19 +490,54 @@ impl OidcVerifier {
     /// unavailable, fail-closed). This is synchronous + may block on a JWKS
     /// fetch via the provider, so callers run it off the reactor.
     pub(crate) fn verify(&self, token: &str, now: u64) -> Result<Principal, OidcError> {
+        self.verify_with(token, now, false)
+    }
+
+    /// Ask the key source for `token`'s `kid` on a blocking-pool task nobody awaits, so a cold, stale
+    /// or rotated cache heals without the caller waiting. One refresh runs at a time and the source's
+    /// own throttle bounds the fetches (ADR-0170 D2). Dropping the handle does not cancel the task.
+    pub(crate) fn refresh_detached(&self, token: &str, now: u64) {
+        let Some(kid) = decode_header(token).ok().and_then(|h| h.kid) else { return };
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (provider, flag) = (self.provider.clone(), self.refreshing.clone());
+        drop(tokio::task::spawn_blocking(move || {
+            // Cleared however the lookup ends, a panic included, or no refresh would ever start again.
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(flag);
+            // The outcome is the chain's to report; a failure is recorded by the source.
+            let _ = provider.jwk_for_kid(&kid, now);
+        }));
+    }
+
+    /// [`Self::verify`] against the keys held now, never fetching (see `cached_jwk_for_kid`).
+    pub(crate) fn verify_cached(&self, token: &str, now: u64) -> Result<Principal, OidcError> {
+        self.verify_with(token, now, true)
+    }
+
+    fn verify_with(&self, token: &str, now: u64, cached_only: bool) -> Result<Principal, OidcError> {
         let header = decode_header(token).map_err(|e| OidcError::Malformed(e.to_string()))?;
         let kid = header.kid.ok_or(OidcError::MissingKid)?;
-        let jwk = self
-            .provider
-            .jwk_for_kid(&kid, now)
-            .map_err(|e| OidcError::Jwks(e.0))?
-            .ok_or_else(|| {
-                // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+        let found = if cached_only {
+            self.provider.cached_jwk_for_kid(&kid, now)
+        } else {
+            self.provider.jwk_for_kid(&kid, now).map_err(|e| OidcError::Jwks(e.0))?
+        };
+        let jwk = found.ok_or_else(|| {
+            // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+            if !cached_only {
                 if let Ok(mut g) = self.keys.lock() {
                     g.remove(&kid);
                 }
-                OidcError::UnknownKid
-            })?;
+            }
+            OidcError::UnknownKid
+        })?;
 
         // Pin the algorithm from the KEY, never the token header.
         let alg = pin_algorithm(&jwk)?;
@@ -610,6 +707,10 @@ impl StaticJwksProvider {
 impl JwksProvider for StaticJwksProvider {
     fn jwk_for_kid(&self, kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
         Ok(self.keys.get(kid).cloned())
+    }
+
+    fn cached_jwk_for_kid(&self, kid: &str, _now: u64) -> Option<Jwk> {
+        self.keys.get(kid).cloned()
     }
 }
 

@@ -142,7 +142,7 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
             produces: None,
             description: None,
             requires: Vec::new(),
-            http: Some(HttpDecl { request_headers: Vec::new(), produces, redirects }),
+            http: Some(HttpDecl { request_headers: Vec::new(), produces, redirects, verify: None }),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,

@@ -21,7 +21,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
-                    edge_auth = component "edge_auth" "Request authentication: the identity chain and anonymous-mutation refusal." "Rust module" "Component"
+                    edge_auth = component "edge_auth" "Request authentication: the identity chain, anonymous-mutation refusal, and the pre-permit budget classifier." "Rust module" "Component"
                     egress = component "egress" "The mediated outbound call (feature mediated-egress)." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
@@ -118,6 +118,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 exit = component "exit" "The command line's exit codes and the HTTP status mapping." "Rust module" "Component"
                 history = component "history" "A verb's deployment history (GET ROUTE:VERB/history, feature verb-history) and the rollback --to target resolver." "Rust module" "Component"
                 host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
+                http_verb = component "http_verb" "HTTP-shaped verbs in the client core: whose error an HTTP answer is, and the discovery lookup it needs." "Rust module" "Component"
                 main = component "main" "Entry point: parses arguments, resolves the target and runs the command." "Rust module" "Component"
                 ops = component "ops" "The history, rollback, events tail and admin commands." "Rust module" "Component"
                 output = component "output" "Cleans server-supplied text before it reaches a terminal." "Rust module" "Component"
@@ -242,6 +243,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_edge_auth_lib = restactd.host.edge_auth -> restactd.host.lib "uses" "" "Minor"
         r_egress_app_state = restactd.host.egress -> restactd.host.app_state "uses" "" "Minor"
         r_egress_auth = restactd.host.egress -> restactd.host.auth "uses" "" "Minor"
+        r_egress_secrets = restactd.host.egress -> restactd.host.secrets "uses" "" "Minor"
         r_egress_store = restactd.host.egress -> restactd.host.store "uses" "" "Minor"
         r_events_store = restactd.host.events -> restactd.host.store "uses" "" "Minor"
         r_events_sync = restactd.host.events -> restactd.host.sync "uses" "" "Minor"
@@ -259,7 +261,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_http_util_wasm_exec = restactd.host.http_util -> restactd.host.wasm_exec "uses" "" "Minor"
         r_http_verb_http_util = restactd.host.http_verb -> restactd.host.http_util "uses" "" "Minor"
         r_http_verb_management = restactd.host.http_verb -> restactd.host.management "uses" "" "Minor"
+        r_http_verb_principal_inflight = restactd.host.http_verb -> restactd.host.principal_inflight "uses" "" "Minor"
+        r_http_verb_quota = restactd.host.http_verb -> restactd.host.quota "uses" "" "Minor"
         r_http_verb_request = restactd.host.http_verb -> restactd.host.request "uses" "" "Minor"
+        r_http_verb_secrets = restactd.host.http_verb -> restactd.host.secrets "uses" "" "Minor"
         r_http_verb_wasm_exec = restactd.host.http_verb -> restactd.host.wasm_exec "uses"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
@@ -297,8 +302,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_auth = restactd.host.llm -> restactd.host.auth "uses" "" "Minor"
         r_llm_budget = restactd.host.llm -> restactd.host.budget "uses" "" "Minor"
         r_llm_egress = restactd.host.llm -> restactd.host.egress "uses"
+        r_llm_http_verb = restactd.host.llm -> restactd.host.http_verb "uses" "" "Minor"
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
+        r_management_http_verb = restactd.host.management -> restactd.host.http_verb "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -316,8 +323,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_origin_guard_http_util = restactd.host.origin_guard -> restactd.host.http_util "uses" "" "Minor"
         r_origin_guard_sync = restactd.host.origin_guard -> restactd.host.sync "uses" "" "Minor"
         r_page_token_store = restactd.host.page_token -> restactd.host.store "uses" "" "Minor"
+        r_pg_auth = restactd.host.pg -> restactd.host.auth "uses" "" "Minor"
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
         r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
+        r_pg_http_verb = restactd.host.pg -> restactd.host.http_verb "uses" "" "Minor"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
@@ -329,14 +338,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
         r_principal_inflight_app_state = restactd.host.principal_inflight -> restactd.host.app_state "uses" "" "Minor"
         r_principal_inflight_auth = restactd.host.principal_inflight -> restactd.host.auth "uses" "" "Minor"
+        r_principal_inflight_http_verb = restactd.host.principal_inflight -> restactd.host.http_verb "uses" "" "Minor"
         r_principal_inflight_sync = restactd.host.principal_inflight -> restactd.host.sync "uses" "" "Minor"
         r_process_exec_auth = restactd.host.process_exec -> restactd.host.auth "uses" "" "Minor"
         r_process_exec_executors = restactd.host.process_exec -> restactd.host.executors "uses" "" "Minor"
+        r_process_exec_http_verb = restactd.host.process_exec -> restactd.host.http_verb "uses" "" "Minor"
         r_process_exec_policy = restactd.host.process_exec -> restactd.host.policy "uses" "" "Minor"
         r_process_exec_registry = restactd.host.process_exec -> restactd.host.registry "uses" "" "Minor"
         r_process_exec_telemetry = restactd.host.process_exec -> restactd.host.telemetry "uses"
         r_process_exec_wasm_exec = restactd.host.process_exec -> restactd.host.wasm_exec "uses"
+        r_quota_http_verb = restactd.host.quota -> restactd.host.http_verb "uses" "" "Minor"
         r_quota_sync = restactd.host.quota -> restactd.host.sync "uses" "" "Minor"
+        r_quota_wasm_exec = restactd.host.quota -> restactd.host.wasm_exec "uses" "" "Minor"
         r_registrations_app_state = restactd.host.registrations -> restactd.host.app_state "uses"
         r_registrations_auth = restactd.host.registrations -> restactd.host.auth "uses" "" "Minor"
         r_registrations_coordinator = restactd.host.registrations -> restactd.host.coordinator "uses" "" "Minor"
@@ -362,6 +375,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
+        r_server_edge_auth = restactd.host.server -> restactd.host.edge_auth "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
         r_server_telemetry = restactd.host.server -> restactd.host.telemetry "uses"
         r_shared_state_app_state = restactd.host.shared_state -> restactd.host.app_state "uses" "" "Minor"
@@ -381,7 +395,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
         r_wasm_exec_app_state = restactd.host.wasm_exec -> restactd.host.app_state "uses" "" "Minor"
-        r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses" "" "Minor"
+        r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
@@ -390,7 +404,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
         r_wasm_exec_process_exec = restactd.host.wasm_exec -> restactd.host.process_exec "uses" "" "Minor"
-        r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
+        r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
@@ -419,6 +433,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         cli.core.context -> cli.core.output "uses"
         cli.core.host -> cli.core.discovery "uses"
         cli.core.host -> cli.core.problem "uses"
+        cli.core.http_verb -> cli.core.discovery "uses"
+        cli.core.http_verb -> cli.core.route "uses"
         cli.core.main -> cli.core.client "uses"
         cli.core.main -> cli.core.config "uses"
         cli.core.main -> cli.core.exit "uses"
@@ -503,6 +519,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostComponents" {
             include restactd.host.ancestry_guard
             include restactd.host.app_state
+            include restactd.host.auth
             include restactd.host.budget
             include restactd.host.cli
             include restactd.host.datadir_lock
@@ -514,6 +531,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
+            include restactd.host.quota
             include restactd.host.registrations
             include restactd.host.registry
             include restactd.host.server
@@ -571,29 +589,44 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostExecutionEngine" {
             include restactd.host.ancestry_guard
+            include restactd.host.auth
             include restactd.host.budget
             include restactd.host.egress
             include restactd.host.executors
             include restactd.host.http_verb
             include restactd.host.policy
             include restactd.host.process_exec
+            include restactd.host.quota
             include restactd.host.registrations
             include restactd.host.registry
             include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
+            exclude r_ancestry_guard_auth
             exclude r_ancestry_guard_store
+            exclude r_budget_auth
             exclude r_budget_store
+            exclude r_egress_auth
             exclude r_egress_store
+            exclude r_executors_auth
             exclude r_executors_policy
+            exclude r_executors_quota
             exclude r_executors_registry
             exclude r_executors_store
+            exclude r_http_verb_quota
+            exclude r_policy_auth
+            exclude r_process_exec_auth
             exclude r_process_exec_executors
+            exclude r_process_exec_http_verb
             exclude r_process_exec_policy
             exclude r_process_exec_registry
+            exclude r_quota_http_verb
+            exclude r_quota_wasm_exec
+            exclude r_registrations_auth
             exclude r_registrations_policy
             exclude r_registrations_telemetry
             exclude r_registry_policy
+            exclude r_telemetry_auth
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
@@ -612,10 +645,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_cli_pg
             exclude r_cli_wasm_exec
             exclude r_grants_auth
+            exclude r_pg_auth
             exclude r_pg_wasm_exec
             exclude r_registrations_auth
             exclude r_registrations_policy
-            exclude r_wasm_exec_auth
             autoLayout lr
         }
         component restactd.host "HostExecutorBackends" {
@@ -701,6 +734,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.request
             include restactd.host.runner_pin
             include restactd.host.secrets
+            include restactd.host.wasm_exec
+            exclude r_quota_wasm_exec
+            exclude r_reown_wasm_exec
+            exclude r_wasm_exec_page_token
+            exclude r_wasm_exec_reown
+            exclude r_wasm_exec_request
             autoLayout tb
         }
         component restactd.host "HostSupport4" {

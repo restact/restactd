@@ -362,6 +362,21 @@ pub(crate) fn body_budget_full_problem() -> Response {
     resp
 }
 
+/// The anonymous share of the request-body budget is full: 429 `quota` + `Retry-After`, nothing was
+/// done (ADR-0170 D7). A `429` rather than `503`, so a proxy that ejects on `5xx` keeps the node.
+pub(crate) fn anonymous_body_share_full_problem() -> Response {
+    anonymous_share_problem("the server's buffer for request bodies from unauthenticated callers is full; retry later")
+}
+
+/// The anonymous share of in-flight requests is full (ADR-0170 D7).
+pub(crate) fn anonymous_slots_full_problem() -> Response {
+    anonymous_share_problem("too many requests from unauthenticated callers are in progress; retry later")
+}
+
+fn anonymous_share_problem(detail: &str) -> Response {
+    problem(StatusCode::TOO_MANY_REQUESTS, "quota", detail.to_string(), "")
+}
+
 /// A source validation that hit the operator's window (restact#491, ADR-0123): 503
 /// `unavailable` + `Retry-After`. Not a verdict on the source, and nothing was stored.
 pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
@@ -787,7 +802,7 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false };
+        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false, webhook_account: false };
         let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
         assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
@@ -855,7 +870,7 @@ mod tests {
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
         assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
         // Every variant the host mints on its own lands in the vocabulary.
-        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false };
+        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false, webhook_account: false };
         for e in [
             InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
             InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,

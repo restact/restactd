@@ -12,8 +12,12 @@ summary: >-
 **Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
 D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
 Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and
-"The cost of a check" on 2026-11-11 (a per-node byte budget). **Feature tokens:** `verb-http-handler`,
-`webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
+"The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on
+2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots
+until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
+ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
+pays no storage. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
 `verify` from a verb that runs as its owner (D22), on the release gate (D2) and on the board's open
@@ -504,14 +508,14 @@ Several of the draft's rules meet the engine as it stands:
     webhook account of an owner, and it becomes the U+0001 string only at the quota-key and storage
     boundary. A sentinel string passed beside principal labels would invite a later path, such as a
     log line, a registrant field or an idempotency key, to treat it as a principal.
-  - **Billing.** The cost account travels in `HttpEntry` and `WireRequest.cost_account`, and the
-    tree's quota checks and debits use it in place of the principal's label (D8). It pays for fuel
-    and calls; egress calls, bytes and wall time; the guest-log bucket; the in-flight slot; and
-    blob-storage bytes. The blob meter only adds (it counts bytes written on a node since boot and
-    never credits a delete), so moving that debit can't make the ledger drift.
-    - The object count stays with the object's `$owner` (ADR-0129), so a receiver that runs as the
-      caller creates objects counted against `anonymous`. Receivers that store data should run as
-      their owner, and D22 warns when one does not.
+  - **Billing.** The cost account travels in `HttpEntry` and `WireHttpEntry.cost_account` (reached as
+    `WireRequest.http_entry`), and the tree's quota checks and debits use it in place of the
+    principal's label (D8). It pays for fuel
+    and calls; egress calls, bytes and wall time; the guest-log bucket; and the in-flight slot.
+    - Storage stays with the object's `$owner`: the object count (ADR-0129) and the blob bytes held
+      (ADR-0152). A receiver that runs as the caller creates objects and bytes counted against
+      `anonymous`. Receivers that store data should run as their owner, and D22 warns when one
+      does not.
     - A `429` for a delivery names "the owner's webhook account", so the owner knows which tally to
       look at.
   - **Reactions.** What a delivery's writes or events fire bills its registrant (ADR-0039,
@@ -765,8 +769,9 @@ Several of the draft's rules meet the engine as it stands:
   different timeouts disagree, and on Mem and Fs a lapse could free an identity whose verb commits.
 - **Answer a lost fence with `503`.** That is simple, but the identity's real state is known, and a
   sender gets a truthful `409` or the `200` replay instead of a retry.
-- **Bill a delivery's blob bytes to the frame principal.** Third-party writes would then draw on the
-  owner's own storage tally or the shared anonymous one; moving the debit costs nothing.
+- **Bill a delivery's blob bytes to the webhook account.** That keeps a sender's writes off the
+  owner's storage, but ADR-0152 holds bytes against the object's `$owner` with no per-writer meter,
+  so the account would need a meter of its own that a delete never credits.
 - **Bill an owner's hooks fired by a delivery to the webhook account.** That keeps every cost a
   sender causes on the draft's account, but it contradicts the core's registrant billing; the
   draft's promise is scoped to the delivery's own tree instead (D20).
@@ -861,7 +866,8 @@ Several of the draft's rules meet the engine as it stands:
   human-mode deploy prints the host's `warnings` to stderr. `restact call` exits 0 on a `201`,
   `302` or `303` with a `Location`, which it prints to stderr (`--json` includes it), and takes a
   repeatable `--header`, refused locally with the declared list when discovery lists the verb. It
-  decides whose error it is by the bridge's test.
+  decides whose error it is by the bridge's test, and counts a `302` or `303` as success only from
+  an HTTP verb whose kind and redirect grant admit it, as the HTTP Verbs draft's Status table does.
 - **`plugins/` skills.** The deploy cheat-sheets, the script contract and the authoring guide gain
   an HTTP section, and a cheat-sheet covers `verifiers`. The `deploy_verb` description lists the
   new parameters. The deploy cheat-sheets name the `runs_as` rule for `verify=none`. The webhook
@@ -932,9 +938,8 @@ Several of the draft's rules meet the engine as it stands:
 - **Several nodes.** All nodes on one store must run identical `RESTACT_VERB_HTTP_*` and
   `RESTACT_WEBHOOK_*` values; the stamped `requires` makes a lagging node fail closed. The in-flight
   slot and the MAC permits are per node, so N nodes admit N times the cap. PostgreSQL's per-owner
-  count can overshoot between its 10-second refreshes. Nodes need NTP. Under process isolation with
-  `RESTACT_QUOTA_STORAGE_BYTES` set, a receiver's binary writes are refused, as any isolated verb's
-  are. `docs/configuration.md` has a row; a follow-up adds a discovery hash so a mismatch shows.
+  count can overshoot between its 10-second refreshes. Nodes need NTP. `docs/configuration.md` has a
+  row; a follow-up adds a discovery hash so a mismatch shows.
 - **Whose error it is, in the bridge.** A `400` that axum or hyper answers itself, with no
   problem body, to a request for a verb that declares `text/plain` passes the bridge's test and is
   shown as the verb's own.

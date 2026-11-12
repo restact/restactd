@@ -449,3 +449,28 @@ fn rxs_builder_entry_errors_name_the_builder_method() {
     assert!(l.contains("an oidc credential"), "{l}");
     assert!(SubjectRules::refusal_log("trusted-header", SubjectRefusal::Colon).contains("a trusted-header credential"));
 }
+
+// ---- a subject can never be a webhook account key (ADR-0161 D20) ----------------------------------
+
+/// The webhook account's key begins with U+0001. Every identity path refuses a control character in a
+/// subject, so no credential yields a principal whose label equals a webhook account's key. A header
+/// value can not even carry the byte, so the trusted-header path is pinned by the classifier it uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_identity_path_admits_a_subject_equal_to_a_webhook_account_key() {
+    let key = crate::http_verb::webhook::account::CostAccount::webhook("alice").quota_key();
+    assert!(key.starts_with('\u{1}'), "the key starts with a control character: {key:?}");
+    let r = rules("", "");
+    for mechanism in ["hs256", "oidc", "trusted-header"] {
+        assert_eq!(r.classify(&key, mechanism, true), Some(SubjectRefusal::ControlCharacter), "{mechanism}: refused as a control character");
+        assert_eq!(r.classify("\u{1}", mechanism, true), Some(SubjectRefusal::ControlCharacter), "{mechanism}: the prefix byte alone");
+    }
+    let oidc = OidcKey::generate();
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), cfg(Some(&oidc), "", ""));
+        assert_probe_refused(&st, Some(&token(&key)), &[], &format!("[{n}] hs256 webhook key")).await;
+        oidc_refused(&st, &oidc, &key, n).await;
+        // Control: the owner's own subject, which the key embeds, is an ordinary principal.
+        assert_probe_served(&st, Some(&token("alice")), &[], "alice", &format!("[{n}] hs256 alice")).await;
+    }
+}

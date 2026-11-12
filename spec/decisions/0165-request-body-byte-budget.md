@@ -18,6 +18,12 @@ of request bodies the host has buffered, and the silent fallback of three limit 
 value. **No `wit/`, x-restact schema, registry, draft or discovery change.** `unavailable` is a
 registered code with this meaning.
 
+**Amended by ADR-0170 (2026-11-12).** The anonymous share this ADR left for later now exists: under
+authentication, anonymous requests hold at most a share of the budget (half by default) and are refused `429`
+`quota` past it. The alternative "A per-principal or anonymous share" below is split accordingly: the anonymous
+half is ADR-0170, the per-principal half is still open, and the first residual bullet holds for authenticated
+callers only.
+
 ## Context
 
 Every `/v1` handler takes its body as an axum `Bytes` extractor, so the whole body is buffered before
@@ -163,7 +169,7 @@ and error-code docs and the `plugins/` cheat-sheets carry the new variable and t
   64 wasm slots at 12 MiB already exceed the budget.
 - Memory outside the count: the transient copy when axum joins several frames (a body's peak is briefly
   about twice its charge), handler copies, worker and guest memory, and hyper's per-connection read
-  buffers times a connection count nothing caps.
+  buffers times a connection count (ADR-0166 caps the count and the head size).
 - A synchronous verb that outlives its request, through the outer 504 or a client disconnect, returns
   its charge when the handler future drops, yet its `spawn_blocking` closure still holds a copy of the
   input. That memory is bounded by `RESTACT_MAX_WASM_INFLIGHT` and the per-principal caps, and in number

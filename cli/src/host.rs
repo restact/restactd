@@ -144,6 +144,10 @@ fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
+/// Below the host's 75 s keep-alive idle close and an AWS ALB's 60 s client idle timeout, so a
+/// pooled connection is dropped before the other side can close it under a reused request.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// Builds a client from `b`, with its own preconfigured rustls config (see [`client_tls_config`]).
 /// TLS options already set on `b` (`min_tls_version`, `tls_sni`, `add_root_certificate`, `danger_*`)
 /// are ignored: the client always uses that preconfigured config.
@@ -160,16 +164,19 @@ pub fn build_client(b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<re
         }
     };
     let tls = client_tls_config(https).map_err(fail)?;
-    b.tls_backend_preconfigured(tls).build().map_err(|e| {
-        let mut chain = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        while let Some(s) = src {
-            chain.push_str(": ");
-            chain.push_str(&s.to_string());
-            src = s.source();
-        }
-        fail(chain)
-    })
+    b.pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .tls_backend_preconfigured(tls)
+        .build()
+        .map_err(|e| {
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(": ");
+                chain.push_str(&s.to_string());
+                src = s.source();
+            }
+            fail(chain)
+        })
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error

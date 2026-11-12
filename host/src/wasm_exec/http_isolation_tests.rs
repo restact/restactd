@@ -17,6 +17,7 @@ use super::*;
 use crate::executors::Executor;
 use crate::http_verb::frame::HttpOutcome;
 use crate::http_verb::frame_tests::entry;
+use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::{HttpDecl, Redirects};
 use crate::store::{Attrs, FsStore, Store};
 use serde_json::{json, Value};
@@ -45,13 +46,13 @@ fn probe_bytes() -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Be {
+pub(crate) enum Be {
     InProc,
     Proc,
 }
 
 /// A wrapper that runs the built host as a worker with `level`, after waiting for `go` when held.
-fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url: Option<&str>) -> PathBuf {
+pub(super) fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let host = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
     let wait = hold
@@ -70,7 +71,7 @@ fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url: Option<&s
 
 /// The rendezvous with a worker the wrapper holds before it starts.
 #[derive(Clone)]
-struct Hold {
+pub(super) struct Hold {
     started: PathBuf,
     go: PathBuf,
 }
@@ -94,6 +95,13 @@ impl Hold {
     }
 }
 
+/// What a cell changes about the rig's executor and store.
+#[derive(Default)]
+pub(crate) struct Tune {
+    pub(crate) quotas: Option<Arc<crate::quota::Quotas>>,
+    pub(crate) storage_cap: Option<u64>,
+}
+
 #[allow(dead_code)]
 pub(crate) struct Rig {
     be: Be,
@@ -108,30 +116,36 @@ pub(crate) struct Rig {
 
 impl Rig {
     fn new(be: Be, level: &str) -> Rig {
-        Self::build(be, level, false, None, None, None)
+        Self::build(be, level, false, None, None, None, &Tune::default())
     }
 
     fn held(be: Be, level: &str) -> Rig {
-        Self::build(be, level, true, None, None, None)
+        Self::build(be, level, true, None, None, None, &Tune::default())
     }
 
     /// `stub`: a shell snippet that stands in for the worker (it ignores stdin and prints a reply).
     fn stubbed(reply: &Value) -> Rig {
-        Self::build(Be::Proc, "conditional", false, Some(reply.to_string()), Some(1), None)
+        Self::build(Be::Proc, "conditional", false, Some(reply.to_string()), Some(1), None, &Tune::default())
     }
 
     /// A held process rig over a PostgreSQL store; `url` is what the worker connects to.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))] // the PostgreSQL cell builds it
     pub(crate) fn held_on_pg(store: Arc<dyn Store>, url: &str) -> Rig {
-        Self::build(Be::Proc, "conditional", true, None, None, Some((store, url.to_string())))
+        Self::build(Be::Proc, "conditional", true, None, None, Some((store, url.to_string())), &Tune::default())
     }
 
-    fn build(be: Be, level: &str, hold: bool, stub: Option<String>, calls_cap: Option<u64>, pg: Option<(Arc<dyn Store>, String)>) -> Rig {
+    /// A rig whose executor is tuned before it starts (its quota ledger, say) over a store holding `tune`'s storage cap.
+    pub(crate) fn tuned(be: Be, level: &str, tune: &Tune) -> Rig {
+        Self::build(be, level, false, None, None, None, tune)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(be: Be, level: &str, hold: bool, stub: Option<String>, calls_cap: Option<u64>, pg: Option<(Arc<dyn Store>, String)>, tune: &Tune) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let pg_url = pg.as_ref().map(|p| p.1.clone());
         let store: Arc<dyn Store> = match pg {
             Some((s, _)) => s,
-            None => Arc::new(FsStore::open(dir.path()).expect("store")),
+            None => Arc::new(FsStore::open_with_caps(dir.path(), None, tune.storage_cap).expect("store")),
         };
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let bytes = probe_bytes();
@@ -141,6 +155,9 @@ impl Rig {
         inner.set_atomic_invocation(level == "atomic-invocation");
         if calls_cap.is_some() {
             inner.set_quotas(None, calls_cap);
+        }
+        if let Some(q) = &tune.quotas {
+            inner.ctx.quotas = q.clone();
         }
         let bus = inner.event_bus();
         let quotas = inner.ctx.quotas.clone();
@@ -196,9 +213,14 @@ impl Rig {
 
     /// An `onChange` hook on `object`: `bytes` is a component importing `imports`.
     fn put_hook(&self, object: &str, bytes: &[u8], imports: &[&str]) {
+        self.put_hook_as(object, bytes, imports, "alice");
+    }
+
+    /// As [`Self::put_hook`], registered by `owner`.
+    fn put_hook_as(&self, object: &str, bytes: &[u8], imports: &[&str], owner: &str) {
         let sha = crate::store::sha256_hex(bytes);
         self.store.put_blob(&sha, bytes).expect("hook blob");
-        self.put_record(&format!("{object}:onChange"), "action", &sha, imports, None, &[], json!({}));
+        self.put_record(&format!("{object}:onChange"), "action", &sha, imports, None, &[], json!({"owner": owner}));
     }
 
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -244,7 +266,7 @@ fn edge_ctx(origins: &[&str]) -> Arc<crate::request::RequestContext> {
 }
 
 fn decl() -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None }
+    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
 }
 
 fn backends() -> [Be; 2] {
@@ -712,15 +734,19 @@ fn a_forged_worker_answer_is_turned_into_a_500_invalid_verb_response() {
 #[test]
 fn a_forged_account_mark_or_status_in_the_reply_changes_nothing() {
     let reply = forged(
-        json!({"status": 201, "headers": [], "content_type": null, "cost_account": "evil", "mark": "forged"}),
-        json!({"status": 418, "cost_account": "evil", "mark": "forged", "http_entry": {"cost_account": "evil", "mark": "forged"}}),
+        json!({"status": 201, "headers": [], "content_type": null, "cost_account": {"Webhook": "mallory"}, "mark": "forged"}),
+        json!({"status": 418, "cost_account": {"Principal": "mallory"}, "mark": "forged", "http_entry": {"cost_account": {"Webhook": "mallory"}, "mark": "forged"}}),
     );
     let (r, w) = forged_rig(&reply);
     assert!(r.quotas.exceeded("acct-x").is_none() && r.quotas.exceeded("evil").is_none(), "control: nothing is debited yet");
-    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_cost_account("acct-x")).expect("runs");
+    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_account(CostAccount::principal("acct-x"))).expect("runs");
     assert!(r.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(r.quotas.exceeded("evil").is_none(), "the forged account was never billed");
     assert_eq!(o.status, 201, "the status is http.status, not the top-level 418");
+    let none = (0, 0);
+    assert_eq!(r.quotas.account_usage(&CostAccount::webhook("mallory")), none, "a typed webhook forge bills nothing");
+    assert_eq!(r.quotas.account_usage(&CostAccount::principal("mallory")), none, "a typed principal forge bills nothing");
+    assert_eq!(r.quotas.account_egress_usage(&CostAccount::webhook("mallory")), (0, 0, 0), "nor does it tally egress");
 }
 
 /// The parent publishes the worker's events only when the re-validated status is below 400.
@@ -781,3 +807,103 @@ fn listed_redirect_origins_hold_under_isolation() {
         assert_eq!(served(e).1, "invalid-verb-response", "[{be:?}] none listed");
     }
 }
+
+/// The server's request-header configuration with the default ceiling, as the switch alone gives it.
+fn header_cfg(deny_identity: &[crate::http_verb::IdentityHeader], extra_ceiling: &[&str]) -> crate::http_verb::HttpVerbsConfig {
+    let v = crate::http_verb::EnvValues { handlers: Some("on"), ..Default::default() };
+    let mut cfg = crate::http_verb::config_from_values(&v).expect("config").expect("the switch is on");
+    Arc::make_mut(&mut cfg.ceiling).extend(extra_ceiling.iter().map(|s| s.to_string()));
+    cfg.deny = Arc::new(crate::http_verb::fixed_deny(deny_identity));
+    cfg
+}
+
+/// A stored record naming a denied field is refused `501` by the parent before any worker runs (the stub worker
+/// would answer something else), on both backends, and the detail names neither the field nor its value
+/// (ADR-0161 D12, D13).
+#[test]
+fn a_stored_cookie_is_501_from_the_parent_under_isolation() {
+    for be in backends() {
+        let r = if be == Be::Proc { Rig::stubbed(&json!({})) } else { Rig::new(be, "conditional") };
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["cookie".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("cookie", "session=s3cr3t".parse().unwrap());
+        let e = entry("POST").with_request(&raw, &header_cfg(&[], &[]));
+        let err = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e).expect_err("refused");
+        let (status, code, detail, _) = served(err);
+        assert_eq!((status, code.as_str()), (501, "unsupported-feature"), "[{be:?}] {detail}");
+        assert!(!detail.to_ascii_lowercase().contains("cookie") && !detail.contains("s3cr3t"), "[{be:?}] {detail}");
+    }
+}
+
+/// The same for the OIDC token header: the deny holds it, so a record naming it never reaches a worker with the token.
+#[test]
+fn a_stored_oidc_token_header_is_501_from_the_parent_under_isolation() {
+    for be in backends() {
+        let r = if be == Be::Proc { Rig::stubbed(&json!({})) } else { Rig::new(be, "conditional") };
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["x-id-token".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-id-token", "eyJ.tok.en".parse().unwrap());
+        let idh = [crate::http_verb::IdentityHeader { name: "X-Id-Token".into(), source: "RESTACT_OIDC_JWT_HEADER" }];
+        let e = entry("POST").with_request(&raw, &header_cfg(&idh, &["x-id-token"]));
+        let err = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e).expect_err("refused");
+        let (status, code, detail, _) = served(err);
+        assert_eq!((status, code.as_str()), (501, "unsupported-feature"), "[{be:?}] {detail}");
+        assert!(!detail.to_ascii_lowercase().contains("x-id-token") && !detail.contains("eyJ"), "[{be:?}] {detail}");
+    }
+}
+
+/// The declared fields are selected only for a caller the verb's execute policy admits, on both backends: a
+/// caller the policy refuses is answered `403` or `401` and learns nothing of what the verb declares, neither
+/// from a `501` for a name the ceiling dropped nor from a `400` for a malformed value. The owner, sent the same
+/// request, gets the `501` and the `400`, so the refusals are reachable. Kills: extraction that ignores the
+/// execute decision, in either backend.
+#[test]
+fn a_refused_caller_learns_no_declaration_from_a_501_or_a_400_on_both_backends() {
+    let anon = Principal::default();
+    for be in backends() {
+        let r = Rig::new(be, "conditional");
+        let call = |route: &str, who: &Principal, raw: &axum::http::HeaderMap| {
+            let e = entry("POST").with_request(raw, &header_cfg(&[], &["x-github-event"]));
+            r.exec.invoke_http(route, None, who, serde_json::to_vec(&[body("x")]).unwrap(), e)
+        };
+        // A name the ceiling does not hold.
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["x-custom".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-custom", "v".parse().unwrap());
+        let (st, code, _, _) = served(call(&w.route, &who("alice"), &raw).expect_err("the owner is refused the name"));
+        assert_eq!((st, code.as_str()), (501, "unsupported-feature"), "[{be:?}] owner control");
+        for (label, p) in [("bob", who("bob")), ("anonymous", anon.clone())] {
+            let (st, code, detail, _) = served(call(&w.route, &p, &raw).expect_err("refused"));
+            assert!(st == 401 || st == 403, "[{be:?}] {label}: {st} {code} {detail}");
+            assert!(!detail.to_ascii_lowercase().contains("x-custom"), "[{be:?}] {label}: {detail}");
+        }
+        // A value outside visible ASCII on a field the ceiling holds.
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["x-github-event".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-github-event", axum::http::HeaderValue::from_bytes(b"a\x80b").unwrap());
+        let (st, _, _, _) = served(call(&w.route, &who("alice"), &raw).expect_err("the owner's malformed value"));
+        assert_eq!(st, 400, "[{be:?}] owner control");
+        let (st, code, detail, _) = served(call(&w.route, &who("bob"), &raw).expect_err("refused"));
+        assert_eq!(st, 403, "[{be:?}] bob: {code} {detail}");
+    }
+}
+
+/// An over-quota caller who sends a malformed declared field is answered `429`, as in process: the quota check
+/// runs before the extraction's `400`. The stub rig's call cap is one, spent by the first call.
+/// Kills: extraction answered ahead of the parent's quota check.
+#[test]
+fn an_over_quota_caller_gets_429_before_a_400_under_isolation() {
+    let r = Rig::stubbed(&json!({}));
+    let w = world(&r, Some(HttpDecl { request_headers: vec!["x-github-event".into()], ..decl() }), &[]);
+    let cfg = header_cfg(&[], &["x-github-event"]);
+    let send = |v: &[u8]| {
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-github-event", axum::http::HeaderValue::from_bytes(v).unwrap());
+        r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_request(&raw, &cfg))
+    };
+    let _ = send(b"push");
+    let (st, code, detail, _) = served(send(b"a\x80b").expect_err("refused"));
+    assert_eq!((st, code.as_str()), (429, "quota"), "{detail}");
+}
+
+mod webhook_account;

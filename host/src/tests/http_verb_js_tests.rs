@@ -379,3 +379,82 @@ cell!(request_method_works_in_a_non_http_verb_and_header_names_the_declaration, 
     let o = get(&st, &tok, &route, &[]).await;
     assert!(o.text.contains("GET|"), "[{be}] {}", o.text);
 });
+
+cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
+    let q = "&request_headers=x-a";
+    let handle = "function handle(i){ return {body: request.method() + '|' + request.header('X-A')}; }";
+    let invoke = "function invoke(i){ return request.method() + '|' + request.header('x-a'); }";
+    for (label, src) in [("handle", handle), ("invoke", invoke)] {
+        let route = http_action(&st, &tok, q, src).await;
+        let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] {label}: {}", o.text);
+        assert!(o.text.contains("POST|alpha"), "[{be}] {label}: {}", o.text);
+    }
+    let route = http_function(&st, &tok, q, "function handle(i){ return {body: request.method() + '|' + request.header('x-a')}; }").await;
+    let o = get(&st, &tok, &route, &[("x-a", "beta")]).await;
+    assert!(o.text.contains("GET|beta"), "[{be}] function: {}", o.text);
+
+    // A declared header the request does not carry is none, not an error.
+    let src = "function handle(i){ return {body: 'v=' + String(request.header('x-a') == null)}; }";
+    let route = http_action(&st, &tok, q, src).await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert!(o.text.contains("v=true"), "[{be}] {}", o.text);
+
+    // An undeclared name is an error that names the declaration.
+    let src = "function handle(i){ try { request.header('x-b'); return {body: 'leaked'}; } catch (e) { return {body: String(e.message)}; } }";
+    let route = http_action(&st, &tok, q, src).await;
+    let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
+    assert!(o.text.contains("request_headers") && !o.text.contains("leaked") && !o.text.contains("nope"), "[{be}] {}", o.text);
+});
+
+// An error the script lets escape is a guest-raised `invalid-input`, which the host answers 422.
+cell!(an_escaped_request_header_error_answers_422_naming_the_declaration, |st, tok, be| {
+    let route = http_action(&st, &tok, "&request_headers=x-a", "function handle(i){ request.header('x-b'); return {body: 'unreached'}; }").await;
+    let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
+    assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
+    assert!(o.text.contains("request_headers") && !o.text.contains("unreached") && !o.text.contains("nope"), "[{be}] {}", o.text);
+});
+
+// A verb that is not an HTTP verb declares nothing: every name is the error, naming the call and `http=true`.
+cell!(request_header_in_a_non_http_verb_names_the_call_and_http_true, |st, tok, be| {
+    let src = "function invoke(i){ try { request.header('x-a'); } catch (e) { return String(e.message); } return 'no-error'; }";
+    let route = deploy(&st, &tok, "action", "", src, "t15n").await;
+    let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+    assert!(o.text.contains("request.header") && o.text.contains("http=true") && o.text.contains("request_headers"), "[{be}] {}", o.text);
+    assert!(!o.text.contains("alpha") && !o.text.contains("no-error"), "[{be}] {}", o.text);
+});
+
+// The control for the composition and hook cells: the root frame of the route entry reads the value.
+cell!(a_composed_child_declaring_the_same_name_reads_none_in_javascript, |st, tok, be| {
+    let q = "&request_headers=x-a";
+    let child_src = "function handle(i){ return {body: String(request.header('x-a'))}; } function invoke(i){ return String(request.header('x-a')); }";
+    let child = http_function(&st, &tok, q, child_src).await;
+    let parent_src = format!("function handle(i){{ return {{body: 'p=' + request.header('x-a') + ';c=' + compose('{child}', '')}}; }}");
+    let parent = http_action(&st, &tok, &format!("{q}&calls={child}"), &parent_src).await;
+    let o = post(&st, &tok, &parent, &[("x-a", "alpha")]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("p=alpha"), "[{be}] control: the root frame reads the value: {}", o.text);
+    let tail = o.text.split(";c=").nth(1).unwrap_or_else(|| panic!("[{be}] the child answered: {}", o.text));
+    assert!(tail.contains("null") && !tail.contains("alpha"), "[{be}] the composed child reads none: {}", o.text);
+});
+
+// A hook that a write in an HTTP verb fires sees the synthetic request, never the triggering one.
+cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
+    let root = uniq("t15h").replace('-', "");
+    let log = format!("{root}log");
+    let q = "&request_headers=x-a&object=allow&exec=public";
+    let hook = format!(
+        "function invoke(i){{ var v; try {{ v = String(request.header('x-a')); }} catch (e) {{ v = 'ERR'; }} obj.setAt('{log}', 'seen', v); return 'ok'; }}"
+    );
+    let hq = format!("verb={root}/%7Bid%7D:onCreate&kind=action&lang=text/javascript&http=true{q}&wall_ms=30000");
+    let r = send(&st, "POST", &format!("/v1/modules?{hq}"), &tok, "text/javascript", hook.into_bytes(), &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the hook: {}", r.text);
+    let src = format!("function handle(i){{ obj.setAt('{root}/w1', 'k', 'v'); return {{body: 'self=' + request.header('x-a')}}; }}");
+    let route = http_action(&st, &tok, q, &src).await;
+    let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+    assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+    assert!(o.text.contains("self=alpha"), "[{be}] control: the verb itself reads the value: {}", o.text);
+    let l = send(&st, "GET", &format!("/v1/{log}"), &tok, "application/json", Vec::new(), &[]).await;
+    assert_eq!(l.status, StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired): {}", l.text);
+    assert!(l.text.contains("null") && !l.text.contains("alpha") && !l.text.contains("ERR"), "[{be}] the hook read none: {}", l.text);
+});
