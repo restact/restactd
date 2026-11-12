@@ -1540,6 +1540,57 @@ mod tests {
         assert!(e.contains("compiles 4 ") && e.contains("limit is 3") && e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{e}");
     }
 
+    /// A deep chain of wide tuples with many type declarations over its top: every declaration walks the whole
+    /// chain, and each node pushes all of its (duplicate) edges. 105 levels of 10,000 edges is the type limit's
+    /// worst case for one walk.
+    fn wide_chain_with_declarations(depth: usize, width: usize, declarations: usize) -> Vec<u8> {
+        let mut w = String::from("(component\n(type $t0 (tuple u32))\n");
+        for k in 1..=depth {
+            w += &format!("(type $t{k} (tuple");
+            for _ in 0..width {
+                w += &format!(" $t{}", k - 1);
+            }
+            w += "))\n";
+        }
+        for _ in 0..declarations {
+            w += &format!("(type (list $t{depth}))\n");
+        }
+        w += ")";
+        wat::parse_str(&w).expect("wat")
+    }
+
+    /// Runs `f` on its own thread and fails the test, rather than hanging it, if it has not finished in `wait`.
+    fn within<T: Send + 'static>(wait: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> (T, std::time::Duration) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let out = f();
+            let _ = tx.send((out, start.elapsed()));
+        });
+        rx.recv_timeout(wait).unwrap_or_else(|_| panic!("did not finish within {wait:?}: the type walk is not bounded by its step budget"))
+    }
+
+    /// The step budget bounds the walk's CPU: pushing an edge costs a step whether or not its target was
+    /// seen. Unfixed, this 1.5 MB upload holds a thread for about 50 s before the budget runs out.
+    #[test]
+    fn the_type_walk_over_wide_tuples_is_bounded_by_its_step_budget() {
+        let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
+        assert!(wasm.len() > 1_000_000 && wasm.len() < 2_000_000, "the fixture is the 1.5 MB shape: {} bytes", wasm.len());
+        let (_, took) = within(std::time::Duration::from_secs(5), move || count_functions_within(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS));
+        assert!(took < std::time::Duration::from_secs(1), "the counter walked for {took:?}");
+    }
+
+    /// The same upload is refused end to end, and quickly: the counter's walk no longer decides how long the
+    /// refusal takes.
+    #[test]
+    fn the_wide_tuple_chain_is_refused_at_deploy_within_the_budget() {
+        let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
+        let exec = std::sync::Arc::new(WasmtimeExecutor::new(std::sync::Arc::new(crate::store::MemStore::new())).expect("executor"));
+        let (res, took) = within(std::time::Duration::from_secs(8), move || exec.compile_code(&wasm).map(|_| ()).map_err(|e| e.to_string()));
+        assert!(res.is_err(), "the upload must be refused");
+        assert!(took < std::time::Duration::from_secs(3), "the refusal took {took:?}");
+    }
+
     /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
     /// reservation (restact#828).
     #[test]
