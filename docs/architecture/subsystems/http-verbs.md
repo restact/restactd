@@ -314,14 +314,15 @@ wrapped backend to both the engine and `AppState`; `AppState.webhook_keys` holds
 secrets mount).
 
 - A key serves for 30 seconds. A failed or empty resolve is remembered for 5 seconds, for every owner.
-- A signature mismatch on a key at least 5 seconds old may force one refresh. A refresh whose resolve fails
-  answers a mismatch and spends the same 5-second window, so a down backend costs one call per reference per
+- A signature mismatch on a key more than 5 seconds old may force one refresh. A refresh whose resolve fails
+  answers a mismatch and spends the same 5-second window as a failed lookup (one memory covers both), so a down backend costs one call per reference per
   window; the cached key keeps serving until its 30 seconds run out.
-- Resolves are single-flight per reference, run on the blocking pool detached from the request (a dropped
+- A lookup or refresh that starts after a write to the reference never joins a resolve that began before it
+  (that resolve's waiters go round again). Resolves are single-flight per reference, run on the blocking pool detached from the request (a dropped
   request leaves its permit with the resolve and still fills the cache), take one of four host-wide permits,
-  and at most one is in flight per owner. A second reference of a busy owner and a refresh without a free
+  and at most one is in flight per owner. A second reference of a busy owner and a refresh whose owner already has a resolve in flight or that finds no free
   permit are refused at once as rate-limited; a lookup from another owner waits for a permit.
 - Invalidation: `secrets::InvalidatingBackend` drops the reference's entry (key and remembered failure, and
   marks a resolve in flight so its result is not cached) after every `put` and `delete` through the wrapped
   backend. The mount's data-plane writes are the only writers in the server process. A write made in another
-  process is covered by the 30-second lifetime. A once-a-minute task sweeps expired entries.
+  process is covered by the 30-second lifetime. An expired entry is dropped when a lookup meets it, and a once-a-minute task sweeps the rest.

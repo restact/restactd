@@ -3,7 +3,6 @@
 //! may force one refresh per reference per 5 s. Resolves run on the blocking pool, detached from the
 //! caller's future, under a four-permit bound and at most one in flight per owner, so a flood of
 //! unauthenticated deliveries cannot drive unbounded backend calls.
-#![allow(dead_code)] // the webhook verifier is the consumer; the boot wiring and cells exercise it.
 
 use crate::quota::{InstantClock, QuotaClock};
 use crate::secrets::{InvalidatingBackend, SecretValue, SecretsBackend};
@@ -70,13 +69,23 @@ enum Entry {
     Negative { at: Instant },
 }
 
-/// `None` while the resolve runs; `Some(None)` when it failed or came back empty.
-type FlightRx = watch::Receiver<Option<Option<ResolvedKey>>>;
+/// How a flight ended, as its waiters see it.
+#[derive(Clone)]
+enum Verdict {
+    Key(ResolvedKey),
+    /// The resolve failed or came back empty.
+    Failed,
+    /// A write to the reference landed while it ran: the value predates the write, so every waiter
+    /// goes round again.
+    Retry,
+}
+
+/// `None` while the resolve runs.
+type FlightRx = watch::Receiver<Option<Verdict>>;
 
 struct Flight {
     rx: FlightRx,
-    /// A write to the reference landed while the resolve ran: the result is served to its waiters
-    /// but not cached.
+    /// A write to the reference landed while the resolve ran: nothing it read is cached or served.
     poisoned: bool,
 }
 
@@ -120,14 +129,16 @@ fn age(now: Instant, then: Instant) -> Duration {
 impl Inner {
     /// Records a finished resolve and wakes its waiters. Runs on the blocking thread before the permit
     /// is released, so the permit count and the owner slot free together.
-    fn finish(&self, reference: &str, owner: OwnerTag, kind: Kind, key: Option<Arc<SecretValue>>, tx: &watch::Sender<Option<Option<ResolvedKey>>>) {
-        let resolved = {
+    fn finish(&self, reference: &str, owner: OwnerTag, kind: Kind, key: Option<Arc<SecretValue>>, tx: &watch::Sender<Option<Verdict>>) {
+        let verdict = {
             let mut st = self.st.lock_safe();
             let now = self.clock.now();
             let poisoned = st.flights.remove(reference).is_some_and(|f| f.poisoned);
             st.owners.remove(&owner);
             let resolved = key.map(|key| ResolvedKey { key, resolved_at: now });
-            if !poisoned {
+            if poisoned {
+                Verdict::Retry
+            } else {
                 match (&resolved, kind) {
                     (Some(r), _) => {
                         st.refresh_failed.remove(reference);
@@ -140,10 +151,10 @@ impl Inner {
                         st.refresh_failed.insert(reference.to_string(), now);
                     }
                 }
+                resolved.map_or(Verdict::Failed, Verdict::Key)
             }
-            resolved
         };
-        let _ = tx.send(Some(resolved));
+        let _ = tx.send(Some(verdict));
     }
 }
 
@@ -184,10 +195,10 @@ fn start_flight(inner: &Arc<Inner>, st: &mut State, owner: OwnerTag, reference: 
     rx
 }
 
-async fn wait(mut rx: FlightRx) -> Option<ResolvedKey> {
+async fn wait(mut rx: FlightRx) -> Verdict {
     match rx.wait_for(|v| v.is_some()).await {
-        Ok(v) => v.clone().flatten(),
-        Err(_) => None,
+        Ok(v) => v.clone().unwrap_or(Verdict::Failed),
+        Err(_) => Verdict::Failed,
     }
 }
 
@@ -199,56 +210,71 @@ impl KeyCache {
     /// The key for `reference`, from the cache or one single-flight resolve. A miss from an owner that
     /// already has a different resolve in flight is refused at once; a miss otherwise waits for a permit.
     pub(crate) async fn lookup(&self, owner: OwnerTag, reference: &str) -> Result<ResolvedKey, KeyRefusal> {
-        let rx = {
-            let mut st = self.inner.st.lock_safe();
-            let now = self.inner.clock.now();
-            match st.entries.get(reference) {
-                Some(Entry::Key(k)) if age(now, k.resolved_at) < KEY_TTL => return Ok(k.clone()),
-                Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => return Err(KeyRefusal::SecretUnavailable),
-                _ => {}
+        loop {
+            let rx = {
+                let mut st = self.inner.st.lock_safe();
+                let now = self.inner.clock.now();
+                match st.entries.get(reference) {
+                    Some(Entry::Key(k)) if age(now, k.resolved_at) < KEY_TTL => return Ok(k.clone()),
+                    Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => return Err(KeyRefusal::SecretUnavailable),
+                    Some(_) => {
+                        st.entries.remove(reference);
+                    }
+                    None => {}
+                }
+                if st.refresh_failed.get(reference).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
+                    return Err(KeyRefusal::SecretUnavailable);
+                }
+                if let Some(f) = st.flights.get(reference) {
+                    f.rx.clone()
+                } else if st.owners.contains(&owner) {
+                    return Err(KeyRefusal::RateLimited);
+                } else {
+                    start_flight(&self.inner, &mut st, owner, reference, Kind::Lookup, None)
+                }
+            };
+            match wait(rx).await {
+                Verdict::Key(k) => return Ok(k),
+                Verdict::Failed => return Err(KeyRefusal::SecretUnavailable),
+                Verdict::Retry => {}
             }
-            if let Some(f) = st.flights.get(reference) {
-                f.rx.clone()
-            } else if st.owners.contains(&owner) {
-                return Err(KeyRefusal::RateLimited);
-            } else {
-                start_flight(&self.inner, &mut st, owner, reference, Kind::Lookup, None)
-            }
-        };
-        wait(rx).await.ok_or(KeyRefusal::SecretUnavailable)
+        }
     }
 
     /// One forced re-resolve after a signature mismatch on the key resolved at `stale_resolved_at`.
     /// A key under 5 s old is final (no call); a refresh takes a permit without waiting.
     pub(crate) async fn refresh(&self, owner: OwnerTag, reference: &str, stale_resolved_at: Instant) -> RefreshOutcome {
-        let rx = {
-            let mut st = self.inner.st.lock_safe();
-            let now = self.inner.clock.now();
-            if let Some(Entry::Key(k)) = st.entries.get(reference) {
-                if k.resolved_at > stale_resolved_at && age(now, k.resolved_at) < KEY_TTL {
-                    return RefreshOutcome::Refreshed(k.clone());
+        loop {
+            let rx = {
+                let mut st = self.inner.st.lock_safe();
+                let now = self.inner.clock.now();
+                match st.entries.get(reference) {
+                    Some(Entry::Key(k)) if k.resolved_at > stale_resolved_at && age(now, k.resolved_at) < KEY_TTL => return RefreshOutcome::Refreshed(k.clone()),
+                    Some(Entry::Negative { at }) if age(now, *at) < NEGATIVE_TTL => return RefreshOutcome::Mismatch,
+                    _ => {}
                 }
-            }
-            if age(now, stale_resolved_at) <= NEGATIVE_TTL {
-                return RefreshOutcome::Mismatch;
-            }
-            if st.refresh_failed.get(reference).is_some_and(|at| age(now, *at) <= NEGATIVE_TTL) {
-                return RefreshOutcome::Mismatch;
-            }
-            if let Some(f) = st.flights.get(reference) {
-                f.rx.clone()
-            } else if st.owners.contains(&owner) {
-                return RefreshOutcome::RateLimited;
-            } else {
-                let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
+                if age(now, stale_resolved_at) <= NEGATIVE_TTL {
+                    return RefreshOutcome::Mismatch;
+                }
+                if st.refresh_failed.get(reference).is_some_and(|at| age(now, *at) < NEGATIVE_TTL) {
+                    return RefreshOutcome::Mismatch;
+                }
+                if let Some(f) = st.flights.get(reference) {
+                    f.rx.clone()
+                } else if st.owners.contains(&owner) {
                     return RefreshOutcome::RateLimited;
-                };
-                start_flight(&self.inner, &mut st, owner, reference, Kind::Refresh, Some(permit))
+                } else {
+                    let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
+                        return RefreshOutcome::RateLimited;
+                    };
+                    start_flight(&self.inner, &mut st, owner, reference, Kind::Refresh, Some(permit))
+                }
+            };
+            match wait(rx).await {
+                Verdict::Key(k) => return RefreshOutcome::Refreshed(k),
+                Verdict::Failed => return RefreshOutcome::Mismatch,
+                Verdict::Retry => {}
             }
-        };
-        match wait(rx).await {
-            Some(k) => RefreshOutcome::Refreshed(k),
-            None => RefreshOutcome::Mismatch,
         }
     }
 
@@ -259,7 +285,7 @@ impl KeyCache {
             Entry::Key(k) => age(now, k.resolved_at) < KEY_TTL,
             Entry::Negative { at } => age(now, *at) < NEGATIVE_TTL,
         });
-        st.refresh_failed.retain(|_, at| age(now, *at) <= NEGATIVE_TTL);
+        st.refresh_failed.retain(|_, at| age(now, *at) < NEGATIVE_TTL);
     }
 
     /// Forgets `reference` (a key or a remembered failure) after a write to the mount.
@@ -272,6 +298,7 @@ impl KeyCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn free_permits(&self) -> usize {
         self.inner.permits.available_permits()
     }

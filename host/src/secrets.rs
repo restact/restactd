@@ -9,8 +9,9 @@
 //!
 //! **No guest verb, and no method on this module's own trait reachable from a
 //! verb or an HTTP response, ever resolves a value.** `resolve()` exists for the
-//! the mediated-egress splice's point-of-use resolution (ADR-0094) and for the deploy-time
-//! length check of a verify secret (ADR-0161 D22); both hold the value in a `SecretValue`.
+//! the mediated-egress splice's point-of-use resolution (ADR-0094), the deploy-time
+//! length check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17); each holds the
+//! value in a `SecretValue`.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
 //! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
 //! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
@@ -95,8 +96,8 @@ pub struct SecretMeta {
 /// tranche's job; this trait just takes the derived `key` as a string).
 ///
 /// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094) and the
-/// deploy-time check of a verify secret (ADR-0161 D22) call it.
+/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094), the
+/// deploy-time check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17) call it.
 pub trait SecretsBackend: Send + Sync {
     /// Create or rotate `key` to `value`: every put bumps the version. Returns
     /// metadata only — never echoes the value back.
@@ -107,8 +108,8 @@ pub trait SecretsBackend: Send + Sync {
     /// half-delete can complete on retry — the R5 posture this trait supports).
     fn delete(&self, key: &str) -> io::Result<()>;
     /// Resolve `key`'s current value. **Host-internal only** — its callers are
-    /// the mediated-egress splice (ADR-0094) and the deploy-time check of a
-    /// verify secret (ADR-0161 D22). The returned buffer zeroizes on drop.
+    /// the mediated-egress splice (ADR-0094), the deploy-time check of a
+    /// verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17). The returned buffer zeroizes on drop.
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file
     /// backend) or an authenticated round-trip (OpenBao, tranche b).
