@@ -228,7 +228,8 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
 /// `audio` block for those types, otherwise an embedded blob resource at `uri`, the URL of the
 /// equivalent HTTP request. A failure whose body is a JSON object is a structured tool error;
-/// any other failure body is a text error.
+/// any other failure body is a text error. A response marked `HttpVerbResponse` takes
+/// `http_verb_result`'s envelope instead (ADR-0161 D15).
 async fn response_to_tool_result(
     resp: axum::response::Response,
     version: Option<&ProtocolVersion>,
@@ -277,7 +278,8 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
             let essence = c.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
             essence == "application/json" || essence.ends_with("+json")
         });
-        let body = if is_json { serde_json::from_slice::<Value>(bytes).ok() } else { None };
+        // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
+        let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
         envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.clone())));
     }
     let error = code >= 400;
@@ -706,7 +708,6 @@ impl RestactMcpServer {
         // `deleg` is always `None` here today (D7 refuses the facet under delegation
         // above); it is threaded so that relaxing that refusal (#265, the single
         // /mcp program) cannot hand a native verb the raw delegated bearer.
-        let header_vec = crate::collect_request_headers(&headers, &deleg);
         // An HTTP verb runs through its own path and sees none of this request's header fields: the
         // synthetic request carries only the kind's method (ADR-0161 D15).
         let resp = if crate::invoke::is_http_route(&self.state, &route) {
@@ -724,12 +725,12 @@ impl RestactMcpServer {
                 principal,
                 body,
                 crate::Preconditions::default(),
-                header_vec,
+                crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }

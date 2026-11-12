@@ -38,6 +38,11 @@ fn host_with_probe(route: &str, kind: &str) -> Arc<AppState> {
 }
 
 fn host_with_probes(routes: &[(&str, &str)]) -> Arc<AppState> {
+    host_with_probes_as(routes, true)
+}
+
+/// `http` false deploys the probe as a plain verb (no `http` declaration) on the same host.
+fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let component = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
@@ -70,10 +75,10 @@ fn host_with_probes(routes: &[(&str, &str)]) -> Arc<AppState> {
             granted_llm: false,
             source_media_type: "application/wasm".into(),
             source_sha256: None,
-            produces: None,
+            produces: if http { None } else { Some("application/json".to_string()) },
             description: None,
             requires: Vec::new(),
-            http: Some(HttpDecl {
+            http: http.then(|| HttpDecl {
                 request_headers: vec!["accept".to_string()],
                 produces: vec!["application/json".to_string(), "text/plain".to_string()],
                 redirects: Redirects::SameOrigin,
@@ -243,4 +248,68 @@ async fn method_is_post_for_an_action_and_get_for_a_function_through_the_facet()
     assert_eq!(r["structuredContent"]["body"], "POST", "{r}");
     let r = invoke_verb(&st, &func, &ops).await;
     assert_eq!(r["structuredContent"]["body"], "GET", "{r}");
+}
+
+/// A repeated member name is the facet's refusal to pick a reader for the body: `body` is the exact text,
+/// never one parser's choice of the two values.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_body_with_a_repeated_member_is_the_exact_text_in_the_envelope() {
+    let route = format!("{}/m:dup", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let raw = r#"{"approved":false,"approved":true}"#;
+    let r = invoke_verb(&st, &route, &[op_ctype("application/json"), op_body(raw)]).await;
+    assert_eq!(r["structuredContent"], json!({"status": 200, "body": raw}), "{r}");
+    assert_eq!(text_of(&r, 1), raw, "{r}");
+}
+
+/// A plain verb on a host that serves HTTP verbs keeps the plain shape: no envelope, no lead, no `_meta`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_verb_on_an_http_verb_host_keeps_the_plain_result() {
+    let route = format!("{}/m:plain", uniq("t10"));
+    let st = host_with_probes_as(&[(&route, "action")], false);
+    let r = invoke_verb(&st, &route, &[op_body(r#"{"id":7}"#)]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"id": 7}), "the bare object: {r}");
+    assert_eq!(r["content"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(text_of(&r, 0), r#"{"id":7}"#, "{r}");
+    assert!(r["_meta"].get("restact/http-response").is_none(), "{r}");
+}
+
+/// The server refuses a status the verb may not set: that is the server's problem, not the verb's content.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_status_stays_a_server_refusal_without_the_verb_lead_or_meta() {
+    let route = format!("{}/m:teapot", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_status(418), op_ctype("text/plain"), op_body("x")]).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["restact_code"], "invalid-verb-response", "{r}");
+    let blocks = r["content"].as_array().cloned().unwrap_or_default();
+    assert!(blocks.iter().all(|b| !b["text"].as_str().unwrap_or("").starts_with("the verb answered")), "{r}");
+    assert!(r["_meta"].get("restact/http-response").is_none(), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_303_with_location_is_a_success_and_a_204_is_a_bare_status() {
+    let (see, none) = (format!("{}/m:see", uniq("t10")), format!("{}/m:none", uniq("t10")));
+    let st = host_with_probes(&[(&see, "action"), (&none, "action")]);
+    let r = invoke_verb(&st, &see, &[op_status(303), op_header("Location", "/things/7")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(text_of(&r, 0), "the verb answered 303; Location: /things/7", "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 303, "location": "/things/7"}), "{r}");
+    let r = invoke_verb(&st, &none, &[op_status(204)]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 204}), "{r}");
+    assert_eq!(r["content"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r["_meta"]["restact/http-response"].get("contentType").is_none(), "{r}");
+}
+
+/// No media type declared: the host's octet-stream fallback is not the verb's word, so `_meta` has no
+/// `contentType` and a JSON-looking body is text in the envelope.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undeclared_media_type_carries_no_content_type_and_a_text_body() {
+    let route = format!("{}/m:untyped", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_body(r#"{"id":7}"#)]).await;
+    assert_eq!(r["structuredContent"], json!({"status": 200, "body": r#"{"id":7}"#}), "{r}");
+    assert!(r["_meta"]["restact/http-response"].get("contentType").is_none(), "{r}");
 }
