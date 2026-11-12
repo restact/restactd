@@ -93,7 +93,11 @@ if mode == "stall":
         time.sleep(secs)
     else:
         try:
-            while True:
+            want = 0
+            for line in text.split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    want = int(line.split(":", 1)[1])
+            while len(buf.split(b"\r\n\r\n", 1)[-1]) < want:
                 d = s.recv(65536)
                 if not d:
                     break
@@ -173,7 +177,7 @@ readers() {
   local n="$1" path="$2" secs="$3" i
   rm -f "$RUN_DIR"/r.*.out
   for i in $(seq 1 "$n"); do
-    py stall "$path" "$secs" "$RUN_DIR/r.$i.out" >/dev/null 2>&1 &
+    ( exec python3 "$PY" stall "$RESTACT_TEST_PORT" "$path" "$secs" "$RUN_DIR/r.$i.out" ) >/dev/null 2>&1 &
     PIDS+=("$!")
   done
   for _ in $(seq 1 150); do
