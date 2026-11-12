@@ -63,6 +63,8 @@ mod lifecycle;
 pub(crate) use lifecycle::refresh_failure_detail;
 pub use lifecycle::StoreRole;
 pub(crate) use lifecycle::parse_max_component_functions;
+#[allow(unused_imports)] // CompileLimits is read by the boot path in the deploy-path change
+pub(crate) use lifecycle::{check_component_count, engine_config, CompileLimits};
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -202,6 +204,8 @@ pub(crate) struct ExecCtx {
     wasi_limits: crate::wasi_limits::WasiLimits,
     /// The most functions an uploaded component may define in total, checked before it is compiled.
     max_component_functions: usize,
+    /// Whether `compile_code` compiles here or in a compile child (ADR-0164).
+    compile_mode: crate::compile_child::CompileMode,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
@@ -5250,6 +5254,12 @@ impl WasmtimeExecutor {
     /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
     pub fn set_max_component_functions(&mut self, n: usize) {
         self.ctx.max_component_functions = n;
+    }
+
+    /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
+    #[allow(dead_code)] // the server installs it in the deploy-path change
+    pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
+        self.ctx.compile_mode = mode;
     }
 
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.

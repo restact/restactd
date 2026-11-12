@@ -23,12 +23,15 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
+use crate::compile_child::{ChildConfig, Class, CompileFailure, CompileMode};
 use crate::sync::LockExt;
 use crate::telemetry::facade::TARGET_BOOT;
 
 const DEFAULT_MAX_BYTES: u64 = 2 << 30;
-/// An entry larger than this is refused unread (D4): 16 times the module size cap.
-const MAX_ENTRY_BYTES: u64 = 16 * crate::MAX_MODULE_BYTES as u64;
+/// An entry larger than this is refused unread, and a compile whose artifact is larger is refused:
+/// about four times the largest real entry, which bounds the compile child's read-only overshoot,
+/// the hand-off and what is kept per component (ADR-0164).
+pub(crate) const MAX_ENTRY_BYTES: u64 = 64 << 20;
 /// A foreign fingerprint directory whose newest entry is older than this is swept (D6).
 const STALE_AFTER: Duration = Duration::from_secs(30 * 86_400);
 /// A leftover temporary file older than this is swept.
@@ -448,6 +451,18 @@ impl CompileCache {
         }
     }
 
+    /// Write `sealed` as the entry `hex` unless it is over the entry cap; a refusal is logged and counted.
+    fn store(&self, path: &Path, hex: &str, sealed: &[u8]) {
+        if sealed.len() as u64 > self.cfg.max_entry_bytes {
+            self.refuse_write(
+                path,
+                &format!("not cached: {} bytes exceeds the {}-byte entry cap", sealed.len(), self.cfg.max_entry_bytes),
+            );
+        } else if let Err(e) = write_entry(&self.cfg.root, &self.fp.prefix(), hex, sealed) {
+            self.refuse_write(path, &format!("not cached: cannot write it ({e})"));
+        }
+    }
+
     /// A sealed entry for `path` was not written: warn once per path and count it.
     fn refuse_write(&self, path: &Path, what: &str) {
         if self.warn_once(path, what) {
@@ -473,16 +488,33 @@ impl CompileCache {
 /// The one place a component is compiled (D1): `bytes` become a [`Component`], through the
 /// verified disk cache when `cache` is set.
 #[allow(clippy::disallowed_methods)] // the one place a component is compiled (ADR-0119 D1)
-fn compile(engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
+// `RLIMIT_DATA` does not count `PROT_NONE` reservations, read-only or shared mappings, or memfd images: the
+// compile child's tripwire (ADR-0164) exits on the last two, and a wasmtime upgrade that starts making them
+// at compile time must fail there.
+pub(crate) fn compile(engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
     Ok(Component::from_binary(engine, bytes)?)
 }
 
 pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
-    let Some(cache) = cache else {
-        return compile(engine, bytes);
-    };
+    load_component_with(&CompileMode::InProcess, cache, engine, bytes).map_err(|f| anyhow::anyhow!("{}", f.detail))
+}
+
+/// [`load_component`] with the compile run in this process or in a compile child (ADR-0164). A child
+/// compile's artifact is re-tagged under the cache key before it is written and opened.
+pub fn load_component_with(
+    mode: &CompileMode,
+    cache: Option<&CompileCache>,
+    engine: &Engine,
+    bytes: &[u8],
+) -> Result<Component, CompileFailure> {
     // The digest is taken here from the exact bytes being compiled, never from a caller.
     let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let Some(cache) = cache else {
+        return match mode {
+            CompileMode::InProcess => compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e)),
+            CompileMode::Child(cfg) => child_compile(cfg, None, &Fingerprint::of(engine), engine, &digest, bytes),
+        };
+    };
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let dir = cache.cfg.root.join("v1").join(cache.fp.prefix());
     let path = dir.join(format!("{hex}.cwasm"));
@@ -505,24 +537,52 @@ pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8
             cache.warn_once(&path, &format!("rejected ({why}); recompiling"));
         }
     }
-    let component = compile(engine, bytes)?;
-    match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
-        Ok(sealed) => {
-            if sealed.len() as u64 > cache.cfg.max_entry_bytes {
-                cache.refuse_write(
-                    &path,
-                    &format!("not cached: {} bytes exceeds the {}-byte entry cap", sealed.len(), cache.cfg.max_entry_bytes),
-                );
-            } else if let Err(e) = write_entry(&cache.cfg.root, &cache.fp.prefix(), &hex, &sealed) {
-                cache.refuse_write(&path, &format!("not cached: cannot write it ({e})"));
+    let cfg = match mode {
+        CompileMode::Child(cfg) => cfg,
+        CompileMode::InProcess => {
+            let component = compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e))?;
+            match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
+                Ok(sealed) => cache.store(&path, &hex, &sealed),
+                Err(e) => tracing::debug!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "compile cache: could not serialize a component: {e}"
+                ),
             }
+            return Ok(component);
         }
-        Err(e) => tracing::debug!(
-            target: crate::telemetry::facade::TARGET_WASM,
-            "compile cache: could not serialize a component: {e}"
-        ),
-    }
-    Ok(component)
+    };
+    child_compile(cfg, Some((cache, &path, &hex)), &cache.fp, engine, &digest, bytes)
+}
+
+/// Compile in a child sealed under a key made for this one compile, then hand off: re-tag in place under
+/// the cache key (verify first), write the entry, and open it. With the cache off the parent opens the
+/// artifact under the per-compile key and writes nothing.
+fn child_compile(
+    cfg: &ChildConfig,
+    cache: Option<(&CompileCache, &Path, &str)>,
+    fp: &Fingerprint,
+    engine: &Engine,
+    digest: &[u8; 32],
+    bytes: &[u8],
+) -> Result<Component, CompileFailure> {
+    let crash = |what: &str| {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
+        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+    };
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut raw[..]).map_err(|e| crash(&format!("random source: {e}")))?;
+    let per_compile = CacheKey::from_bytes(&raw[..]).map_err(|e| crash(&e.to_string()))?;
+    crate::compile_child::compile_in_child(cfg, &raw, bytes, cfg.drive_options(), |outcome| {
+        let mut entry = outcome?;
+        match cache {
+            Some((cache, path, hex)) => {
+                restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
+                cache.store(path, hex, &entry);
+                restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(|e| crash(&e.to_string()))
+            }
+            None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(|e| crash(&e.to_string())),
+        }
+    })
 }
 
 /// `Ok(None)`: no entry. `Err`: an entry exists but cannot be used.

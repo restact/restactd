@@ -152,38 +152,13 @@ impl WasmtimeExecutor {
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
-        let mut config = Config::new();
-        config.wasm_component_model(true);
-        config.epoch_interruption(true);
-        config.consume_fuel(true);
-        // ADR-0082: pin the accepted wasm proposal surface. Wasmtime flips
-        // proposals on by default as they stabilize upstream (46: component-
-        // model-async; 47: gc + exception-handling), which would silently widen
-        // what an UNTRUSTED upload may use. New proposals enter by decision
-        // (flip + ADR + test), never by dependency bump. `wasm_gc(false)` alone
-        // is not enough — function references are gc's prerequisite with their
-        // own default, so both are pinned.
-        config.wasm_gc(false);
-        // Without this the engine still accepts externref tables; off, validation names "gc types".
-        config.gc_support(false);
-        config.wasm_function_references(false);
-        config.wasm_exceptions(false);
-        // Wasmtime 49 turned wide-arithmetic on by default; same rule.
-        config.wasm_wide_arithmetic(false);
-        // The host's linker/bindgen are fully synchronous; an async-lifted
-        // component must be refused at validation, not fail strangely later.
-        config.wasm_component_model_async(false);
-        // Components cannot spawn threads, and a shared memory's growth is not seen
-        // by the per-store limiter, so the threads proposal (shared memories,
-        // atomics) is pinned off.
-        config.wasm_threads(false);
+        let mut config = engine_config();
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
         // native code. `compile_cache` below seals and verifies every entry.
         // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
         // address-space isolation (OS process / microVM) is a deferred Executor
         // backend; this bounds blast radius and resource exhaustion in-process.
-        config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
                                             // Pooling allocator: pre-reserved, bounded instance/memory pools with
                                             // guard regions — DoS resistance + deterministic memory. Generous,
                                             // tunable limits; falls back to on-demand if the pool can't initialize.
@@ -249,6 +224,7 @@ impl WasmtimeExecutor {
             engine,
             wasi_limits,
             max_component_functions: DEFAULT_MAX_COMPONENT_FUNCTIONS,
+            compile_mode: crate::compile_child::CompileMode::InProcess,
             compile_cache,
             page_token_key: Arc::new(page_token_key),
             linker,
@@ -863,12 +839,24 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
-        // Compile memory grows with function count, so refuse before compiling (ADR-0082).
-        count_functions_within(bytes, self.ctx.max_component_functions)
-            .map_err(|e| DeployError::invalid_component("", &e))?;
-        let component = self
-            .compile(bytes)
-            .map_err(|e| DeployError::invalid_component("", &e))?;
+        let component = match &self.ctx.compile_mode {
+            crate::compile_child::CompileMode::InProcess => {
+                // Compile memory grows with function count, so refuse before compiling (ADR-0082).
+                count_functions_within(bytes, self.ctx.max_component_functions)
+                    .map_err(|e| DeployError::invalid_component("", &e))?;
+                self.compile(bytes).map_err(|e| DeployError::invalid_component("", &e))?
+            }
+            // The child counts and compiles, so this process parses none of the upload.
+            mode @ crate::compile_child::CompileMode::Child(_) => {
+                let mode = mode.with_count_limit(Some(self.ctx.max_component_functions));
+                crate::compile_cache::load_component_with(&mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+                    .map_err(|f| match f.class.deploy_status() {
+                        400 => DeployError::invalid_component("", &f.detail),
+                        500 => DeployError::Internal(f.detail),
+                        _ => DeployError::Unavailable(f.detail),
+                    })?
+            }
+        };
         let imports = self.import_names(&component);
         Ok((component, imports))
     }
@@ -937,6 +925,94 @@ impl BlobMemo {
         };
         self.0.insert(sha.to_string(), fresh.clone());
         fresh
+    }
+}
+
+/// The engine settings shared by the serving engine and the compile child's engine, so an artifact
+/// either one makes opens in the other (the fingerprint test pins it). The allocation strategy and
+/// parallel compilation are left to each caller: neither changes the artifact.
+pub(crate) fn engine_config() -> Config {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.epoch_interruption(true);
+    config.consume_fuel(true);
+    // ADR-0082: pin the accepted wasm proposal surface. Wasmtime flips
+    // proposals on by default as they stabilize upstream (46: component-
+    // model-async; 47: gc + exception-handling), which would silently widen
+    // what an UNTRUSTED upload may use. New proposals enter by decision
+    // (flip + ADR + test), never by dependency bump. `wasm_gc(false)` alone
+    // is not enough — function references are gc's prerequisite with their
+    // own default, so both are pinned.
+    config.wasm_gc(false);
+    // Without this the engine still accepts externref tables; off, validation names "gc types".
+    config.gc_support(false);
+    config.wasm_function_references(false);
+    config.wasm_exceptions(false);
+    // Wasmtime 49 turned wide-arithmetic on by default; same rule.
+    config.wasm_wide_arithmetic(false);
+    // The host's linker/bindgen are fully synchronous; an async-lifted
+    // component must be refused at validation, not fail strangely later.
+    config.wasm_component_model_async(false);
+    // Components cannot spawn threads, and a shared memory's growth is not seen
+    // by the per-store limiter, so the threads proposal (shared memories,
+    // atomics) is pinned off.
+    config.wasm_threads(false);
+    config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
+    // At 16 MiB (wasmtime's default) one byte at each end of a memory buys a 16 MiB copy-on-write
+    // image in compile memory and in the artifact. At 1 MiB a sparse memory costs at most 1 MiB, and
+    // dense data still gets an image (ADR-0164). It is outside wasmtime's compatibility hash, so the
+    // cwasm fingerprint folds it in.
+    config.memory_guaranteed_dense_image_size(1 << 20);
+    config
+}
+
+/// The compile child's limits (ADR-0164), read once at boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // read by the boot path in the deploy-path change
+pub(crate) struct CompileLimits {
+    /// Ceiling on one compile's committed private writable memory, in MiB (`RLIMIT_DATA`).
+    pub memory_mb: u64,
+    /// CPU time one compile may use, in seconds.
+    pub cpu_seconds: u32,
+    /// Compiles at once, host-wide.
+    pub concurrency: u32,
+    /// Boot on a platform whose ceiling the probe finds unenforced (`RESTACT_COMPILE_ALLOW_UNENFORCED`).
+    pub allow_unenforced: bool,
+}
+
+impl Default for CompileLimits {
+    fn default() -> Self {
+        CompileLimits { memory_mb: 1024, cpu_seconds: 30, concurrency: 1, allow_unenforced: false }
+    }
+}
+
+#[allow(dead_code)] // read by the boot path in the deploy-path change
+impl CompileLimits {
+    /// Read the four variables through `lookup`. `Err` is the fatal boot text and names the variable.
+    pub(crate) fn parse(lookup: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
+        fn int(lookup: &dyn Fn(&str) -> Option<String>, var: &str, lo: u64, hi: u64, def: u64) -> std::result::Result<u64, String> {
+            let Some(v) = lookup(var) else { return Ok(def) };
+            match v.parse::<u64>() {
+                Ok(n) if (lo..=hi).contains(&n) && v.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+                _ => Err(format!("{var}={v:?} is not an integer from {lo} to {hi}; set it in that range, or unset it for {def}")),
+            }
+        }
+        let d = Self::default();
+        let var = "RESTACT_COMPILE_ALLOW_UNENFORCED";
+        let allow_unenforced = match lookup(var) {
+            None => false,
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => true,
+                "0" | "false" | "off" | "no" => false,
+                _ => return Err(format!("{var}={v:?} is not a boolean; use 1, true, on or yes to set it, or 0, false, off or no, or unset it")),
+            },
+        };
+        Ok(CompileLimits {
+            memory_mb: int(&lookup, "RESTACT_COMPILE_MAX_MEMORY_MB", 128, 65_536, d.memory_mb)?,
+            cpu_seconds: int(&lookup, "RESTACT_COMPILE_CPU_SECONDS", 1, 600, u64::from(d.cpu_seconds))? as u32,
+            concurrency: int(&lookup, "RESTACT_COMPILE_CONCURRENCY", 1, 64, u64::from(d.concurrency))? as u32,
+            allow_unenforced,
+        })
     }
 }
 
@@ -1016,6 +1092,9 @@ impl TypeGraph {
         self.seen.push(0);
         let mut total = u64::from(own);
         let mut stack: Vec<u32> = edges.clone();
+        // Pushing an edge costs a step whether or not its target was seen, so duplicate edges cannot
+        // make one walk cost more CPU than the budget allows.
+        self.steps += edges.len() as u64;
         while let Some(n) = stack.pop() {
             let s = &mut self.seen[n as usize];
             if *s == self.stamp {
@@ -1025,6 +1104,11 @@ impl TypeGraph {
             self.steps += 1;
             total += u64::from(self.nodes[n as usize].own);
             if total >= u64::from(MAX_SIGNATURE_COST) || self.steps > SIGNATURE_STEP_BUDGET {
+                total = u64::from(MAX_SIGNATURE_COST);
+                break;
+            }
+            self.steps += self.nodes[n as usize].edges.len() as u64;
+            if self.steps > SIGNATURE_STEP_BUDGET {
                 total = u64::from(MAX_SIGNATURE_COST);
                 break;
             }
@@ -1398,12 +1482,18 @@ fn count_compiled_units(bytes: &[u8]) -> std::result::Result<CompileUnits, Strin
 /// Refuse a component whose flattened instance count passes `MAX_COMPONENT_INSTANCES` or whose
 /// compiled-unit count passes `limit`, naming the whole total.
 fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
-    let c = count_compiled_units(bytes)?;
+    check_component_count(bytes, limit).map_err(|(_, e)| e)
+}
+
+/// [`count_functions_within`] saying which kind of refusal it is: `true` for a refused construct, `false`
+/// for a count over a limit. The compile child runs it so the parent never parses upload bytes.
+pub(crate) fn check_component_count(bytes: &[u8], limit: usize) -> std::result::Result<(), (bool, String)> {
+    let c = count_compiled_units(bytes).map_err(|e| (true, e))?;
     if c.instances > MAX_COMPONENT_INSTANCES {
-        return Err(format!("component instantiates {} nested component instances; the limit is {MAX_COMPONENT_INSTANCES}", c.instances));
+        return Err((false, format!("component instantiates {} nested component instances; the limit is {MAX_COMPONENT_INSTANCES}", c.instances)));
     }
     if c.units > limit as u64 {
-        return Err(format!("component compiles {} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)", c.units));
+        return Err((false, format!("component compiles {} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)", c.units)));
     }
     Ok(())
 }

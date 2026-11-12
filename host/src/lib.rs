@@ -65,6 +65,9 @@ mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
+// The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
+#[allow(dead_code)]
+mod compile_child;
 mod coordinator;
 mod data_plane;
 mod datadir_lock;
@@ -442,6 +445,11 @@ pub fn run_default() -> Result<(), BootError> {
 /// };
 /// ```
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
+    // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits
+    // before it reads the module, so nothing else may run first.
+    if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
+        crate::compile_child::child_main();
+    }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();
