@@ -70,3 +70,7 @@ change this host's accepted surface.
 ## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off
 
 Accepted by Chris Byrd. The threads proposal (shared memories, atomics) is pinned off. Components cannot spawn threads today, so it adds no capability, and a shared memory grows outside the per-store memory accounting. Re-enabling it needs an ADR that brings per-thread CPU and memory accounting.
+
+## Amendment (2026-11-12): GC reference types
+
+GC reference types (`externref`) are refused at deploy as `invalid-component`. Instantiating a component that uses them sets up a GC store, which takes a second memory slot from the pool and makes the collector's paths reachable by an upload. No component toolchain needs them: the canonical ABI never lowers a WIT type to a reference type. The `gc*` Cargo features stay compiled in. The engine fingerprint changes with the setting, so cached compiled entries recompile once.

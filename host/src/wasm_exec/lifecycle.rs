@@ -164,6 +164,8 @@ impl WasmtimeExecutor {
         // is not enough — function references are gc's prerequisite with their
         // own default, so both are pinned.
         config.wasm_gc(false);
+        // Off too: externref would give every instantiation a GC store (a second pool memory slot).
+        config.gc_support(false);
         config.wasm_function_references(false);
         config.wasm_exceptions(false);
         // Wasmtime 49 turned wide-arithmetic on by default; same rule.
