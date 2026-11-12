@@ -26,7 +26,7 @@ use crate::wasm_exec::InvokeError;
 
 const PY_RUNNER_REL: &str = "../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
 
-fn py_runner() -> Option<String> {
+pub(crate) fn py_runner() -> Option<String> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PY_RUNNER_REL);
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
@@ -36,7 +36,7 @@ fn py_runner() -> Option<String> {
     None
 }
 
-fn open(store: Arc<dyn Store>, py: &str) -> Arc<AppState> {
+pub(crate) fn open(store: Arc<dyn Store>, py: &str) -> Arc<AppState> {
     let st = build(store, Cfg { mcp: true, ..Default::default() });
     crate::bootstrap::bootstrap_py_runner(&st, py);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -46,12 +46,12 @@ fn open(store: Arc<dyn Store>, py: &str) -> Arc<AppState> {
     st
 }
 
-fn alice() -> Principal {
+pub(crate) fn alice() -> Principal {
     Principal { subject: Some("alice".into()), ..Default::default() }
 }
 
 /// Deploy `src` as a Python verb; `extra` is the rest of the query (kind, http, ...).
-async fn deploy(st: &Arc<AppState>, route: &str, extra: &str, src: &str) {
+pub(crate) async fn deploy(st: &Arc<AppState>, route: &str, extra: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
         .uri(format!("/v1/modules?verb={route}&lang=text/x-python&{extra}"))
@@ -66,8 +66,8 @@ async fn deploy(st: &Arc<AppState>, route: &str, extra: &str, src: &str) {
     assert_eq!(status, StatusCode::CREATED, "deploy {route}: {}", String::from_utf8_lossy(&bytes));
 }
 
-const HTTP_ACTION: &str = "kind=action&http=true&redirects=none";
-const HTTP_FUNCTION: &str = "kind=function&http=true&redirects=none";
+pub(crate) const HTTP_ACTION: &str = "kind=action&http=true&redirects=none";
+pub(crate) const HTTP_FUNCTION: &str = "kind=function&http=true&redirects=none";
 
 fn run(st: &Arc<AppState>, route: &str, method: &str, input: &str) -> Result<HttpOutcome, InvokeError> {
     st.exec.invoke_http(route, None, &alice(), input.as_bytes().to_vec(), entry(method))
