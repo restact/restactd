@@ -172,7 +172,7 @@ mkblob() { # PATH SIZE : PUT a blob of SIZE bytes
   [ "$(code -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$RUN_DIR/blob.bin" "$B$1")" -lt 300 ] || bad "seed $1 ($2 bytes) failed"
 }
 
-# readers N PATH SECS : N stalled readers in the background; waits until each has reported its status line.
+# readers N PATH SECS : N stalled readers in the background; waits until each is holding its body or has read its refusal.
 readers() {
   local n="$1" path="$2" secs="$3" i
   rm -f "$RUN_DIR"/r.*.out
@@ -181,7 +181,7 @@ readers() {
     PIDS+=("$!")
   done
   for _ in $(seq 1 150); do
-    [ "$(cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c '^STATUS')" -ge "$n" ] && return 0
+    [ "$(cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c -E '^(HOLDING|BODY)')" -ge "$n" ] && return 0
     sleep 0.2
   done
   bad "only $(cat "$RUN_DIR"/r.*.out 2>/dev/null | grep -c '^STATUS') of $n readers got a response head"

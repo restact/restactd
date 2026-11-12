@@ -71,8 +71,11 @@ impl Charge {
     /// Moves `bytes` (rounded up to a KiB, at most what remains) out into a charge of its own.
     pub(crate) fn take(&mut self, bytes: usize) -> Option<Charge> {
         let permit = self.0.as_mut()?;
-        let units = u32::try_from(bytes.div_ceil(KIB)).unwrap_or(u32::MAX).clamp(1, u32::try_from(permit.num_permits()).unwrap_or(u32::MAX));
-        permit.split(units as usize).map(|p| Charge(Some(p)))
+        let left = permit.num_permits();
+        if bytes == 0 || left == 0 {
+            return None;
+        }
+        permit.split(bytes.div_ceil(KIB).min(left)).map(|p| Charge(Some(p)))
     }
 }
 
@@ -114,8 +117,8 @@ impl http_body::Body for ChargedBody {
         match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 let frame = frame.map_data(|data| match this.charge.as_mut().and_then(|c| c.take(data.len())) {
-                    Some(share) if !data.is_empty() => hold(data, share),
-                    _ => data,
+                    Some(share) => hold(data, share),
+                    None => data,
                 });
                 Poll::Ready(Some(Ok(frame)))
             }

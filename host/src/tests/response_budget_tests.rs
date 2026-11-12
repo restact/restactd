@@ -87,11 +87,9 @@ async fn a_waiting_charge_is_served_in_order_and_a_later_small_one_cannot_jump_i
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiter.is_finished(), "a full budget queues the waiter");
 
-    // Free 40 KiB: not enough for the waiter, and 1 KiB must still not pass it.
+    // Free the whole budget: the queued waiter is handed its 60 KiB first, so only 40 KiB are left.
     drop(held);
-    let part = b.try_charge(100 * KIB).expect("refill");
-    drop(part);
-    // The waiter was ahead of both, so it has been served by now and holds 60 KiB.
+    assert!(b.try_charge(41 * KIB).is_none(), "the freed KiB went to the queued waiter first, so a later charge cannot take its share");
     let got = tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("the waiter completes").expect("join");
     assert_eq!(b.used_bytes(), 60 * KIB);
     drop(got);
@@ -317,4 +315,32 @@ fn the_http1_builder_pins_the_queue_strategy() {
         production_lines(&std::fs::read_to_string(f).expect("read")).iter().any(|(_, l)| l.contains("writev(true)"))
     });
     assert!(found, "no production file under src/server/ sets writev(true) on the HTTP/1 builder");
+}
+
+#[test]
+fn take_after_exhaustion_is_none_and_take_zero_takes_nothing() {
+    let b = budget(10 * KIB);
+    let mut c = b.try_charge(3 * KIB).expect("3 KiB");
+    assert!(c.take(0).is_none(), "zero bytes take nothing");
+    assert_eq!(b.used_bytes(), 3 * KIB);
+    let a = c.take(2 * KIB).expect("2 KiB");
+    let rest = c.take(10 * KIB).expect("the remaining 1 KiB, never more than is left");
+    assert!(c.take(1).is_none(), "an exhausted charge yields nothing");
+    assert!(c.take(KIB).is_none());
+    drop((a, rest, c));
+    assert_eq!(b.used_bytes(), 0);
+}
+
+#[tokio::test]
+async fn a_charged_multi_frame_body_whose_rounded_frames_exceed_the_charge_does_not_panic() {
+    let b = budget(100 * KIB);
+    let charge = b.try_charge(4 * KIB).expect("4 KiB");
+    let frames: Vec<Result<Bytes, std::io::Error>> = (0..4).map(|_| Ok(Bytes::from(vec![1u8; KIB + 1]))).collect();
+    let body = ChargedBody::new(Body::from_stream(futures_util::stream::iter(frames)), charge);
+    let mut body = std::pin::pin!(body);
+    let mut got = 0;
+    while let Some(f) = std::future::poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await {
+        got += f.expect("frame").into_data().map(|d| d.len()).unwrap_or(0);
+    }
+    assert_eq!(got, 4 * (KIB + 1));
 }

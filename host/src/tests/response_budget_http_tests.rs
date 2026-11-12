@@ -286,6 +286,51 @@ async fn an_sse_replay_is_charged_at_subscribe_and_returned_as_frames_are_format
     assert_eq!(settled(&b, 0).await, 0, "live frames are not charged");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sse_replay_larger_than_the_budget_runs_alone_in_an_empty_budget_and_is_refused_in_a_used_one() {
+    let st = state(Some(CAP));
+    put_ok(&st, "/v1/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
+    let b = budget(&st);
+    let mut first_seq = 0;
+    for i in 0..6 {
+        let ev = st.event_bus.publish("rb-sse", "say", &event_data(60));
+        if i == 0 {
+            first_seq = ev.seq;
+        }
+    }
+    let after = first_seq - 1;
+
+    let some = b.try_charge(KIB).expect("one KiB in use");
+    let refused = collect(call(&st, sse_req(after)).await).await;
+    assert_unavailable(&refused, "a 360 KiB replay against a 256 KiB budget that is not empty");
+    drop(some);
+
+    let resp = call(&st, sse_req(after)).await;
+    assert_eq!(resp.status(), StatusCode::OK, "a replay larger than the budget runs alone in an empty one");
+    let mut body = resp.into_body();
+    let mut seen = 0;
+    while seen < 6 {
+        seen += next_frame(&mut body).await.matches("event: say").count();
+    }
+    assert_eq!(settled(&b, 0).await, 0, "the whole replay returned its charge");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_event_stream_request_is_never_charged_or_refused() {
+    let st = state(Some(CAP));
+    put_ok(&st, "/v1/rb-sse", "application/json", br#"{"k":"v"}"#.to_vec()).await;
+    let b = budget(&st);
+    let first = st.event_bus.publish("rb-sse", "say", &event_data(50));
+    let held = fill(&b);
+    let mut req = sse_req(first.seq - 1);
+    *req.method_mut() = axum::http::Method::HEAD;
+    let r = call(&st, req).await;
+    assert_ne!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "a HEAD takes no replay charge");
+    drop(r);
+    assert_eq!(b.used_bytes(), CAP, "only the test's own fill is held");
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_budget_nothing_is_refused() {
     let st = state(None);
@@ -311,9 +356,32 @@ async fn a_large_blob_on_the_fs_store_is_charged_like_any_other() {
     assert_eq!(r.body.as_ref(), payload.as_slice(), "the exact bytes");
 }
 
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_blob_on_postgres_is_charged_like_any_other() {
+    let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        eprintln!("SKIP postgres leg of response_budget_http_tests: RESTACT_DATABASE_URL unset");
+        return;
+    };
+    let backend = crate::pg::test_support::backend(&url).expect("connect the PostgreSQL test backend");
+    let store: Arc<dyn Store> = Arc::new(crate::pg::PgStore::from_backend_with_object_cap(backend, None));
+    let st = state_on(store, Some(CAP));
+    let payload: Vec<u8> = (0..200 * KIB).map(|i| (i % 251) as u8).collect();
+    put_ok(&st, "/v1/rb-blob-pg", "application/octet-stream", payload.clone()).await;
+    let b = budget(&st);
+    let held = fill(&b);
+    let r = collect(call(&st, get("/v1/rb-blob-pg")).await).await;
+    assert_unavailable(&r, "a 200 KiB blob on PostgreSQL with the budget full");
+    drop(held);
+    let r = collect(call(&st, get("/v1/rb-blob-pg")).await).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body.as_ref(), payload.as_slice(), "the exact bytes");
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
-#[should_panic]
+#[should_panic(expected = "classified for the response budget")]
 async fn an_unclassified_streamed_body_trips_the_layers_debug_assertion() {
     let st = state(Some(CAP));
     let app = axum::Router::new()
