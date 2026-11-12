@@ -70,6 +70,12 @@ describes the route, and otherwise accept any object. Functions are marked read-
 server refuses any write a function attempts. A problem response from the server comes back as a
 tool error carrying the problem JSON.
 
+An HTTP-shaped verb (discovery lists `httpVerb`) answers a status, `Location` and body, so its tool's
+`outputSchema` is the envelope `{status, location?, body?}` and `structuredContent` is that envelope.
+The verb's own `400`, `403`, `404`, `409`, `410`, `415` or `422` in one of its declared types is a tool
+error carrying the envelope; any other failure is the problem as for a plain verb. `deploy_verb` takes
+`http`, `request_headers`, `http_produces` and `redirects` for such a verb.
+
 **Built-in tools.** These are always present unless a setting or a missing server feature says
 otherwise:
 
@@ -239,10 +245,12 @@ URL.
 ### Redirects
 
 A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
-the token or a request body elsewhere. `invoke_verb` and a verb's own tool report a `302` or
+the token or a request body elsewhere. `invoke_verb` and the tool of a plain verb report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
 `HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
-A `301`, `307` or `308` is a tool error naming the status and `Location`. Only requests that
+An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
+grants as the result envelope below. A `301`, `307` or `308`, or a redirect not granted, is a tool
+error naming the status and `Location`. Only requests that
 carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
 With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
 
@@ -286,7 +294,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m13-prefix.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m14-http-verbs.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 
