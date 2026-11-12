@@ -1071,6 +1071,19 @@ struct HostState {
     http: Option<crate::http_verb::frame::HttpFrame>,
 }
 
+/// Whether a frame commits its whole write set together (ADR-0046) rather than per key: the
+/// executor's consistency level asks for it, or the frame is an HTTP frame, which is always atomic
+/// so a status of 400 or more can discard its writes (ADR-0161 D9).
+fn frame_atomic(ctx: &ExecCtx, http: Option<&crate::http_verb::frame::HttpFrame>) -> bool {
+    ctx.atomic_invocation || http.is_some_and(crate::http_verb::frame::HttpFrame::is_http)
+}
+
+impl HostState {
+    fn atomic(&self) -> bool {
+        frame_atomic(&self.ctx, self.http.as_ref())
+    }
+}
+
 /// Loaded object-data state for one component invocation (ADR-0023).
 struct ObjData {
     /// The concrete bound object (`this`) — the instance-attr storage key.
@@ -1141,10 +1154,11 @@ struct ForeignBuf {
 /// the buffers pin. Generous for legitimate verbs.
 const MAX_FOREIGN_PATHS: usize = 32;
 
-/// [`persist_object_data_checked`] for the unit tests that drive a commit and read the store.
+/// [`persist_object_data_checked`] at the executor's own consistency level, for the unit tests that
+/// drive a commit and read the store.
 #[cfg(test)]
 fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
-    let _ = persist_object_data_checked(ctx, d, principal);
+    let _ = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation);
 }
 
 /// Defence in depth for the capability layer's refusal (restact#784): every buffered tombstone
@@ -1176,12 +1190,12 @@ fn refuse_reserved_tombstones(d: &ObjData) -> std::result::Result<(), InvokeErro
 /// A refusal discards the invocation's writes and the caller receives it. The policy drops at
 /// commit (`final`, `$policy`, the size caps) stay silent, except that a stored object whose
 /// governing policy cannot be resolved fails the commit with `Unavailable`.
-fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
+fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal, atomic: bool) -> std::result::Result<(), InvokeError> {
     // restact#784: a buffered removal (a name written but absent from its scope's overlay) of a
     // reserved name is refused before anything commits, on both commit paths.
     refuse_reserved_tombstones(d)?;
     // Atomic-invocation (ADR-0046): the whole write set commits together.
-    if ctx.atomic_invocation {
+    if atomic {
         return persist_atomic(ctx, d, principal);
     }
     let mut claim: Option<InvokeError> = None;
@@ -2224,7 +2238,7 @@ impl HostState {
         let d = self.data.as_ref()?;
         let (mut attrs, pending_create) = if d.object_path == path {
             d.wrote_instance.contains("$blob").then(|| (d.instance_attrs.clone(), d.pending_create))?
-        } else if self.ctx.atomic_invocation {
+        } else if self.atomic() {
             let b = d.foreign.get(path).filter(|b| b.wrote.contains("$blob"))?;
             (b.attrs.clone(), b.pending_create)
         } else {
@@ -2485,7 +2499,7 @@ impl HostState {
         // Atomic-invocation mode (ADR-0046): a foreign path this invocation has
         // buffered writes to reads through the buffer (read-your-writes), with
         // the same gates over the buffered view.
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
                 return self
                     .ctx
@@ -2538,7 +2552,7 @@ impl HostState {
         // trap discards everything. The write-check runs NOW against the buffered
         // snapshot (same `check_object_write` core as the synchronous path) so a
         // refusal still surfaces to the guest immediately.
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             return self.buffer_foreign_set(path, name, value);
         }
         // Default (`conditional`) level: the foreign write runs as the caller and
@@ -2593,7 +2607,7 @@ impl HostState {
         // into the atomic write set. Discovery withdraws the `object-cas`
         // token at this same level (`discovery.rs`, same `consistency_from_env()`
         // seam) so the incompatibility is discoverable before any call.
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             return Err(ie(
                 "unsupported-consistency",
                 "set-at-if is not admitted under the atomic-invocation level; \
@@ -2667,7 +2681,7 @@ impl HostState {
         let sha = crate::store::sha256_hex(&data);
         if bound {
             self.stage_bound_blob(&target, ct, data, sha)?;
-        } else if ctx.atomic_invocation {
+        } else if self.atomic() {
             self.buffer_foreign_blob(&target, ct, data, sha)?;
         } else {
             // Default (`conditional`) level: the foreign write runs as the caller and commits
@@ -3307,7 +3321,7 @@ impl rest_act::plugin::object::Host for HostState {
         if is_bound {
             return self.remove(name);
         }
-        if self.ctx.atomic_invocation {
+        if self.atomic() {
             return self.buffer_foreign_remove(path, name);
         }
         self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
@@ -4764,7 +4778,7 @@ fn invoke_core_resolved(
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() {
                     if let Some(d) = store.data().data.as_ref() {
-                        if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                        if let Err(e) = persist_object_data_checked(ctx, d, principal, frame_atomic(ctx, store.data().http.as_ref())) {
                             r = Err(e);
                         }
                     }
@@ -5116,7 +5130,7 @@ fn invoke_native(
             if let Some(d) = nctx.committed_data() {
                 // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
                 // guard's and the object-count cap's (`Quota` keeps its code and its detail).
-                if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                if let Err(e) = persist_object_data_checked(ctx, d, principal, ctx.atomic_invocation) {
                     result = Err(match e {
                         InvokeError::Refused { code, detail } => ie(&code, detail),
                         InvokeError::Quota(h) => ie("quota", h.detail()),

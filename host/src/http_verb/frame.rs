@@ -122,6 +122,11 @@ impl HttpFrame {
         self
     }
 
+    /// Whether this frame belongs to a verb deployed with `http=true` (ADR-0161 D9).
+    pub(crate) fn is_http(&self) -> bool {
+        self.rules.is_some()
+    }
+
     pub(crate) fn method(&self) -> &str {
         &self.method
     }
