@@ -4,6 +4,10 @@ Every environment variable, grouped by concern, with its default and one-line ef
 faithfully from `docs/configuration.md`. All config is via env vars; an embedded host reads the
 same set.
 
+HTTP-shaped verbs (`http=true` at deploy: a verb's own status, `Location` and header fields) are offered
+when discovery advertises `verb-http-handler`; the request-header ceiling is listed there as
+`service.httpVerbs.requestHeaders`. Check discovery rather than assuming the feature.
+
 ## Core / storage
 
 | Variable | Default | Effect |

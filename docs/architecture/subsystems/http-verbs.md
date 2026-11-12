@@ -171,9 +171,12 @@ detail names the rule and the field, never the value the verb supplied.
 
 ## The root frame
 
-`Executor::invoke_http` is `invoke` plus an explicit `HttpEntry` (the method, and a cost account that
-defaults to the caller's label) and an `HttpOutcome` (status, header fields, content type, body)
-extracted afterwards. It runs the `invoke` path on each backend, so the refusals, the quota check and
+`Executor::invoke_http` is `invoke` plus an explicit `HttpEntry` and an `HttpOutcome` (status, header fields, content type, body)
+extracted afterwards. An entry holds the method, a cost account that defaults to the caller's label, and a kind
+(`EntryKind` in `frame.rs`): `Route` for a `:verb` request, `Accessor` for data-plane accessor dispatch and `Facet`
+for the MCP facet's `invoke_verb`. Only a route entry carries request header fields; an accessor or facet entry
+carries the method alone, which is the seam `extract` relies on. Each kind is the root of its frame and sees the
+synthetic request. `invoke_http` runs the `invoke` path on each backend, so the refusals, the quota check and
 the debit are the ones `invoke` makes; the account changes the key they use, and the guest-log
 bucket's and the egress ledger's too. `frame.rs` holds the frame's state.
 
@@ -195,7 +198,7 @@ drops the events and marks the request's outcome unknown (`mark_unknown_outcome`
 accepts the claim with the unknown marker instead of releasing it, because the worker may have
 committed.
 
-In process the root frame's request is the entry, for every verb kind; every other frame, a
+In process the root frame's request is the entry, whichever kind it is; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
 thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
 or limit outcome wins over it. Each `response` setter is checked at the call
@@ -268,9 +271,10 @@ and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pai
 the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
 ceiling no longer holds.
 
-The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
-`http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it
-with the draft's envelope; refusals are unmarked.
+The `/mcp` facet's `invoke_verb` is the second caller: it builds an `HttpEntry` of the facet kind, with no request
+header fields, and `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs`
+answers it with the draft's envelope, `structuredContent` `{status, location?, body?}` at every status; a body that
+is not UTF-8 has no `body` member and rides base64 in a second content item. Refusals are unmarked.
 
 `http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
 `Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers

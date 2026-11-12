@@ -233,6 +233,16 @@ A deleted root has to be re-created before its owner's descendants can be reache
 
 The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
 
+### `500 invalid-verb-response` from an HTTP verb
+
+```json
+{"detail":"response.setStatus(429): status 429 is refused: it claims the server's own quota or failure","restact_code":"invalid-verb-response","status":500,…}
+```
+
+A verb deployed with `http=true` set a response the host's rules refuse: a status outside its table, a header field it may not set, a `Location` that leaves the origin, a content type it did not declare, or a `handle` that returned something other than `{status, headers, body}`. The detail names the rule and the field, never the value the verb gave. Nothing it buffered was committed. Fix the verb; the rules are in [Authoring verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
+
+Under `RESTACT_ISOLATION=process` the parent checks the worker's response again against its own copy of the verb's record. A response that fails that check answers the same `500` and writes the line `webhook-audit: reason=worker-integrity route=<route>`. The verb's own rules cannot produce that mismatch by themselves: it means the worker returned a response its frame would have refused, or none, which points at a bug in the worker or an escape from its sandbox. The worker may already have committed, so the host drops the worker's events and answers a retry with the same `Idempotency-Key` with `409` `conflict` instead of running the verb again. Treat the line as an incident: keep the log line and the request, and report it.
+
 ### `405` when invoking a verb
 
 ```json
