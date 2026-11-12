@@ -5,6 +5,10 @@ pub(crate) mod body_budget_http_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_tests;
 #[cfg(test)]
+pub(crate) mod live_window_http_tests;
+#[cfg(test)]
+pub(crate) mod live_window_tests;
+#[cfg(test)]
 pub(crate) mod response_budget_http_tests;
 #[cfg(test)]
 pub(crate) mod response_budget_socket_tests;

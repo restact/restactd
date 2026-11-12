@@ -324,6 +324,12 @@ const TOPIC_BASE_BYTES: usize = 1024;
 /// One slot of a broadcast channel: an `Event` plus the channel's per-slot lock and counters.
 const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 48;
 
+/// Test-only placeholder for what the live window charges an event (ADR-0169).
+#[cfg(test)]
+pub(crate) fn live_measure(_ev: &Event) -> usize {
+    todo!("ADR-0169: the live window's measure of an event")
+}
+
 /// A fixed charge per retained event, for the ring slot and its queue entry.
 const EVENT_OVERHEAD: usize = 64;
 
@@ -1118,6 +1124,12 @@ impl EventBus {
     /// subscription-delivery loop (ADR-0045).
     pub fn tap_subscribe(&self) -> broadcast::Receiver<Event> {
         self.tap.subscribe()
+    }
+
+    /// Test-only placeholder for the live window's running total (ADR-0169); the window replaces it.
+    #[cfg(test)]
+    pub fn live_bytes(&self) -> usize {
+        todo!("ADR-0169: the live window's running total")
     }
 
     /// Tell every live subscriber, and the global tap, that up to `missed` events never reached this

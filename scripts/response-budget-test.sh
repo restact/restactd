@@ -12,7 +12,9 @@
 #   B4 ...and is cut with 504 `timeout` at the request deadline when the reader never closes;
 #   B5 an SSE replay that does not fit is 503, and is served once the reader closes;
 #   B6 `off` and `0` switch the budget off (all ten readers get 200);
-#   B7 a malformed budget value refuses boot.
+#   B7 a malformed budget value refuses boot;
+#   B8 a live SSE subscriber that stalls while more than the live window is published gets a `gap`, counted, before
+#      the newest events, and every event is either delivered or counted (ADR-0169).
 # B1b, B2 and the send-buffer halves of B6 and B7 need the kernel send buffer to be bounded by the host:
 # RESPONSE_BUDGET_SENDBUF=1 runs them.
 # On both executor backends (process isolation needs a data directory, so Fs only), in process on Mem and Fs (B6 and B7 once).
@@ -126,6 +128,51 @@ elif mode == "sub":
     text = buf.decode("latin1", "replace")
     print("STATUS", text.split("\r\n", 1)[0])
     print("EVENTS", text.count("event: say"))
+
+elif mode == "slow":
+    # slow PORT PATH OUTFILE GOFILE : an SSE subscribe with a 4 KiB receive buffer that reads only the head, says
+    # READY, stalls until GOFILE exists, then reads until the stream has been quiet for 3 s (30 s at most) and
+    # summarises what arrived.
+    import os, re
+    path, of, gof = sys.argv[3], sys.argv[4], sys.argv[5]
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.connect(("127.0.0.1", port))
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream\r\n\r\n".encode())
+    buf = b""
+    s.settimeout(15)
+    while b"\r\n\r\n" not in buf:
+        d = s.recv(512)
+        if not d:
+            break
+        buf += d
+    out(of, "STATUS " + buf.decode("latin1", "replace").split("\r\n", 1)[0])
+    out(of, "READY")
+    t0 = time.time()
+    while not os.path.exists(gof) and time.time() - t0 < 180:
+        time.sleep(0.2)
+    last = time.time()
+    t0 = time.time()
+    while time.time() - last < 3 and time.time() - t0 < 30:
+        r, _, _ = select.select([s], [], [], 0.25)
+        if r:
+            try:
+                d = s.recv(65536)
+            except OSError:
+                break
+            if not d:
+                break
+            buf += d
+            last = time.time()
+    text = buf.decode("latin1", "replace")
+    gap = text.find("event: gap")
+    mark = text.find('"mark":"LAST"')
+    out(of, "SAY %d" % text.count("event: say"))
+    out(of, "GAPS %d" % text.count("event: gap"))
+    out(of, "MISSED %d" % sum(int(m) for m in re.findall(r'"missed":\s*(\d+)', text)))
+    out(of, "LAST %d" % text.count('"mark":"LAST"'))
+    out(of, "GAPFIRST %d" % (1 if gap >= 0 and mark >= 0 and gap < mark else 0))
+    out(of, "DONE")
 
 elif mode == "txq":
     # txq PORT : the largest send queue of a server-side socket on PORT, from /proc/net/tcp.
@@ -299,6 +346,44 @@ matrix() { # LABEL MODE [KEY=VAL...]
   fi
 }
 
+# B8: the live window (ADR-0169). W is 1 MiB; a subscriber that stalls while about 8.1 MiB is published to a child
+# of its topic must be told how much it lost, and still receive the newest events.
+live_window() { # LABEL MODE [KEY=VAL...]
+  local label="$1" mode="$2" i n=43 per=3 total o="$RUN_DIR/b8.out" go="$RUN_DIR/b8.go"; shift 2
+  total=$(((n + 1) * per))
+  start_host "$mode" RESTACT_EVENT_TOTAL_MAX_BYTES=1048576 RESTACT_EVENT_RING_MAX_BYTES=262144 "$@" || return
+  say "[$label] B8 a stalled live subscriber is told what it lost (W = 1 MiB, $total events of 63 KiB)"
+  local body='var d = JSON.stringify({d: "e".repeat(63 * 1024 - 40), mark: "MARK"}); for (var n = 0; n < 3; n++) publish("rbw/t/c", "say", d); return "ok";'
+  local mk
+  for mk in pub last; do
+    local src="function invoke(i){ ${body//MARK/${mk^^}} }"
+    [ "$(code -X POST -H 'Content-Type: text/javascript' --data-binary "$src" "$B/v1/modules?verb=rbw:$mk&kind=action&lang=text/javascript&fuel=100000000000000&wall_ms=30000")" = 201 ] || bad "B8 deploy rbw:$mk"
+  done
+  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/rbw/t"
+  curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/rbw/t/c"
+  rm -f "$o" "$go"
+  ( exec python3 "$PY" slow "$RESTACT_TEST_PORT" "/v1/rbw/t?scope=subtree" "$o" "$go" ) >/dev/null 2>&1 &
+  PIDS+=("$!")
+  for _ in $(seq 1 100); do grep -q '^READY' "$o" 2>/dev/null && break; sleep 0.1; done
+  grep -q '^STATUS HTTP/1.1 200' "$o" 2>/dev/null && grep -q '^READY' "$o" || { bad "B8 the subscriber did not get a 200 head: $(cat "$o" 2>/dev/null)"; stop_readers; return; }
+  local fails=0
+  for i in $(seq 1 "$n"); do
+    [ "$(code -X POST -d x "$B/v1/rbw:pub")" = 200 ] || fails=$((fails+1))
+  done
+  [ "$(code -X POST -d x "$B/v1/rbw:last")" = 200 ] || fails=$((fails+1))
+  [ "$fails" = 0 ] && ok "B8 published $total events" || bad "B8 $fails of $((n+1)) publishing calls failed"
+  : >"$go"
+  for _ in $(seq 1 450); do grep -q '^DONE' "$o" && break; sleep 0.1; done
+  local say gaps missed last first
+  say="$(sed -n 's/^SAY //p' "$o")"; gaps="$(sed -n 's/^GAPS //p' "$o")"; missed="$(sed -n 's/^MISSED //p' "$o")"
+  last="$(sed -n 's/^LAST //p' "$o")"; first="$(sed -n 's/^GAPFIRST //p' "$o")"
+  [ "${gaps:-0}" -ge 1 ] 2>/dev/null && [ "${missed:-0}" -ge 1 ] 2>/dev/null && ok "B8 the subscriber got a gap frame counting $missed missed events" || bad "B8 no counted gap: gaps=${gaps:-?} missed=${missed:-?}"
+  [ "${last:-0}" = "$per" ] && ok "B8 the last $per events published arrived" || bad "B8 wanted the last $per events, got ${last:-?}"
+  [ "${first:-0}" = 1 ] && ok "B8 the gap precedes the newest events" || bad "B8 the gap did not precede the newest events"
+  [ $((${say:-0} + ${missed:-0})) = "$total" ] && ok "B8 every event was delivered or counted (${say:-0} + ${missed:-0} = $total)" || bad "B8 delivered ${say:-?} + missed ${missed:-?} is not $total"
+  stop_readers
+}
+
 say "B7 boot refusals (a malformed value is fatal, never a silent default)"
 for v in "12MiB" "" "12582911" "-1"; do refuse_boot RESTACT_MAX_INFLIGHT_RESPONSE_BYTES "$v"; done
 if [ "$SENDBUF" = 1 ]; then
@@ -309,6 +394,14 @@ fi
 matrix inproc/mem mem
 matrix inproc/fs fs
 matrix isolation/fs fs RESTACT_ISOLATION=process
+
+if [ "$HAVE_JS" = 1 ]; then
+  live_window inproc/mem mem
+  live_window inproc/fs fs
+  live_window isolation/fs fs RESTACT_ISOLATION=process
+else
+  echo "  (skip) B8: the JS runner is not built"
+fi
 
 for v in off 0; do
   say "[inproc] RESTACT_MAX_INFLIGHT_RESPONSE_BYTES=$v switches the budget off"
