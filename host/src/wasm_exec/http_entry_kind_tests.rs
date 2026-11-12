@@ -142,7 +142,7 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
             produces: None,
             description: None,
             requires: Vec::new(),
-            http: Some(HttpDecl { request_headers: vec!["x-github-event".to_string()], produces: Vec::new(), redirects: Redirects::None }),
+            http: Some(HttpDecl { request_headers: vec!["x-github-event".to_string()], produces: Vec::new(), redirects: Redirects::None, verify: None }),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,

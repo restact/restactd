@@ -297,7 +297,7 @@ fn the_advertised_ceiling_never_lists_a_denied_name() {
     }
     // A ceiling that somehow held a denied name is still filtered at the advert.
     let mut cfg = HttpVerbsConfig::for_test(&["authorization", "x-a"], &[], false);
-    cfg.deny = crate::http_verb::fixed_deny(&[]);
+    cfg.deny = crate::http_verb::fixed_deny(&[]).into();
     let st = state_with(Some(cfg));
     let ceiling = names(&crate::discovery::service_config_json(&st)["httpVerbs"]["requestHeaders"]);
     assert!(ceiling.contains(&"x-a".to_string()), "control: {ceiling:?}");

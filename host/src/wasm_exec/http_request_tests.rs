@@ -89,6 +89,7 @@ impl Fix {
                     request_headers: names.iter().map(|s| s.to_string()).collect(),
                     produces: vec!["text/plain".to_string()],
                     redirects: Redirects::None,
+                    verify: None,
                 }),
                 schemas: Default::default(),
                 data_properties: vec![],

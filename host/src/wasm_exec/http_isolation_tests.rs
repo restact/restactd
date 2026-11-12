@@ -266,7 +266,7 @@ fn edge_ctx(origins: &[&str]) -> Arc<crate::request::RequestContext> {
 }
 
 fn decl() -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None }
+    HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
 }
 
 fn backends() -> [Be; 2] {

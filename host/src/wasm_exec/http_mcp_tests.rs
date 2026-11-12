@@ -82,6 +82,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
                 request_headers: vec!["accept".to_string()],
                 produces: vec!["application/json".to_string(), "text/plain".to_string()],
                 redirects: Redirects::SameOrigin,
+                verify: None,
             }),
             schemas: Default::default(),
             data_properties: vec![],

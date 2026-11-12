@@ -61,7 +61,7 @@ fn rig() -> WasmtimeExecutor {
 }
 
 fn decl(produces: &[&str], redirects: Redirects) -> HttpDecl {
-    HttpDecl { request_headers: Vec::new(), produces: produces.iter().map(|s| s.to_string()).collect(), redirects }
+    HttpDecl { request_headers: Vec::new(), produces: produces.iter().map(|s| s.to_string()).collect(), redirects, verify: None }
 }
 
 /// Register the probe as `object:verb`, owned by alice, with the data and compose capabilities and an
