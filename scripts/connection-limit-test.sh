@@ -82,7 +82,8 @@ def over_cap(port):
     connect() returns: that is a refusal too. Returns (source port, socket or None)."""
     s = socket.socket(); s.bind((H, 0)); sp = s.getsockname()[1]
     try: s.connect((H, port))
-    except OSError: s.close(); return sp, None
+    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError): s.close(); return sp, None
+    # A refused connect (nothing listening) is not a cap refusal: it raises and fails the cell.
     return sp, s
 
 def conn(port, rcvbuf=None):
