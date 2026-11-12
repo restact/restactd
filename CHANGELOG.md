@@ -41,6 +41,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A store read fault on a budget's state or ledger row, or on an `llm` connector's record, answers `503 unavailable` instead of `budget-unconfigured` or `egress-denied`. A reconcile or release that cannot read its ledger row no longer settles the totals as if the row were absent; the reservation stays open and the expiry fold settles it at the estimate.
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
 - A verb's bound `get` on an object with no stored data of its own now reads absent: no inherited value and no declared `default`, matching `GET` and `get-at`. After the verb's own `set` on that object, its later reads inherit and default as before (#539).
 - `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.

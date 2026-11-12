@@ -67,7 +67,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
-  core lives on `ExecCtx` — `read_object`/`write_object_props_as`/`object_shape` — shared by the data plane
+  core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
   checks, and ADR-0046's atomic commit (`persist_atomic` in `wasm_exec.rs`: under
@@ -76,7 +76,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
   `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
   `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
-  `$owner` — identical to `read_object`/`write_object_props_as` — so a verb bound to a foreign object can
+  `$owner` — identical to `read_object_checked`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
   `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
