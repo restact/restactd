@@ -365,6 +365,36 @@ pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// Parse a `u64` env var that refuses to start on a malformed value instead of falling back:
+/// unset is `default`, a whole number (surrounding whitespace allowed) is itself.
+pub(crate) fn env_u64_strict(key: &str, default: u64) -> Result<u64, String> {
+    parse_u64_strict(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()).as_deref(), default)
+}
+
+pub(crate) fn parse_u64_strict(key: &str, raw: Option<&str>, default: u64) -> Result<u64, String> {
+    let Some(raw) = raw else { return Ok(default) };
+    let v = raw.trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    Err(format!("{key}='{}' is not a whole number; refusing to start", crate::egress::escape_field(raw)))
+}
+
+/// A strict count that sizes a semaphore: above tokio's permit ceiling is a refusal, not a panic.
+pub(crate) fn env_count_strict(key: &str, default: u64) -> Result<usize, String> {
+    parse_count_strict(key, std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()).as_deref(), default)
+}
+
+pub(crate) fn parse_count_strict(key: &str, raw: Option<&str>, default: u64) -> Result<usize, String> {
+    let n = parse_u64_strict(key, raw, default)?;
+    match usize::try_from(n) {
+        Ok(n) if n <= tokio::sync::Semaphore::MAX_PERMITS => Ok(n),
+        _ => Err(format!("{key}={n} is above {}, the most permits a limit can hold; refusing to start", tokio::sync::Semaphore::MAX_PERMITS)),
+    }
+}
+
 /// Is the boolean env var `key` truthy (`1`/`true`, case-insensitive)? The single source
 /// of truth for the host's on/off flags, so they all parse identically.
 pub(crate) fn env_bool(key: &str) -> bool {
