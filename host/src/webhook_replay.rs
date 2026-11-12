@@ -1,9 +1,6 @@
 //! The webhook replay guard's types and pure rules (ADR-0161 D21). The guard itself is behind
 //! `SharedState`: `webhook_claim`, `webhook_start`, `webhook_accept`, `webhook_release`.
 
-// The guard has no caller outside its stores and tests yet.
-#![allow(dead_code)]
-
 /// The SHA-256 of the route, the reference path and the computed MAC.
 pub(crate) type ReplayId = [u8; 32];
 /// The first 16 bytes of the SHA-256 of the webhook account key.
@@ -27,9 +24,11 @@ impl HolderToken {
         getrandom::fill(&mut b).ok()?;
         Some(Self(b))
     }
+    #[allow(dead_code)] // a shared store rebuilds the token it persisted
     pub(crate) fn from_bytes(b: [u8; 16]) -> Self {
         Self(b)
     }
+    #[allow(dead_code)] // a shared store persists the token
     pub(crate) fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
@@ -60,6 +59,7 @@ pub(crate) enum WebhookClaim {
 
 /// What the start re-stamp answers: run the verb, or the answer `webhook_claim` would now give.
 #[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // a store that can lose a claim answers these; the in-process guard never does
 pub(crate) enum WebhookStart {
     Run,
     InFlight,
@@ -109,6 +109,7 @@ impl ReplayCaps {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // the PostgreSQL guard reads the lease and refresh bounds
 pub(crate) struct ReplayConfig {
     pub caps: ReplayCaps,
     /// PostgreSQL: the lease a claim and its start re-stamp add to the database's `now()`.

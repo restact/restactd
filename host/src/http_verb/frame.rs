@@ -52,11 +52,13 @@ pub(crate) struct HttpEntry {
     kind: EntryKind,
     request: Option<RouteRequest>,
     fields: Vec<(String, String)>,
+    /// Set by the parent after a delivery passed every verify step (ADR-0161 D18); consumed at the root.
+    verified: bool,
 }
 
 impl HttpEntry {
     pub(crate) fn new(method: &str) -> Self {
-        Self { method: method.to_string(), cost_account: None, kind: EntryKind::Route, request: None, fields: Vec::new() }
+        Self { method: method.to_string(), cost_account: None, kind: EntryKind::Route, request: None, fields: Vec::new(), verified: false }
     }
 
     /// A route entry carrying the request's raw header map for `extracted`.
@@ -117,13 +119,31 @@ impl HttpEntry {
             (EntryKind::Route, Some(r)) => super::request::extract(decl, &r.ceiling, &r.deny, &r.raw)?,
             _ => self.fields.clone(),
         };
-        Ok(Self { method: self.method.clone(), cost_account: self.cost_account.clone(), kind: self.kind, request: None, fields })
+        Ok(Self { method: self.method.clone(), cost_account: self.cost_account.clone(), kind: self.kind, request: None, fields, verified: self.verified })
     }
 
     /// The request context the run's tree-wide collector holds: a route entry keeps the request's
     /// header fields, any other entry none.
     pub(crate) fn request_context(&self, headers: Vec<(String, String)>) -> RequestContext {
         RequestContext::new(&self.method, if self.kind == EntryKind::Route { headers } else { Vec::new() })
+    }
+
+    /// The request's raw header fields, for a route entry that still holds them: what the verifier's
+    /// scheme step reads whatever the ceiling says (ADR-0161 D17). Any other entry has none.
+    pub(crate) fn raw_headers(&self) -> Option<&axum::http::HeaderMap> {
+        self.request.as_ref().map(|r| &r.raw)
+    }
+
+    /// Mark the entry as a delivery that passed every verify step (ADR-0161 D18).
+    pub(crate) fn with_verified(mut self) -> Self {
+        self.verified = true;
+        self
+    }
+
+    /// Whether the parent verified this delivery.
+    #[allow(dead_code)] // read by the entry gate
+    pub(crate) fn verified(&self) -> bool {
+        self.verified
     }
 
     /// Bill `account` instead of the caller's own label.

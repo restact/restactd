@@ -128,16 +128,12 @@ pub(crate) trait SharedState: Send + Sync {
 
     /// Claim the identity: `Claimed` with the holder's token, `Accepted` or `InFlight` for an identity
     /// already present (answered before either cap is tested), or `Full`.
-    #[allow(dead_code)]
     fn webhook_claim(&self, id: &ReplayId, owner: &OwnerTag, retention: Retention) -> WebhookClaim;
     /// The holder's start re-stamp. Anything but `Run` means the claim was lost and the verb must not run.
-    #[allow(dead_code)]
     fn webhook_start(&self, id: &ReplayId, token: &HolderToken) -> WebhookStart;
     /// Accept for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
-    #[allow(dead_code)]
     fn webhook_accept(&self, id: &ReplayId, token: &HolderToken) -> bool;
     /// Release for the holder; `false` (and a `claim-lost` audit line) when `token` is not the holder's.
-    #[allow(dead_code)]
     fn webhook_release(&self, id: &ReplayId, token: &HolderToken) -> bool;
     /// Fill of the guard for `owner` and for the host (node-local on Mem and Fs).
     #[allow(dead_code)]

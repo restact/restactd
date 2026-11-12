@@ -62,6 +62,8 @@ impl Reason {
 pub struct Parsed {
     pub prefix: Vec<u8>,
     pub candidates: Vec<Vec<u8>>,
+    /// The signed timestamp, for a scheme that has one: what the replay identity's retention counts from.
+    pub timestamp: Option<u64>,
 }
 
 /// The one line of a field: absent is `MissingHeader`; a repeated or non-text field is
@@ -122,7 +124,7 @@ pub fn parse(scheme: Scheme, headers: &HeaderMap, now_secs: i64) -> Result<Parse
         Scheme::Github => {
             let v = field(headers, "x-hub-signature-256")?;
             let mac = prefixed_hex(v, "sha256=").ok_or(Reason::MalformedHeader)?;
-            Ok(Parsed { prefix: Vec::new(), candidates: vec![mac] })
+            Ok(Parsed { prefix: Vec::new(), candidates: vec![mac], timestamp: None })
         }
         Scheme::Slack => {
             // Both fields are checked present before either is read for form.
@@ -135,7 +137,7 @@ pub fn parse(scheme: Scheme, headers: &HeaderMap, now_secs: i64) -> Result<Parse
             let ts = timestamp(ts_raw)?;
             let mac = prefixed_hex(sig_raw, "v0=").ok_or(Reason::MalformedHeader)?;
             window(ts, now_secs)?;
-            Ok(Parsed { prefix: format!("v0:{ts_raw}:").into_bytes(), candidates: vec![mac] })
+            Ok(Parsed { prefix: format!("v0:{ts_raw}:").into_bytes(), candidates: vec![mac], timestamp: Some(ts) })
         }
         Scheme::Stripe => {
             let v = field(headers, "stripe-signature")?;
@@ -164,7 +166,7 @@ pub fn parse(scheme: Scheme, headers: &HeaderMap, now_secs: i64) -> Result<Parse
             }
             let ts = timestamp(t)?;
             window(ts, now_secs)?;
-            Ok(Parsed { prefix: format!("{t}.").into_bytes(), candidates })
+            Ok(Parsed { prefix: format!("{t}.").into_bytes(), candidates, timestamp: Some(ts) })
         }
         Scheme::StandardWebhooks => {
             let id = field(headers, "webhook-id");
@@ -194,7 +196,7 @@ pub fn parse(scheme: Scheme, headers: &HeaderMap, now_secs: i64) -> Result<Parse
                 return Err(Reason::MalformedHeader);
             }
             window(ts, now_secs)?;
-            Ok(Parsed { prefix: format!("{id}.{ts_raw}.").into_bytes(), candidates })
+            Ok(Parsed { prefix: format!("{id}.{ts_raw}.").into_bytes(), candidates, timestamp: Some(ts) })
         }
     }
 }

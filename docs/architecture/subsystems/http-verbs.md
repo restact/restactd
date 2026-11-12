@@ -17,6 +17,7 @@ sources:
   - path: host/src/http_verb/webhook/schemes.rs
   - path: host/src/http_verb/webhook/account.rs
   - path: host/src/http_verb/webhook/keys.rs
+  - path: host/src/http_verb/webhook/verify.rs
   - path: host/src/openapi_doc.rs
   - path: host/src/management.rs
   - path: host/src/wasm_exec/deploy.rs

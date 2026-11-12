@@ -101,7 +101,6 @@ impl PrincipalInflight {
     /// A verified delivery's slot, taken under the owner's webhook account key at the per-principal cap
     /// (ADR-0161 D20). `Err(())` = the account is at its cap. A principal's account answers `Ok(None)`:
     /// it goes through [`Self::try_slot`], which alone decides the anonymous-under-auth rule.
-    #[cfg_attr(not(test), allow(dead_code))] // the webhook edge takes it
     pub(crate) fn try_slot_account(
         self: &Arc<Self>,
         account: &crate::http_verb::webhook::account::CostAccount,

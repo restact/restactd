@@ -55,6 +55,7 @@ pub(crate) enum RefreshOutcome {
 }
 
 impl RefreshOutcome {
+    #[allow(dead_code)] // the audit path names the reason
     pub(crate) fn audit_reason(&self) -> Option<&'static str> {
         match self {
             RefreshOutcome::Refreshed(_) => None,

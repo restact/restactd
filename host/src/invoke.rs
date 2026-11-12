@@ -6,6 +6,7 @@
 //! stamps a verb's declared output media type plus the nosniff/CSP hardening.
 
 use super::*;
+use crate::sync::LockExt as _;
 
 use axum::http::HeaderName;
 
@@ -658,15 +659,35 @@ async fn run_http_verb(
     headers: Vec<(String, String)>,
     actor: Option<String>,
     mut claim: Option<IdemClaim>,
+    mut webhook: Option<WebhookRun>,
 ) -> Result<(HttpRun, Arc<crate::request::RequestContext>, Principal), Box<Response>> {
     let origins = state.http_verbs.as_ref().map(|c| c.redirect_origins.clone()).unwrap_or_default();
     let reqctx = Arc::new(entry.request_context(headers).with_redirect_origins(origins));
     let reqctx2 = reqctx.clone();
     let requesting_principal = principal.clone();
-    let slot = state.principal_inflight.try_acquire(state, &principal, route).map_err(Box::new)?;
+    // A verified delivery holds its owner's webhook-account slot, taken before the claim's cost step.
+    let slot = match webhook.as_mut() {
+        Some(w) => w.slot.take(),
+        None => state.principal_inflight.try_acquire(state, &principal, route).map_err(Box::new)?,
+    };
     let (st, route2, input) = (state.clone(), route.to_string(), body.to_vec());
+    // Set when the start re-stamp finds the identity no longer ours; the closure then does not run the verb.
+    let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> = Arc::new(std::sync::Mutex::new(None));
+    let lost2 = lost.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
+        // The guard lives in this closure, so a dropped request leaves the claim to the run's outcome.
+        let mut webhook = webhook;
+        if let Some(w) = webhook.as_mut() {
+            match w.guard.state.shared.webhook_start(&w.guard.id, &w.guard.token) {
+                crate::webhook_replay::WebhookStart::Run => {}
+                other => {
+                    w.guard.settled = true;
+                    *lost2.lock_safe() = Some(other);
+                    return Err(InvokeError::Unavailable("the delivery is no longer ours to run".to_string()));
+                }
+            }
+        }
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
@@ -674,6 +695,14 @@ async fn run_http_verb(
                 })
             })
         });
+        if let Some(w) = webhook.as_mut() {
+            // Accepted on a commit and on an outcome that may have committed; released on any refusal or error.
+            match &res {
+                Ok(o) if o.status < 400 => w.guard.accept(),
+                Err(_) if reqctx2.unknown_outcome() => w.guard.accept(),
+                _ => w.guard.release(),
+            }
+        }
         if let Some(claim) = claim.as_mut() {
             match &res {
                 // Stored only below 400; a refusal or an error leaves the claim to the drop's release.
@@ -694,6 +723,12 @@ async fn run_http_verb(
     .await;
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
+    let lost = lost.lock_safe().take();
+    match lost {
+        Some(crate::webhook_replay::WebhookStart::Accepted) => return Err(Box::new(accepted_replay_response())),
+        Some(_) => return Err(Box::new(in_flight_response(route))),
+        None => {}
+    }
     Ok((result, reqctx, requesting_principal))
 }
 
@@ -729,7 +764,7 @@ pub(crate) async fn invoke_http_function(
     headers: Vec<(String, String)>,
     actor: Option<String>,
 ) -> Response {
-    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, None).await {
+    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, None, None).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
         Err(resp) => *resp,
     }
@@ -749,6 +784,21 @@ pub(crate) async fn invoke_http_action(
     headers: Vec<(String, String)>,
     actor: Option<String>,
 ) -> Response {
+    let (mut entry, mut principal, mut idem, mut actor) = (entry, principal, idem, actor);
+    let mut webhook = None;
+    if let Some((decl, owner)) = verify_gate(state, route) {
+        match webhook_pipeline(state, route, &decl, &owner, &entry, &principal, &body).await {
+            Ok(run) => {
+                // The delivery runs as the anonymous sender (D19): no actor, no sub-token scope and no
+                // idempotency entry; the replay guard is its only record.
+                entry = entry.with_account(run.account.clone()).with_verified();
+                principal = Principal::anonymous();
+                (idem, actor) = (None, None);
+                webhook = Some(run);
+            }
+            Err(resp) => return *resp,
+        }
+    }
     let claim = match idem.filter(|_| !principal.is_anonymous()) {
         Some(key) => {
             match idem_gate(state, route, &principal, &key, true) {
@@ -758,10 +808,134 @@ pub(crate) async fn invoke_http_action(
         }
         None => None,
     };
-    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, claim).await {
+    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, claim, webhook).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
         Err(resp) => *resp,
     }
+}
+
+/// RAII claim on a webhook delivery's replay identity (ADR-0161 D21). It is owned by the request
+/// future until the blocking run starts, so a request dropped before then releases the claim; once the
+/// run owns it, only the run's outcome settles it.
+struct ReplayGuard {
+    state: Arc<AppState>,
+    id: crate::webhook_replay::ReplayId,
+    token: crate::webhook_replay::HolderToken,
+    settled: bool,
+}
+
+impl ReplayGuard {
+    fn accept(&mut self) {
+        self.settled = true;
+        self.state.shared.webhook_accept(&self.id, &self.token);
+    }
+    fn release(&mut self) {
+        self.settled = true;
+        self.state.shared.webhook_release(&self.id, &self.token);
+    }
+}
+
+impl Drop for ReplayGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.state.shared.webhook_release(&self.id, &self.token);
+        }
+    }
+}
+
+/// A delivery that passed steps 1 to 8: its claim and its owner's account slot.
+struct WebhookRun {
+    guard: ReplayGuard,
+    slot: Option<crate::principal_inflight::Slot>,
+    account: crate::http_verb::webhook::account::CostAccount,
+}
+
+/// The `verify` declaration and owner of the verb `route` resolves to, when the host verifies deliveries.
+fn verify_gate(state: &AppState, route: &str) -> Option<(crate::http_verb::VerifyDecl, String)> {
+    state.http_verbs.as_ref()?.webhooks.as_ref()?;
+    let info = state.exec.verb_info(route)?;
+    let decl = info.http?.verify?;
+    let owner = state.exec.verb_policy(route)?.owner;
+    Some((decl, owner))
+}
+
+fn refusal_response(route: &str, r: &crate::http_verb::webhook::verify::Refused) -> Response {
+    let mut resp = problem(r.status, r.code, r.detail.clone(), route);
+    if r.retry_after {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// An accepted delivery seen again: nothing runs and nothing is returned but the mark.
+fn accepted_replay_response() -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert("restact-webhook-replay", HeaderValue::from_static("1"));
+    resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn in_flight_response(route: &str) -> Response {
+    problem(StatusCode::CONFLICT, "conflict", "this delivery is already being processed".to_string(), route)
+}
+
+/// Steps 1 to 8 of the draft's "Verifying a delivery" (ADR-0161 D17), in order. `Err` is the answer.
+async fn webhook_pipeline(
+    state: &Arc<AppState>,
+    route: &str,
+    decl: &crate::http_verb::VerifyDecl,
+    owner: &str,
+    entry: &crate::http_verb::frame::HttpEntry,
+    principal: &Principal,
+    body: &Bytes,
+) -> Result<WebhookRun, Box<Response>> {
+    use crate::http_verb::webhook::verify as v;
+    use crate::webhook_replay::WebhookClaim;
+    let refuse = |r: v::Refused| Box::new(refusal_response(route, &r));
+    let (Some(cfg), Some(cache)) = (state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref()), state.webhook_keys.as_ref()) else {
+        return Err(refuse(v::unavailable("secret-unavailable")));
+    };
+    v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
+    let defining = state.exec.resolve_defining_route(route);
+    v::check_route(route, defining.as_deref()).map_err(refuse)?;
+    // Step 3: the real caller's execute check; the verb itself then runs as anonymous.
+    let readers = crate::executors::ExecutorReaders(state.exec.as_ref());
+    if let Some(policy) = state.exec.verb_policy(route) {
+        if !policy.allows(crate::policy::Action::Execute, principal, &readers) {
+            let e = if principal.is_anonymous() {
+                InvokeError::Unauthorized
+            } else {
+                InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+            };
+            return Err(Box::new(invoke_error_to_problem(route, e)));
+        }
+    }
+    let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme).ok_or_else(|| refuse(v::unavailable("not-bound")))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let parsed = Arc::new(v::parse_fields(scheme, entry.raw_headers(), now).map_err(refuse)?);
+    v::check_reference(state.secrets_mount.as_deref(), decl, route, owner, |r| {
+        state.exec.object_get(r, &crate::wasm_exec::registrant_principal(owner))
+    })
+    .map_err(refuse)?;
+    let tag = v::owner_tag(owner);
+    let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
+    let mac = v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
+    // Step 7: the identity is the verb's defining route, never the request's spelling.
+    let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
+    let token = match state.shared.webhook_claim(&id, &tag, v::retention(&parsed)) {
+        WebhookClaim::Claimed(t) => t,
+        WebhookClaim::Accepted => return Err(Box::new(accepted_replay_response())),
+        WebhookClaim::InFlight => return Err(Box::new(in_flight_response(route))),
+        WebhookClaim::Full(scope) => return Err(refuse(v::guard_full(scope))),
+    };
+    let guard = ReplayGuard { state: state.clone(), id, token, settled: false };
+    // Step 8: the owner's webhook account; a refusal drops the guard, which releases the claim.
+    let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
+    let slot = state.principal_inflight.try_slot_account(&account).map_err(|()| {
+        Box::new(problem(StatusCode::TOO_MANY_REQUESTS, "quota", "the owner's webhook account has too many deliveries in flight".to_string(), route))
+    })?;
+    Ok(WebhookRun { guard, slot, account })
 }
 
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the

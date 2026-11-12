@@ -268,9 +268,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_http_verb_secrets = restactd.host.http_verb -> restactd.host.secrets "uses"
         r_http_verb_sync = restactd.host.http_verb -> restactd.host.sync "uses" "" "Minor"
         r_http_verb_wasm_exec = restactd.host.http_verb -> restactd.host.wasm_exec "uses"
+        r_http_verb_webhook_replay = restactd.host.http_verb -> restactd.host.webhook_replay "uses" "" "Minor"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
+        r_invoke_http_verb = restactd.host.invoke -> restactd.host.http_verb "uses"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
         r_invoke_shared_state = restactd.host.invoke -> restactd.host.shared_state "uses" "" "Minor"
+        r_invoke_sync = restactd.host.invoke -> restactd.host.sync "uses" "" "Minor"
+        r_invoke_webhook_replay = restactd.host.invoke -> restactd.host.webhook_replay "uses" "" "Minor"
         r_lib_app_state = restactd.host.lib -> restactd.host.app_state "uses" "" "Minor"
         r_lib_auth = restactd.host.lib -> restactd.host.auth "uses" "" "Minor"
         r_lib_boot = restactd.host.lib -> restactd.host.boot "uses" "" "Minor"
@@ -530,6 +534,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.executors
             include restactd.host.grants
             include restactd.host.http_verb
+            include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.pg
             include restactd.host.policy
@@ -569,6 +574,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostHttpSurface2" {
             include restactd.host.app_state
+            include restactd.host.http_verb
             include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.management
@@ -581,10 +587,14 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             include restactd.host.unread_body
             include restactd.host.wasm_exec
+            exclude r_http_verb_management
+            exclude r_http_verb_principal_inflight
             exclude r_lib_app_state
             exclude r_lib_store
             exclude r_lib_wasm_exec
+            exclude r_management_http_verb
             exclude r_principal_inflight_app_state
+            exclude r_principal_inflight_http_verb
             exclude r_replay_floor_store
             exclude r_site_app_state
             exclude r_wasm_exec_app_state
@@ -717,6 +727,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.guest_log
             include restactd.host.http_verb
             include restactd.host.install_layout
+            include restactd.host.invoke
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
@@ -727,6 +738,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_secrets
             exclude r_egress_store
             exclude r_llm_wasm_exec
+            exclude r_mcp_facet_invoke
             exclude r_mcp_facet_wasm_exec
             exclude r_secrets_store
             autoLayout tb

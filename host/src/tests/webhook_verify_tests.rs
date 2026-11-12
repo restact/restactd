@@ -737,7 +737,7 @@ async fn a_full_host_guard_names_the_host_variable() {
 /// Red: today a delivery is billed to the caller (`anonymous`), so a spent webhook account refuses nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_is_refused_when_the_owners_webhook_account_is_spent() {
-    for (be, quotas, seed, label) in [(Be::InProc, (None, Some(1000)), (0, 1000), "calls"), (Be::Proc, (None, Some(1000)), (0, 1000), "calls"), (Be::InProc, (Some(1_000_000), None), (1_000_000, 0), "fuel")] {
+    for (be, quotas, seed, label) in [(Be::InProc, (None, Some(1000)), (0, 1000), "calls"), (Be::Proc, (None, Some(1000)), (0, 1000), "calls"), (Be::InProc, (Some(1_000_000_000), None), (1_000_000_000, 0), "fuel")] {
         let Some(rig) = Rig::open(Opts { quotas, ..Opts::new(be) }) else { return };
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let ping = format!("{}:ping", uniq("t21p"));

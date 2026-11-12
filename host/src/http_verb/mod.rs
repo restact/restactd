@@ -31,12 +31,13 @@ mod request_tests;
 
 pub(crate) mod verify_deploy;
 
-// Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
-#[allow(dead_code)]
 pub mod webhook;
 
 pub(crate) const ENV_HANDLERS: &str = "RESTACT_VERB_HTTP_HANDLERS";
 pub(crate) const ENV_WEBHOOK: &str = "RESTACT_WEBHOOK_VERIFICATION";
+pub(crate) const ENV_WEBHOOK_MAX_BODY: &str = "RESTACT_WEBHOOK_MAX_BODY_BYTES";
+/// The most content a delivery may carry, and the ceiling the variable can only lower (ADR-0161 D17 step 1).
+pub(crate) const WEBHOOK_BODY_CEILING: usize = 12 * 1024 * 1024;
 pub(crate) const ENV_REQUEST_HEADERS: &str = "RESTACT_VERB_HTTP_REQUEST_HEADERS";
 pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGINS";
 
@@ -150,6 +151,7 @@ pub(crate) struct EnvValues<'a> {
     pub(crate) identity: Vec<IdentityHeader>,
     /// A secrets mount is configured.
     pub(crate) secrets_mount: bool,
+    pub(crate) webhook_max_body: Option<&'a str>,
 }
 
 /// The server's HTTP-verb configuration, present exactly when the first switch is on (ADR-0161 D1).
@@ -165,8 +167,41 @@ pub(crate) struct HttpVerbsConfig {
     pub(crate) webhooks: Option<WebhookConfig>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct WebhookConfig {}
+/// What the webhook verifier reads while a delivery is verified (ADR-0161 D17).
+#[derive(Debug)]
+pub(crate) struct WebhookConfig {
+    /// Step 1's limit on the content a MAC covers and the verb receives.
+    pub(crate) max_body_bytes: usize,
+    /// Step 6's blocking-thread bound, shared by every delivery on this node.
+    pub(crate) mac: webhook::verify::MacGate,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self::new(WEBHOOK_BODY_CEILING)
+    }
+}
+
+impl WebhookConfig {
+    fn new(max_body_bytes: usize) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self { max_body_bytes, mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)) }
+    }
+}
+
+/// `RESTACT_WEBHOOK_MAX_BODY_BYTES`: whole bytes from 1 to the 12 MiB ceiling, so an operator can only lower it.
+fn parse_max_body(raw: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let v = raw.trim();
+    let shown = crate::egress::escape_field(v);
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{ENV_WEBHOOK_MAX_BODY} must be a whole number of bytes, got '{shown}'"));
+    }
+    match v.parse::<usize>() {
+        Ok(n) if (1..=WEBHOOK_BODY_CEILING).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{ENV_WEBHOOK_MAX_BODY} must be between 1 and {WEBHOOK_BODY_CEILING} (12 MiB), got '{shown}'")),
+    }
+}
 
 impl HttpVerbsConfig {
     /// A configuration for tests, independent of the env parse.
@@ -307,12 +342,14 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     let deny = fixed_deny(&v.identity);
     let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny, &v.identity, handlers)?;
     let redirect_origins = parse_origins(v.redirect_origins.unwrap_or(""))?;
+    let max_body = parse_max_body(v.webhook_max_body)?;
     if !handlers {
         let inert = [(ENV_REQUEST_HEADERS, v.request_headers), (ENV_REDIRECT_ORIGINS, v.redirect_origins)]
             .into_iter()
             .filter(|(_, raw)| raw.is_some_and(|r| !r.trim().is_empty()))
             .map(|(var, _)| var)
-            .chain(webhook.then_some(ENV_WEBHOOK));
+            .chain(webhook.then_some(ENV_WEBHOOK))
+            .chain(max_body.map(|_| ENV_WEBHOOK_MAX_BODY));
         for var in inert {
             tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while {ENV_HANDLERS} is off");
         }
@@ -325,11 +362,14 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
             "warning: {ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
         );
     }
+    if max_body.is_some() && !webhook {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {ENV_WEBHOOK_MAX_BODY} has no effect while {ENV_WEBHOOK} is off");
+    }
     Ok(Some(HttpVerbsConfig {
         ceiling: std::sync::Arc::new(ceiling),
         redirect_origins,
         deny: std::sync::Arc::new(deny),
-        webhooks: (webhook && v.secrets_mount).then(WebhookConfig::default),
+        webhooks: (webhook && v.secrets_mount).then(|| WebhookConfig::new(max_body.unwrap_or(WEBHOOK_BODY_CEILING))),
     }))
 }
 
@@ -380,6 +420,7 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
     let get = |k: &str| crate::env_set(k);
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
+    let webhook_max_body = get(ENV_WEBHOOK_MAX_BODY)?;
     let values = EnvValues {
         handlers: handlers.as_deref(),
         webhook: webhook.as_deref(),
@@ -387,6 +428,7 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
         redirect_origins: redirect_origins.as_deref(),
         identity: identity_headers,
         secrets_mount,
+        webhook_max_body: webhook_max_body.as_deref(),
     };
     // Read once, here: a build without `debug_assertions` is a release build.
     let release_build = !cfg!(debug_assertions);

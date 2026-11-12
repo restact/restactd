@@ -9,7 +9,6 @@ pub(crate) mod keys;
 #[cfg(test)]
 mod keys_tests;
 
-// Names the verifier module's API (`verify.rs`); remove the gate when that module lands.
+pub(crate) mod verify;
 #[cfg(test)]
-#[cfg(any())]
 mod verify_tests;

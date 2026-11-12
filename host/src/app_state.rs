@@ -297,7 +297,6 @@ pub(crate) struct AppState {
     /// locus" for a credentialed call.
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
     /// The webhook verify-key cache over `secrets_backend` (ADR-0161 D17); `None` with no backend.
-    #[allow(dead_code)] // read by the webhook verifier
     pub(crate) webhook_keys: Option<std::sync::Arc<crate::http_verb::webhook::keys::KeyCache>>,
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,

@@ -128,7 +128,13 @@ pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSe
 /// Give the executor the set discovery advertises now, so its invocation refusal and the
 /// document cannot disagree. Called after boot and after a reset.
 pub(crate) fn refresh_advertised_features(state: &AppState) {
-    state.exec.set_advertised_features(std::sync::Arc::new(advertised_features(state)));
+    let mut features = advertised_features(state);
+    // The executor runs verify-gated verbs whenever the switch is on and verification is wired, even
+    // while the document does not yet advertise the token (a debug build); discovery's own set stays as is.
+    if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
+        features.insert(crate::http_verb::TOKEN_WEBHOOK.to_string());
+    }
+    state.exec.set_advertised_features(std::sync::Arc::new(features));
 }
 
 /// The `service` object of the discovery document — the machine-readable
