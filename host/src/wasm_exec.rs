@@ -3726,10 +3726,21 @@ fn http_compose_detail(callee: &str, why: &str) -> String {
 
 /// The response rules a deployed HTTP verb's record fixes (ADR-0161 D11).
 fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::HttpDecl) -> crate::http_verb::frame::FrameRules {
+    record_frame_rules(dv.kind, route_pattern, dv.produces.as_ref(), h)
+}
+
+/// The same rules from the fields a stored record carries, so the process parent judges a worker's
+/// answer by the record it pinned (ADR-0161 D13).
+pub(crate) fn record_frame_rules(
+    kind: VerbKind,
+    route_pattern: &str,
+    produces: Option<&String>,
+    h: &crate::http_verb::HttpDecl,
+) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
     use crate::http_verb::Redirects;
     crate::http_verb::frame::FrameRules {
-        kind: dv.kind,
+        kind,
         // The verb's own name: an accessor-named verb gets the accessor's status subset whatever entry invoked it.
         verb_name: Some(split_route(route_pattern).1.to_string()),
         grant: match h.redirects {
@@ -3738,7 +3749,7 @@ fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::Htt
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
         listed_origins: Vec::new(),
-        declared_types: dv.produces.iter().chain(h.produces.iter()).cloned().collect(),
+        declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
     }
 }
 
@@ -3997,7 +4008,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
         // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
-        InvokeError::Unavailable(m) => ie("unavailable", m),
+        InvokeError::Unavailable(m) | InvokeError::Superseded(m) => ie("unavailable", m),
         InvokeError::Internal(m) => ie("internal", m),
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
@@ -5704,6 +5715,38 @@ impl WasmtimeExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
+        self.invoke_metered_entered(route, required, principal, input, None)
+    }
+
+    /// [`invoke_metered`](Self::invoke_metered) for an HTTP entry (ADR-0161 D10): the root frame sees the
+    /// entry's request, and the response its frame assembled comes back for the parent to check again.
+    pub fn invoke_metered_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: &crate::http_verb::frame::HttpEntry,
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>, Option<crate::process_exec::WireHttp>) {
+        let ctx = Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new()));
+        let (result, fuel, produces) =
+            crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
+        let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
+            status,
+            headers,
+            content_type: ctx.response_content_type(),
+        });
+        (result, fuel, produces, http)
+    }
+
+    fn invoke_metered_entered(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: Option<&crate::http_verb::frame::HttpEntry>,
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,
@@ -5725,7 +5768,7 @@ impl WasmtimeExecutor {
             principal,
             crate::delegation::invoke_actor(),
             resolved,
-            None,
+            entry,
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the

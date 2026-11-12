@@ -66,9 +66,14 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         }
         _ => None,
     };
+    // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
+    let retry_hint = matches!(&e, InvokeError::Superseded(_));
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
     let mut resp = problem(status, &code, detail, verb);
+    if retry_hint {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
     if absent {
         resp.extensions_mut().insert(VerbNotDeployedMarker);
     }
@@ -127,7 +132,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // never a fallback to storing the value. `unavailable` is minted under
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
-        Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        Unavailable(m) | Superseded(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
         // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
         Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
