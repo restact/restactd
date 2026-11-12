@@ -46,7 +46,8 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }; test_host_kill_port; return 0; }
-cleanup() { local rc=$?; stop_host; run_dir_finish "$rc"; }
+# The run dir holds several hundred MB of caches, so it goes on every exit path; a failure prints the host log's tail first.
+cleanup() { local rc=$?; stop_host; [ "$rc" -ne 0 ] && [ -f "$LOG" ] && { echo "last host log lines:" >&2; tail -20 "$LOG" >&2; }; run_dir_finish 0; }
 trap cleanup EXIT
 for t in python3 curl openssl; do command -v $t >/dev/null 2>&1 || { echo "this test needs $t"; exit 2; }; done
 for f in "$DEMO" "$JS_RUNNER"; do

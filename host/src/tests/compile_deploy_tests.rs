@@ -326,10 +326,10 @@ fn counting_exe(dir: &Path) -> PathBuf {
 }
 
 fn wat_unique(i: usize) -> Vec<u8> {
-    wat::parse_str(format!(
-        "(component (core module (func (export \"f{i}\") (result i32) i32.const {i})) )"
-    ))
-    .expect("wat")
+    // A real verb (it exports `invoke`), made unique by a constant in its driver.
+    let w = crate::tests::invocation_memory_tests::verb_wat(0, 1, 0)
+        .replace("      i32.const 0))\n  (core instance $d", &format!("      (drop (i32.const {i})) i32.const 0))\n  (core instance $d"));
+    wat::parse_str(&w).expect("wat")
 }
 
 /// One module of `n` funcref tables of 1,048,576 entries, one element each at the far end: past a 128 MiB ceiling.
@@ -369,7 +369,8 @@ impl Default for RigOpts {
         RigOpts {
             exe: sleeper_exe,
             slots: 1,
-            cpu_seconds: 30,
+            // Under the 30 s request deadlines the cells use, so a waiter has `deadline - cpu` to wait.
+            cpu_seconds: 2,
             cache: false,
             fuel_cap: None,
             memory_mb: 128,
@@ -837,7 +838,9 @@ async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charge
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged() {
-    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), cpu_seconds: 2, ..RigOpts::default() });
+    // One charge is 50M and the owner's own deploy took it, so the cap leaves the owner room for one more
+    // request but not for a second wrong charge.
+    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(60_000_000), cpu_seconds: 2, ..RigOpts::default() });
     owned_verb(&r, "t1b:own2:run").await;
     let _held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
     // No slot before the deadline minus the CPU limit: 503 for a writer, 403 for a non-writer.
@@ -869,7 +872,7 @@ fn js_rig(o: RigOpts) -> Option<Rig> {
         eprintln!("SKIP: js_runner.wasm not built");
         return None;
     }
-    Some(rig(RigOpts { exe: counting_exe, js: true, ..o }))
+    Some(rig(RigOpts { exe: counting_exe, js: true, cpu_seconds: 30, ..o }))
 }
 
 async fn deploy_js(st: &Arc<AppState>, who: &str, verb: &str) -> Reply {
@@ -921,7 +924,7 @@ async fn t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_
 async fn t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_spawns_no_child() {
     let dir = tempfile::tempdir().unwrap();
     let o = RigOpts { exe: counting_exe, cache: true, ..RigOpts::default() };
-    let body = wat::parse_str("(component (core module (func (export \"a\")) (func (export \"b\")) (func (export \"c\"))))").unwrap();
+    let body = wat_unique(61);
     let mk = |limit: Option<usize>| {
         let exec = exec_for(dir.path(), &o, limit);
         let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
