@@ -4,3 +4,7 @@ pub mod schemes;
 pub(crate) mod account_tests;
 #[cfg(test)]
 mod schemes_tests;
+
+pub(crate) mod keys;
+#[cfg(test)]
+mod keys_tests;

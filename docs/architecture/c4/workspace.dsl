@@ -264,7 +264,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_http_verb_principal_inflight = restactd.host.http_verb -> restactd.host.principal_inflight "uses" "" "Minor"
         r_http_verb_quota = restactd.host.http_verb -> restactd.host.quota "uses" "" "Minor"
         r_http_verb_request = restactd.host.http_verb -> restactd.host.request "uses" "" "Minor"
-        r_http_verb_secrets = restactd.host.http_verb -> restactd.host.secrets "uses" "" "Minor"
+        r_http_verb_secrets = restactd.host.http_verb -> restactd.host.secrets "uses"
+        r_http_verb_sync = restactd.host.http_verb -> restactd.host.sync "uses" "" "Minor"
         r_http_verb_wasm_exec = restactd.host.http_verb -> restactd.host.wasm_exec "uses"
         r_install_layout_runner_pin = restactd.host.install_layout -> restactd.host.runner_pin "uses" "" "Minor"
         r_invoke_lib = restactd.host.invoke -> restactd.host.lib "uses" "" "Minor"
@@ -534,6 +535,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.quota
             include restactd.host.registrations
             include restactd.host.registry
+            include restactd.host.secrets
             include restactd.host.server
             include restactd.host.shared_state
             include restactd.host.store
@@ -716,14 +718,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.main
             include restactd.host.mcp_facet
+            include restactd.host.secrets
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_egress_secrets
             exclude r_egress_store
             exclude r_llm_wasm_exec
             exclude r_mcp_facet_wasm_exec
+            exclude r_secrets_store
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
+            include restactd.host.http_verb
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -735,6 +741,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.runner_pin
             include restactd.host.secrets
             include restactd.host.wasm_exec
+            exclude r_http_verb_quota
+            exclude r_http_verb_request
+            exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_reown_wasm_exec
             exclude r_wasm_exec_page_token
