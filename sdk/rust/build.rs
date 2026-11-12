@@ -12,14 +12,14 @@ fn main() {
             (false, false, false) => "plugin-http-handler",
         }
     } else {
-      match (on("object"), on("compose"), on("event")) {
-        (_, false, true) => "plugin-object-event",
-        (_, true, true) => "plugin-object-compose-event",
-        (true, false, false) => "plugin-object",
-        (true, true, false) => "plugin-object-compose",
-        (false, true, false) => "plugin-compose",
-        (false, false, false) => "plugin",
-      }
+        match (on("object"), on("compose"), on("event")) {
+            (_, false, true) => "plugin-object-event",
+            (_, true, true) => "plugin-object-compose-event",
+            (true, false, false) => "plugin-object",
+            (true, true, false) => "plugin-object-compose",
+            (false, true, false) => "plugin-compose",
+            (false, false, false) => "plugin",
+        }
     };
     println!("cargo:rustc-env=RESTACT_SDK_WORLD={world}");
     let opts = wit_bindgen_rust::Opts {

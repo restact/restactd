@@ -7,7 +7,7 @@ rust-version = "1.88"
 publish = false
 
 # A verb authored with `restact-sdk` on the `http` feature: the `plugin-http-handler` world, so it
-# imports `request` and `response` and nothing else. Deploy it with `http=true`. Build with plain
+# imports `request` and `response` and nothing else. Deploy it with `http=true&produces=text/plain`. Build with plain
 # `cargo build --release --target wasm32-wasip2`.
 [dependencies]
 restact-sdk = { path = "../../sdk/rust", features = ["http"] }

@@ -32,7 +32,8 @@
 //! hole: the host re-derives a component's capabilities from its **actual imports**
 //! (not from any guest claim) and still grant-gates `compose`/`object`/`event`, so a
 //! widened build is accurately reported and gated, never a silent escalation.
-//! Keep verb crates leaf to keep the manifest minimal.
+//! Keep verb crates leaf to keep the manifest minimal. With `http` the world can be wider than the
+//! enabled features; the component's imports are the manifest, and the host derives and grant-gates from them.
 //!
 //! ## Typed property values (`json` feature)
 //!

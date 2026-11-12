@@ -410,6 +410,12 @@ jobs:
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,object
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,compose
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,event
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,object,compose
+          cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features http,compose,event
       # docs.rs builds the crate for wasm32-wasip2 with every feature; a broken intra-doc link or a
       # missing doc fails here, not on the first publish.
       - name: restact-sdk docs build clean (restact#497)
@@ -506,6 +512,7 @@ jobs:
             examples/clock-probe-sdk -> target
             examples/obj-probe-sdk -> target
             examples/bytes-sdk -> target
+            examples/http-sdk -> target
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.2'

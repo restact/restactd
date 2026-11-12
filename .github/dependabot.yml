@@ -108,6 +108,7 @@ updates:
       - "/examples/bytes-sdk"
       - "/examples/clock-probe-sdk"
       - "/examples/demo"
+      - "/examples/http-sdk"
       - "/examples/netizen"
       - "/examples/obj-probe-sdk"
       - "/examples/summarize"

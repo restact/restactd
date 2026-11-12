@@ -41,7 +41,7 @@ curl 'http://127.0.0.1:8080/v1/docs:wordCount?input=alpha%20beta%20gamma'
 
 ## Choosing the capabilities
 
-A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it.
+A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it. With `http` the world can be wider than the features; the component's imports are the manifest, and the host derives and grant-gates from them.
 
 | features | reachable host capabilities |
 |---|---|
