@@ -311,10 +311,11 @@ marker: a resend answers `409 conflict` and the verb does not run again.
   after `webhook_start` re-stamps it. A status under 400 or an unknown outcome accepts it; a refusal, an error,
   a status of 400 or more, a quota refusal and the pin refusal release it. A request dropped before the closure
   starts releases it, and once it started only the outcome decides, so a disconnect changes nothing.
-- **Audit and counters.** `verify::record` records each refusal from step 1 on, except step 3, and each run's outcome in `restact.webhook.deliveries` (`scheme`,
-  `outcome`, `reason`) and writes a `webhook-audit:` line on `restact.webhook.audit`, naming a reason from the
-  draft's set, or the outcome alone (`unknown`, `released`) when none fits. Steps 1 to 4 lines are limited
-  per reason, and the lines past the window are counted in `restact.webhook.audit.dropped`.
+- **Audit and counters.** `verify::record` records each refusal from step 1 on, except step 3, and each run's
+  outcome in `restact.webhook.deliveries` (`scheme`, `outcome`, `reason`) and writes a `webhook-audit:` line on
+  `restact.webhook.audit`, naming a reason from the draft's set, or the outcome alone (`unknown`, `released`) when
+  none fits. Steps 1 to 4 lines are limited per reason, and the lines past the window are counted in
+  `restact.webhook.audit.dropped`.
 
 ## Webhook schemes and the MAC
 
