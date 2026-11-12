@@ -6,6 +6,7 @@
 //!   {"op":"set-header","name":..,"value":..}           -> response.set-header
 //!   {"op":"set-content-type","value":..}               -> response.set-content-type
 //!   {"op":"body","value":<string>}                     -> append the text
+//!   {"op":"body-hex","value":<hex string>}             -> append those raw bytes (a body that need not be UTF-8)
 //!   {"op":"compose","route":..,"input":<string>}       -> compose.invoke, append the output
 //!   {"op":"set","value":<json>}                        -> object.set("value", ..)
 //!   {"op":"set-at","path":..,"value":<json>}           -> object.set-at(path, "value", ..)
@@ -45,6 +46,14 @@ fn property(v: &Value) -> object::PropertyValue {
     }
 }
 
+fn hex_bytes(s: &str) -> Result<Vec<u8>, InvocationError> {
+    let digit = |b: u8| (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"));
+    if s.len() % 2 != 0 {
+        return Err(err("invalid-input", "body-hex needs an even-length hex string"));
+    }
+    s.as_bytes().chunks(2).map(|p| Ok((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
+}
+
 fn note(out: &mut Vec<u8>, code: &str, message: &str) {
     out.extend_from_slice(format!("ERR:{code}:{message};").as_bytes());
 }
@@ -81,6 +90,7 @@ impl Guest for Component {
                     }
                 }
                 "body" => out.extend_from_slice(text(op, "value")?.as_bytes()),
+                "body-hex" => out.extend_from_slice(&hex_bytes(text(op, "value")?)?),
                 "compose" => match compose::invoke(text(op, "route")?, text(op, "input")?.as_bytes()) {
                     Ok(o) => out.extend_from_slice(&o),
                     Err(e) => note(&mut out, &e.code, &e.message),

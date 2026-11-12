@@ -73,7 +73,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
             requires: Vec::new(),
             http: http.then(|| HttpDecl {
                 request_headers: vec!["accept".to_string()],
-                produces: vec!["application/json".to_string(), "text/plain".to_string()],
+                produces: ["application/json", "text/plain", "image/png", "audio/mpeg", "application/octet-stream"].map(String::from).to_vec(),
                 redirects: Redirects::SameOrigin,
                 verify: None,
             }),
@@ -348,4 +348,112 @@ async fn a_303_with_a_body_carries_location_and_body_in_the_envelope() {
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"], json!({"status": 303, "location": "/things/7", "body": {"moved": true}}), "{r}");
     assert_eq!(text_of(&r, 0), "the verb answered 303; Location: /things/7", "{r}");
+}
+
+// ---- A body that is not valid UTF-8 (ADR-0161 D15, the draft's facet section) ---------------------------
+//
+// `structuredContent.body` is absent, the bytes ride base64-encoded in a content item of their own after
+// the lead sentence: image for `image/*`, audio for `audio/*`, else an embedded resource at the invoked
+// route's URI. The text a lossy decode would have produced must appear nowhere.
+
+fn op_hex(v: &str) -> Value {
+    json!({"op": "body-hex", "value": v})
+}
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// The envelope of a binary answer: the status only, no `body`, and no content item made from a lossy decode.
+fn assert_binary_envelope(r: &Value, status: u16, items: usize) {
+    assert_eq!(r["structuredContent"], json!({"status": status}), "no `body` member for a body that is not UTF-8: {r}");
+    assert_eq!(r["content"].as_array().map(Vec::len), Some(items), "the lead and one item for the bytes: {r}");
+    assert!(
+        r["content"].as_array().unwrap().iter().all(|b| !b.to_string().contains('\u{fffd}')),
+        "a lossy decode of the bytes reached the result: {r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_image_answer_is_an_image_item_with_the_exact_bytes() {
+    let route = format!("{}/m:img", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_ctype("image/png"), op_hex("89504e470d0a1a0aff00fe")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_binary_envelope(&r, 200, 2);
+    assert!(text_of(&r, 0).starts_with("the verb answered 200"), "{r}");
+    assert_eq!(r["content"][1]["type"], "image", "{r}");
+    assert_eq!(r["content"][1]["mimeType"], "image/png", "{r}");
+    assert_eq!(r["content"][1]["data"], b64(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe]), "{r}");
+    assert_eq!(r["_meta"]["restact/http-response"]["contentType"], "image/png", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_audio_answer_is_an_audio_item_with_the_exact_bytes() {
+    let route = format!("{}/m:aud", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_ctype("audio/mpeg"), op_hex("fffb9044c0")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_binary_envelope(&r, 200, 2);
+    assert_eq!(r["content"][1]["type"], "audio", "{r}");
+    assert_eq!(r["content"][1]["mimeType"], "audio/mpeg", "{r}");
+    assert_eq!(r["content"][1]["data"], b64(&[0xff, 0xfb, 0x90, 0x44, 0xc0]), "{r}");
+}
+
+/// Any other media type, and a non-UTF-8 body under a text type, is an embedded resource at the route's URI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_answer_of_another_type_is_an_embedded_resource_at_the_route_uri() {
+    let route = format!("{}/m:blob", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    for ct in ["application/octet-stream", "text/plain"] {
+        let r = invoke_verb(&st, &route, &[op_ctype(ct), op_hex("25504446ff00c3")]).await;
+        assert_eq!(r["isError"], false, "[{ct}] {r}");
+        assert_binary_envelope(&r, 200, 2);
+        assert_eq!(r["content"][1]["type"], "resource", "[{ct}] {r}");
+        let res = &r["content"][1]["resource"];
+        assert_eq!(res["uri"], format!("http://localhost/v1/{route}"), "[{ct}] the invoked route's URI: {r}");
+        assert_eq!(res["mimeType"], ct, "[{ct}] {r}");
+        assert_eq!(res["blob"], b64(&[0x25, 0x50, 0x44, 0x46, 0xff, 0x00, 0xc3]), "[{ct}] {r}");
+        assert!(res.get("text").is_none(), "[{ct}] a blob, not text: {r}");
+    }
+}
+
+/// No media type: the resource's `mimeType` is `application/octet-stream`, and `_meta` still names no type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_answer_with_no_media_type_is_an_octet_stream_resource() {
+    let route = format!("{}/m:untyped", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_hex("ff00fe")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_binary_envelope(&r, 200, 2);
+    assert_eq!(r["content"][1]["type"], "resource", "{r}");
+    assert_eq!(r["content"][1]["resource"]["mimeType"], "application/octet-stream", "{r}");
+    assert_eq!(r["content"][1]["resource"]["blob"], b64(&[0xff, 0x00, 0xfe]), "{r}");
+    assert!(r["_meta"]["restact/http-response"].get("contentType").is_none(), "{r}");
+}
+
+/// The binary item follows the lead at every status: a 409 is still a tool error with the lead sentence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_409_is_a_tool_error_with_the_lead_and_the_binary_item() {
+    let route = format!("{}/m:clashbin", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_status(409), op_ctype("image/png"), op_hex("89ff00")]).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
+    assert_binary_envelope(&r, 409, 2);
+    assert_eq!(r["content"][1]["type"], "image", "{r}");
+    assert_eq!(r["content"][1]["data"], b64(&[0x89, 0xff, 0x00]), "{r}");
+}
+
+/// The control: valid UTF-8 is never base64-encoded, whatever the media type says, and keeps `body`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_utf8_body_keeps_structured_body_and_a_text_item() {
+    let route = format!("{}/m:utf8", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_ctype("text/plain"), op_hex("68c3a96c6c6f")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 200, "body": "h\u{e9}llo"}), "{r}");
+    assert_eq!(r["content"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(text_of(&r, 1), "h\u{e9}llo", "{r}");
 }

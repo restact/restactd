@@ -113,6 +113,8 @@ fi
 # Whether the host under test has HTTP verbs switched on: the suite then requires the token, so its checks
 # cannot pass by skipping.
 http_verbs_on() { case "${RESTACT_VERB_HTTP_HANDLERS:-}" in 1|on|true|yes) return 0 ;; *) return 1 ;; esac; }
+# The MCP facet rides along with the switch, so the facet's HTTP-verb checks run rather than skip (ADR-0161 D15).
+MCP_ON=; http_verbs_on && MCP_ON=RESTACT_MCP=1
 
 # One conformance run against the host `run_against` started: every fixture and token the suite
 # takes, plus any arguments (e.g. `--profile core`).
@@ -121,7 +123,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),$(http_verbs_on && echo verb-http-handler),${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),$(http_verbs_on && echo verb-http-handler,mcp-facet),${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -241,7 +243,7 @@ export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 if leg inproc; then
 run_against "in-process executor" \
-  env RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  env $MCP_ON RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 core_minimal "in-process executor" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 fi
@@ -250,7 +252,7 @@ fi
 if leg iso; then
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker" \
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
+  env $MCP_ON RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"

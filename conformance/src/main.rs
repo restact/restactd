@@ -4132,21 +4132,48 @@ fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
     SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
 }
 
-/// The refusal's `detail` names the parameter `name` as a whole parameter name: `http` is not `https`,
+/// A ceiling name a check can declare and send once: the single-value one when there is one, else any name the
+/// client does not add on its own. `None` skips the check.
+fn httpv_readable_name(ceiling: &[String], single: Option<&str>) -> Option<String> {
+    single.map(String::from).or_else(|| ceiling.iter().find(|n| !matches!(n.as_str(), "accept" | "accept-language" | "content-type")).cloned())
+}
+
+/// The problem's `detail` member, empty when the body is not JSON or has none.
+fn problem_detail(r: &Resp) -> String {
+    serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default()
+}
+
+/// The refusal's `detail` names one of `names` as a whole parameter name: `http` is not `https`,
 /// `http_produces` or the `httpv-` of a route, and the problem's other members do not count.
-fn detail_names(r: &Resp, name: &str) -> Result<(), String> {
-    let detail = serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default();
+fn detail_names_any(r: &Resp, names: &[&str]) -> Result<(), String> {
+    let detail = problem_detail(r);
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let bytes = detail.as_bytes();
-    let found = detail.match_indices(name).any(|(i, _)| {
-        let end = i + name.len();
-        (i == 0 || !word(bytes[i - 1])) && (end >= bytes.len() || !word(bytes[end]))
+    let found = names.iter().any(|name| {
+        detail.match_indices(name).any(|(i, _)| {
+            let end = i + name.len();
+            (i == 0 || !word(bytes[i - 1])) && (end >= bytes.len() || !word(bytes[end]))
+        })
     });
     if found {
         Ok(())
     } else {
-        Err(format!("the detail must name the parameter `{name}`, got {:?}", truncate(&detail)))
+        Err(format!("the detail must name the parameter {}, got {:?}", names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "), truncate(&detail)))
     }
+}
+
+fn detail_names(r: &Resp, name: &str) -> Result<(), String> {
+    detail_names_any(r, &[name])
+}
+
+/// Discovery lists no `route`: a refused deployment left nothing behind.
+fn httpv_not_deployed(c: &Client, route: &str) -> Result<(), String> {
+    let d = c.send("GET", "/.well-known/restact", &[], None)?;
+    let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+    if v["verbs"].as_array().is_some_and(|a| a.iter().any(|e| e["route"].as_str() == Some(route))) {
+        return Err(format!("a refused deployment left {route} deployed"));
+    }
+    Ok(())
 }
 
 /// The `result` of a JSON-RPC answer, whether the server replied with JSON or a one-event stream.
@@ -4195,11 +4222,20 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         }
         let wc = fixture("RESTACT_FIX_WC")?;
         let ct = [("content-type", "application/wasm")];
-        for q in ["http=true", "http=false", "http=true&request_headers=accept", "redirects=none", "http_produces=text/csv", "verify=github"] {
+        // The draft says "naming the parameter" and not which of two unrecognized parameters, so a vector with two
+        // accepts either name.
+        let vectors: [(&str, &[&str]); 6] = [
+            ("http=true", &["http"]),
+            ("http=false", &["http"]),
+            ("http=true&request_headers=accept", &["http", "request_headers"]),
+            ("redirects=none", &["redirects"]),
+            ("http_produces=text/csv", &["http_produces"]),
+            ("verify=github", &["verify"]),
+        ];
+        for (q, names) in vectors {
             let r = c.send("POST", &format!("/v1/modules?verb=httpv-absent:fn&kind=function&{q}"), &ct, Some(&wc))?;
-            let name = q.split(['=', '&']).next().unwrap_or(q);
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("?{q}: {e}"))?;
-            detail_names(&r, name).map_err(|e| format!("?{q}: {e}"))?;
+            detail_names_any(&r, names).map_err(|e| format!("?{q}: {e}"))?;
         }
         // The probe imports `request` and `response`; a server that does not grant them refuses the upload.
         if fixture_opt("RESTACT_FIX_HTTP").is_some() {
@@ -4239,7 +4275,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let refused = |params: &str, name: &str| -> Result<(), String> {
             let r = httpv_upload(c, "httpv-dp:fn", "function", params)?;
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{params}: {e}"))?;
-            detail_names(&r, name).map_err(|e| format!("{params}: {e}"))
+            detail_names(&r, name).map_err(|e| format!("{params}: {e}"))?;
+            httpv_not_deployed(c, "httpv-dp:fn").map_err(|e| format!("{params}: {e}"))
         };
         for (p, n) in [
             ("&request_headers=accept", "request_headers"),
@@ -4255,12 +4292,6 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         ] {
             refused(p, n)?;
         }
-        // A refusal deploys nothing.
-        let d = c.send("GET", "/.well-known/restact", &[], None)?;
-        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
-        if v["verbs"].as_array().is_some_and(|a| a.iter().any(|e| e["route"].as_str() == Some("httpv-dp:fn"))) {
-            return Err("a refused deployment left httpv-dp:fn deployed".into());
-        }
         // More than 16 names, none of which any ceiling could hold.
         let many: Vec<String> = (1..=17).map(|i| format!("x-httpv-name-{i}")).collect();
         refused(&format!("&http=true&request_headers={}", many.join(",")), "request_headers")?;
@@ -4269,19 +4300,21 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         for name in ["x-httpv-outside-any-ceiling", "authorization", "cookie", "proxy-authorization", "cookie2"] {
             let r = httpv_upload(c, "httpv-dp:fn", "function", &format!("&http=true&request_headers={name}"))?;
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("request_headers={name}: {e}"))?;
-            let detail = serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default();
-            contains(&detail, words).map_err(|e| format!("request_headers={name}: the detail: {e}"))?;
+            contains(&problem_detail(&r), words).map_err(|e| format!("request_headers={name}: the detail: {e}"))?;
+            httpv_not_deployed(c, "httpv-dp:fn").map_err(|e| format!("request_headers={name}: {e}"))?;
         }
         // An HTTP verb, function or action, may not declare a call to an action.
         httpv_deploy(c, "httpv-dp:target", "action", "")?;
         for kind in ["function", "action"] {
             let r = httpv_upload(c, &format!("httpv-dp:{kind}"), kind, "&http=true&calls=httpv-dp:target")?;
             vnd_problem(&r, 400, "invalid-call-graph").map_err(|e| format!("an HTTP {kind} declaring a call to an action: {e}"))?;
+            httpv_not_deployed(c, &format!("httpv-dp:{kind}")).map_err(|e| format!("an HTTP {kind} declaring a call to an action: {e}"))?;
         }
         // An accessor name takes no redirect grant.
         let r = httpv_upload(c, "httpv-dp-acc:get", "function", "&http=true&redirects=same-origin")?;
         vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("redirects on an accessor name: {e}"))?;
         detail_names(&r, "redirects").map_err(|e| format!("redirects on an accessor name: {e}"))?;
+        httpv_not_deployed(c, "httpv-dp-acc:get").map_err(|e| format!("redirects on an accessor name: {e}"))?;
         // A comma separates entries, so two types in one value is a valid list, and discovery lists both after `produces`.
         httpv_deploy(c, "httpv-dp:two", "function", "&produces=text/plain&http_produces=text/csv%2Ctext/html")?;
         let d = c.send("GET", "/.well-known/restact", &[], None)?;
@@ -4432,7 +4465,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             let r = httpv_fn(c, "httpv-hd:fn", &serde_json::json!([httpv_set_header("Cache-Control", v), body]), &[])?;
             httpv_refused(&r, &format!("Cache-Control {v}"))?;
             for want in ["no-store", "must-revalidate"] {
-                contains(&r.body, want).map_err(|e| format!("Cache-Control {v}: the detail lists the allowed directives: {e}"))?;
+                contains(&problem_detail(&r), want).map_err(|e| format!("Cache-Control {v}: the detail lists the allowed directives: {e}"))?;
             }
             if r.body.contains("zzcache-7731") || r.body.contains("max-age=60") {
                 return Err(format!("Cache-Control {v}: the refusal repeats the verb's value: {}", truncate(&r.body)));
@@ -4742,10 +4775,11 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
     // Request access: a declared field is read, trimmed, case-insensitively; an undeclared name is an error naming
     // `request_headers`; a repeated line of a single-value field is a 400.
     {
-        let name = httpv_single_value_name(&ceiling);
+        let single = httpv_single_value_name(&ceiling);
+        let name = httpv_readable_name(&ceiling, single.as_deref());
         r.run("OPT/HTTPV-REQUEST-ACCESS", tok, |c| {
             let Some(n) = name else {
-                return Err(format!("{UNAVAILABLE}the server's ceiling holds no single-value field to declare"));
+                return Err(format!("{UNAVAILABLE}the server's ceiling holds no field this client can send to declare"));
             };
             httpv_deploy(c, "httpv-rq:fn", "function", &format!("&request_headers={n}"))?;
             httpv_deploy(c, "httpv-rq:act", "action", &format!("&request_headers={n}"))?;
@@ -4774,7 +4808,11 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             if m.body != "POST" {
                 return Err(format!("an action's method() is {:?}", m.body));
             }
-            // A single-value field on two lines is refused, never read as one of them.
+            // A single-value field on two lines is refused, never read as one of them. Only a field the ceiling
+            // makes single-value can show it; any other name has said all the rest above.
+            if single.as_deref() != Some(n.as_str()) {
+                return Ok(());
+            }
             let twice = httpv_fn(c, "httpv-rq:fn", &read, &[(n.as_str(), "one"), (n.as_str(), "two")])?;
             vnd_problem(&twice, 400, "invalid-input").map_err(|e| format!("{n} on two field lines: {e}"))
         });
@@ -4782,10 +4820,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
 
     // Request access: only the root frame of a route entry sees the request; a composed call sees the synthetic one.
     if has_composition {
-        let name = httpv_single_value_name(&ceiling);
+        let name = httpv_readable_name(&ceiling, httpv_single_value_name(&ceiling).as_deref());
         r.run("OPT/HTTPV-REQUEST-FRAMES", tok, |c| {
             let Some(n) = name else {
-                return Err(format!("{UNAVAILABLE}the server's ceiling holds no single-value field to declare"));
+                return Err(format!("{UNAVAILABLE}the server's ceiling holds no field this client can send to declare"));
             };
             httpv_deploy(c, "httpv-rf:child", "function", &format!("&request_headers={n}"))?;
             httpv_deploy(c, "httpv-rf:parent", "function", &format!("&request_headers={n}&calls=httpv-rf:child"))?;
@@ -4917,8 +4955,62 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             }
             Ok(())
         });
+        // A body that is not valid UTF-8 is never text: `body` is absent and the bytes ride base64-encoded in a
+        // content item after the first (image, audio, else an embedded resource at the invoked route's URI).
+        r.run("OPT/HTTPV-MCP-BINARY", tok, |c| {
+            httpv_deploy(c, "httpv-mb:act", "action", "&produces=image/png&http_produces=audio/mpeg,application/octet-stream,text/plain")?;
+            let call = |ctype: &str, hex: &str| {
+                let ops = serde_json::json!([
+                    {"op": "set-content-type", "value": ctype}, {"op": "body-hex", "value": hex}
+                ]);
+                httpv_invoke_verb(c, "httpv-mb:act", &ops)
+            };
+            let item = |res: &serde_json::Value, what: &str| -> Result<serde_json::Value, String> {
+                if res["isError"].as_bool() == Some(true) {
+                    return Err(format!("{what}: a 200 with binary content is a tool error: {}", truncate(&res.to_string())));
+                }
+                if res["structuredContent"]["status"].as_u64() != Some(200) {
+                    return Err(format!("{what}: structuredContent.status is not 200: {}", truncate(&res.to_string())));
+                }
+                if res["structuredContent"].get("body").is_some() {
+                    return Err(format!("{what}: structuredContent.body is present for a body that is not valid UTF-8: {}", truncate(&res.to_string())));
+                }
+                if res.to_string().contains('\u{fffd}') {
+                    return Err(format!("{what}: a lossy text decode of the bytes reached the result: {}", truncate(&res.to_string())));
+                }
+                let text = res["content"][0]["text"].as_str().unwrap_or_default();
+                if !text.starts_with("the verb answered 200") {
+                    return Err(format!("{what}: the first content item is not the lead sentence: {text:?}"));
+                }
+                Ok(res["content"][1].clone())
+            };
+            let img = item(&call("image/png", "89504e47ff00fe")?, "image")?;
+            if img["type"] != "image" || img["mimeType"] != "image/png" || img["data"] != "iVBOR/8A/g==" {
+                return Err(format!("image/png bytes are not an image item with their base64: {}", truncate(&img.to_string())));
+            }
+            let aud = item(&call("audio/mpeg", "fffb9044c0")?, "audio")?;
+            if aud["type"] != "audio" || aud["mimeType"] != "audio/mpeg" || aud["data"] != "//uQRMA=" {
+                return Err(format!("audio/mpeg bytes are not an audio item with their base64: {}", truncate(&aud.to_string())));
+            }
+            let blob = item(&call("application/octet-stream", "25504446ff00c3")?, "resource")?;
+            let res = &blob["resource"];
+            if blob["type"] != "resource"
+                || res["blob"] != "JVBERv8Aww=="
+                || res["mimeType"] != "application/octet-stream"
+                || !res["uri"].as_str().is_some_and(|u| u.contains("httpv-mb:act"))
+            {
+                return Err(format!("other bytes are not an embedded resource at the route's URI: {}", truncate(&blob.to_string())));
+            }
+            // The control: valid UTF-8 keeps `body` and is a text item, so the rule above is about the bytes.
+            let text = call("text/plain", "68c3a96c6c6f")?;
+            if text["structuredContent"]["body"] != "h\u{e9}llo" || text["content"][1]["text"] != "h\u{e9}llo" {
+                return Err(format!("valid UTF-8 lost its body or its text item: {}", truncate(&text.to_string())));
+            }
+            Ok(())
+        });
     } else {
         r.absent("OPT/HTTPV-MCP-RESPONSE", "mcp-facet");
+        r.absent("OPT/HTTPV-MCP-BINARY", "mcp-facet");
     }
 }
 
@@ -9052,7 +9144,68 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::qin;
+    use super::{detail_names, detail_names_any, problem_detail, qin, Resp};
+
+    fn problem(body: &str) -> Resp {
+        Resp {
+            status: 400,
+            etag: None,
+            allow: None,
+            location: None,
+            ctype: None,
+            nosniff: None,
+            csp: None,
+            cache_control: None,
+            vary: None,
+            read_set: None,
+            body: body.to_string(),
+            headers: Vec::new(),
+            body_bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The parameter must be a whole word of the `detail` member and nothing else in the body.
+    #[test]
+    fn detail_names_matches_a_whole_word_of_the_detail_member_only() {
+        let named = problem(r#"{"detail":"the parameter http is not recognized"}"#);
+        assert!(detail_names(&named, "http").is_ok());
+        for detail in [
+            "the parameter https is not recognized",
+            "the parameter http_produces is not recognized",
+            "the parameter httpv-absent is not recognized",
+            "the parameter xhttp is not recognized",
+            "",
+        ] {
+            let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
+            assert!(detail_names(&r, "http").is_err(), "{detail:?} does not name `http`");
+        }
+        // `http` at the start and end of the detail, and next to punctuation, is a whole word.
+        for detail in ["http is not recognized", "unrecognized: http", "unrecognized (http=true)", "`http`"] {
+            let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
+            assert!(detail_names(&r, "http").is_ok(), "{detail:?} names `http`");
+        }
+        // Another member naming it does not count, and neither does a body without a string detail.
+        assert!(detail_names(&problem(r#"{"type":"https://x/http","title":"http","detail":"nothing"}"#), "http").is_err());
+        for body in ["not json", "{}", r#"{"detail":7}"#, r#"{"detail":null}"#] {
+            assert!(detail_names(&problem(body), "http").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn detail_names_any_accepts_any_listed_name_and_says_which_were_wanted() {
+        let r = problem(r#"{"detail":"request_headers is not recognized"}"#);
+        assert!(detail_names_any(&r, &["http", "request_headers"]).is_ok());
+        let e = detail_names_any(&problem(r#"{"detail":"nothing to see"}"#), &["http", "request_headers"]).expect_err("names neither");
+        assert!(e.contains("`http`") && e.contains("`request_headers`"), "{e}");
+    }
+
+    #[test]
+    fn problem_detail_is_the_detail_string_or_empty() {
+        assert_eq!(problem_detail(&problem(r#"{"detail":"x y"}"#)), "x y");
+        for body in ["", "[]", r#"{"detail":1}"#, "{"] {
+            assert_eq!(problem_detail(&problem(body)), "", "{body:?}");
+        }
+    }
 
     #[test]
     fn qin_percent_encodes_the_input_bytes() {

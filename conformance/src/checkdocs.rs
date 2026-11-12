@@ -343,6 +343,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-IDEMPOTENCY" HttpVerbs "Other entries";
     "OPT/HTTPV-LOCATION" HttpVerbs "The Location field";
     "OPT/HTTPV-LOCATION-GRANT" HttpVerbs "The Location field";
+    "OPT/HTTPV-MCP-BINARY" HttpVerbs "Other entries";
     "OPT/HTTPV-MCP-RESPONSE" HttpVerbs "Other entries";
     "OPT/HTTPV-REQUEST-ACCESS" HttpVerbs "Request access";
     "OPT/HTTPV-REQUEST-FRAMES" HttpVerbs "Request access";

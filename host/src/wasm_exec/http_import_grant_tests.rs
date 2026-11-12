@@ -12,7 +12,6 @@ use crate::policy::Policy;
 use crate::store::MemStore;
 use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
-
 fn opts(http: Option<HttpDecl>) -> DeployOptions {
     DeployOptions {
         http,
