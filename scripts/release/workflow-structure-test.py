@@ -519,6 +519,9 @@ def check_release_docs(t, d):
         out.append('R50-DOCS-VERIFY-SHA verify: must check the docs tarball against its .sha256 (sha256sum -c --strict restactd-docs-v"$VERSION".tar.gz.sha256)')
     elif 'cd assets' not in vruns:
         out.append('R50-DOCS-VERIFY-SHA verify: the .sha256 check must run in assets')
+    shastep = [x for x in steps(jobs['verify']) if re.search(r'sha256sum\s+-c\s+--strict\s+"?restactd-docs-v', x.get('run', ''))]
+    if shastep and shastep[0].get('if') != "${{ github.repository_id != '1255628624' }}":
+        out.append("R50-DOCS-VERIFY-IF verify: the docs .sha256 step must carry exactly `if: ${{ github.repository_id != '1255628624' }}` like the pins step, got " + repr(shastep[0].get('if')))
     v = jobs['verify'].get('needs')
     v = [v] if isinstance(v, str) else list(v or [])
     if 'docs' not in v:
@@ -1140,6 +1143,8 @@ DOCS_MUTANTS = [
     ('docs setup-node without package-manager-cache', lambda d: (_docs_setup_node(d)['with'].pop('package-manager-cache'), None)[1], 'R50-DOCS-NOCACHE'),
     ('docs setup-node with cache: pnpm beside the false input', _docs_cache, 'R50-DOCS-NOCACHE'),
     ('verify without the docs .sha256 check', _verify_drop_sha, 'R50-DOCS-VERIFY-SHA'),
+    ('verify docs-sha step without its private skip', lambda d: [x.pop('if') for x in steps(d['jobs']['verify']) if 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')], 'R50-DOCS-VERIFY-IF'),
+    ('verify docs-sha step on the visibility flag', lambda d: [x.__setitem__('if', '${{ !github.event.repository.private }}') for x in steps(d['jobs']['verify']) if 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')], 'R50-DOCS-VERIFY-IF'),
     ('docs without the private skip', lambda d: d['jobs']['docs'].pop('if'), 'R50-DOCS-IF'),
     ('docs routed to arc-restact', lambda d: d['jobs']['docs'].__setitem__('runs-on', ROUTED % 'arc-restact'), 'R50-DOCS-HOSTED'),
     ('docs without needs preflight', lambda d: d['jobs']['docs'].__setitem__('needs', []), 'R50-DOCS-NEEDS'),
@@ -1443,10 +1448,34 @@ def check_release_nightly(t, d):
         if 'repository.private' in text:
             out.append(f'N20-REPO-ID {what}: a nightly decision must use github.repository_id, never github.event.repository.private')
     # A schedule run has no webhook payload, so `github.event.repository.*` is empty there: only the push-only publish job may read it.
-    for n, job in jobs.items():
-        if n != 'publish' and 'github.event.repository' in yaml.safe_dump(job):
+    # Every string in a job, and in the workflow-level env/defaults, is normalised (case, spaces around dots, ['x'] index syntax) first.
+    for n, part in [(n, job) for n, job in jobs.items() if n != 'publish'] + [(k, d[k]) for k in ('env', 'defaults') if k in d]:
+        text = _norm_expr(part)
+        if 'github.event.repository' in text:
             out.append(f'N20-REPO-ID {n}: reads github.event.repository.* (empty on a schedule); decide on github.repository_id')
+        if 'github_event_path' in text:
+            out.append(f'N20-REPO-ID {n}: reads $GITHUB_EVENT_PATH (the payload a schedule does not carry); decide on github.repository_id')
     return out
+
+
+def _norm_expr(obj):
+    """All string leaves of a parsed YAML value, lowercased, with whitespace around dots dropped and ['x'] / ["x"] rewritten as .x."""
+    leaves = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                leaves.append(str(k))
+                walk(v)
+        elif isinstance(o, (list, tuple)):
+            for v in o:
+                walk(v)
+        else:
+            leaves.append(str(o))
+    walk(obj)
+    t = '\n'.join(leaves).lower()
+    t = re.sub(r"\[\s*['\"]([^'\"\]]+)['\"]\s*\]", r'.\1', t)
+    return re.sub(r'\s*\.\s*', '.', t)
 
 
 def check_publish_frozen(d):
@@ -1530,6 +1559,13 @@ NIGHTLY_MUTANTS = [
     ('publish-nightly: the wrong artifact', lambda d: _set_with(_pn(d), lambda x: str(x.get('uses', '')).startswith('actions/download-artifact@'), 'name', 'build-x86_64-unknown-linux-gnu'), 'N16-DOWNLOAD'),
     ('publish-nightly: the token from a secret', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('GH_TOKEN', '${{ secrets.NIGHTLY_TOKEN }}'), 'N16-ENV-VARS'),
     ('publish-nightly: the sha from the event', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('SHA', '${{ github.event.after }}'), 'N16-ENV-VARS'),
+    ('build-hosted: the visibility flag in bracket spelling', lambda d: d['jobs']['build-hosted'].__setitem__('if', "${{ !github.event['repository']['private'] }}"), 'N20-REPO-ID'),
+    ('build-hosted: the visibility flag in double-quoted bracket spelling', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !github.event["repository"].private }}'), 'N20-REPO-ID'),
+    ('build-hosted: the visibility flag with spaces around the dots', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !github . event . repository . private }}'), 'N20-REPO-ID'),
+    ('build-hosted: the visibility flag in mixed case', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !GitHub.Event.Repository.Private }}'), 'N20-REPO-ID'),
+    ('a workflow-level env reading the visibility flag', lambda d: d.__setitem__('env', {'PRIV': '${{ github.event.repository.private }}'}), 'N20-REPO-ID'),
+    ('a workflow-level default reading the visibility flag', lambda d: d.__setitem__('defaults', {'run': {'working-directory': '${{ github.event.repository.name }}'}}), 'N20-REPO-ID'),
+    ('build-hosted: a run reading $GITHUB_EVENT_PATH', lambda d: d['jobs']['build-hosted']['steps'].append({'run': 'jq .repository.private "$GITHUB_EVENT_PATH"'}), 'N20-REPO-ID'),
     ('build-hosted: the visibility flag put back on its if', lambda d: d['jobs']['build-hosted'].__setitem__('if', '${{ !github.event.repository.private }}'), 'N20-REPO-ID'),
     ('an upload-artifact retention from the visibility flag', lambda d: [x['with'].__setitem__('retention-days', '${{ github.event.repository.private && 1 || 7 }}') for x in steps(d['jobs']['runners']) if str(x.get('uses', '')).startswith('actions/upload-artifact@')], 'N20-REPO-ID'),
     ('publish-nightly: the version from the tag output', lambda d: _pn_step(d, _is_pn_run)['env'].__setitem__('VERSION', '${{ needs.preflight.outputs.tag }}'), 'N16-EXEC'),

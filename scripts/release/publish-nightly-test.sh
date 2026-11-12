@@ -386,14 +386,19 @@ newcase; echo "sha:$GOODSHA" > "$ST/tag"; touch "$ST/create_fail"; runstd
 expect_no_tag_delete "a failed create on a tag that already existed at SHA (reused) never deletes it"
 newcase; touch "$ST/create_fail"; echo draft > "$ST/rel_after_failed_create"; runstd
 expect_no_tag_delete "a failed create that left a draft keeps the tag (the re-run path handles the draft)"
+newcase; touch "$ST/create_fail"; echo err > "$ST/rel_after_failed_create"; runstd
+expect_no_tag_delete "a failed create followed by a failing release lookup keeps the tag (an error is not proof the release is absent)"
+grep -qE "^release view $TAG" "$ST/calls" && [ "$(grep -cE "^release view $TAG" "$ST/calls")" -ge 2 ] && ok "the failing lookup after the failed create was actually made" || bad "the lookup after the failed create was never made" "$(cat "$ST/calls")"
+newcase; touch "$ST/create_fail"; echo published > "$ST/rel_after_failed_create"; runstd
+expect_no_tag_delete "a failed create after which a published release exists keeps the tag"
 newcase; touch "$ST/create_fail" "$ST/ref_delete_fail"; runstd
 if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q '^publish-nightly: ' && printf '%s' "$ERR" | grep -qi 'create' && printf '%s' "$ERR" | grep -qiE 'delet|remov|tag' \
    && [ "$(grep -cE '(-X DELETE|--method[= ]DELETE)' "$ST/calls")" -eq 1 ] && ! grep -qE '^release (list|delete)' "$ST/calls"; then ok "a failed tag removal after a failed create is reported beside the create failure, still exit 1"
 else bad "a failed tag removal is reported beside the create failure" "rc=$RC stderr=[$ERR] calls=[$(tr '\n' ';' < "$ST/calls")]"; fi
 # Whatever the case, no DELETE ever targets another ref.
-for mode in plain reused draft deletefail; do
+for mode in plain reused draft deletefail viewerr published; do
   newcase; touch "$ST/create_fail"
-  case "$mode" in reused) echo "sha:$GOODSHA" > "$ST/tag" ;; draft) echo draft > "$ST/rel_after_failed_create" ;; deletefail) touch "$ST/ref_delete_fail" ;; esac
+  case "$mode" in reused) echo "sha:$GOODSHA" > "$ST/tag" ;; draft) echo draft > "$ST/rel_after_failed_create" ;; viewerr) echo err > "$ST/rel_after_failed_create" ;; published) echo published > "$ST/rel_after_failed_create" ;; deletefail) touch "$ST/ref_delete_fail" ;; esac
   runstd
   other="$(ref_deletes | grep -vxF "git/refs/tags/$TAG" || true)"
   if [ -z "$other" ]; then ok "[$mode] no ref other than refs/tags/$TAG is ever deleted"; else bad "[$mode] a DELETE targeted another ref" "$other"; fi
