@@ -67,11 +67,15 @@ matrix() { # matrix <label> [KEY=VAL...]
   [ "$s" = 400 ] && ok "[$p] request_headers=x-remote-user -> 400" || bad "[$p] request_headers=x-remote-user: wanted 400, got '$r'"
   case "$r" in *"$DETAIL"*) ok "[$p] the detail is the shared allowlist sentence";; *) bad "[$p] the 400 does not carry '$DETAIL': $r";; esac
   r="$(deploy ok:accept '&request_headers=accept')"; s="${r##*$'\n'}"
-  [ "$s" = 201 ] && ok "[$p] control: a default-ceiling header deploys ($s), so the 400 is the identity rule's" || bad "[$p] control: request_headers=accept should deploy, got '$r'"
+  [ "$s" = 201 ] && ok "[$p] control: a default-ceiling header deploys ($s)" || bad "[$p] control: request_headers=accept should deploy, got '$r'"
   stop_host
 }
 
-[ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
+if [ ! -f "$JS_RUNNER" ]; then
+  # RESTACT_REQUIRE_JS=1 (CI) turns a missing runner into a failure, not a skip.
+  if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner not built ($JS_RUNNER) but RESTACT_REQUIRE_JS=1: scripts/build-js-runner.sh" >&2; exit 1; fi
+  echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
+fi
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 

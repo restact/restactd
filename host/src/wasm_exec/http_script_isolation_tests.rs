@@ -183,8 +183,8 @@ fn replace_and_keep(t: &Tier) {
     }
 }
 
-// Python cells run today. The JavaScript runner on this branch has no `handle` entry yet (T12, branch
-// feat/975-t12), so its cells are ignored until that merges; un-ignore them with it.
+// Each pair of cells needs its built runner to expose the `handle` entry; a missing runner skips, or
+// fails under RESTACT_REQUIRE_JS / RESTACT_REQUIRE_PY.
 #[test]
 fn a_py_handle_sets_a_status_and_a_header_under_isolation() {
     status_and_header(&PY);
@@ -203,22 +203,18 @@ fn a_py_returned_status_replaces_and_a_none_one_keeps_the_setters_under_isolatio
 }
 
 #[test]
-#[ignore = "needs the JavaScript runner's `handle` entry (T12, feat/975-t12)"]
 fn a_js_handle_sets_a_status_and_a_header_under_isolation() {
     status_and_header(&JS);
 }
 #[test]
-#[ignore = "needs the JavaScript runner's `handle` entry (T12, feat/975-t12)"]
 fn a_js_http_verb_with_both_runs_handle_under_isolation() {
     handle_beats_invoke(&JS);
 }
 #[test]
-#[ignore = "needs the JavaScript runner's `handle` entry (T12, feat/975-t12)"]
 fn a_js_bad_return_and_a_caught_refusal_are_the_same_500_under_isolation() {
     the_same_500(&JS);
 }
 #[test]
-#[ignore = "needs the JavaScript runner's `handle` entry (T12, feat/975-t12)"]
 fn a_js_returned_status_replaces_and_an_undefined_one_keeps_the_setters_under_isolation() {
     replace_and_keep(&JS);
 }
