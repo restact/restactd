@@ -1189,7 +1189,11 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
     if !oom_applied {
         tracing::warn!(target: TARGET, "warning: the compile child could not lower its oom_score_adj; an out-of-memory kill may pick the host before a compile");
     }
-    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
+    // The strict reader the rest of boot uses, so a malformed value refuses here with the same line.
+    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", 60_000).map_err(|e| {
+        tracing::error!(target: TARGET, "fatal: {e}");
+        BootError::refused(e)
+    })?;
     if request_timeout_ms > 0 && request_timeout_ms < u64::from(limits.cpu_seconds) * 1000 {
         tracing::warn!(
             target: TARGET,
