@@ -244,11 +244,11 @@ pub(crate) async fn invoke_op(
     }
 }
 
-/// RAII claim on an in-flight Idempotency-Key (M4). Inserting `Pending` reserves the
-/// key for single-flight; this guard releases it unless the run committed a result.
-/// It lives in the blocking closure, not the request future: a dropped request
-/// (timeout, disconnect) does not stop the verb, so releasing then would let a retry
-/// run the side effect a second time. The closure's end settles the key either way.
+/// RAII claim on an in-flight Idempotency-Key. Inserting `Pending` reserves the key for
+/// single-flight; this guard releases it unless the run committed a result. The run that
+/// executes the action owns it, not the request future: a dropped request (timeout,
+/// disconnect) does not stop the verb, so releasing then would let a retry run the side
+/// effect a second time. The end of that run settles the key either way.
 struct IdemClaim {
     state: Arc<AppState>,
     ck: String,
@@ -277,21 +277,97 @@ impl Drop for IdemClaim {
 /// unbounded one would let a caller grow the claim table and its storage keys without limit.
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 
-/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap. Measured on the raw
-/// header bytes (before any UTF-8/ASCII check) so no value escapes it; a non-ASCII key within the cap is
-/// ignored.
+/// The request's Idempotency-Key, or a `400 invalid-input` when it exceeds the cap, is not printable
+/// ASCII, or is repeated, so no key is silently dropped and the action run unprotected. Measured on
+/// the raw header bytes, before any UTF-8 check.
 pub(crate) fn idempotency_key(headers: &HeaderMap, route: &str) -> Result<Option<String>, Box<Response>> {
-    let Some(v) = headers.get("idempotency-key") else { return Ok(None) };
-    if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
-        return Err(Box::new(problem(
-            StatusCode::BAD_REQUEST,
-            "invalid-input",
-            format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
-            route,
-        )));
+    let refuse = |detail: String| Box::new(problem(StatusCode::BAD_REQUEST, "invalid-input", detail, route));
+    let mut fields = headers.get_all("idempotency-key").iter();
+    let Some(v) = fields.next() else { return Ok(None) };
+    // Several field lines combine into a list, which is not one key; reading only the first would
+    // drop the rest unseen.
+    if fields.next().is_some() {
+        return Err(refuse("the Idempotency-Key header must appear once".to_string()));
     }
-    Ok(v.to_str().ok().map(String::from))
+    if v.as_bytes().len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(refuse(format!("the Idempotency-Key header is longer than {MAX_IDEMPOTENCY_KEY_BYTES} bytes")));
+    }
+    let not_printable = || refuse("the Idempotency-Key header must be printable ASCII".to_string());
+    if !v.as_bytes().iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return Err(not_printable());
+    }
+    v.to_str().map(|k| Some(k.to_string())).map_err(|_| not_printable())
 }
+
+/// Claim (principal, route, key) for single-flight: `Ok` is the held claim, `Err` the response for a
+/// replayed result, an in-flight repeat or a full claim table. The entry is scoped to the route so a
+/// key reused against another verb re-executes (ADR-0022). The claim is atomic inside the
+/// `SharedState` impl (a lock in-process, `INSERT ... ON CONFLICT` cross-node on PostgreSQL), so two
+/// concurrent requests with one key cannot both execute the side effect.
+fn idem_gate(state: &Arc<AppState>, route: &str, principal: &Principal, key: &str, http: bool) -> Result<IdemClaim, Box<Response>> {
+    let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
+    match state.shared.idem_claim(&ck) {
+        IdemOutcome::Replay(stored) => Err(Box::new(replay_response(state, route, stored, http))),
+        IdemOutcome::InProgress => Err(Box::new(problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("a request with Idempotency-Key '{key}' is already in progress"),
+            route,
+        ))),
+        IdemOutcome::Saturated => Err(Box::new(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "too many in-flight idempotent requests; retry later".to_string(),
+            route,
+        ))),
+        IdemOutcome::PrincipalSaturated => Err(Box::new(problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota",
+            "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
+            route,
+        ))),
+        IdemOutcome::Claimed => Ok(IdemClaim { state: state.clone(), ck, committed: false }),
+    }
+}
+
+/// The response for a stored idempotent result: the original synchronous output, the original `202` of
+/// an asynchronous start, or the unknown-outcome refusal. An unreadable record is a 500, never served
+/// as data; `http` is whether the route is an HTTP verb, which stores envelope v2.
+fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>, http: bool) -> Response {
+    if stored == [ENVELOPE_UNKNOWN] {
+        return problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            "the first request with this Idempotency-Key was lost before it answered and may have run; it is not run again. Send a new key to start over".to_string(),
+            route,
+        );
+    }
+    if let Some((location, body)) = decode_async_replay(&stored) {
+        let mut resp = Response::new(Body::from(body));
+        *resp.status_mut() = StatusCode::ACCEPTED;
+        resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Ok(v) = HeaderValue::from_str(&location) {
+            resp.headers_mut().insert(LOCATION, v);
+        }
+        return resp;
+    }
+    let replayed = if http {
+        decode_http_replay(&stored).map(|(status, fields, ct, body)| http_verb_response(state, VerbKind::Action, status, &fields, ct, body, None, None, route))
+    } else {
+        decode_replay(stored).map(|(ct, bytes)| produced_response_with_read_set(state, bytes, ct, None))
+    };
+    replayed.unwrap_or_else(|| {
+        tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
+        problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the stored result for this Idempotency-Key is unreadable".to_string(), route)
+    })
+}
+
+/// The first byte of a stored HTTP-verb envelope (version 2); a v1 envelope opens with the high byte of a
+/// length, which is 0 for any media type. Any other first byte is unreadable.
+const ENVELOPE_V2: u8 = 2;
+/// A stored marker, not a response: the first request's worker was lost and it may have committed, so
+/// the key answers `409` and the verb never runs again under it (ADR-0161 D21).
+const ENVELOPE_UNKNOWN: u8 = 3;
 
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
 /// the original successful result instead of re-executing the side effect.
@@ -312,63 +388,11 @@ pub(crate) async fn invoke_action(
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
         return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor).await;
     };
-    // Scope the cache entry to (principal, route, key), not just (principal,
-    // key): a key reused against a *different* route then re-executes instead of
-    // replaying an unrelated verb's result (SEC-M1). A repeat on the same route
-    // replays per the idempotency contract, regardless of body.
-    let ck = format!("{}\u{0}{}\u{0}{}", principal.label(), route, key);
-    // M4 single-flight: replay a completed result, refuse a concurrent in-flight
-    // one (409), or CLAIM the key before dispatch — so two concurrent requests with
-    // the same key can't both execute the side effect (the double-submit the header
-    // exists to prevent). The claim is atomic inside the `SharedState` impl (under a
-    // lock in-process; an `INSERT … ON CONFLICT` cross-node on PostgreSQL).
-    match state.shared.idem_claim(&ck) {
-        IdemOutcome::Replay(stored) => {
-            return match decode_replay(stored) {
-                Some((ct, bytes)) => produced_response_with_read_set(state, bytes, ct, None),
-                None => {
-                    tracing::error!(route, "a stored idempotent result does not parse; refusing to replay it");
-                    problem(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal",
-                        "the stored result for this Idempotency-Key is unreadable".to_string(),
-                        route,
-                    )
-                }
-            };
-        }
-        IdemOutcome::InProgress => {
-            return problem(
-                StatusCode::CONFLICT,
-                "conflict",
-                format!("a request with Idempotency-Key '{key}' is already in progress"),
-                route,
-            )
-        }
-        IdemOutcome::Saturated => {
-            return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "too many in-flight idempotent requests; retry later".to_string(),
-                route,
-            )
-        }
-        IdemOutcome::PrincipalSaturated => {
-            return problem(
-                StatusCode::TOO_MANY_REQUESTS,
-                "quota",
-                "this caller already has its maximum number of idempotent requests in flight; retry when one finishes".to_string(),
-                route,
-            )
-        }
-        IdemOutcome::Claimed => {}
-    }
-    // The claim moves into the blocking closure, so it outlives a dropped request for as
-    // long as the verb runs.
-    let mut claim = IdemClaim {
-        state: state.clone(),
-        ck,
-        committed: false,
+    // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
+    // verb runs.
+    let mut claim = match idem_gate(state, route, &principal, &key, false) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
     };
     let input = body.to_vec();
     let route2 = route.to_string();
@@ -393,9 +417,17 @@ pub(crate) async fn invoke_action(
         });
         // A failed run leaves `committed` false, so the drop releases the key and a
         // retry can run (no result was recorded).
-        if let Ok(bytes) = &res {
-            claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
-            claim.disarm();
+        match &res {
+            Ok(bytes) => {
+                claim.state.shared.idem_commit(&claim.ck, encode_replay(response_media_type(&reqctx2).as_deref(), bytes));
+                claim.disarm();
+            }
+            // A worker lost without a reply may have committed: the key stays taken (ADR-0161 D21).
+            Err(_) if reqctx2.unknown_outcome() => {
+                claim.state.shared.idem_commit(&claim.ck, vec![ENVELOPE_UNKNOWN]);
+                claim.disarm();
+            }
+            Err(_) => {}
         }
         res
     })
@@ -422,6 +454,294 @@ pub(crate) async fn invoke_action(
     }
 }
 
+fn put_len_prefixed(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&u32::try_from(b.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+/// Envelope v2: the format byte, the status, the media type, the built header fields, then the body.
+fn encode_http_replay(o: &crate::http_verb::frame::HttpOutcome, ct: Option<&str>) -> Vec<u8> {
+    let mut out = vec![ENVELOPE_V2];
+    out.extend_from_slice(&o.status.to_be_bytes());
+    put_len_prefixed(&mut out, ct.unwrap_or("").as_bytes());
+    out.extend_from_slice(&u32::try_from(o.headers.len()).unwrap_or(u32::MAX).to_be_bytes());
+    for (n, v) in &o.headers {
+        put_len_prefixed(&mut out, n.as_bytes());
+        put_len_prefixed(&mut out, v.as_bytes());
+    }
+    out.extend_from_slice(&o.body);
+    out
+}
+
+type HttpReplay = (u16, Vec<(String, String)>, Option<String>, Vec<u8>);
+
+fn decode_http_replay(stored: &[u8]) -> Option<HttpReplay> {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (h, t) = (b.get(..n)?, b.get(n..)?);
+        *b = t;
+        Some(h)
+    }
+    fn u32_at(b: &mut &[u8]) -> Option<usize> {
+        Some(u32::from_be_bytes(take(b, 4)?.try_into().ok()?) as usize)
+    }
+    fn string(b: &mut &[u8]) -> Option<String> {
+        let n = u32_at(b)?;
+        std::str::from_utf8(take(b, n)?).ok().map(str::to_string)
+    }
+    let mut b = stored;
+    if take(&mut b, 1)? != [ENVELOPE_V2] {
+        return None;
+    }
+    let status = u16::from_be_bytes(take(&mut b, 2)?.try_into().ok()?);
+    let ct = Some(string(&mut b)?).filter(|c| !c.is_empty());
+    let n = u32_at(&mut b)?;
+    let mut fields = Vec::new();
+    for _ in 0..n {
+        let name = string(&mut b)?;
+        fields.push((name, string(&mut b)?));
+    }
+    Some((status, fields, ct, b.to_vec()))
+}
+
+/// Whether `route` is a deployed HTTP verb on a host that serves them: it answers with its own status,
+/// header fields and body (ADR-0161 D14). Everything else keeps the plain verb response.
+pub(crate) fn is_http_route(state: &AppState, route: &str) -> bool {
+    state.http_verbs.is_some() && state.exec.verb_info(route).is_some_and(|i| i.http.is_some())
+}
+
+/// The ETag of an HTTP verb's `200`: the SHA-256 of the length-prefixed media type, content language,
+/// built disposition and body, so a changed header field is a changed representation (D14).
+fn http_etag(ct: &str, language: &str, disposition: &str, body: &[u8]) -> String {
+    let mut framed = Vec::with_capacity(16 + ct.len() + language.len() + disposition.len() + body.len());
+    for part in [ct.as_bytes(), language.as_bytes(), disposition.as_bytes(), body] {
+        put_len_prefixed(&mut framed, part);
+    }
+    format!("\"{}\"", store::sha256_hex(&framed))
+}
+
+/// Build the response of an HTTP verb from what its root frame answered (ADR-0161 D14): the verb's
+/// status, fields and body under the host's cache marking, a validator on a function's `200`, and the
+/// output hardening last, which may force the disposition to an attachment while keeping the file name.
+#[allow(clippy::too_many_arguments)]
+fn http_verb_response(
+    state: &Arc<AppState>,
+    kind: VerbKind,
+    status: u16,
+    fields: &[(String, String)],
+    chosen: Option<String>,
+    body: Vec<u8>,
+    read_set: Option<(&crate::request::RequestContext, &Principal)>,
+    pre: Option<&Preconditions>,
+    route: &str,
+) -> Response {
+    let body = Bytes::from(body);
+    let mut resp = produced_response_with_read_set(state, Vec::new(), chosen, read_set);
+    *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let (mut verb_disposition, mut verb_cache) = (None, None);
+    for (n, v) in fields {
+        let Ok(hv) = HeaderValue::from_str(v) else { continue };
+        match n.to_ascii_lowercase().as_str() {
+            "location" => {
+                resp.headers_mut().insert(axum::http::header::LOCATION, hv);
+            }
+            "content-language" => {
+                resp.headers_mut().insert(axum::http::header::CONTENT_LANGUAGE, hv);
+            }
+            "content-disposition" => verb_disposition = Some(v.as_str()),
+            "cache-control" => verb_cache = Some(v.as_str()),
+            _ => {}
+        }
+    }
+    // Hardening has already run on the produced response: a disposition it forced wins over the verb's,
+    // rebuilt as an attachment that keeps the verb's file name.
+    let forced = resp.headers().contains_key(axum::http::header::CONTENT_DISPOSITION);
+    let disposition = match (forced, verb_disposition) {
+        (true, Some(v)) => Some(format!("attachment{}", v.find(';').map_or("", |i| &v[i..]))),
+        (true, None) => Some("attachment".to_string()),
+        (false, Some(v)) => Some(v.to_string()),
+        (false, None) => None,
+    };
+    if let Some(hv) = disposition.as_deref().and_then(|d| HeaderValue::from_str(d).ok()) {
+        resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, hv);
+    }
+    let cache_control = if kind == VerbKind::Function {
+        let mut tokens = vec!["private".to_string(), "no-cache".to_string()];
+        for t in verb_cache.unwrap_or("").split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()) {
+            if !tokens.contains(&t) {
+                tokens.push(t);
+            }
+        }
+        tokens.join(", ")
+    } else {
+        "no-store".to_string()
+    };
+    if let Ok(hv) = HeaderValue::from_str(&cache_control) {
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, hv);
+    }
+    if kind == VerbKind::Function {
+        resp.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+        if status == 200 {
+            let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let etag = http_etag(
+                &header(CONTENT_TYPE),
+                &header(axum::http::header::CONTENT_LANGUAGE),
+                disposition.as_deref().unwrap_or(""),
+                &body,
+            );
+            if let Some(pre) = pre {
+                match pre.evaluate_read(Some(&etag)) {
+                    Ok(()) => {}
+                    Err(crate::preconditions::ReadPrecondition::Invalid(m)) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+                    Err(crate::preconditions::ReadPrecondition::Failed) => {
+                        return problem(
+                            StatusCode::PRECONDITION_FAILED,
+                            "precondition-failed",
+                            format!("If-Match did not match the output of /v1/{route}"),
+                            route,
+                        )
+                    }
+                    Err(crate::preconditions::ReadPrecondition::NotModified) => {
+                        let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                        if let Ok(hv) = HeaderValue::from_str(&etag) {
+                            r.headers_mut().insert(ETAG, hv);
+                        }
+                        for name in [axum::http::header::CACHE_CONTROL, axum::http::header::VARY] {
+                            if let Some(v) = resp.headers().get(&name) {
+                                r.headers_mut().insert(name, v.clone());
+                            }
+                        }
+                        return r;
+                    }
+                }
+            }
+            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(ETAG, hv);
+            }
+        }
+    }
+    *resp.body_mut() = Body::from(body);
+    resp
+}
+
+/// What the blocking closure of an HTTP verb's run returns to the request future.
+type HttpRun = Result<Result<crate::http_verb::frame::HttpOutcome, InvokeError>, tokio::task::JoinError>;
+
+/// Run an HTTP verb on the blocking pool under the in-flight slot and the wasm permit, with the
+/// idempotency claim (an action under a key) inside the closure beside them: a dropped request leaves it
+/// to the execution's outcome (ADR-0161 D21).
+#[allow(clippy::too_many_arguments)]
+async fn run_http_verb(
+    state: &Arc<AppState>,
+    route: &str,
+    kind: VerbKind,
+    principal: Principal,
+    body: Bytes,
+    headers: Vec<(String, String)>,
+    actor: Option<String>,
+    mut claim: Option<IdemClaim>,
+) -> Result<(HttpRun, Arc<crate::request::RequestContext>, Principal), Box<Response>> {
+    let method = if kind == VerbKind::Function { "GET" } else { "POST" };
+    let origins = state.http_verbs.as_ref().map(|c| c.redirect_origins.clone()).unwrap_or_default();
+    let reqctx = Arc::new(crate::request::RequestContext::new(method, headers).with_redirect_origins(origins));
+    let reqctx2 = reqctx.clone();
+    let requesting_principal = principal.clone();
+    let slot = state.principal_inflight.try_acquire(state, &principal, route).map_err(Box::new)?;
+    let (st, route2, input) = (state.clone(), route.to_string(), body.to_vec());
+    let result = run_wasm_blocking(&state.wasm_limiter, move || {
+        let _slot = slot;
+        let res = crate::request::with_request(reqctx2.clone(), || {
+            crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                crate::delegation::with_invoke_actor(actor, || {
+                    st.exec.invoke_http(&route2, Some(kind), &principal, input, crate::http_verb::frame::HttpEntry::new(method))
+                })
+            })
+        });
+        if let Some(claim) = claim.as_mut() {
+            match &res {
+                // Stored only below 400; a refusal or an error leaves the claim to the drop's release.
+                Ok(o) if o.status < 400 => {
+                    let ct = o.content_type.clone().or_else(|| reqctx2.ran_produces());
+                    claim.state.shared.idem_commit(&claim.ck, encode_http_replay(o, ct.as_deref()));
+                    claim.disarm();
+                }
+                Err(_) if reqctx2.unknown_outcome() => {
+                    claim.state.shared.idem_commit(&claim.ck, vec![ENVELOPE_UNKNOWN]);
+                    claim.disarm();
+                }
+                _ => {}
+            }
+        }
+        res
+    })
+    .await;
+    #[cfg(test)]
+    crate::tests::http_tests::after_run_seam(route);
+    Ok((result, reqctx, requesting_principal))
+}
+
+/// Answer a finished HTTP verb run: its own response, or the problem its error maps to.
+fn http_run_response(
+    state: &Arc<AppState>,
+    route: &str,
+    kind: VerbKind,
+    run: HttpRun,
+    reqctx: &crate::request::RequestContext,
+    principal: &Principal,
+    pre: Option<&Preconditions>,
+) -> Response {
+    match run {
+        Ok(Ok(o)) => {
+            let chosen = o.content_type.clone().or_else(|| reqctx.ran_produces());
+            http_verb_response(state, kind, o.status, &o.headers, chosen, o.body, Some((reqctx, principal)), pre, route)
+        }
+        Ok(Err(e)) => invoke_error_to_problem(route, e),
+        Err(join) => problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("execution task failed: {join}"), route),
+    }
+}
+
+/// `GET` of a deployed HTTP function (ADR-0161 D14).
+pub(crate) async fn invoke_http_function(
+    state: &Arc<AppState>,
+    route: &str,
+    principal: Principal,
+    body: Bytes,
+    pre: Preconditions,
+    headers: Vec<(String, String)>,
+    actor: Option<String>,
+) -> Response {
+    match run_http_verb(state, route, VerbKind::Function, principal, body, headers, actor, None).await {
+        Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
+        Err(resp) => *resp,
+    }
+}
+
+/// `POST` of a deployed HTTP action (ADR-0161 D14, D21): the verb's own response whatever `Prefer`
+/// says, with the `Idempotency-Key` claim settled by the execution's outcome. An anonymous caller's key
+/// is ignored, as on any action.
+pub(crate) async fn invoke_http_action(
+    state: &Arc<AppState>,
+    route: &str,
+    principal: Principal,
+    idem: Option<String>,
+    body: Bytes,
+    headers: Vec<(String, String)>,
+    actor: Option<String>,
+) -> Response {
+    let claim = match idem.filter(|_| !principal.is_anonymous()) {
+        Some(key) => {
+            match idem_gate(state, route, &principal, &key, true) {
+                Ok(c) => Some(c),
+                Err(resp) => return *resp,
+            }
+        }
+        None => None,
+    };
+    match run_http_verb(state, route, VerbKind::Action, principal, body, headers, actor, claim).await {
+        Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
+        Err(resp) => *resp,
+    }
+}
+
 /// Start an asynchronous action (F-4, AIP-151): register an operation, run the
 /// verb in the background, and respond 202 + Location + the accepted body.
 pub(crate) fn start_async(
@@ -431,7 +751,17 @@ pub(crate) fn start_async(
     body: Bytes,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    idem: Option<String>,
 ) -> Response {
+    // The key is claimed before anything is registered, and the guard releases it on every refusal
+    // below, so a retry after a quota or saturation refusal is not stuck behind a pending claim.
+    let mut claim = match idem.filter(|_| !principal.is_anonymous()) {
+        Some(key) => match idem_gate(state, route, &principal, &key, false) {
+            Ok(c) => Some(c),
+            Err(resp) => return *resp,
+        },
+        None => None,
+    };
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
     // surfacing the refusal on poll. The actual fuel is debited by the executor.
@@ -462,6 +792,8 @@ pub(crate) fn start_async(
     let route_s = route.to_string();
     let id2 = id.clone();
     let input = body.to_vec();
+    // ADR-0165 D4: the input stays charged to the body budget until the operation ends.
+    let charge = crate::body_budget::current_charge();
     // ADR-0100 C.8 pin 10 (supersedes the pre-C.8 "carry the kickoff span
     // forward" shape): a `tracing` registry closes a parent only after its
     // children close, so instrumenting the continuation under the KICKOFF's
@@ -473,6 +805,7 @@ pub(crate) fn start_async(
     let continuation_root = crate::telemetry::new_async_root_linked_to_kickoff();
     tokio::spawn(
         async move {
+            let _charge = charge;
             let st_inner = st.clone();
             let r = route_s.clone();
             let result = run_wasm_blocking(&st.wasm_limiter, move || {
@@ -512,9 +845,17 @@ pub(crate) fn start_async(
     );
 
     let status_url = format!("/operations/{id}");
-    let mut resp = json_response(StatusCode::ACCEPTED, operation_json(&id, &OperationView::default()));
+    // One serialization feeds the response and the stored record, so a replay is identical.
+    let body = serde_json::to_vec(&operation_json(&id, &OperationView::default())).unwrap_or_default();
+    let mut resp = Response::new(Body::from(body.clone()));
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(v) = HeaderValue::from_str(&status_url) {
         resp.headers_mut().insert(LOCATION, v);
+    }
+    if let Some(mut c) = claim.take() {
+        c.state.shared.idem_commit(&c.ck, encode_async_replay(&status_url, &body));
+        c.disarm();
     }
     resp
 }
@@ -691,6 +1032,30 @@ fn encode_replay(chosen: Option<&str>, bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(ct);
     out.extend_from_slice(bytes);
     out
+}
+
+/// Marks a stored asynchronous start; as a sync record's length it exceeds any real record, so the
+/// two formats cannot be confused.
+const ASYNC_REPLAY_MAGIC: [u8; 4] = [0xff; 4];
+
+/// A stored asynchronous start: the magic, a 4-byte big-endian `Location` length, the `Location`,
+/// then the accepted `202` body.
+fn encode_async_replay(location: &str, body: &[u8]) -> Vec<u8> {
+    let loc = location.as_bytes();
+    let mut out = Vec::with_capacity(8 + loc.len() + body.len());
+    out.extend_from_slice(&ASYNC_REPLAY_MAGIC);
+    out.extend_from_slice(&u32::try_from(loc.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(loc);
+    out.extend_from_slice(body);
+    out
+}
+
+/// `None` for a record that is not an asynchronous start (or is cut short).
+fn decode_async_replay(stored: &[u8]) -> Option<(String, Vec<u8>)> {
+    let rest = stored.strip_prefix(&ASYNC_REPLAY_MAGIC)?;
+    let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    let loc = rest.get(4..4usize.checked_add(n)?)?;
+    Some((std::str::from_utf8(loc).ok()?.to_string(), rest[4 + n..].to_vec()))
 }
 
 /// Split a stored idempotent result back into its media type and bytes; `None` when the record

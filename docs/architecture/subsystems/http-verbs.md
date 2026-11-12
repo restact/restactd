@@ -5,6 +5,7 @@ sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
+  - path: host/src/invoke.rs
   - path: host/src/wasm_exec.rs
   - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
@@ -30,7 +31,7 @@ Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICAT
 They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
+secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
@@ -177,6 +178,31 @@ a `*:` pattern, is refused `forbidden-side-effect` with D7's detail. `set-at-if`
 is refused `unsupported-consistency` with a detail naming the HTTP verb, before any compare;
 `object-cas` stays advertised. From a function beneath the frame it is refused as a function's
 write.
+
+## The edge
+
+A `:verb` route whose deployed verb has an `http` declaration, on a host with `http_verbs` set, takes
+`invoke::invoke_http_function` (`GET`) or `invoke_http_action` (`POST`); every other verb keeps the
+plain path unchanged. `Prefer: respond-async` is ignored for an HTTP verb. The request context
+carries the operator's listed redirect origins, which `frame_rules` hands every frame's `Location`
+check.
+
+`http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
+`Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
+`Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:
+Authorization`; an action answers `no-store`. An `ETag` is emitted for a function's `200` only, the
+SHA-256 of the length-prefixed media type, content language, built disposition and body, and
+`If-None-Match` and `If-Match` are evaluated only then. The output hardening runs last: when it forces
+`attachment` the disposition is rebuilt as `attachment` with the verb's file name. The CORS layer
+exposes `Content-Disposition` beside `Location` on every response.
+
+An action under an `Idempotency-Key` holds its claim in the blocking closure, beside the in-flight
+slot and the wasm permit (ADR-0161 D21). The stored envelope opens with a format byte: `2` is a
+response (status, media type, built header fields, body), stored only below `400`; `3` marks an
+unknown outcome. Anything else, including a legacy envelope on an HTTP route, answers `500 internal`
+and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
+worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
+marker: a resend answers `409 conflict` and the verb does not run again.
 
 ## Webhook schemes and the MAC
 
