@@ -334,15 +334,18 @@ check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H '
 check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
 check_code "other If-None-Match on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net&$WALL"
-# ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
-# core module uses the gc proposal (default-on in wasmtime 47+) is refused as
-# invalid-component, like any malformed upload. The probe is the wat-compiled
-# binary of `(component (core module (func (result anyref) unreachable)))`,
-# embedded base64 so the check needs no toolchain at run time.
+# ADR-0082: the accepted wasm proposal surface is PINNED: a component whose core module uses
+# the gc proposal (default-on in wasmtime 47+) is refused as invalid-component, like any
+# malformed upload. The probe is a complete verb (it exports `invoke`) whose only fault is an
+# extra core module declaring a struct type, a construct only the gc proposal gates (it is not
+# a reference-type refusal like externref); without `invoke` it would be refused for the
+# missing export, a vacuous pass. Wat-compiled, embedded base64 so the check needs no toolchain.
 GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
-printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
+printf '%s' "AGFzbQ0AAQABDwBhc20BAAAAAQUBXwF/AAFaAGFzbQEAAAABDwJgBH9/f38Bf2ACf38BfwMDAgABBQMBAAEHHQMGbWVtb3J5AgAHcmVhbGxvYwAABmludm9rZQABCgsCBABBAAsEAEEACwAJBG5hbWUAAgFtAgQBAAEABxIBcgIEY29kZXMHbWVzc2FnZXMLFgEAEGludm9jYXRpb24tZXJyb3IDAAAHFQRwfXB9agEDAQFAAQVpbnB1dAIABAYjAwAAAQAGaW52b2tlAAIBAAZtZW1vcnkAAAEAB3JlYWxsb2MICgEAAAACAwAEAQULDAEABmludm9rZQEAAAAxDmNvbXBvbmVudC1uYW1lAQYAEQEBAW0BBgASAQABaQEQAwMABGVycjABA2VycgUBZg==" | base64 -d > "$GC_PROBE"
 check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
+# The engine names the feature it refused, which a missing `invoke` export never does.
+check_body "gc-proposal rejection names the gc feature" "without the gc feature" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 # GC reference types are a surface of their own beside the gc proposal: a core module using
 # `externref` is refused too. The probe is a complete verb (it exports `invoke`) whose only
 # fault is an extra core module with `(func (result externref) unreachable)`; without `invoke`
