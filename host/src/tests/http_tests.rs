@@ -15626,6 +15626,30 @@ impl crate::shared_state::SharedState for ListFailsShared {
     fn reset(&self) {
         self.0.reset()
     }
+    fn webhook_claim(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        owner: &crate::webhook_replay::OwnerTag,
+        retention: crate::webhook_replay::Retention,
+    ) -> crate::webhook_replay::WebhookClaim {
+        self.0.webhook_claim(id, owner, retention)
+    }
+    fn webhook_start(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> crate::webhook_replay::WebhookStart {
+        self.0.webhook_start(id, token)
+    }
+    fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_accept(id, token)
+    }
+    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_release(id, token)
+    }
+    fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
+        self.0.webhook_replay_fill(owner)
+    }
 }
 
 /// #1097: a store error while listing is `503 unavailable`, never `200` with an

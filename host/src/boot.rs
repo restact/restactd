@@ -139,7 +139,23 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, false, store.clone())?;
-    let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
+    // The replay guard's store follows the store type: a file under the data directory on a filesystem
+    // store, memory otherwise (ADR-0161 D21). A bad cap refuses boot.
+    let replay_cfg = match webhook_replay::ReplayConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    let clock = Arc::new(webhook_replay::SystemClock);
+    let shared: Arc<dyn SharedState> = match fs_dir {
+        Some(dir) => match InProcessSharedState::with_replay_fs(std::path::Path::new(dir), replay_cfg, clock) {
+            Ok(s) => Arc::new(s),
+            Err(e) => return Err(fatal_cannot_open_data_dir(dir, &format_args!("cannot open the webhook replay log: {e}"))),
+        },
+        None => Arc::new(InProcessSharedState::with_replay(replay_cfg, clock)),
+    };
     let quotas = Arc::new(Quotas::from_env());
     Ok(Backends {
         store,
@@ -355,6 +371,11 @@ pub(crate) fn single_bind_address(setting: &str, resolved: &[std::net::SocketAdd
             many.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
         )),
     }
+}
+
+/// `RESTACT_PG_OP_TIMEOUT_MS`, defaulting to the statement timeout plus five seconds.
+pub(crate) fn pg_op_timeout_ms_from_env() -> u64 {
+    env_u64("RESTACT_PG_OP_TIMEOUT_MS", env_u64("RESTACT_PG_STATEMENT_TIMEOUT_MS", 30_000).saturating_add(5_000))
 }
 
 /// Parse a `u64` env var, falling back to `default` if unset or unparseable.

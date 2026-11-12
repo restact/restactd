@@ -47,6 +47,14 @@ fn exhausted(detail: impl Into<String>) -> InvokeError {
     InvokeError::Refused { code: BUDGET_EXHAUSTED.to_string(), detail: detail.into() }
 }
 
+/// A store read fault is `unavailable` (503, retry), never "absent": the row or root may exist.
+fn read_fault(e: InvokeError) -> InvokeError {
+    match e {
+        InvokeError::Unavailable(m) => busy(m),
+        other => other,
+    }
+}
+
 fn busy(detail: impl Into<String>) -> InvokeError {
     InvokeError::Refused { code: "unavailable".to_string(), detail: detail.into() }
 }
@@ -296,7 +304,7 @@ pub(crate) struct BudgetRef {
 /// envelope: `budget_path` is the connector's own `budget` (`None` ⇒
 /// `budget-unconfigured`); `connector_owner` is the connector object's own
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend
-/// against" codes; `budget-exhausted`/`unavailable` are never returned here.
+/// against" codes, or `unavailable` on a store fault; `budget-exhausted` is never returned here.
 pub(crate) fn resolve_budget(
     exec: &ExecCtx,
     budget_path: Option<&str>,
@@ -345,7 +353,7 @@ pub(crate) fn resolve_budget(
     // Read `state` AS its own owner (the setuid idiom) to see `totals` and the
     // rest of the top-level configuration.
     let owner_principal = registrant_principal(&owner);
-    let attrs = exec.read_object(&state_path, &owner_principal).ok_or_else(|| {
+    let attrs = exec.read_object_checked(&state_path, &owner_principal).map_err(read_fault)?.ok_or_else(|| {
         unconfigured(format!("the budget at {state_path:?} is unreadable even as its own owner"))
     })?;
 
@@ -463,7 +471,7 @@ pub(crate) fn reserve(
                 budget.state_path
             )));
         }
-        let (attrs, etag) = exec.read_object_tagged(&budget.state_path, &owner_principal).ok_or_else(|| {
+        let (attrs, etag) = exec.read_object_tagged_checked(&budget.state_path, &owner_principal).map_err(read_fault)?.ok_or_else(|| {
             unconfigured(format!("the budget at {:?} disappeared mid-call", budget.state_path))
         })?;
         let mut env = parse_totals(&attrs, &budget.state_path)?;
@@ -475,7 +483,7 @@ pub(crate) fn reserve(
 
         // §8 step 4 (fold), inside this same read-modify-write, before rollover
         // and before this reserve's own deltas.
-        let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms);
+        let folded = fold_expired(exec, budget, &owner_principal, &mut env, now_ms, fold_after_ms)?;
 
         // Amendment item 3 / §8's rollover, grid-aligned.
         apply_rollover_if_due(&budget.state_path, &mut env, now_ms, period_seconds)?;
@@ -659,7 +667,7 @@ pub(crate) fn reconcile(
 
     // r-2: the upfront row check, read BEFORE touching totals at all.
     let row_path = format!("{}/{}", budget.ledger_prefix, reservation.seq);
-    if let Some(row_attrs) = exec.read_object(&row_path, &owner_principal) {
+    if let Some(row_attrs) = exec.read_object_checked(&row_path, &owner_principal).map_err(read_fault)? {
         if row_is_terminal(&row_attrs) {
             return Ok(());
         }
@@ -717,7 +725,8 @@ fn reconcile_totals(
             return Err(busy("reconcile could not win its compare-and-swap within the call's wall budget"));
         }
         let (attrs, etag) = exec
-            .read_object_tagged(&budget.state_path, owner_principal)
+            .read_object_tagged_checked(&budget.state_path, owner_principal)
+            .map_err(read_fault)?
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared mid-reconcile", budget.state_path)))?;
         let mut env = parse_totals(&attrs, &budget.state_path)?;
         prune_folded_reservations(&mut env, now_ms, fold_after_ms);
@@ -852,7 +861,7 @@ fn fold_expired(
     env: &mut Map<String, Value>,
     now_ms: u128,
     fold_after_ms: u128,
-) -> Vec<(u128, String, u128)> {
+) -> Result<Vec<(u128, String, u128)>, InvokeError> {
     prune_folded_reservations(env, now_ms, fold_after_ms);
     let open = env.get("openReservations").and_then(Value::as_object).cloned().unwrap_or_default();
     // Each expired entry carries the ORIGINAL held amount (`held`, always the
@@ -874,7 +883,8 @@ fn fold_expired(
             let held = json_dec0(obj, "usdMicros");
             let row_path = format!("{}/{}", budget.ledger_prefix, seq_str);
             let usd = exec
-                .read_object(&row_path, owner_principal)
+                .read_object_checked(&row_path, owner_principal)
+                .map_err(read_fault)?
                 .filter(row_is_terminal)
                 .and_then(|row| row.str_of("usdMicros").and_then(parse_dec))
                 .unwrap_or(held);
@@ -882,7 +892,7 @@ fn fold_expired(
         }
     }
     if expired.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut root_reserved = json_dec0(env, "reservedUsdMicros");
@@ -931,10 +941,10 @@ fn fold_expired(
         put_obj(env, "foldedReservations", folded_map);
     }
 
-    expired
+    Ok(expired
         .into_iter()
         .filter_map(|(seq_str, principal, _held, usd)| seq_str.parse::<u128>().ok().map(|seq| (seq, principal, usd)))
-        .collect()
+        .collect())
 }
 
 /// Amendment item 3 / §8's rollover formula: grid-aligned (the boundary
@@ -1063,7 +1073,8 @@ fn release_reservation(
             ));
         }
         let (attrs, etag) = exec
-            .read_object_tagged(&budget.state_path, owner_principal)
+            .read_object_tagged_checked(&budget.state_path, owner_principal)
+            .map_err(read_fault)?
             .ok_or_else(|| unconfigured(format!("the budget at {:?} disappeared while releasing a reservation", budget.state_path)))?;
 
         let mut env = parse_totals(&attrs, &budget.state_path)?;
@@ -1211,7 +1222,7 @@ fn release_row(
                 "releasing a pre-send-failed reservation's row could not win its compare-and-swap within the call's wall budget",
             ));
         }
-        let Some((attrs, etag)) = exec.read_object_tagged(&row_path, owner_principal) else {
+        let Some((attrs, etag)) = exec.read_object_tagged_checked(&row_path, owner_principal).map_err(read_fault)? else {
             return Ok(());
         };
         if row_is_terminal(&attrs) {
@@ -1258,7 +1269,9 @@ fn stamp_folded_rows(
 ) {
     for (seq, _principal, usd) in folded {
         let row_path = format!("{}/{}", budget.ledger_prefix, seq);
-        let Some((attrs, etag)) = exec.read_object_tagged(&row_path, owner_principal) else { continue };
+        // Best-effort stamp: an unreadable row is skipped and stays non-terminal, so the later
+        // reconcile or release still writes its real figure.
+        let Ok(Some((attrs, etag))) = exec.read_object_tagged_checked(&row_path, owner_principal) else { continue };
         if row_is_terminal(&attrs) {
             continue;
         }
@@ -1301,7 +1314,7 @@ fn update_row(
         if Instant::now() >= dl {
             return Err(busy("the ledger row update could not win its compare-and-swap within the call's wall budget"));
         }
-        let Some((attrs, etag)) = exec.read_object_tagged(&row_path, owner_principal) else {
+        let Some((attrs, etag)) = exec.read_object_tagged_checked(&row_path, owner_principal).map_err(read_fault)? else {
             return Ok(());
         };
         if row_is_terminal(&attrs) {
@@ -2543,7 +2556,7 @@ mod tests {
                 let p = owner_p("alice");
                 while !stop2.load(Ordering::Relaxed) {
                     // ADR-0148 D6: the attributes and the tag from ONE snapshot.
-                    if let Some((attrs, etag)) = e2.ctx().read_object_tagged("ws/b/state", &p) {
+                    if let Some((attrs, etag)) = e2.ctx().read_object_tagged_checked("ws/b/state", &p).ok().flatten() {
                         let mut env = parse_totals(&attrs, "t").expect("totals parses");
                         let spent = json_dec0(&env, "spentUsdMicros");
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
@@ -3059,7 +3072,7 @@ mod tests {
     /// `PUT /v1/ws/b/state` with an `If-Match` header drives.
     fn if_match_write(exec: &WasmtimeExecutor, p: &Principal, delta: u128) -> Result<(), InvokeError> {
         // ADR-0148 D6: the attributes and the tag from ONE snapshot.
-        let (attrs, etag) = exec.ctx().read_object_tagged("ws/b/state", p).expect("state readable");
+        let (attrs, etag) = exec.ctx().read_object_tagged_checked("ws/b/state", p).expect("no fault").expect("state readable");
         let mut env = parse_totals(&attrs, "t").expect("totals parses");
         let spent = json_dec0(&env, "spentUsdMicros");
         set_dec(&mut env, "spentUsdMicros", spent + delta);
