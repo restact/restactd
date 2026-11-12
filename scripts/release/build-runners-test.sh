@@ -86,6 +86,62 @@ chk "build.Dockerfile runners stage maps its build root /src" sh -c "grep -E 'CF
 printf 'export CFLAGS_wasm32_wasip2="-ffile-prefix-map=/x=."\n' > "$tmp/override.sh"
 if appends_cflags "$tmp/override.sh"; then bad "append check accepts a flag that overrides the caller's CFLAGS"; else ok "append check: override mutant caught"; fi
 
+# Behavioural cells: run the real script against a stub cargo that records the environment `cargo component build`
+# sees and creates the expected wasm. Rust panic locations embed $CARGO_HOME, and cc prefers the hyphenated
+# CFLAGS_wasm32-wasip2 over the underscored name, so both must be neutralised for a path-independent runner.
+sb="$tmp/stub"; mkdir -p "$sb/scripts" "$sb/examples/js-runner" "$sb/release" "$sb/bin" "$sb/home"
+cp "$JS" "$sb/scripts/"; cp "$VE" "$sb/release/"
+cat > "$sb/bin/cargo" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *--version*) echo "cargo-component-component 0.0.0" ;;
+  *"component build"*) env > "$STUB_ENV_OUT"; mkdir -p target/wasm32-wasip2/release; : > target/wasm32-wasip2/release/js_runner.wasm ;;
+esac
+exit 0
+STUB
+printf '#!/bin/sh\necho "rustc 1.0.0"\n' > "$sb/bin/rustc"; chmod +x "$sb/bin/cargo" "$sb/bin/rustc"
+# stub_run OUTFILE [VAR=value ...]: the script under a clean-ish environment plus the given variables.
+stub_run() {
+  local out="$1"; shift
+  ( cd "$sb" && env -u CARGO_HOME -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CFLAGS -u TARGET_CFLAGS \
+      -u CFLAGS_wasm32_wasip2 "CFLAGS_wasm32-wasip2=" HOME="$sb/home" PATH="$sb/bin:$PATH" STUB_ENV_OUT="$out" "$@" \
+      bash scripts/build-js-runner.sh >/dev/null 2>&1 )
+}
+# envval FILE NAME: the value of NAME in a recorded `env` dump (empty when unset).
+envval() { sed -n "s/^$2=//p" "$1" | head -1; }
+# effective cc flags: the hyphenated name wins over the underscored one when set and non-empty.
+cc_flags() { local h; h="$(sed -n 's/^CFLAGS_wasm32-wasip2=//p' "$1" | head -1)"; if [ -n "$h" ]; then echo "$h"; else envval "$1" CFLAGS_wasm32_wasip2; fi; }
+
+ch="$tmp/cargohome"; mkdir -p "$ch"
+stub_run "$tmp/r1.env" CARGO_HOME="$ch" RUSTFLAGS="-Ccaller-flag"
+rf="$(envval "$tmp/r1.env" RUSTFLAGS)"
+case "$rf" in *-Ccaller-flag*) ok "RUSTFLAGS: the caller's value survives" ;; *) bad "RUSTFLAGS lost the caller's value: '$rf'" ;; esac
+case "$rf" in *"--remap-path-prefix=$ch="*) ok "RUSTFLAGS maps CARGO_HOME out of panic locations" ;; *) bad "RUSTFLAGS has no --remap-path-prefix=$ch=...: '$rf'" ;; esac
+canon_set="$(printf '%s' "$rf" | tr ' ' '\n' | sed -n "s|^--remap-path-prefix=$ch=||p" | head -1)"
+
+stub_run "$tmp/r2.env"
+rf="$(envval "$tmp/r2.env" RUSTFLAGS)"
+case "$rf" in *"--remap-path-prefix=$sb/home/.cargo="*) ok "RUSTFLAGS maps \$HOME/.cargo when CARGO_HOME is unset" ;; *) bad "RUSTFLAGS has no remap of \$HOME/.cargo when CARGO_HOME is unset: '$rf'" ;; esac
+canon_unset="$(printf '%s' "$rf" | tr ' ' '\n' | sed -n "s|^--remap-path-prefix=$sb/home/.cargo=||p" | head -1)"
+if [ -n "$canon_set" ] && [ "$canon_set" = "$canon_unset" ]; then ok "the cargo-home remap target is one canonical value"; else bad "cargo-home remap target differs between CARGO_HOME set ('$canon_set') and unset ('$canon_unset')"; fi
+
+# CARGO_ENCODED_RUSTFLAGS (0x1f separated) takes precedence over RUSTFLAGS, so the remap must reach it.
+us="$(printf '\037')"
+stub_run "$tmp/r3.env" CARGO_HOME="$ch" "CARGO_ENCODED_RUSTFLAGS=-Ccaller-enc${us}-Cother"
+enc="$(envval "$tmp/r3.env" CARGO_ENCODED_RUSTFLAGS)"
+case "$enc" in *-Ccaller-enc*-Cother*) ok "CARGO_ENCODED_RUSTFLAGS: the caller's value survives" ;; *) bad "CARGO_ENCODED_RUSTFLAGS lost the caller's value: '$enc'" ;; esac
+case "$enc" in *"--remap-path-prefix=$ch="*) ok "CARGO_ENCODED_RUSTFLAGS carries the cargo-home remap" ;; *) bad "CARGO_ENCODED_RUSTFLAGS has no remap of $ch: '$enc'" ;; esac
+
+stub_run "$tmp/r4.env" "CFLAGS_wasm32-wasip2=-DCALLER"
+cf="$(cc_flags "$tmp/r4.env")"
+case "$cf" in *-DCALLER*) ok "hyphenated CFLAGS_wasm32-wasip2: the caller's flag reaches cc" ;; *) bad "hyphenated CFLAGS: caller's -DCALLER lost from effective cc flags: '$cf'" ;; esac
+case "$cf" in *-ffile-prefix-map=*) ok "hyphenated CFLAGS_wasm32-wasip2 does not bypass the file-prefix map" ;; *) bad "hyphenated CFLAGS bypasses the file-prefix map: '$cf'" ;; esac
+
+# The release image must map its cargo home to the same canonical value the dev script uses.
+df_canon="$(grep -oE -- '--remap-path-prefix=/usr/local/cargo=[^ "]+' "$DF" | head -1 | sed 's|^--remap-path-prefix=/usr/local/cargo=||')"
+if [ -n "$df_canon" ] && [ "$df_canon" = "$canon_set" ]; then ok "build.Dockerfile runners stage remaps /usr/local/cargo to the script's canonical value"
+else bad "build.Dockerfile must remap /usr/local/cargo to the script's value ('$canon_set'); found '$df_canon'"; fi
+
 chk "release/build.Dockerfile exists" test -f "$DF"
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"
 chk "runners stage verifies the WASI SDK checksum (sha256sum -c / shasum -c)" grep -qE 'sha256sum -c|shasum -a 256 -c' "$DF"
