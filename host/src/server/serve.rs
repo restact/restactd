@@ -324,6 +324,15 @@ pub(crate) async fn serve(
             return Err(BootError::refused(line));
         }
     };
+    // ADR-0161 D1: the replay guard must outlive a restart, so verification is offered only on a store that keeps identities.
+    if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) && data_dir.is_none() && !(cfg!(feature = "postgres") && pg_url.is_some()) {
+        let msg = format!(
+            "{} needs a durable store to keep accepted deliveries across restarts: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL), or turn it off",
+            crate::http_verb::ENV_WEBHOOK
+        );
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+        return Err(BootError::refused(msg));
+    }
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors

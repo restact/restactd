@@ -41,6 +41,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A store read fault on a budget's state or ledger row, or on an `llm` connector's record, answers `503 unavailable` instead of `budget-unconfigured` or `egress-denied`. A reconcile or release that cannot read its ledger row no longer settles the totals as if the row were absent; the reservation stays open and the expiry fold settles it at the estimate.
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
 - A verb's bound `get` on an object with no stored data of its own now reads absent: no inherited value and no declared `default`, matching `GET` and `get-at`. After the verb's own `set` on that object, its later reads inherit and default as before (#539).
 - `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.
@@ -68,6 +69,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 - Buffered request bodies are bounded per node by a byte budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES` (256 MiB by default, at least 12582912, `off` or `0` removes it). Each body's bytes are charged as they arrive and returned when the response head is ready, and an asynchronous operation's input stays charged until the operation ends, so the bound holds whatever `RESTACT_MAX_INFLIGHT` and `RESTACT_REQUEST_TIMEOUT_MS` are set to, including `0`. A body that does not fit gets `503` `unavailable` with `Retry-After: 1` and nothing is done; bodiless requests and streams after their head are never refused. `POST /mcp` now scans every body for a repeated member regardless of its headers, and answers `413` for a body over its 4 MiB limit before the MCP transport reads it.
 - Deleting an object in a coupled binding mode removes a bound verb only for a caller who may manage it, the owner-only authority that removing the verb directly needs. A `write` grantee of a verb could remove it by deleting the object.
+- The `object`, `compose`, `event` and `llm` deploy parameters take only `allow` or `deny`. Any other value used to grant the capability and is now `400 invalid-input`, refused before anything is stored.
 - Only an object's owner sets its `$policy`, and no `write` grant admits it. An ownerless object is owned by `anonymous`, and under policy inheritance a governed object takes its anchor's owner. A caller who may read the object and is not the owner gets `403`, and one who may not read it gets `404`.
 - `GET /v1/<object>?meta=policy` answers only the caller who may set the policy, and never an anonymous caller once authentication is configured. Everyone else gets `404`. It no longer answers a caller who merely holds `write`.
 - A caller who may write an object but not read it is sent no `ETag`, and their `If-Match` (a tag list or `*`) is always `412`. Before, `If-Match: *` let such a caller write.

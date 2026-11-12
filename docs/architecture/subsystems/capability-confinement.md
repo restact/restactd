@@ -34,7 +34,7 @@ capabilities and the object/verb policy. The one deliberate exception is `?runs_
 `host/src/wasm_exec/data.rs`. They apply the SAME whole-object `$policy` gate
 (`object_read_allowed_checked` in `host/src/wasm_exec/data.rs`, `object_policy_from_attrs` in `host/src/store.rs`) and resolve each
 property's ACL registry-wide against the object's `$owner` — identical to the data plane's
-`read_object` / `write_object_props_as`. The write-authorization core is factored once:
+`read_object_checked` / `write_object_props_as`. The write-authorization core is factored once:
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 A change to authorization belongs in that shared core, never in one caller of it.

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [161]
 summary: >-
   A per-node byte budget for buffered request bodies, charged as bytes arrive and returned when the
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0165 — A byte budget for buffered request bodies
 
-**Status.** Proposed 2026-11-11. The default, the floor, the off switch, the 503 answer and the refusal
+**Status.** Accepted 2026-11-12 by Chris Byrd. Proposed 2026-11-11. The default, the floor, the off switch, the 503 answer and the refusal
 of an empty value (D5 to D7) are the maintainer's rulings of that date. **Amends:** ADR-0161 (D17's
 body-cap note, and the residual "The cost of a check": buffered bodies are now bounded by this budget,
 not by `RESTACT_MAX_INFLIGHT` times 12 MiB). **Feature token:** none; this is host capacity, like
