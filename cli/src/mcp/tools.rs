@@ -5351,4 +5351,144 @@ mod tests {
             assert!(props[k]["description"].is_string(), "{k}");
         }
     }
+
+    // --- HTTP-shaped verbs (ADR-0161 Channel reach) -----------------------------------------
+
+    /// A discovery doc with an HTTP verb `demo:go` declaring `headers`, and a plain `demo:plain`.
+    /// `ceiling` is the host's advertised `service.httpVerbs.requestHeaders` (`None`: not advertised).
+    fn http_doc(headers: &[&str], ceiling: Option<&[&str]>, output: Option<serde_json::Value>) -> DiscoveryDoc {
+        let mut go = serde_json::json!({
+            "name": "go", "kind": "action",
+            "httpVerb": {"requestHeaders": headers, "produces": ["application/json"], "redirects": "none"}
+        });
+        if let Some(o) = output {
+            go["outputSchema"] = o;
+        }
+        let mut service = serde_json::json!({"features": ["verb-http-handler", "verb-schemas"]});
+        if let Some(c) = ceiling {
+            service["httpVerbs"] = serde_json::json!({"requestHeaders": c});
+        }
+        serde_json::from_value(serde_json::json!({
+            "service": service,
+            "verbs": [
+                {"route": "demo:go", "verb": go},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn tool_named<'a>(catalog: &'a Catalog, name: &str) -> &'a rmcp::model::Tool {
+        catalog.tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tool {name}"))
+    }
+
+    fn out_schema(t: &rmcp::model::Tool) -> serde_json::Value {
+        serde_json::Value::Object((**t.output_schema.as_ref().expect("an outputSchema")).clone())
+    }
+
+    /// The envelope is declared whether or not the verb declares an output: `status` required,
+    /// `location` a string, `body` any value.
+    #[test]
+    fn an_http_verbs_tool_declares_the_envelope_with_an_unconstrained_body() {
+        let doc = http_doc(&[], None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let s = out_schema(tool_named(&catalog, "demo__go"));
+        assert_eq!(s["type"], "object", "{s}");
+        assert_eq!(s["required"], serde_json::json!(["status"]), "{s}");
+        assert_eq!(s["properties"]["status"]["type"], "integer", "{s}");
+        assert_eq!(s["properties"]["location"]["type"], "string", "{s}");
+        let body = &s["properties"]["body"];
+        assert!(
+            body == &serde_json::json!(true) || body.as_object().is_some_and(|o| !o.contains_key("type")),
+            "body is any value: {body}"
+        );
+    }
+
+    /// A declared output schema, of any root type, is the schema of `body` and no longer the tool's.
+    #[test]
+    fn a_declared_output_becomes_the_schema_of_the_body_member() {
+        for declared in [
+            serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            serde_json::json!({"type": "array", "items": {"type": "string"}}),
+        ] {
+            let doc = http_doc(&[], None, Some(declared.clone()));
+            let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            let s = out_schema(tool_named(&catalog, "demo__go"));
+            assert_eq!(s["properties"]["body"], declared, "{s}");
+            assert_eq!(s["required"], serde_json::json!(["status"]), "{s}");
+            assert_eq!(s["type"], "object", "the root is the envelope, not the declared schema: {s}");
+        }
+    }
+
+    #[test]
+    fn a_plain_verbs_tool_keeps_its_own_output_schema_or_none() {
+        let doc = http_doc(&[], None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        assert!(tool_named(&catalog, "demo__plain").output_schema.is_none());
+    }
+
+    #[test]
+    fn an_http_verbs_description_says_where_the_result_is_read() {
+        let doc = http_doc(&[], None, None);
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let d = tool_named(&catalog, "demo__go").description.clone().unwrap_or_default();
+        assert!(d.contains("structuredContent.body"), "{d}");
+    }
+
+    /// A verb whose declared header names leave the host's ceiling answers 501 on every call; its
+    /// tool is annotated, and a verb inside the ceiling (or a host that advertises none) is not.
+    #[test]
+    fn a_tool_whose_header_names_leave_the_ceiling_is_annotated_always_501() {
+        let note = "always 501 on this host";
+        let outside = http_doc(&["accept", "x-tenant"], Some(&["accept"]), None);
+        let catalog = build_catalog(&[hd(0, "default", &outside)], false, true, true);
+        let d = tool_named(&catalog, "demo__go").description.clone().unwrap_or_default();
+        assert!(d.contains(note), "{d}");
+
+        for (headers, ceiling) in [
+            (&["accept"][..], Some(&["accept"][..])),
+            (&["Accept"][..], Some(&["accept"][..])),
+            (&["x-tenant"][..], None),
+            (&[][..], Some(&[][..])),
+        ] {
+            let doc = http_doc(headers, ceiling, None);
+            let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+            let d = tool_named(&catalog, "demo__go").description.clone().unwrap_or_default();
+            assert!(!d.contains(note), "{headers:?} within {ceiling:?}: {d}");
+        }
+    }
+
+    /// `deploy_verb` offers the HTTP parameters, takes `runs_as` caller as well as owner, and its
+    /// description has an HTTP section.
+    #[test]
+    fn deploy_verb_declares_the_http_parameters_and_a_description_section() {
+        let doc = http_doc(&[], None, None);
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: true, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let t = tool_named(&catalog, "deploy_verb");
+        let props = &tool_input(t)["properties"];
+        assert_eq!(props["http"]["type"], "boolean", "{props}");
+        for k in ["request_headers", "http_produces"] {
+            assert_eq!(props[k]["type"], "array", "{k}: {props}");
+            assert_eq!(props[k]["items"]["type"], "string", "{k}");
+        }
+        assert_eq!(props["redirects"]["enum"], serde_json::json!(["none", "same-origin", "listed-origins"]), "{props}");
+        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner", "caller"]), "{props}");
+        let d = t.description.clone().unwrap_or_default();
+        for want in ["HTTP", "http", "redirects", "structuredContent.body"] {
+            assert!(d.contains(want), "the description names {want}: {d}");
+        }
+        assert!(d.contains("llm") && d.contains("deny"), "llm stays deny only: {d}");
+    }
+
+    /// `runs_as` stays behind `allow_verb_admin`: without it the parameter is not offered.
+    #[test]
+    fn runs_as_is_offered_only_with_verb_admin() {
+        let doc = http_doc(&[], None, None);
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = &tool_input(tool_named(&catalog, "deploy_verb"))["properties"];
+        assert!(props.get("runs_as").is_none(), "{props}");
+        assert!(props.get("http").is_some(), "control: the HTTP parameters need no admin gate: {props}");
+    }
 }

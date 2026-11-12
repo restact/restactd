@@ -9435,3 +9435,296 @@ mod success_body_cap_tests {
         served.abort();
     }
 }
+
+/// How an HTTP verb's tool renders what the host answered (ADR-0161 Channel reach): the result
+/// is always the `{status, location?, body?}` envelope, a plain verb keeps ADR-0137 D8's shape,
+/// and a tool error opens with the verb's own sentence only for an error that is the verb's.
+#[cfg(test)]
+mod http_verb_result_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, mock_router, MockHost, Reply};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const PRODUCES: [&str; 2] = ["application/json", "text/plain"];
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+    }
+
+    /// A host listing `demo:go` (an HTTP verb of `kind` granting `redirects`, answering the types in
+    /// `produces`) and `demo:plain` (no `httpVerb`); every verb call answers `reply`.
+    async fn host(kind: &str, redirects: &str, produces: &[&str], output_schema: Option<Value>, reply: Reply) -> MockHost {
+        let http_verb = json!({"requestHeaders": [], "produces": produces, "redirects": redirects});
+        let mut go = json!({"name": "go", "kind": kind, "httpVerb": http_verb});
+        if let Some(s) = output_schema {
+            go["outputSchema"] = s;
+        }
+        let doc = json!({
+            "service": {"features": ["verb-http-handler", "verb-schemas"], "httpVerbs": {"requestHeaders": ["accept"]}},
+            "verbs": [
+                {"route": "demo:go", "verb": go},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": kind}},
+            ]
+        });
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                return restact::testing::json_reply(200, &doc);
+            }
+            reply.clone()
+        })
+        .await
+    }
+
+    fn reply(status: u16, headers: &str, body: &[u8]) -> Reply {
+        (status, headers.to_string(), body.to_vec())
+    }
+
+    async fn call_tool(host: &MockHost, route: &str) -> CallToolResult {
+        let srv = server(&host.url);
+        bounded(srv.call_discovered_verb_impl(&tools::tool_name_for_route(route), None, None))
+            .await
+            .expect("a tool result, not a protocol error")
+    }
+
+    fn texts(r: &CallToolResult) -> Vec<String> {
+        r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect()
+    }
+
+    fn sc(r: &CallToolResult) -> Value {
+        r.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn meta(r: &CallToolResult) -> Value {
+        serde_json::to_value(r).unwrap()["_meta"]["restact/http-response"].clone()
+    }
+
+    fn assert_leads_with(r: &CallToolResult, want: &str) {
+        let first = texts(r).into_iter().next().unwrap_or_default();
+        assert!(first.starts_with(want), "the first text block starts {want:?}: {first:?}");
+    }
+
+    // ---- redirects: #1157 ----
+
+    #[tokio::test]
+    async fn a_granted_303_is_a_success_whose_structured_content_is_the_envelope() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}), "no contentType member, no body");
+        assert_leads_with(&r, "the verb answered 303; Location: /v1/notes/1");
+        assert!(!texts(&r)[0].contains("cross-origin"), "{:?}", texts(&r));
+        assert!(h.requests().iter().any(|q| q.method == "POST" && q.path == "/v1/demo:go"), "the 303 came from the verb route");
+    }
+
+    #[tokio::test]
+    async fn a_granted_302_from_a_function_is_the_same_envelope() {
+        let h = host("function", "same-origin", &PRODUCES, None, reply(302, "location: /v1/notes/2\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 302, "location": "/v1/notes/2"}));
+        assert_leads_with(&r, "the verb answered 302; Location: /v1/notes/2");
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
+        let target = "https://elsewhere.example/landing";
+        let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 303, "location": target}));
+        assert_leads_with(&r, &format!("the verb answered 303; Location: {target} (cross-origin; not followed)"));
+        assert_eq!(h.requests().iter().filter(|q| q.path.contains("landing")).count(), 0, "it was never followed");
+    }
+
+    // ---- the success cases ----
+
+    #[tokio::test]
+    async fn a_201_with_a_location_and_no_body_is_status_and_location() {
+        let h = host("action", "none", &PRODUCES, Some(json!({"type": "object"})), reply(201, "location: /v1/notes/3\r\n", b"")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/notes/3"}));
+        assert_leads_with(&r, "the verb answered 201; Location: /v1/notes/3");
+    }
+
+    #[tokio::test]
+    async fn a_204_and_a_bodiless_202_are_a_status_only_success() {
+        for status in [204u16, 202] {
+            let h = host("action", "none", &PRODUCES, Some(json!({"type": "object", "properties": {"k": {"type": "string"}}})), reply(status, "", b"")).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_ne!(r.is_error, Some(true), "{status}: {:?}", texts(&r));
+            assert_eq!(sc(&r), json!({"status": status}), "{status}");
+            assert_leads_with(&r, &format!("the verb answered {status}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_is_the_one_received_never_a_member_of_the_body() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"status": 404}"#)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 200, "body": {"status": 404}}));
+        assert_leads_with(&r, "the verb answered 200");
+        assert!(texts(&r).iter().any(|t| t.contains(r#"{"status": 404}"#)), "the body text follows: {:?}", texts(&r));
+    }
+
+    #[tokio::test]
+    async fn a_text_body_is_the_body_member_and_follows_the_lead_in_the_text() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hello")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(sc(&r), json!({"status": 200, "body": "hello"}));
+        assert_leads_with(&r, "the verb answered 200");
+        assert!(texts(&r).join("\n").contains("hello"), "{:?}", texts(&r));
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_stays_in_its_content_block_with_no_body_member() {
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0xff];
+        let h = host("function", "none", &["image/png"], None, reply(200, "content-type: image/png\r\n", png)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 200}));
+        assert_leads_with(&r, "the verb answered 200");
+        assert!(r.content.iter().any(|b| b.as_text().is_none()), "the bytes ride in a non-text block: {:?}", r.content);
+    }
+
+    #[tokio::test]
+    async fn an_array_body_is_the_body_member_when_no_object_output_is_declared() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 200, "body": [1, 2]}));
+    }
+
+    /// ADR-0137 D8's rule holds for `body`: a declared object output turns a non-object body into
+    /// a tool error naming the schema, and an object body passes.
+    #[tokio::test]
+    async fn a_declared_object_output_makes_a_non_object_body_a_tool_error() {
+        let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+        let h = host("function", "none", &PRODUCES, declared.clone(), reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true), "{:?}", sc(&r));
+        assert!(texts(&r).join("\n").contains("outputSchema"), "{:?}", texts(&r));
+
+        let h = host("function", "none", &PRODUCES, declared, reply(200, "content-type: application/json\r\n", br#"{"n": 3}"#)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_ne!(r.is_error, Some(true), "control: an object body passes: {:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 200, "body": {"n": 3}}));
+    }
+
+    // ---- the verb's own error, and whose error it is ----
+
+    #[tokio::test]
+    async fn a_409_in_a_produced_type_is_a_tool_error_carrying_the_envelope() {
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 409, "body": "already exists"}));
+        assert_leads_with(&r, "the verb answered 409");
+        assert!(texts(&r).join("\n").contains("already exists"), "{:?}", texts(&r));
+    }
+
+    #[tokio::test]
+    async fn every_status_a_verb_may_answer_at_400_or_more_is_its_own_when_produced() {
+        for status in [400u16, 403, 404, 409, 410, 415, 422] {
+            let h = host("action", "none", &PRODUCES, None, reply(status, "content-type: application/json\r\n", br#"{"why":"x"}"#)).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{status}");
+            assert_leads_with(&r, &format!("the verb answered {status}"));
+            assert_eq!(sc(&r), json!({"status": status, "body": {"why": "x"}}), "{status}");
+        }
+    }
+
+    /// A non-problem 400 from hyper or axum is text/plain, a stub proxy's 502 is not a verb status,
+    /// and a type the verb does not list may come from anywhere: all keep "HTTP NNN".
+    #[tokio::test]
+    async fn an_answer_that_may_not_be_the_verbs_keeps_http_nnn() {
+        let cases: [(&str, u16, &str, &[&str]); 4] = [
+            ("axum 400, type not produced", 400, "text/plain; charset=utf-8", &["application/json"]),
+            ("proxy 502, status no verb answers", 502, "text/plain", &PRODUCES),
+            ("409 in a type the verb does not list", 409, "text/html", &PRODUCES),
+            ("409 with no content type", 409, "", &PRODUCES),
+        ];
+        for (label, status, ct, produces) in cases {
+            let headers = if ct.is_empty() { String::new() } else { format!("content-type: {ct}\r\n") };
+            let h = host("action", "none", produces, None, reply(status, &headers, b"Failed to parse the request body")).await;
+            let r = call_tool(&h, "demo:go").await;
+            assert_eq!(r.is_error, Some(true), "{label}");
+            let all = texts(&r).join("\n");
+            assert!(all.contains(&format!("HTTP {status}")), "{label}: {all}");
+            assert!(!all.contains("the verb answered"), "{label}: must not claim the verb answered: {all}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_verbs_error_is_never_the_verbs_own_even_in_a_produced_looking_type() {
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_eq!(r.is_error, Some(true));
+        let all = texts(&r).join("\n");
+        assert!(all.contains("HTTP 409") && !all.contains("the verb answered"), "{all}");
+    }
+
+    /// A server refusal is a problem document, which no verb lists in `produces`: it keeps the
+    /// problem shape and its host-attested code.
+    #[tokio::test]
+    async fn a_server_refusal_keeps_its_problem_shape() {
+        let body = br#"{"status":429,"restact_code":"cpu-budget","detail":"over budget"}"#;
+        let h = host("action", "none", &PRODUCES, None, reply(429, "content-type: application/problem+json\r\n", body)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r)["restact_code"], "cpu-budget", "{:?}", sc(&r));
+        let all = texts(&r).join("\n");
+        assert!(all.contains("cpu-budget") && all.contains("429") && !all.contains("the verb answered"), "{all}");
+    }
+
+    // ---- _meta and the plain verb ----
+
+    #[tokio::test]
+    async fn the_response_facts_also_ride_in_meta_for_apps() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let m = meta(&call_tool(&h, "demo:go").await);
+        assert_eq!(m["status"], 303, "{m}");
+        assert_eq!(m["location"], "/v1/notes/1", "{m}");
+
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hi")).await;
+        let r = call_tool(&h, "demo:go").await;
+        let m = meta(&r);
+        assert_eq!(m["status"], 200, "{m}");
+        assert!(m["contentType"].as_str().is_some_and(|c| c.starts_with("text/plain")), "{m}");
+        assert_eq!(sc(&r)["status"], 200, "_meta is never the only carrier");
+    }
+
+    #[tokio::test]
+    async fn a_plain_verbs_result_keeps_the_d8_shape() {
+        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"shout":"HI!"}"#)).await;
+        let r = call_tool(&h, "demo:plain").await;
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"shout": "HI!"}), "the body itself, no envelope");
+        assert_eq!(texts(&r), vec![r#"{"shout":"HI!"}"#.to_string()]);
+        assert!(serde_json::to_value(&r).unwrap().get("_meta").is_none_or(|m| m.get("restact/http-response").is_none()));
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_renders_an_http_verb_the_same_way() {
+        let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
+        let srv = server(&h.url);
+        let args = match json!({"route": "demo:go"}) { Value::Object(m) => Some(m), _ => None };
+        let r = bounded(srv.call_invoke_verb_impl(args, None)).await.expect("a result");
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}));
+    }
+}

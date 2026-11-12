@@ -2518,7 +2518,6 @@ mod m9_deploy_tests {
     fn invalid_option_values_are_invalid_params_at_parse_time() {
         for bad in [
             json!({"runs_as": "root"}),
-            json!({"runs_as": "caller"}),
             json!({"exec": "everyone"}),
             json!({"invoker": "yes"}),
             // Only "deny" exists: a "grant"/"allow" would be silently swallowed while a
@@ -3375,5 +3374,188 @@ mod m9_deploy_tests {
         let posts = module_posts(&host);
         assert_eq!(posts.len(), 2, "{:?}", host.requests());
         assert_eq!(posts[1].path.len(), 65_534 - host.url.len(), "`{{` is three bytes, not one");
+    }
+
+    // --- HTTP-shaped verbs (ADR-0161 Channel reach): the deploy parameters -------------------
+
+    fn parse(extra: Value) -> Result<DeployArgs, McpError> {
+        let mut base = json!({"object": "demo", "verb": "shout", "kind": "action", "source": "x"});
+        if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+            b.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        parse_deploy_args(base.as_object().cloned())
+    }
+
+    /// `runs_as` takes `owner` or `caller` and nothing else; `http` is a boolean, the two lists are
+    /// arrays of strings and `redirects` is one of the host's three words.
+    #[test]
+    fn the_http_parameters_parse_and_their_values_are_closed() {
+        for ok in [
+            json!({"runs_as": "caller"}),
+            json!({"runs_as": "owner"}),
+            json!({"http": true}),
+            json!({"http": false}),
+            json!({"http": true, "request_headers": ["x-a", "accept"], "http_produces": ["text/plain"], "redirects": "same-origin"}),
+            json!({"redirects": "none"}),
+            json!({"redirects": "listed-origins"}),
+            json!({"request_headers": []}),
+        ] {
+            parse(ok.clone()).unwrap_or_else(|e| panic!("{ok} must parse: {e:?}"));
+        }
+        for bad in [
+            json!({"runs_as": "root"}),
+            json!({"http": "yes"}),
+            json!({"redirects": "any-origin"}),
+            json!({"redirects": true}),
+            json!({"request_headers": "x-a"}),
+            json!({"request_headers": [1]}),
+            json!({"http_produces": "text/plain"}),
+        ] {
+            let err = parse(bad.clone()).map(|_| ()).expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    fn http_world(descriptor: Value) -> World {
+        let mut w = World::with(descriptor).born_private();
+        w.features.push("verb-http-handler");
+        w
+    }
+
+    /// A deployed HTTP verb: the descriptor carries `httpVerb`, the produces type first.
+    fn http_descriptor() -> Value {
+        let mut d = plain_descriptor();
+        d["kind"] = json!("action");
+        d["httpVerb"] = json!({
+            "requestHeaders": ["x-a", "x-b"],
+            "produces": ["text/plain", "application/json"],
+            "redirects": "same-origin"
+        });
+        d
+    }
+
+    const HTTP_KEYS: [&str; 4] = ["http", "request_headers", "http_produces", "redirects"];
+
+    fn http_query(q: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        q.iter().filter(|(k, _)| HTTP_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_create_sends_the_http_declaration_as_the_hosts_query_parameters() {
+        let mut w = World::absent();
+        w.features.push("verb-http-handler");
+        let host = host_for(w).await;
+        let (result, changed) = deploy(
+            &host,
+            json!({"kind": "action", "http": true, "request_headers": ["x-a", "accept"],
+                   "http_produces": ["text/plain", "application/json"], "redirects": "same-origin",
+                   "runs_as": "caller"}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let q = query(&one_post(&host));
+        assert_eq!(
+            http_query(&q),
+            pairs(&[("http", "true"), ("request_headers", "x-a,accept"),
+                    ("http_produces", "text/plain,application/json"), ("redirects", "same-origin")]),
+            "{q:?}"
+        );
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("caller"), "{q:?}");
+    }
+
+    #[tokio::test]
+    async fn a_create_that_names_no_http_argument_sends_none() {
+        let mut w = World::absent();
+        w.features.push("verb-http-handler");
+        let host = host_for(w).await;
+        let (_, _) = deploy(&host, json!({"kind": "action", "wall_ms": 3000})).await;
+        let q = query(&one_post(&host));
+        assert!(http_query(&q).is_empty(), "{q:?}");
+    }
+
+    /// An options redeploy re-declares everything from the upload, so the stored declaration rides
+    /// along unless the caller names it.
+    #[tokio::test]
+    async fn an_options_redeploy_carries_the_http_declaration_over() {
+        let host = host_for(http_world(http_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(
+            http_query(&q),
+            pairs(&[("http", "true"), ("request_headers", "x-a,x-b"),
+                    ("http_produces", "text/plain,application/json"), ("redirects", "same-origin")]),
+            "{q:?}"
+        );
+        assert_eq!(q.get("description").map(String::as_str), Some("Louder."), "{q:?}");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_http_argument_overrides_the_carried_one_and_the_rest_ride_over() {
+        for (extra, want) in [
+            (json!({"request_headers": ["x-c"]}), pairs(&[("http", "true"), ("request_headers", "x-c"), ("http_produces", "text/plain,application/json"), ("redirects", "same-origin")])),
+            (json!({"redirects": "none"}), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "text/plain,application/json"), ("redirects", "none")])),
+            (json!({"http_produces": ["application/json"]}), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
+            (json!({"request_headers": []}), pairs(&[("http", "true"), ("http_produces", "text/plain,application/json"), ("redirects", "same-origin")])),
+        ] {
+            let host = host_for(http_world(http_descriptor())).await;
+            let mut args = extra.as_object().cloned().unwrap_or_default();
+            args.insert("kind".into(), json!("action"));
+            let (result, _) = deploy(&host, Value::Object(args)).await;
+            assert_ne!(result.is_error, Some(true), "{extra}: {}", all_text(&result));
+            assert_eq!(http_query(&query(&one_post(&host))), want, "{extra}");
+        }
+    }
+
+    /// `http=false` is the only way to drop the declaration, and it is a POST of its own (a bare
+    /// `PUT :code` would carry none of the declaration and silently keep or lose it).
+    #[tokio::test]
+    async fn http_false_is_the_only_way_to_drop_the_declaration() {
+        let host = host_for(http_world(http_descriptor())).await;
+        let (result, changed) = deploy(&host, json!({"kind": "action", "http": false})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let q = query(&one_post(&host));
+        assert!(http_query(&q).is_empty(), "no http parameter of any kind: {q:?}");
+        assert!(!host.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")), "not a PUT :code");
+    }
+
+    #[tokio::test]
+    async fn an_options_redeploy_of_a_plain_verb_sends_no_http_parameter() {
+        let mut d = plain_descriptor();
+        d["kind"] = json!("action");
+        let host = host_for(http_world(d)).await;
+        let (_, _) = deploy(&host, json!({"kind": "action", "wall_ms": 3000})).await;
+        assert!(http_query(&query(&one_post(&host))).is_empty());
+    }
+
+    /// The host's own warnings join the bridge's, as text and in `structuredContent.warnings`.
+    #[tokio::test]
+    async fn host_warnings_merge_with_the_bridges_own_in_text_and_structured_content() {
+        let host = restact::testing::mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", "/.well-known/restact") => json_reply(200, &json!({"service": {"features": ["verb-http-handler"]}, "verbs": []})),
+                ("POST", "/v1/modules") => (
+                    201,
+                    "content-type: application/json\r\nrestact-warning: accessor-read-boundary;verb=get;target=instance\r\n".to_string(),
+                    b"{}".to_vec(),
+                ),
+                _ => problem_reply(404, "no such route in the mock"),
+            }
+        })
+        .await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "http": true, "runs_as": "owner", "source": LLM_SOURCE})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert_eq!(query(&one_post(&host)).get("http").map(String::as_str), Some("true"), "the deploy was an HTTP one");
+        let warnings = structured(&result)["warnings"].as_array().cloned().unwrap_or_default();
+        assert!(warnings.iter().any(|w| w == "accessor-read-boundary"), "the host's warning: {warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.as_str().is_some_and(|s| s.to_lowercase().contains("owner"))),
+            "the bridge's own warning is still there: {warnings:?}"
+        );
+        let text = all_text(&result);
+        assert!(text.contains("accessor") && text.to_lowercase().contains("owner"), "both reach the text: {text}");
     }
 }
