@@ -10049,10 +10049,16 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 15] = [
+    let probes: [(&str, &str); 16] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
+        ),
+        // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
+        // unless the engine's GC support is off too, and no component toolchain emits them.
+        (
+            "gc-reference-types",
+            "(core module (func (result externref) unreachable))",
         ),
         (
             "function-references",
@@ -10158,6 +10164,19 @@ async fn wasm_proposal_surface_is_pinned() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "control: a plain verb with no proposal feature must deploy: {body}");
+    // Control: an ordinary funcref table with call_indirect, which the toolchains emit, still
+    // deploys, so turning GC support off does not reach plain reference types.
+    let (s, body) = upload(
+        &st,
+        "verb=pinprobe:funcref",
+        Some("application/wasm"),
+        &crate::tests::link_at_deploy_tests::verb_component(
+            "(core module (type $t (func)) (table 1 funcref) (func $f) (elem (i32.const 0) $f) \
+             (func (call_indirect (type $t) (i32.const 0))))",
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "control: a funcref table with call_indirect must deploy: {body}");
     for (proposal, extra) in probes {
         let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
         let (s, body) = upload(

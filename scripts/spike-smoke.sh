@@ -152,7 +152,7 @@ HOST=$!
 # SIGTERM (graceful) on exit, then WAIT for the host to finish draining and writing its profraw, so the log
 # is closed and an instrumented binary's coverage counters are flushed (a not-waited or SIGKILL'd host leaves
 # a 0-byte profraw).
-spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
+spike_cleanup() { local rc=$?; [ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; [ -n "${EXTERNREF_PROBE:-}" ] && rm -f "$EXTERNREF_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; wait $HOST 2>/dev/null; run_dir_finish "$rc"; }
 trap spike_cleanup EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
@@ -343,6 +343,14 @@ GC_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
 check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
+# GC reference types are a surface of their own beside the gc proposal: a core module using
+# `externref` is refused too. The probe is a complete verb (it exports `invoke`) whose only
+# fault is an extra core module with `(func (result externref) unreachable)`; without `invoke`
+# it would be refused for the missing export, a vacuous pass. Wat-compiled, embedded base64.
+EXTERNREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
+printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbwMCAQAKBQEDAAALAVoAYXNtAQAAAAEPAmAEf39/fwF/YAJ/fwF/AwMCAAEFAwEAAQcdAwZtZW1vcnkCAAdyZWFsbG9jAAAGaW52b2tlAAEKCwIEAEEACwQAQQALAAkEbmFtZQACAW0CBAEAAQAHEgFyAgRjb2RlcwdtZXNzYWdlcwsWAQAQaW52b2NhdGlvbi1lcnJvcgMAAAcVBHB9cH1qAQMBAUABBWlucHV0AgAEBiMDAAABAAZpbnZva2UAAgEABm1lbW9yeQAAAQAHcmVhbGxvYwgKAQAAAAIDAAQBBQsMAQAGaW52b2tlAQAAADEOY29tcG9uZW50LW5hbWUBBgARAQEBbQEGABIBAAFpARADAwAEZXJyMAEDZXJyBQFm" | base64 -d > "$EXTERNREF_PROBE"
+check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
 # A component's import name is attacker text and reaches the refusal detail: the detail a client
 # decodes must hold no control, format or line-separator character, and the visible word stays.
 # Fixture: the wasm-tools parse of
