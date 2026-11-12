@@ -2471,3 +2471,92 @@ mod needs_new_api {
         }
     }
 }
+
+// ==========================================================================================
+// Figures (ADR-0172 F1, F2): measurements with stop rules, not assertions of the protocol. Run
+// with `cargo test -p restactd --lib compile_cache_tests::figures -- --ignored --nocapture`.
+// ==========================================================================================
+
+mod figures {
+    use super::bound::*;
+    use super::*;
+
+    use crate::compile_cache::{Seen, StoreCtx};
+
+    fn scratch() -> tempfile::TempDir {
+        // On the checkout's disk, not a size-limited tmpfs: F1 writes 2 GiB.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/figures");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    #[test]
+    #[ignore = "measures one pass over a directory filled to the 2 GiB default"]
+    fn f1_one_pass_over_a_full_default_cache() {
+        let engine = engine();
+        let tmp = scratch();
+        let cache = server(&cfg_cap(tmp.path(), 2 << 30), &engine);
+        let smallest = entry_len(&engine, &comp(0));
+        let each = round_up(smallest);
+        let n = (2u64 << 30) / each;
+        let dir = make_fp_dir(&cache);
+        for i in 0..n {
+            let p = dir.join(format!("{:064x}.cwasm", i + 1));
+            std::fs::write(&p, vec![0u8; smallest as usize]).unwrap();
+            aged_secs(&p, 100 + (i % 5000));
+        }
+        write_bound(&dir, n * each);
+        let w = comp(7);
+        let path = path_of(&dir, &w);
+        let started = std::time::Instant::now();
+        cache.store(&path, &sha_hex(&w), &vec![1u8; smallest as usize], &StoreCtx::call(Seen::Miss));
+        let took = started.elapsed();
+        eprintln!(
+            "F1: smallest sealed entry {smallest} bytes ({each} counted), {n} entries filled; one pass ({} evicted) took {took:?}",
+            cache.stats().evicted
+        );
+        assert_eq!(cache.stats().passes, 1);
+    }
+
+    #[test]
+    #[ignore = "measures lock holds beside a writeback-heavy dd; needs a disk"]
+    fn f2_reserve_and_settle_holds_without_a_pass() {
+        let engine = engine();
+        let tmp = scratch();
+        let entry = 4usize << 20;
+        let cache = Arc::new(server(&cfg_cap(tmp.path(), 64 << 20), &engine));
+        let dir = make_fp_dir(&cache);
+        let dd = std::process::Command::new("dd")
+            .arg("if=/dev/zero")
+            .arg(format!("of={}", tmp.path().join("dd.bin").display()))
+            .args(["bs=1M", "count=4000", "conv=fsync"])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        std::thread::scope(|s| {
+            for t in 0..4u8 {
+                let cache = cache.clone();
+                let dir = dir.clone();
+                s.spawn(move || {
+                    let hex = format!("{:02x}", t + 1).repeat(32);
+                    let path = dir.join(format!("{hex}.cwasm"));
+                    let body = vec![t; entry];
+                    while std::time::Instant::now() < end {
+                        // Rewriting its own entry keeps the total steady, so no pass ever runs.
+                        cache.store(&path, &hex, &body, &StoreCtx::call(Seen::Rejected));
+                    }
+                });
+            }
+        });
+        let mut dd = dd;
+        let _ = dd.kill();
+        let _ = dd.wait();
+        let mut holds = cache.bound_seams().holds();
+        holds.sort();
+        let max = holds.last().copied().unwrap_or_default();
+        let p99 = holds.get(holds.len().saturating_sub(1) * 99 / 100).copied().unwrap_or_default();
+        eprintln!("F2: {} holds, p99 {p99:?}, max {max:?}, passes {}", holds.len(), cache.stats().passes);
+        assert_eq!(cache.stats().passes, 0, "the figure is for holds that run no pass");
+    }
+}

@@ -9,7 +9,7 @@
 //! live here too (D2, D3, D6). All file handling is in this module; the crate does none.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,10 @@ use wasmtime::component::Component;
 use wasmtime::Engine;
 
 pub mod sched;
+mod bound;
 mod charge;
+
+pub use bound::{Seen, StoreCtx};
 
 pub(crate) use charge::ChargeHandle;
 
@@ -39,8 +42,6 @@ const DEFAULT_MAX_BYTES: u64 = 2 << 30;
 pub(crate) const MAX_ENTRY_BYTES: u64 = 64 << 20;
 /// A foreign fingerprint directory whose newest entry is older than this is swept (D6).
 const STALE_AFTER: Duration = Duration::from_secs(30 * 86_400);
-/// A leftover temporary file older than this is swept.
-const TMP_STALE_AFTER: Duration = Duration::from_secs(86_400);
 /// The warn-once set stops growing here, so a flood of bad entries cannot grow memory.
 const WARNED_CAP: usize = 4096;
 
@@ -56,6 +57,8 @@ pub struct CompileCacheConfig {
     max_bytes: u64,
     /// The per-entry cap, read and write side (D4); [`MAX_ENTRY_BYTES`] outside tests.
     max_entry_bytes: u64,
+    /// A worker process: bound skips are debug lines there, one process per request (ADR-0172 D8).
+    worker: bool,
 }
 
 impl std::fmt::Debug for CompileCacheConfig {
@@ -132,7 +135,7 @@ impl CompileCacheConfig {
             },
         };
         tracing::info!(target: TARGET_BOOT, "compile cache: {}", root.display());
-        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES }))
+        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES, worker: false }))
     }
 
     /// The worker's side of the hand-off (D3): the root and key the parent already checked.
@@ -141,7 +144,7 @@ impl CompileCacheConfig {
         use base64::Engine as _;
         let bytes = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?);
         let key = CacheKey::from_bytes(&bytes).ok()?;
-        Some(Self { root: PathBuf::from(root), key: Arc::new(key), max_bytes: DEFAULT_MAX_BYTES, max_entry_bytes: MAX_ENTRY_BYTES })
+        Some(Self { root: PathBuf::from(root), key: Arc::new(key), max_bytes: DEFAULT_MAX_BYTES, max_entry_bytes: MAX_ENTRY_BYTES, worker: true })
     }
 
     /// The cache root and key for a worker's stdin request.
@@ -183,27 +186,30 @@ impl CompileCacheConfig {
         self.max_bytes
     }
 
-    /// The boot sweep (D6). Server process only, never a worker. Best effort.
+    /// The boot sweep (D6) with no pins: stale foreign directories, then a pass over the current one.
+    /// Server process only, never a worker. Best effort.
+    pub fn sweep(&self, current: &Fingerprint) {
+        self.sweep_foreign(current);
+        CompileCache::with_fp(self.clone(), *current).boot_pass_current();
+    }
+
+    /// The stale-fingerprint half of the boot sweep (D6).
     ///
     /// It never resolves a link: the root, `v1` and every fingerprint directory are opened
     /// relative to their parent with `O_NOFOLLOW|O_DIRECTORY`, must be owned by the effective
     /// uid, and are deleted with `unlinkat` on that same descriptor, so a path swapped for a
     /// link between the check and the delete cannot redirect it out of the root.
-    pub fn sweep(&self, current: &Fingerprint) {
+    fn sweep_foreign(&self, current: &Fingerprint) {
         let Ok(rootfd) = open_dir(CWD_NONE, &self.root) else { return };
         let Ok(v1) = open_dir_at(&rootfd, "v1") else { return };
         let Ok(dirs) = list_dir(&v1) else { return };
         let now = SystemTime::now();
         let cur_name = current.prefix();
         for (name, kind) in dirs {
-            if kind != rustix::fs::FileType::Directory {
+            if kind != rustix::fs::FileType::Directory || name == cur_name {
                 continue;
             }
             let Ok(sub) = open_dir_at(&v1, &name) else { continue };
-            if name == cur_name {
-                self.sweep_current(&sub, now);
-                continue;
-            }
             let newest = newest_mtime(&sub).or_else(|| mtime_of(&sub));
             let stale = newest.is_none_or(|t| now.duration_since(t).is_ok_and(|age| age > STALE_AFTER));
             if stale {
@@ -211,39 +217,6 @@ impl CompileCacheConfig {
                 if let Err(e) = clean_fingerprint_dir(&v1, &name) {
                     tracing::debug!(target: TARGET_BOOT, "compile cache: sweep of {name} failed: {e}");
                 }
-            }
-        }
-    }
-
-    fn sweep_current(&self, dir: &OwnedFd, now: SystemTime) {
-        let Ok(names) = list_dir(dir) else { return };
-        let mut entries: Vec<(SystemTime, u64, String)> = Vec::new();
-        let mut total = 0u64;
-        for (name, kind) in names {
-            if kind != rustix::fs::FileType::RegularFile {
-                continue;
-            }
-            let Ok(st) = rustix::fs::statat(dir, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW) else { continue };
-            let mtime = st_mtime(&st);
-            let len = u64::try_from(st.st_size).unwrap_or(0);
-            if name.ends_with(".cwasm") {
-                total += len;
-                entries.push((mtime, len, name));
-            } else if name.ends_with(".tmp") && now.duration_since(mtime).is_ok_and(|a| a > TMP_STALE_AFTER) {
-                let _ = rustix::fs::unlinkat(dir, name.as_str(), rustix::fs::AtFlags::empty());
-            }
-        }
-        if total <= self.max_bytes {
-            return;
-        }
-        let target = self.max_bytes / 4 * 3;
-        entries.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
-        for (_, len, name) in entries {
-            if total <= target {
-                break;
-            }
-            if rustix::fs::unlinkat(dir, name.as_str(), rustix::fs::AtFlags::empty()).is_ok() {
-                total -= len;
             }
         }
     }
@@ -315,14 +288,28 @@ fn newest_mtime(dir: &OwnedFd) -> Option<SystemTime> {
         .max()
 }
 
-/// Empty the fingerprint directory `name` under `parent` of its non-directory entries and remove
-/// it if that leaves it empty. The cache never creates a subdirectory in there, so one is foreign:
-/// it is left alone (logged at debug), never entered, which also bounds the work and the stack.
+/// Empty the fingerprint directory `name` under `parent` of its non-directory entries and of its
+/// `inflight/` directory (ADR-0172 D6), and remove it if that leaves it empty. Any other subdirectory
+/// is foreign: it is left alone (logged at debug), never entered, which also bounds the work and the
+/// stack. An `inflight` that is a link is unlinked as a non-directory, never followed.
 fn clean_fingerprint_dir(parent: &OwnedFd, name: &str) -> std::io::Result<()> {
     {
         let dir = open_dir_at(parent, name)?;
         for (child, kind) in list_dir(&dir)? {
-            if kind == rustix::fs::FileType::Directory {
+            if kind == rustix::fs::FileType::Directory && child == "inflight" {
+                {
+                    let inflight = open_dir_at(&dir, "inflight")?;
+                    for (f, k) in list_dir(&inflight)? {
+                        if k != rustix::fs::FileType::Directory {
+                            rustix::fs::unlinkat(&inflight, f.as_str(), rustix::fs::AtFlags::empty())?;
+                        }
+                    }
+                }
+                match rustix::fs::unlinkat(&dir, "inflight", rustix::fs::AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(rustix::io::Errno::NOTEMPTY) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else if kind == rustix::fs::FileType::Directory {
                 tracing::debug!(target: TARGET_BOOT, "compile cache: sweep leaves the subdirectory {name}/{child}");
             } else {
                 rustix::fs::unlinkat(&dir, child.as_str(), rustix::fs::AtFlags::empty())?;
@@ -405,8 +392,6 @@ fn default_key(root: &Path) -> Result<CacheKey, String> {
     CacheKey::from_bytes(&got[..]).map_err(|e| e.to_string())
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// A point-in-time copy of an executor's cache counters (read by tests).
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -439,15 +424,21 @@ pub struct CompileCache {
     rejected: AtomicU64,
     refused_writes: AtomicU64,
     warned: Mutex<HashSet<PathBuf>>,
+    bound: bound::BoundState,
     #[cfg(test)]
     bound_seams: BoundSeams,
 }
 
 impl CompileCache {
     pub fn for_engine(cfg: CompileCacheConfig, engine: &Engine) -> Self {
+        Self::with_fp(cfg, Fingerprint::of(engine))
+    }
+
+    fn with_fp(cfg: CompileCacheConfig, fp: Fingerprint) -> Self {
         Self {
-            fp: Fingerprint::of(engine),
+            fp,
             cfg,
+            bound: bound::BoundState::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -473,10 +464,10 @@ impl CompileCache {
             misses: self.misses.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
             refused_writes: self.refused_writes.load(Ordering::Relaxed),
-            passes: self.bound_seams.passes.load(Ordering::Relaxed),
-            evicted: self.bound_seams.evicted.load(Ordering::Relaxed),
-            evicted_bytes: self.bound_seams.evicted_bytes.load(Ordering::Relaxed),
-            reclaimed: self.bound_seams.reclaimed.load(Ordering::Relaxed),
+            passes: self.bound.counters.passes.load(Ordering::Relaxed),
+            evicted: self.bound.counters.evicted.load(Ordering::Relaxed),
+            evicted_bytes: self.bound.counters.evicted_bytes.load(Ordering::Relaxed),
+            reclaimed: self.bound.counters.reclaimed.load(Ordering::Relaxed),
         }
     }
 
@@ -492,29 +483,46 @@ impl CompileCache {
         self.bound_seams.skipped.lock_safe().clone()
     }
 
-    /// Write `sealed` as the entry `hex` unless it is over the entry cap; a refusal is logged and counted.
-    fn store(&self, path: &Path, hex: &str, sealed: &[u8]) {
+    /// Write `sealed` as the entry `hex` unless it is over the entry cap, under the bound (ADR-0172 D2);
+    /// a write that cannot be made is logged, counted and skipped, and the caller keeps its component.
+    pub(crate) fn store(&self, path: &Path, hex: &str, sealed: &[u8], ctx: &StoreCtx) {
         if sealed.len() as u64 > self.cfg.max_entry_bytes {
             self.refuse_write(
                 path,
                 &format!("not cached: {} bytes exceeds the {}-byte entry cap", sealed.len(), self.cfg.max_entry_bytes),
             );
-        } else if let Err(e) = write_entry(&self.cfg.root, &self.fp.prefix(), hex, sealed) {
-            self.refuse_write(path, &format!("not cached: cannot write it ({e})"));
+            return;
+        }
+        if self.read_only() {
+            return;
+        }
+        match self.write_bounded(hex, sealed, ctx) {
+            Ok(()) => {}
+            Err(bound::Skip::Io(e)) => self.refuse_write(path, &format!("not cached: cannot write it ({e})")),
+            Err(skip) => self.note_skip(path, &skip),
         }
     }
 
     /// A sealed entry for `path` was not written: warn once per path and count it.
     fn refuse_write(&self, path: &Path, what: &str) {
-        if self.warn_once(path, what) {
+        self.refuse_write_at(path, path, what);
+    }
+
+    /// [`Self::refuse_write`] with the once-only key apart from the path named in the line.
+    fn refuse_write_at(&self, key: &Path, path: &Path, what: &str) {
+        if self.warn_keyed(key, path, what) {
             self.refused_writes.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Log `what` about `path` the first time only; true when this call was the first.
     fn warn_once(&self, path: &Path, what: &str) -> bool {
+        self.warn_keyed(path, path, what)
+    }
+
+    fn warn_keyed(&self, key: &Path, path: &Path, what: &str) -> bool {
         let mut set = self.warned.lock_safe();
-        if set.len() < WARNED_CAP && set.insert(path.to_path_buf()) {
+        if set.len() < WARNED_CAP && set.insert(key.to_path_buf()) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: compile cache entry {} {what}",
@@ -559,15 +567,16 @@ pub fn load_component_with(
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let dir = cache.cfg.root.join("v1").join(cache.fp.prefix());
     let path = dir.join(format!("{hex}.cwasm"));
-    if let Some(c) = lookup_entry(cache, engine, &digest, &path) {
-        return Ok(c);
-    }
+    let seen = match lookup_entry(cache, engine, &digest, &path) {
+        Ok(c) => return Ok(c),
+        Err(seen) => seen,
+    };
     let cfg = match mode {
         CompileMode::Child(cfg) => cfg,
         CompileMode::InProcess => {
             let component = compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e))?;
             match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
-                Ok(sealed) => cache.store(&path, &hex, &sealed),
+                Ok(sealed) => cache.store(&path, &hex, &sealed, &StoreCtx::deploy(seen)),
                 Err(e) => tracing::debug!(
                     target: crate::telemetry::facade::TARGET_WASM,
                     "compile cache: could not serialize a component: {e}"
@@ -576,31 +585,79 @@ pub fn load_component_with(
             return Ok(component);
         }
     };
-    child_compile(cfg, Some((cache, &path, &hex)), &cache.fp, engine, &digest, bytes, cfg.drive_options(), None)
+    child_compile(cfg, Some((cache, &path, &hex, seen)), &cache.fp, engine, &digest, bytes, cfg.drive_options(), None)
 }
 
-/// A verified entry for `digest`, counted; an unusable one is counted, logged once and treated as absent.
-fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: &Path) -> Option<Component> {
+/// A verified entry for `digest`, counted and its use recorded (ADR-0172 D1); otherwise what the
+/// caller saw. An unusable entry is counted, logged once and treated as absent, and is never refreshed.
+fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: &Path) -> Result<Component, Seen> {
     match read_entry(path, cache.cfg.max_entry_bytes) {
-        Ok(Some(entry)) => match restact_cwasm::open(engine, &cache.cfg.key, &cache.fp, digest, &entry) {
+        Ok(Some(found)) => match restact_cwasm::open(engine, &cache.cfg.key, &cache.fp, digest, &found.bytes) {
             Ok(c) => {
                 cache.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(c);
+                cache.refresh_loaded(&found.file, found.mtime, digest);
+                Ok(c)
             }
             Err(e) => {
                 cache.rejected.fetch_add(1, Ordering::Relaxed);
                 cache.warn_once(path, &format!("rejected ({e}); recompiling"));
+                Err(Seen::Rejected)
             }
         },
         Ok(None) => {
             cache.misses.fetch_add(1, Ordering::Relaxed);
+            Err(Seen::Miss)
         }
         Err(why) => {
             cache.rejected.fetch_add(1, Ordering::Relaxed);
             cache.warn_once(path, &format!("rejected ({why}); recompiling"));
+            Err(Seen::Rejected)
         }
     }
-    None
+}
+
+/// A component compiled for a call whose entry is written later, outside any lock the caller holds.
+#[allow(dead_code)] // the executor's lazy load stores it
+pub struct PendingEntry {
+    path: PathBuf,
+    hex: String,
+    sealed: Vec<u8>,
+    seen: Seen,
+}
+
+#[allow(dead_code)] // the executor's lazy load stores it
+impl PendingEntry {
+    /// Write the entry on a call path's wait budget (ADR-0172 D9).
+    pub fn store(self, cache: &CompileCache) {
+        cache.store(&self.path, &self.hex, &self.sealed, &StoreCtx::call(self.seen));
+    }
+}
+
+/// [`load_component`] for a call: a miss compiles in this process and returns the entry unwritten, so the
+/// executor writes it after dropping its own locks (ADR-0172 B5).
+#[allow(dead_code)] // the executor's lazy load takes this path
+pub fn load_component_deferred(
+    cache: Option<&CompileCache>,
+    engine: &Engine,
+    bytes: &[u8],
+) -> anyhow::Result<(Component, Option<PendingEntry>)> {
+    let Some(cache) = cache else { return Ok((compile(engine, bytes)?, None)) };
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
+    let seen = match lookup_entry(cache, engine, &digest, &path) {
+        Ok(c) => return Ok((c, None)),
+        Err(seen) => seen,
+    };
+    let component = compile(engine, bytes)?;
+    let pending = match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
+        Ok(sealed) => Some(PendingEntry { path, hex, sealed, seen }),
+        Err(e) => {
+            tracing::debug!(target: crate::telemetry::facade::TARGET_WASM, "compile cache: could not serialize a component: {e}");
+            None
+        }
+    };
+    Ok((component, pending))
 }
 
 /// Compile in a child sealed under a key made for this one compile, then hand off: re-tag in place under
@@ -609,7 +666,7 @@ fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: 
 #[allow(clippy::too_many_arguments)]
 fn child_compile(
     cfg: &ChildConfig,
-    cache: Option<(&CompileCache, &Path, &str)>,
+    cache: Option<(&CompileCache, &Path, &str, Seen)>,
     fp: &Fingerprint,
     engine: &Engine,
     digest: &[u8; 32],
@@ -645,11 +702,11 @@ fn child_compile(
             s.pass(GateStage::DuringHandoff);
         }
         match cache {
-            Some((cache, path, hex)) => {
+            Some((cache, path, hex, seen)) => {
                 restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
                 // Opened first, so an artifact this engine refuses never reaches the disk.
                 let component = restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(opened)?;
-                cache.store(path, hex, &entry);
+                cache.store(path, hex, &entry, &StoreCtx::deploy(seen));
                 Ok(component)
             }
             None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(opened),
@@ -657,8 +714,15 @@ fn child_compile(
     })
 }
 
+/// An entry's bytes with the descriptor they were read through and its modification time.
+struct Found {
+    bytes: Vec<u8>,
+    file: std::fs::File,
+    mtime: SystemTime,
+}
+
 /// `Ok(None)`: no entry. `Err`: an entry exists but cannot be used.
-fn read_entry(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, String> {
+fn read_entry(path: &Path, cap: u64) -> Result<Option<Found>, String> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -676,8 +740,9 @@ fn read_entry(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, String> {
         return Err(format!("{} bytes exceeds the size cap", md.len()));
     }
     let mut buf = Vec::with_capacity(md.len() as usize);
-    file.take(cap + 1).read_to_end(&mut buf).map_err(|e| format!("unreadable: {e}"))?;
-    Ok(Some(buf))
+    (&file).take(cap + 1).read_to_end(&mut buf).map_err(|e| format!("unreadable: {e}"))?;
+    let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    Ok(Some(Found { bytes: buf, file, mtime }))
 }
 
 /// Create (if absent) and open the private subdirectory `name` of `parent` without following a
@@ -693,33 +758,6 @@ fn private_subdir(parent: &OwnedFd, name: &str) -> std::io::Result<OwnedFd> {
         return Err(std::io::Error::other(format!("{name} is group- or world-writable (mode {:o})", st.st_mode & 0o777)));
     }
     Ok(fd)
-}
-
-/// Write `sealed` as `<root>/v1/<fp>/<hex>.cwasm`, descriptor-relative from the root down: nothing
-/// is created or opened through a link, and a directory an untrusted party can write is refused.
-/// A unique 0600 temporary file is renamed over the final name inside the fingerprint directory.
-fn write_entry(root: &Path, fp: &str, hex: &str, sealed: &[u8]) -> std::io::Result<()> {
-    let rootfd = open_dir(CWD_NONE, root)?;
-    let v1 = private_subdir(&rootfd, "v1")?;
-    let dir = private_subdir(&v1, fp)?;
-    let tmp = format!(".{hex}.{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
-    let result = (|| {
-        let fd = rustix::fs::openat(
-            &dir,
-            tmp.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?;
-        let mut f = std::fs::File::from(fd);
-        f.write_all(sealed)?;
-        drop(f);
-        rustix::fs::renameat(&dir, tmp.as_str(), &dir, format!("{hex}.cwasm").as_str())?;
-        Ok::<(), std::io::Error>(())
-    })();
-    if result.is_err() {
-        let _ = rustix::fs::unlinkat(&dir, tmp.as_str(), rustix::fs::AtFlags::empty());
-    }
-    result
 }
 
 // ----------------------------------------------------------------------------- the deploy compile
@@ -882,24 +920,28 @@ impl DeployCompiler {
                     Free::Skip => return Err((Resolved::Skip, None)),
                     Free::Refuse(e) => return Err((Resolved::Free(e), None)),
                 };
+                let mut seen = Seen::Miss;
                 if let Some(cache) = &this.cache {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
-                    if let Some(c) = lookup_entry(cache, &this.engine, &digest, &path) {
-                        #[cfg(test)]
-                        if let Some(s) = &this.seams {
-                            s.pass(GateStage::HitOpen);
+                    match lookup_entry(cache, &this.engine, &digest, &path) {
+                        Ok(c) => {
+                            #[cfg(test)]
+                            if let Some(s) = &this.seams {
+                                s.pass(GateStage::HitOpen);
+                            }
+                            deploy_hit_pause();
+                            charge.arm();
+                            return Err((Resolved::Component(c), Some(digest)));
                         }
-                        deploy_hit_pause();
-                        charge.arm();
-                        return Err((Resolved::Component(c), Some(digest)));
+                        Err(s) => seen = s,
                     }
                 }
-                Ok((digest, reader))
+                Ok((digest, reader, seen))
             })
             .await
         };
-        let (digest, mut reader) = match hop {
+        let (digest, mut reader, seen) = match hop {
             Ok(Ok(found)) => found,
             Ok(Err(done)) => return done,
             Err(_) => return (Resolved::Failed(crash_failure()), None),
@@ -949,7 +991,7 @@ impl DeployCompiler {
                 let cache_entry = this.cache.as_ref().map(|c| {
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
                     let path = c.cfg.root.join("v1").join(c.fp.prefix()).join(format!("{hex}.cwasm"));
-                    (c.clone(), path, hex)
+                    (c.clone(), path, hex, seen)
                 });
                 let fp_owned;
                 let fp = match &this.cache {
@@ -962,7 +1004,7 @@ impl DeployCompiler {
                 deploy_handoff_pause();
                 child_compile(
                     &this.cfg,
-                    cache_entry.as_ref().map(|(c, p, h)| (&**c, p.as_path(), h.as_str())),
+                    cache_entry.as_ref().map(|(c, p, h, sn)| (&**c, p.as_path(), h.as_str(), *sn)),
                     fp,
                     &this.engine,
                     &digest,
@@ -1057,7 +1099,6 @@ type LockedHook = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 /// point each names; outside tests none of this exists.
 #[cfg(test)]
 #[derive(Default)]
-#[allow(dead_code)] // the call sites arrive with the protocol
 pub(crate) struct BoundSeams {
     on_locked: Mutex<Option<LockedHook>>,
     budget: Mutex<Option<Duration>>,
@@ -1066,16 +1107,21 @@ pub(crate) struct BoundSeams {
     abandoned: AtomicU64,
     forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
     fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
-    pub(crate) passes: AtomicU64,
-    pub(crate) evicted: AtomicU64,
-    pub(crate) evicted_bytes: AtomicU64,
-    pub(crate) reclaimed: AtomicU64,
+    holds: Mutex<Vec<Duration>>,
     pub(crate) skipped: Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 #[cfg(test)]
-#[allow(dead_code)] // the call sites arrive with the protocol
 impl BoundSeams {
+    /// How long each bound-lock hold that ran no pass lasted.
+    pub(crate) fn record_hold(&self, d: Duration) {
+        self.holds.lock_safe().push(d);
+    }
+
+    pub(crate) fn holds(&self) -> Vec<Duration> {
+        self.holds.lock_safe().clone()
+    }
+
     /// Called under the bound lock at the end of the reserve step and again before the rename, with
     /// the directory's sum (entries rounded to 4 KiB, in-flight files at their current size) and the
     /// stored total (`None` when it reads as unknown).
