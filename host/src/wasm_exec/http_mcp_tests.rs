@@ -239,6 +239,34 @@ async fn a_verb_reading_accept_through_the_facet_sees_none_of_the_mcp_requests()
     assert!(!t.contains("event-stream") && !t.contains("application/json"), "the MCP request's Accept reached the verb: {t}");
 }
 
+/// The control for the cell above: the same verb called over plain HTTP, sent an `Accept`, reads it, so
+/// the facet's absence is the facet's doing and not a blanket refusal of `request.header`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_verb_over_http_reads_the_accept_it_was_sent() {
+    let route = format!("{}/m:peek", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let ops = json!([
+        {"op": "set-content-type", "value": "text/plain"},
+        {"op": "body", "value": "accept=["},
+        {"op": "header", "name": "accept"},
+        {"op": "body", "value": "]"}
+    ]);
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/{route}"))
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "text/plain, text/x-t15")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+        .body(Body::from(serde_json::to_vec(&ops).unwrap()))
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let t = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!(t, "accept=[text/plain, text/x-t15]", "the verb read the request's Accept: {t}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn method_is_post_for_an_action_and_get_for_a_function_through_the_facet() {
     let (act, func) = (format!("{}/m:act", uniq("t10")), format!("{}/m:fun", uniq("t10")));

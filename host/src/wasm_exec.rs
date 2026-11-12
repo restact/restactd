@@ -6937,6 +6937,9 @@ mod http_edge_tests;
 mod http_mcp_tests;
 
 #[cfg(test)]
+mod http_request_tests;
+
+#[cfg(test)]
 mod js_tick_env_tests;
 
 #[cfg(test)]

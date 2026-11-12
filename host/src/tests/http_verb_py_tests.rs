@@ -489,3 +489,112 @@ async fn a_huge_returned_key_is_not_echoed() {
         assert!(detail.contains("(unprintable key)"), "[{be}] {detail}");
     });
 }
+
+// ---- request.header ----------------------------------------------------------------------------------
+
+/// A declared header the request lacks reads `None`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_request_header_the_request_lacks_reads_none() {
+    let src = "def handle(i):\n    return {'body': request.method() + ':' + str(request.header('x-a'))}\n";
+    each_backend!("t15a", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
+        assert_eq!(body_of(&ok(run(&st, &route, "POST", ""), be)), "POST:None", "[{be}]");
+    });
+}
+
+/// In a verb that is not an HTTP verb, `request.header` refuses every name, naming the call and `http=true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_header_in_a_non_http_verb_names_the_call_and_http_true() {
+    let src = "def invoke(i):\n    return str(request.header('x-a'))\n";
+    each_backend!("t15b", "kind=action", src, |st, route, be| {
+        let e = st.exec.invoke(&route, None, &alice(), Vec::new()).expect_err("request.header refuses every name here");
+        let s = format!("{e:?}");
+        assert!(s.contains("invalid-input") && s.contains("request.header") && s.contains("http=true"), "[{be}] {s}");
+    });
+}
+
+async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)]) -> Out {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/{route}"))
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")));
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from("{}")).expect("request")).await.expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    Out { status, headers: Vec::new(), text: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+/// Through the router a declared header is read, and an undeclared name escaping the verb answers 422.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_sent_header_is_read_when_declared_and_an_escaped_refusal_is_422() {
+    let src = "def handle(i):\n    return {'body': 'v=' + str(request.header('X-A'))}\n";
+    each_backend!("t15c", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
+        let o = post_headers(&st, &route, &[("x-a", "alpha")]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+        assert_eq!(o.text, "v=alpha", "[{be}]");
+    });
+    let src = "def handle(i):\n    return {'body': str(request.header('x-b'))}\n";
+    each_backend!("t15d", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
+        let o = post_headers(&st, &route, &[("x-b", "nope")]).await;
+        assert_eq!(o.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be}] {}", o.text);
+        assert!(o.text.contains("request_headers") && !o.text.contains("nope"), "[{be}] {}", o.text);
+    });
+}
+
+/// A composed child declaring the same name reads none, and the root reads the value (the control).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_composed_child_declaring_the_same_name_reads_none_in_python() {
+    for backend in backends() {
+        let be = backend.name;
+        let Some(py) = py_runner() else { return };
+        let st = open(backend.store.clone(), &py);
+        let u = uniq("t15e").replace('-', "");
+        let (child, parent) = (format!("{u}c:run"), format!("{u}p:run"));
+        let q = format!("{HTTP_ACTION}&request_headers=x-a");
+        let fq = format!("{HTTP_FUNCTION}&request_headers=x-a");
+        deploy(&st, &child, &fq, "def handle(i):\n    return {'body': str(request.header('x-a'))}\n\ndef invoke(i):\n    return str(request.header('x-a'))\n").await;
+        let src = format!("def handle(i):\n    return {{'body': 'p=' + str(request.header('x-a')) + ';c=' + compose('{child}', '')}}\n");
+        deploy(&st, &parent, &format!("{q}&calls={child}"), &src).await;
+        let o = post_headers(&st, &parent, &[("x-a", "alpha")]).await;
+        assert_eq!(o.status, StatusCode::OK, "[{be}] {}", o.text);
+        assert!(o.text.contains("p=alpha"), "[{be}] control: {}", o.text);
+        let tail = o.text.split(";c=").nth(1).unwrap_or_else(|| panic!("[{be}] {}", o.text));
+        assert!(tail.contains("None") && !tail.contains("alpha"), "[{be}] the child reads none: {}", o.text);
+    }
+}
+
+/// A hook that a write in a Python HTTP verb fires reads none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
+    for backend in backends() {
+        let be = backend.name;
+        let Some(py) = py_runner() else { return };
+        let st = open(backend.store.clone(), &py);
+        let root = uniq("t15f").replace('-', "");
+        let log = format!("{root}log");
+        let q = format!("{HTTP_ACTION}&request_headers=x-a&object=allow&exec=public");
+        let hook = format!("def invoke(i):\n    try:\n        v = str(request.header('x-a'))\n    except Exception:\n        v = 'ERR'\n    obj.set_at('{log}', 'seen', v)\n    return 'ok'\n");
+        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &q, &hook).await;
+        let src = format!("def handle(i):\n    obj.set_at('{root}/w1', 'k', 'v')\n    return {{'body': 'self=' + str(request.header('x-a'))}}\n");
+        let route = format!("{root}x:run");
+        deploy(&st, &route, &q, &src).await;
+        let o = post_headers(&st, &route, &[("x-a", "alpha")]).await;
+        assert_eq!(o.text, "self=alpha", "[{be}] control: {}", o.text);
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/v1/{log}"))
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
+            .body(Body::empty())
+            .expect("request");
+        let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK, "[{be}] the hook ran and logged (the intercept fired)");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let t = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(t.contains("None") && !t.contains("alpha") && !t.contains("ERR"), "[{be}] the hook read none: {t}");
+    }
+}

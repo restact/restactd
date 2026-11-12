@@ -24,6 +24,10 @@ pub(crate) mod frame_tests;
 #[cfg(test)]
 mod release_gate_tests;
 
+// Un-gate with `request::extract` (T15).
+#[cfg(any())]
+mod request_tests;
+
 // Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
 #[allow(dead_code)]
 pub mod webhook;
