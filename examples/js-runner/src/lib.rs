@@ -1474,7 +1474,7 @@ mod http_mode_tests {
         let m = refusal("function handle(i){ return { ['k'.repeat(1000000)]: 1 }; }");
         assert!(m.len() < 200, "{} bytes", m.len());
         assert!(m.contains("handle returned '(unprintable key)'; its keys are status, headers, body"), "{m}");
-        for key in ["a".repeat(65), "a b".to_string(), "a\\nb".to_string(), String::new()] {
+        for key in ["a".repeat(65), "a b".to_string(), "a\\nb".to_string(), "\\u202Ex".to_string(), String::new()] {
             let m = refusal(&format!("function handle(i){{ return {{ '{key}': 1 }}; }}"));
             assert!(m.contains("(unprintable key)"), "{key:?}: {m}");
         }

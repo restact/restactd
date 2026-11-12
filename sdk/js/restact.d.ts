@@ -229,7 +229,7 @@ declare const request: {
 
 /** The verb's own HTTP response. Only a verb deployed with http=true may set it; a setter the host refuses throws and fails the call. */
 declare const response: {
-  /** Set the response status. */
+  /** Set the response status. A value that is not an integer from 0 to 65535 throws a TypeError, which the script may catch; the host refuses any other status outside its rules, and that refusal fails the call. */
   setStatus(status: number): void;
   /** Set a response header from the set the host allows. */
   setHeader(name: string, value: string): void;

@@ -162,6 +162,10 @@ cell!(a_refused_set_status_answers_500_and_names_the_call, |st, tok, be| {
     let route = http_action(&st, &tok, "", src).await;
     let o = post(&st, &tok, &route, &[]).await;
     assert_refused(&o, &format!("[{be}] caught"));
+    // An integer outside the status range still reaches the host, so its refusal is sticky too.
+    let src = "function handle(i){ try { response.setStatus(600); } catch (e) {} return {body: 'carried-on'}; }";
+    let route = http_action(&st, &tok, "", src).await;
+    assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] caught 600"));
     // The same call from `invoke`, the fallback entry.
     let route = http_action(&st, &tok, "", "function invoke(i){ response.setStatus(401); return 'x'; }").await;
     assert_refused(&post(&st, &tok, &route, &[]).await, &format!("[{be}] invoke"));
