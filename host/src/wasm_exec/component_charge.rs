@@ -4,7 +4,7 @@ use std::ops::Range;
 use wasmtime_environ::collections::{TryIndexMap, TryPrimaryMap, TryString, TryVec};
 use wasmtime_environ::prelude::IndexMap;
 use wasmtime_environ::component::{
-    CanonicalOptions, CanonicalOptionsDataModel, CompiledComponentInfo, Component as ComponentInfo, ComponentArtifacts,
+    CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, CompiledComponentInfo, Component as ComponentInfo, ComponentArtifacts,
     ComponentExtern, ComponentExternData, CoreDef, CoreExport, DefinedResourceIndex, Export, ExportIndex, ExportItem,
     ExtractCallback, ExtractMemory, ExtractPostReturn, ExtractRealloc, ExtractTable, GlobalInitializer, ImportIndex,
     InstantiateModule, LinearMemoryOptions, NameMap, OptionsIndex, Resource, ResourceIndex, RuntimeComponentInstanceIndex,
@@ -14,7 +14,7 @@ use wasmtime_environ::object::elf::FileHeader64;
 use wasmtime_environ::object::read::elf::{FileHeader, SectionHeader};
 use wasmtime_environ::object::Endianness;
 use wasmtime_environ::{
-    Atom, CompiledModuleInfo, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex, EntityIndex, FuncIndex,
+    Atom, CompiledFunctionsTable, CompiledModuleInfo, ModuleTypes, WasmChecksum, WasmFieldType, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex, EntityIndex, FuncIndex,
     FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory, MemoryIndex, MemoryInitialization, Metadata,
     Module, ModuleInternedTypeIndex, ModuleStartup, PassiveElemIndex, PrimaryMap, RuntimeDataIndex, StaticModuleIndex, StringPool, Table,
     TableIndex, Tag, TagIndex, TypeIndex, WasmCompositeInnerType, WasmCompositeType, WasmRefType, WasmSubType, WasmValType,
@@ -52,7 +52,7 @@ pub(crate) const C_INITIALIZER: u64 = 256;
 pub(crate) const C_COMPONENT_IMPORT: u64 = 256;
 pub(crate) const C_CANONICAL: u64 = 256;
 pub(crate) const C_ARGUMENT: u64 = 160;
-/// Field 19: provisional at 224 B, never below 176 B.
+/// Field 19: never below 176 B.
 pub(crate) const C_INTERNED_STRING: u64 = 224;
 
 /// The counted items of a component, read from the compiled form Wasmtime decodes at every load, in field
@@ -243,6 +243,8 @@ fn leaf<T: Copy>(_: &T) {}
 /// The same for a type reached only through a collection the census counts by length.
 fn leaf_type<T: Copy>() {}
 
+/// Call only on an artifact this process's Wasmtime has just serialized: the walk trusts its own decode.
+///
 /// The census of a serialized artifact: its `.wasmtime.info` section decoded as Wasmtime decodes it at load. A
 /// non-ELF artifact, a missing section, a decode failure or a remainder after the decode is an error.
 pub(crate) fn census_of(artifact: &[u8]) -> Result<Census, String> {
@@ -278,22 +280,24 @@ pub(crate) fn census_of_info(info: &[u8]) -> Result<Census, String> {
 
 /// The structures Wasmtime decodes at load that this census walks (`ComponentArtifacts`, `CompiledComponentInfo`,
 /// `Component`, `CompiledModuleInfo`, `Metadata`, `Module`, `FunctionType`, `FunctionName`) are destructured with no
-/// `..`, so a field an upgrade adds fails the build until it is classified. Each counted collection carries its type,
+/// `..`; `ComponentTypes`, `ModuleTypes`, `CompiledFunctionsTable`, `StringPool` and the struct and exception field
+/// lists have private or boxed storage and are counted through their public lengths, so a field an upgrade adds fails the build until it is classified. Each counted collection carries its type,
 /// the enums that hold or select a collection are matched with no `_` arm, and every other value reached is held to
 /// `Copy` by [`leaf`] (ADR-0168 D1).
 fn count(artifacts: &ComponentArtifacts) -> Result<Census, String> {
     let ComponentArtifacts { ty, info, table, types, static_modules, checksum } = artifacts;
     // Fixed per component: the base pays for them.
     leaf(ty);
-    let _ = checksum;
+    leaf::<WasmChecksum>(checksum);
     // The compiled-functions table's rows belong to functions, trampolines and types, counted below.
-    let _ = table;
+    let _table: &CompiledFunctionsTable = table;
     let CompiledComponentInfo { component } = info;
     let mut c = Census::default();
 
     // Field 12: the component type tables, whose fields are private, by encoded size less the core types' share.
     let all = postcard::experimental::serialized_size(types).map_err(|e| format!("component types: {e}"))?;
-    let module_types = types.module_types();
+    let types: &ComponentTypes = types;
+    let module_types: &ModuleTypes = types.module_types();
     let core = postcard::experimental::serialized_size(module_types).map_err(|e| format!("core types: {e}"))?;
     add(&mut c.component_type_bytes, n(all.saturating_sub(core)))?;
     // Fields 10 and 11.
@@ -312,6 +316,8 @@ fn count(artifacts: &ComponentArtifacts) -> Result<Census, String> {
     Ok(c)
 }
 
+// The exact container type is the point of the bindings: a changed one must fail the build.
+#[allow(clippy::borrowed_box)]
 fn valtypes(sub: &WasmSubType) -> u64 {
     let WasmSubType { is_final, supertype, composite_type } = sub;
     leaf(is_final);
@@ -320,10 +326,23 @@ fn valtypes(sub: &WasmSubType) -> u64 {
     leaf(shared);
     match inner {
         WasmCompositeInnerType::Func(f) => n(f.params().len()) + n(f.results().len()),
-        WasmCompositeInnerType::Struct(s) => n(s.fields.len()),
-        WasmCompositeInnerType::Array(_) => 1,
-        WasmCompositeInnerType::Cont(_) => 0,
-        WasmCompositeInnerType::Exn(e) => n(e.fields.len()),
+        WasmCompositeInnerType::Struct(s) => {
+            let fields: &Box<[WasmFieldType]> = &s.fields;
+            n(fields.len())
+        }
+        WasmCompositeInnerType::Array(a) => {
+            leaf(a);
+            1
+        }
+        WasmCompositeInnerType::Cont(k) => {
+            leaf(k);
+            0
+        }
+        WasmCompositeInnerType::Exn(e) => {
+            leaf(&e.func_ty);
+            let fields: &Box<[WasmFieldType]> = &e.fields;
+            n(fields.len())
+        }
     }
 }
 
@@ -334,7 +353,13 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
     leaf(has_unparsed_debuginfo);
     leaf(code_section_offset);
     leaf(has_wasm_debuginfo);
-    let _ = (dwarf, checksum);
+    leaf(checksum);
+    let dwarf: &Vec<(u8, Range<u64>)> = dwarf;
+    for (kind, Range { start, end }) in dwarf {
+        leaf(kind);
+        leaf(start);
+        leaf(end);
+    }
     // At most one name per function, paid by field 1.
     let func_names: &Vec<FunctionName> = func_names;
     for FunctionName { idx, offset, len } in func_names {

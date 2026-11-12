@@ -175,6 +175,16 @@ fn instance_types(types: usize, per: usize) -> String {
     format!("(component {})", (0..types).map(one).collect::<Vec<_>>().join(" "))
 }
 
+/// `types` instance types of `per` exports each, each export a component type (`(type $e (component))`) with a
+/// one-character name, the instance types exported so an empty linker satisfies them: the densest kind of the pooled component type tables, from the fewest encoded bytes.
+fn component_types(types: usize, per: usize) -> String {
+    let one = |t: usize| {
+        let exports: String = (0..per).map(|i| format!(r#"(export "{}" (component (type $e)))"#, short_name(i))).collect();
+        format!(r#"(type $big{t} (instance (type $e (component)) {exports})) (export "x{t}" (type $big{t}))"#)
+    };
+    format!("(component {})", (0..types).map(one).collect::<Vec<_>>().join(" "))
+}
+
 /// The hostile shapes at the sizes of this run.
 fn hostile_shapes() -> Vec<Shape> {
     let full = full();
@@ -264,16 +274,21 @@ fn hostile_shapes() -> Vec<Shape> {
     v.push(shape("tables-100", core_module_component(&tables)));
 
     // Imports satisfied inside the component: module B imports what module A exports.
-    // Each import interns two strings (field 19), so full size takes fewer than `n` to stay under the ceiling.
-    let imports_n = if full { 55_000 } else { n };
-    let a_exports = funcs(imports_n, true);
-    let b_imports: String = (0..imports_n).map(|i| format!(r#"(import "a" "f{i}" (func))"#)).collect();
-    v.push(shape(
-        format!("imports-{imports_n}"),
+    // Each import interns two strings (field 19), so 65,537 is charged over the ceiling: its refusal stays, and the
+    // twin is one past seven-eighths of 2^15, where the two string pools and the export index map hold the most room.
+    let imports = |count: usize| {
+        let a_exports = funcs(count, true);
+        let b_imports: String = (0..count).map(|i| format!(r#"(import "a" "f{i}" (func))"#)).collect();
         format!(
             "(component (core module $a {a_exports}) (core module $b {b_imports}) (core instance $ia (instantiate $a)) (core instance (instantiate $b (with \"a\" (instance $ia)))))"
-        ),
-    ));
+        )
+    };
+    if full {
+        v.push(refusal("imports-65537", imports(65_537), "imports-28673"));
+        v.push(shape("imports-28673", imports(28_673)));
+    } else {
+        v.push(shape(format!("imports-{n}"), imports(n)));
+    }
 
     // Exports with long names, and a large names section.
     let name = "n".repeat(1000);
@@ -304,6 +319,15 @@ fn hostile_shapes() -> Vec<Shape> {
         v.push(shape("instance-types-36x4000", instance_types(36, 4_000)));
     } else {
         v.push(shape("instance-types-2x2049", instance_types(2, 2_049)));
+    }
+
+    // Field 12's densest kind: component types measure about 35 B of heap per encoded byte against the instance
+    // kind's 28 B, so a refit of field 12 must come from this cell, not the instance-only one. Full size is one past
+    // `TypeComponent`'s 10,922-slot preallocation, 421 types of 26 exports.
+    if full {
+        v.push(shape("component-types-421x26", component_types(421, 26)));
+    } else {
+        v.push(shape("component-types-38x26", component_types(38, 26)));
     }
 
     // Module type duplicates: one module declaring `n` identical types.
@@ -509,7 +533,8 @@ fn parse_figure(out: &str, tag: &str, field: &str) -> Option<u64> {
 }
 
 /// Compile and seal in the parent, measure in a child, and assert the charge covers the total.
-fn run_cell(s: &Shape, dir: &Path) -> Option<u64> {
+/// Returns the measured heap and the census's component type bytes.
+fn run_cell(s: &Shape, dir: &Path) -> Option<(u64, u64)> {
     let engine = engine();
     let component = crate::compile_cache::load_component(None, &engine, &s.wasm)
         .unwrap_or_else(|e| panic!("cell {}: compile failed: {e:#}", s.name));
@@ -567,7 +592,12 @@ fn run_cell(s: &Shape, dir: &Path) -> Option<u64> {
         "cell {}: measured {total} bytes (code {code}, images {memimg}, heap {heap}) exceeds the charge {charged}",
         s.name
     );
-    Some(heap)
+    let type_bytes = census_line
+        .split_once("component_type_bytes: ")
+        .and_then(|(_, rest)| rest.split(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    Some((heap, type_bytes))
 }
 
 #[cfg(target_os = "linux")]
@@ -581,12 +611,24 @@ fn charge_holds_against_hostile_shapes() {
     assert!(shapes.len() >= 30, "every counted kind is a cell");
     let filter = std::env::var("RESTACT_W1_ONLY").ok();
     let mut heaps = std::collections::HashMap::new();
+    let mut type_bytes_of = std::collections::HashMap::new();
     for s in &shapes {
         if filter.as_deref().is_some_and(|f| !s.name.contains(f)) {
             continue;
         }
-        if let Some(heap) = run_cell(s, dir.path()) {
+        if let Some((heap, type_bytes)) = run_cell(s, dir.path()) {
             heaps.insert(s.name.clone(), heap);
+            type_bytes_of.insert(s.name.clone(), type_bytes);
+        }
+    }
+    // Field 12 is 80 B per encoded byte: twice 40 B, so the densest kind (empty component types, one-character
+    // names) must measure at most 40 B of heap per byte, less the empty component's own 31,328 B.
+    for (name, heap) in &heaps {
+        if name.starts_with("component-types-") {
+            let bytes = type_bytes_of[name].saturating_sub(23).max(1);
+            let per_byte = heap.saturating_sub(31_328) as f64 / bytes as f64;
+            eprintln!("W1 {name}: {per_byte:.2} B of heap per encoded type byte");
+            assert!(per_byte <= 40.0, "{name}: {per_byte:.2} B per encoded byte is over half of field 12's 80 B");
         }
     }
     // A control carries the same bytes as its cell under a name nothing decodes, so its heap is the section count's
@@ -611,7 +653,7 @@ fn every_refusal_cell_has_an_accepted_twin() {
     }
     let shapes = hostile_shapes();
     let refusals: Vec<&Shape> = shapes.iter().filter(|s| s.outcome == Outcome::Refuse).collect();
-    for want in ["module-names-", "instance-types-", "types16-", "types1000x1000-2000", "fan-out-type-", "fan-out-lifted-", "fan-out-type-ascribed-", "sparse-slots", "lifts-lowers-"] {
+    for want in ["module-names-", "instance-types-", "imports-", "types16-", "types1000x1000-2000", "fan-out-type-", "fan-out-lifted-", "fan-out-type-ascribed-", "sparse-slots", "lifts-lowers-"] {
         assert!(refusals.iter().any(|s| s.name.starts_with(want)), "a refusal cell for {want}");
     }
     for r in refusals {

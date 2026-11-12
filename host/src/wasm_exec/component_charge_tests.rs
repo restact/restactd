@@ -173,7 +173,7 @@ fn census_round_trips() {
     wrong[0] = wrong[0].wrapping_add(1);
     assert!(Census::decode(&wrong).is_err(), "a wrong version byte");
     assert!(Census::decode(&bytes[..bytes.len() - 1]).is_err(), "a short buffer");
-    // A Revision 5 census (version 1, eighteen fields) is now short: nothing shipped with it.
+    // An eighteen-field census is short.
     assert!(Census::decode(&bytes[..145]).is_err(), "a 145-byte census");
     assert!(Census::decode(&[]).is_err(), "an empty buffer");
     let mut trailing = bytes.clone();
@@ -188,13 +188,10 @@ fn census_round_trips() {
 fn coefficients_are_pinned_to_the_census_version() {
     // A change to the table needs a version bump, and the other way round: edit both and this together.
     assert_eq!(
-        (CENSUS_VERSION, COEFFICIENTS[..18].to_vec()),
-        (1, vec![80, 320, 320, 144, 320, 64, 8, 32, 16_384, 1_120, 112, 80, 288, 512, 256, 256, 256, 160]),
+        (CENSUS_VERSION, COEFFICIENTS.to_vec()),
+        (1, vec![80, 320, 320, 144, 320, 64, 8, 32, 16_384, 1_120, 112, 80, 288, 512, 256, 256, 256, 160, 224]),
         "the coefficient table and the census version move together"
     );
-    // Field 19 is fitted by the implementer: twice the review's measured 81 B, rounded up to 16 B, is the floor.
-    let field_19 = std::hint::black_box(C_INTERNED_STRING);
-    assert!(field_19 >= 176 && field_19.is_multiple_of(16), "field 19 is {field_19} B");
 }
 
 #[test]
