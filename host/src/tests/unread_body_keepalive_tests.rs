@@ -133,3 +133,22 @@ async fn a_declared_but_unsent_large_body_is_answered_at_once_and_the_connection
     assert!(announces_close(&first), "a connection the server will close must say so: {first}");
     stop.notify_one();
 }
+
+/// The fix must not close every connection: a body the handler read to the end keeps its connection
+/// and its response carries no `Connection: close`.
+#[tokio::test]
+async fn an_accepted_put_whose_body_was_read_keeps_the_connection_and_does_not_announce_close() {
+    let (addr, stop) = host().await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let body = br#"{"a":1}"#;
+    let head = format!("PUT /v1/ctl HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let first = read_response(&mut s).await;
+    assert!(first.starts_with("HTTP/1.1 2"), "the write was not accepted: {first}");
+    assert!(!announces_close(&first), "a fully read body must not close the connection: {first}");
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    let second = read_response(&mut s).await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    stop.notify_one();
+}

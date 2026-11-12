@@ -112,6 +112,12 @@ default in force without a word.
   large value fails with a clean line instead of a panic. Each variable has one reader: the parsed
   `RESTACT_MAX_WASM_INFLIGHT` is handed to the schedule and subscription pool rather than parsed again.
   `0` keeps its meaning (off) on all three.
+- **D11 — An unread request body ends the connection, and the response says so.** On an HTTP/1.x response
+  whose request declared a body the handler did not read to the end, the host sets `Connection: close`
+  (`host/src/unread_body.rs`, outermost, so the Host and cross-origin refusals are covered). hyper
+  closes such a connection after one drain read, and without the header a client that reused it lost its next
+  request (RFC 9112 9.6). HTTP/2 and a bodiless request are untouched. Rejected: draining the body, which
+  reads attacker bytes after a refusal and gives a refused write more hold time.
 
 ## Alternatives considered
 
