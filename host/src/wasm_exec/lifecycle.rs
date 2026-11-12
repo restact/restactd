@@ -226,6 +226,11 @@ impl WasmtimeExecutor {
             max_component_functions: DEFAULT_MAX_COMPONENT_FUNCTIONS,
             compile_mode: crate::compile_child::CompileMode::InProcess,
             compile_cache,
+            compile_sched: None,
+            compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
+            compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            seams: Arc::new(crate::compile_cache::TestSeams::default()),
             page_token_key: Arc::new(page_token_key),
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -819,6 +824,16 @@ impl WasmtimeExecutor {
         self.ctx.compile_cache.as_ref().map(|c| c.stats()).unwrap_or_default()
     }
 
+    /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
+    pub(crate) fn engine_fingerprint(&self) -> restact_cwasm::Fingerprint {
+        restact_cwasm::Fingerprint::of(&self.ctx.engine)
+    }
+
+    /// The switch boot flips on for its own compiles and off before it serves.
+    pub(crate) fn compile_parallel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.ctx.compile_parallel.clone()
+    }
+
     /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
     pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, zeroize::Zeroizing<String>)> {
         self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
@@ -848,13 +863,11 @@ impl WasmtimeExecutor {
             }
             // The child counts and compiles, so this process parses none of the upload.
             mode @ crate::compile_child::CompileMode::Child(_) => {
-                let mode = mode.with_count_limit(Some(self.ctx.max_component_functions));
+                let mode = mode
+                    .with_count_limit(Some(self.ctx.max_component_functions))
+                    .with_parallel(self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed));
                 crate::compile_cache::load_component_with(&mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
-                    .map_err(|f| match f.class.deploy_status() {
-                        400 => DeployError::invalid_component("", &f.detail),
-                        500 => DeployError::Internal(f.detail),
-                        _ => DeployError::Unavailable(f.detail),
-                    })?
+                    .map_err(deploy_error_of)?
             }
         };
         let imports = self.import_names(&component);
@@ -868,6 +881,15 @@ impl WasmtimeExecutor {
             .imports(&self.ctx.engine)
             .map(|(name, _item)| name.to_string())
             .collect()
+    }
+}
+
+/// The deploy error a failed compile maps to, by the class's status.
+pub(crate) fn deploy_error_of(f: crate::compile_child::CompileFailure) -> DeployError {
+    match f.class.deploy_status() {
+        400 => DeployError::invalid_component("", &f.detail),
+        500 => DeployError::Internal(f.detail),
+        _ => DeployError::Unavailable(f.detail),
     }
 }
 
@@ -968,7 +990,6 @@ pub(crate) fn engine_config() -> Config {
 
 /// The compile child's limits (ADR-0164), read once at boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // read by the boot path in the deploy-path change
 pub(crate) struct CompileLimits {
     /// Ceiling on one compile's committed private writable memory, in MiB (`RLIMIT_DATA`).
     pub memory_mb: u64,
@@ -986,7 +1007,6 @@ impl Default for CompileLimits {
     }
 }
 
-#[allow(dead_code)] // read by the boot path in the deploy-path change
 impl CompileLimits {
     /// Read the four variables through `lookup`. `Err` is the fatal boot text and names the variable.
     pub(crate) fn parse(lookup: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {

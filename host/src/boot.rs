@@ -595,7 +595,6 @@ pub(crate) enum Platform {
 }
 
 impl Platform {
-    #[allow(dead_code)] // the server's boot probe calls it in the deploy-path change
     pub(crate) fn current() -> Self {
         if cfg!(target_os = "linux") {
             Platform::Linux
@@ -642,7 +641,6 @@ pub(crate) enum ProbeDecision {
 /// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
 /// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch
 /// or no answer no compile can succeed, and the cause is the build, not the platform.
-#[allow(dead_code)] // the server's boot probe calls it in the deploy-path change
 pub(crate) fn decide_compile_probe(
     loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
     tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
@@ -701,6 +699,43 @@ pub(crate) fn decide_compile_probe(
             check,
         },
     }
+}
+
+type ProbeResult = Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>;
+
+/// Debug builds only: `RESTACT_TEST_COMPILE_PROBE_FAIL` bends the probe answers, so a black-box suite can reach
+/// each refusal on a machine whose ceiling works. Absent from a release build.
+#[cfg(debug_assertions)]
+pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
+    let Ok(which) = std::env::var("RESTACT_TEST_COMPILE_PROBE_FAIL") else { return (loose, tight) };
+    let (mut loose, mut tight) = (loose, tight);
+    match which.as_str() {
+        "not-enforced" => {
+            if let Ok(t) = tight.as_mut() {
+                t.reserve_ok = true;
+                t.main_thread_ok = true;
+                t.second_thread_ok = true;
+            }
+        }
+        "could-not-commit" => {
+            if let Ok(l) = loose.as_mut() {
+                l.reserve_ok = false;
+            }
+        }
+        "fingerprint" => {
+            if let Ok(l) = loose.as_mut() {
+                l.fingerprint = Some(restact_cwasm::Fingerprint::from_bytes([0xAA; 32]));
+            }
+        }
+        "no-answer" => loose = Err(crate::compile_child::ProbeError::NoAnswer("injected".to_string())),
+        _ => {}
+    }
+    (loose, tight)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
+    (loose, tight)
 }
 
 #[cfg(test)]

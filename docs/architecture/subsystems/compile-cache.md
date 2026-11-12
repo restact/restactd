@@ -4,6 +4,8 @@ name: 'Compile cache and the compile child'
 sources:
   - path: host/src/compile_cache.rs
   - path: host/src/compile_child.rs
+  - path: host/src/compile_cache/sched.rs
+  - path: host/src/compile_cache/charge.rs
   - path: host/cwasm/src/lib.rs
   - path: host/src/wasm_exec/lifecycle.rs
   - path: host/src/boot.rs
@@ -33,3 +35,10 @@ is released. A breach ends the child and the deploy answers `400 invalid-compone
 An executor built directly compiles in-process; `CompileMode::Child` is the seam the server installs. At boot the
 parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
 tight one must be refused it, and the fingerprints must match.
+
+**Admission and charge.** A component upload resolves in `DeployCompiler::resolve` before it takes a wasm permit:
+free refusals first, then the cache hit, the negative cache and a slot from the scheduler. A slot is a lease
+the compile's blocking thread holds until the child is reaped and the hand-off done, so an abandoned request
+frees it only when nothing of its compile is left. Waiting is bounded by the request deadline minus the CPU
+limit. One holder-counted charge per deploy arms when work starts and debits once, on a blocking thread, when
+its last holder lets go. The boot also refuses `RESTACT_ISOLATION=process` with the cache off.

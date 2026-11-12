@@ -45,12 +45,12 @@ tokens `401`).
 |---|---|---|
 | `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`**; without one the host exits 1 at boot. On a filesystem store, `locks/stripe.key` must be a 32-byte owner-only regular file owned by the server user or boot is refused; fix the mode or owner, or delete it while the server and its workers are stopped. |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Worker kill deadline. |
-| `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd` (when absolute), else `$HOME/.cache/restactd`, else off with a warning; `off` (any case) disables | Verified compile cache shared with isolation workers (ADR-0119); entries are HMAC-sealed, a bad one is recompiled. Must be owned by the server user and not group/world-writable, else the cache is off with a warning. |
+| `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd` (when absolute), else `$HOME/.cache/restactd`, else off with a warning; `off` (any case) disables | Verified compile cache shared with isolation workers (ADR-0119); entries are HMAC-sealed, a bad one is recompiled. Must be owned by the server user and not group/world-writable, else the cache is off with a warning. With `RESTACT_ISOLATION=process` the cache must stay on: `off` or no usable root refuses boot. |
 | `RESTACT_COMPILE_CACHE_KEY_FILE` | `<cache dir>/key` (generated, 0600) | Operator HMAC key, 32 to 4096 bytes; keep it off the cache's filesystem. A bad file refuses boot. |
 | `RESTACT_COMPILE_CACHE_MAX_BYTES` | `2147483648` | Boot-time size cap; the oldest entries go down to 3/4 of it. |
 | `RESTACT_COMPILE_MAX_MEMORY_MB` | `1024` | Memory ceiling (not enforced on macOS) for one component compile (a child process; over it = `400 invalid-component`). Integer 128-65536; bad value = fatal boot. |
 | `RESTACT_COMPILE_CPU_SECONDS` | `30` | CPU limit for one compile (over it = `400 invalid-component`). Integer 1-600; bad value = fatal boot. |
-| `RESTACT_COMPILE_CONCURRENCY` | `1` | Compile children at once. Deploys queue per principal: over eight waiting = `429`, no slot in time = `503` + `Retry-After`. Integer 1-64; bad value = fatal boot. |
+| `RESTACT_COMPILE_CONCURRENCY` | `1` | Compile children at once. Deploys queue per principal: over eight waiting = `429`, no slot in time = `503` + `Retry-After`. The boot logs a `compile ceiling:` line. Integer 1-64; bad value = fatal boot. |
 | `RESTACT_COMPILE_ALLOW_UNENFORCED` | off | Boot though the boot probe finds the compile memory ceiling unenforced (loud warning). Never covers a fingerprint mismatch or no probe answer. 1/true/on/yes or 0/false/off/no. |
 
 ## Quotas & limits (denial-of-wallet / DoS defense)

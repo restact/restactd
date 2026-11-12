@@ -102,6 +102,24 @@ fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgr
 
 Use the `restactd-full` download or the `-full` image, build with `--features postgres`, or unset the variable.
 
+### Compile ceiling boot refusals
+
+The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Two refusals:
+
+```text
+fatal: compile memory ceiling check failed (not enforced): this kernel does not apply RLIMIT_DATA to the compile child's allocations; set RESTACT_COMPILE_ALLOW_UNENFORCED=1 to boot anyway, at the cost that one compile can then use all of this host's memory
+```
+
+The kernel or container does not limit the child's memory, or the child cannot commit memory at all (`could not commit`). Fix the platform, or set `RESTACT_COMPILE_ALLOW_UNENFORCED=1` to boot with a `NOT ENFORCED` error line and the boot line saying so.
+
+```text
+fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENFORCED does not cover this check
+```
+
+The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
+
+With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
+
 ### Egress boot refusals
 
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:

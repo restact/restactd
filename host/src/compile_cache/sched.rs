@@ -1,0 +1,303 @@
+//! ADR-0164 D4: the compile scheduler. Slots are leases that outlive the request, each principal key
+//! queues on its own, keys take turns, and a request that ran no compile is refused for free. Also the
+//! deploy negative cache and the request-deadline extension the timeout layer sets.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
+
+use crate::compile_child::Class;
+use crate::sync::LockExt;
+
+/// Most deploy compiles one key may have waiting.
+pub(crate) const QUEUE_DEPTH: usize = 8;
+/// Most deploy compiles waiting host-wide.
+pub(crate) const HOST_WAITING: usize = 64;
+/// How long a memory refusal is remembered.
+const MEMORY_TTL: Duration = Duration::from_secs(600);
+/// The negative cache stops growing here; a full one forgets its oldest memory entries first.
+const NEGATIVE_CAP: usize = 8192;
+
+pub(crate) const BUSY_DETAIL: &str = "the host is busy compiling; retry later";
+
+/// The request's deadline, set by the timeout layer; the deploy reads it to size its wait and its child.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestDeadline(pub Instant);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionKind {
+    /// The key's own queue is full.
+    QueueFull,
+    /// The host-wide waiting bound is reached.
+    HostFull,
+    /// No slot before the wait rule's limit.
+    NoSlot,
+}
+
+/// A request the scheduler turned away. Nothing compiled, so it is free.
+#[derive(Debug, Clone)]
+pub struct Admission {
+    pub kind: AdmissionKind,
+    pub detail: String,
+}
+
+impl Admission {
+    #[cfg(test)]
+    pub fn status(&self) -> u16 {
+        match self.kind {
+            AdmissionKind::QueueFull => 429,
+            AdmissionKind::HostFull | AdmissionKind::NoSlot => 503,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn restact_code(&self) -> &'static str {
+        match self.kind {
+            AdmissionKind::QueueFull => "quota",
+            AdmissionKind::HostFull | AdmissionKind::NoSlot => "unavailable",
+        }
+    }
+}
+
+struct Waiter {
+    id: u64,
+    grant: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct State {
+    running: usize,
+    waiting: usize,
+    next_id: u64,
+    queues: HashMap<String, VecDeque<Waiter>>,
+    /// The keys whose queues are not empty, in turn order.
+    ring: VecDeque<String>,
+}
+
+pub struct Scheduler {
+    slots: usize,
+    cpu_seconds: u32,
+    state: Mutex<State>,
+}
+
+/// A slot. Its drop frees the slot and grants the next waiter; whoever owns the compile holds it until the
+/// child is reaped and the hand-off is done.
+pub struct Lease {
+    sched: Arc<Scheduler>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.sched.release();
+    }
+}
+
+impl Scheduler {
+    pub fn new(slots: usize, cpu_seconds: u32) -> Arc<Self> {
+        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()) })
+    }
+
+    #[cfg(test)]
+    pub fn running(&self) -> usize {
+        self.state.lock_safe().running
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.state.lock_safe().waiting
+    }
+
+    /// Give the next waiters the free slots, one turn per key in ring order. A waiter whose future is
+    /// gone is skipped: no child exists for it yet.
+    fn dispatch(st: &mut State, slots: usize) {
+        while st.running < slots {
+            let Some(key) = st.ring.pop_front() else { return };
+            let Some(q) = st.queues.get_mut(&key) else { continue };
+            let Some(w) = q.pop_front() else {
+                st.queues.remove(&key);
+                continue;
+            };
+            if q.is_empty() {
+                st.queues.remove(&key);
+            } else {
+                st.ring.push_back(key);
+            }
+            st.waiting -= 1;
+            if w.grant.send(()).is_ok() {
+                st.running += 1;
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut st = self.state.lock_safe();
+        st.running = st.running.saturating_sub(1);
+        Self::dispatch(&mut st, self.slots);
+    }
+
+    /// Wait for a slot as `key`. `deadline` is the time left to the request's deadline (`None`: no deadline,
+    /// so the wait is at most the CPU limit). A free slot with nobody ahead starts at once, whatever the
+    /// deadline. Dropping the returned future leaves the queue.
+    pub async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission> {
+        let (rx, id) = {
+            let mut st = self.state.lock_safe();
+            if st.running < self.slots && st.waiting == 0 {
+                st.running += 1;
+                return Ok(Lease { sched: self.clone() });
+            }
+            let depth = st.queues.get(key).map_or(0, VecDeque::len);
+            if depth >= QUEUE_DEPTH {
+                let detail = if key == "anonymous" {
+                    "too many compiles are waiting from anonymous callers, who share one queue on this host"
+                } else {
+                    "too many compiles are waiting for this caller"
+                };
+                return Err(Admission { kind: AdmissionKind::QueueFull, detail: detail.to_string() });
+            }
+            if st.waiting >= HOST_WAITING {
+                return Err(Admission { kind: AdmissionKind::HostFull, detail: BUSY_DETAIL.to_string() });
+            }
+            let (tx, rx) = oneshot::channel();
+            let id = st.next_id;
+            st.next_id += 1;
+            if depth == 0 {
+                st.ring.push_back(key.to_string());
+            }
+            st.queues.entry(key.to_string()).or_default().push_back(Waiter { id, grant: tx });
+            st.waiting += 1;
+            (rx, id)
+        };
+        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, armed: true };
+        let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
+        let wait = match deadline {
+            Some(d) => d.saturating_sub(cpu),
+            None => cpu,
+        };
+        let mut rx = rx;
+        let granted = match tokio::time::timeout(wait, &mut rx).await {
+            Ok(Ok(())) => true,
+            // The grant can land as the timer fires.
+            _ => matches!(rx.try_recv(), Ok(())),
+        };
+        if granted {
+            guard.armed = false;
+            return Ok(Lease { sched: self.clone() });
+        }
+        drop(guard);
+        Err(Admission { kind: AdmissionKind::NoSlot, detail: BUSY_DETAIL.to_string() })
+    }
+}
+
+/// Removes a waiter whose future ended before it took its lease; a grant already made goes back.
+struct WaitGuard {
+    sched: Arc<Scheduler>,
+    key: String,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = self.sched.state.lock_safe();
+        let mut found = false;
+        if let Some(q) = st.queues.get_mut(&self.key) {
+            if let Some(pos) = q.iter().position(|w| w.id == self.id) {
+                q.remove(pos);
+                found = true;
+            }
+            if q.is_empty() {
+                st.queues.remove(&self.key);
+                st.ring.retain(|k| k != &self.key);
+            }
+        }
+        if found {
+            st.waiting -= 1;
+        } else {
+            st.running = st.running.saturating_sub(1);
+            Scheduler::dispatch(&mut st, self.sched.slots);
+        }
+    }
+}
+
+/// Set when the request that owns a compile is gone; the driver kills and reaps its child at its next poll.
+pub(crate) struct CancelHandle(pub(crate) Arc<AtomicBool>);
+
+impl CancelHandle {
+    pub(crate) fn new() -> Self {
+        CancelHandle(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        self.0.clone()
+    }
+}
+
+impl Drop for CancelHandle {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Bytes the host refused to compile, kept so a repeat answers from memory: a refusal for ever (the same bytes
+/// under the same limits refuse again), a memory refusal for ten minutes, a CPU refusal never (it depends on load).
+pub struct NegativeCache {
+    entries: HashMap<[u8; 32], (Option<Instant>, String)>,
+}
+
+impl Default for NegativeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NegativeCache {
+    pub fn new() -> Self {
+        NegativeCache { entries: HashMap::new() }
+    }
+
+    #[cfg(test)]
+    pub fn record(&mut self, tuple: [u8; 32], class: Class, now: Instant) {
+        self.record_with(tuple, class, String::new(), now);
+    }
+
+    #[cfg(test)]
+    pub fn lookup(&mut self, tuple: [u8; 32], now: Instant) -> bool {
+        self.get(tuple, now).is_some()
+    }
+
+    /// [`Self::record`] with the answer to give a repeat.
+    pub(crate) fn record_with(&mut self, tuple: [u8; 32], class: Class, detail: String, now: Instant) {
+        let expiry = match class {
+            Class::Refused => None,
+            Class::Memory => Some(now + MEMORY_TTL),
+            _ => return,
+        };
+        if self.entries.len() >= NEGATIVE_CAP {
+            self.entries.retain(|_, (e, _)| e.is_none_or(|t| t > now));
+            if self.entries.len() >= NEGATIVE_CAP {
+                if let Some(k) = self.entries.keys().next().copied() {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        self.entries.insert(tuple, (expiry, detail));
+    }
+
+    /// The stored answer for `tuple`, if it is still remembered.
+    pub(crate) fn get(&mut self, tuple: [u8; 32], now: Instant) -> Option<String> {
+        match self.entries.get(&tuple) {
+            Some((Some(t), _)) if *t <= now => {
+                self.entries.remove(&tuple);
+                None
+            }
+            Some((_, d)) => Some(d.clone()),
+            None => None,
+        }
+    }
+}

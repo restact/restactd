@@ -38,6 +38,25 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         WasmtimeExecutor::prepare_deploy(self, route, bytes, want_wasm, opts)
     }
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        WasmtimeExecutor::deploy_compiler(self)
+    }
+    fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> std::result::Result<(), DeployError> {
+        WasmtimeExecutor::precheck_deploy(self, route, opts)
+    }
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        component: wasmtime::component::Component,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_wasm_with(self, route, bytes, opts, Some(component))
+    }
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {
+        self.ctx.seams.pass(crate::compile_cache::GateStage::InClosure);
+    }
     fn commit_deploy(
         &self,
         route: &str,

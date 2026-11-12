@@ -294,6 +294,7 @@ pub(crate) async fn serve(
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
     wexec.sweep_compile_cache();
+    let compile_parallel = install_compile_ceiling(&mut wexec)?;
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
@@ -771,6 +772,8 @@ pub(crate) async fn serve(
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state);
+    // Boot's compiles are done: from here a child compiles on one thread.
+    compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 
     // The runners are code blobs again now, so every stored blob that no row, deployment or runner
     // names is a leftover (an overwrite or crash before blobs were reclaimed, a snapshot's orphans).
@@ -895,6 +898,11 @@ pub(crate) async fn serve(
                 // should get the real result; the body deadline above still applies.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
                     && req.uri().path() == "/admin/checkpoint";
+                let mut req = req;
+                if !(exempt_checkpoint || (events_on && is_sse_subscribe(&req))) {
+                    // The deploy sizes its wait for a compile slot and its child to what is left of this.
+                    req.extensions_mut().insert(compile_cache::sched::RequestDeadline(std::time::Instant::now() + dur));
+                }
                 let mut outer_elapsed = false;
                 let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
@@ -1025,6 +1033,66 @@ pub(crate) async fn serve(
     admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
     Ok(())
+}
+
+/// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
+/// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
+fn install_compile_ceiling(wexec: &mut WasmtimeExecutor) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
+    use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: TARGET, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    let exe = ChildConfig::current_exe();
+    let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
+    let report = loose.clone().ok();
+    let platform = boot::Platform::current();
+    let memory = match boot::decide_compile_probe(loose, tight, limits.allow_unenforced, platform, &wexec.engine_fingerprint()) {
+        boot::ProbeDecision::Refuse { text, .. } => {
+            tracing::error!(target: TARGET, "fatal: {text}");
+            return Err(BootError::refused(text));
+        }
+        boot::ProbeDecision::BootUnenforced { warning, boot_line, .. } => {
+            tracing::error!(target: TARGET, "{warning}");
+            boot_line
+        }
+        boot::ProbeDecision::Boot { note } => {
+            if let Some(n) = &note {
+                tracing::info!(target: TARGET, "compile ceiling: {n}");
+            }
+            if platform == boot::Platform::MacOs { "not enforced on this platform".to_string() } else { "enforced".to_string() }
+        }
+    };
+    let (baseline_mb, oom_applied) = report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
+    tracing::info!(
+        target: TARGET,
+        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={}",
+        limits.memory_mb,
+        limits.cpu_seconds,
+        limits.concurrency,
+        if oom_applied { "applied" } else { "NOT applied" },
+    );
+    if !oom_applied {
+        tracing::warn!(target: TARGET, "warning: the compile child could not lower its oom_score_adj; an out-of-memory kill may pick the host before a compile");
+    }
+    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
+    if request_timeout_ms > 0 && request_timeout_ms < u64::from(limits.cpu_seconds) * 1000 {
+        tracing::warn!(
+            target: TARGET,
+            "warning: RESTACT_REQUEST_TIMEOUT_MS={request_timeout_ms} is below RESTACT_COMPILE_CPU_SECONDS={}; a compile near its CPU limit is cut by the request deadline first",
+            limits.cpu_seconds
+        );
+    }
+    let cfg = ChildConfig::new(exe).memory_mb(limits.memory_mb).cpu_seconds(limits.cpu_seconds);
+    wexec.set_compile_mode(CompileMode::Child(cfg));
+    wexec.set_compile_scheduler(compile_cache::sched::Scheduler::new(limits.concurrency as usize, limits.cpu_seconds));
+    let parallel = wexec.compile_parallel_flag();
+    parallel.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(parallel)
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /

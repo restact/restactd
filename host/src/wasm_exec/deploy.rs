@@ -411,23 +411,48 @@ impl WasmtimeExecutor {
         }
     }
 
-    fn prepare_wasm(
-        &self,
-        route: &str,
-        wasm: &[u8],
-        opts: &DeployOptions,
-    ) -> std::result::Result<PreparedDeploy, DeployError> {
+    /// The refusals that need no bytes and so cost no compile: the name, the kind and the call edges.
+    pub(crate) fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> std::result::Result<(), DeployError> {
         let kind = opts.kind;
         let allowed_calls = &opts.allowed_calls;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
-        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)?;
-        // Past the cheap name and call-graph checks: the compile below is validation work.
-        note_validation_spend(0);
-        // Validate + introspect the component.
-        let (component, imports) = self.compile_code(wasm)?;
+        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)
+    }
+
+    fn prepare_wasm(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        self.prepare_wasm_with(route, wasm, opts, None)
+    }
+
+    /// [`Self::prepare_wasm`], with `compiled` when the compile already ran under the scheduler.
+    pub(crate) fn prepare_wasm_with(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        opts: &DeployOptions,
+        compiled: Option<Component>,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        let kind = opts.kind;
+        self.precheck_deploy(route, opts)?;
+        let (component, imports) = match compiled {
+            Some(c) => {
+                let imports = self.import_names(&c);
+                (c, imports)
+            }
+            None => {
+                // Past the cheap name and call-graph checks: the compile below is validation work.
+                note_validation_spend(0);
+                // Validate + introspect the component.
+                self.compile_code(wasm)?
+            }
+        };
         // Deny-by-default import allow-list.
         if let Err(bad) = check_imports(&imports) {
             return Err(DeployError::DisallowedImport(bad));

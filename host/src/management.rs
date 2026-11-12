@@ -379,6 +379,48 @@ impl Drop for ValidationDebit<'_> {
     }
 }
 
+/// Folds the validation fuel a closure ran into the deploy's charge when the closure ends, whatever its outcome.
+struct LedgerFold<'a>(&'a crate::compile_cache::ChargeHandle);
+
+impl Drop for LedgerFold<'_> {
+    fn drop(&mut self) {
+        if let Some(spent) = crate::wasm_exec::take_validation_spend() {
+            self.0.add_spent(spent);
+        }
+    }
+}
+
+/// The prepared half of a component upload whose compile ran under the scheduler, or the refusal that stands
+/// for it. `None`: the authorization gate answers, as for any request that skipped preparation.
+fn prepared_from(
+    exec: &dyn crate::executors::Executor,
+    verb: &str,
+    bytes: &[u8],
+    opts: &DeployOptions,
+    resolved: crate::compile_cache::Resolved,
+) -> Option<std::result::Result<crate::wasm_exec::PreparedDeploy, GateOrDeploy>> {
+    use crate::compile_cache::sched::{AdmissionKind, BUSY_DETAIL};
+    use crate::compile_cache::Resolved;
+    Some(match resolved {
+        Resolved::Skip => return None,
+        Resolved::Free(e) => Err(GateOrDeploy::Deploy(e)),
+        Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, c).map_err(GateOrDeploy::Deploy),
+        Resolved::Turned(a) => Err(match a.kind {
+            AdmissionKind::QueueFull => GateOrDeploy::Gate { status: StatusCode::TOO_MANY_REQUESTS, code: "quota", detail: a.detail },
+            _ => GateOrDeploy::Busy(BUSY_DETAIL.to_string()),
+        }),
+        Resolved::Failed(f) => Err(match f.class.deploy_status() {
+            503 => GateOrDeploy::Busy(BUSY_DETAIL.to_string()),
+            504 => GateOrDeploy::Gate {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: "timeout",
+                detail: "the compile did not finish before the request deadline".to_string(),
+            },
+            _ => GateOrDeploy::Deploy(crate::wasm_exec::deploy_error_of(f)),
+        }),
+    })
+}
+
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
@@ -682,6 +724,8 @@ fn object_binding_gate_decide(
 enum GateOrDeploy {
     Gate { status: StatusCode, code: &'static str, detail: String },
     Deploy(DeployError),
+    /// The host is busy compiling: 503 with `Retry-After`.
+    Busy(String),
     /// A refusal by the engine (the auto-create materialization), rendered by its own code.
     Invoke(InvokeError),
     /// The verb-count read for `RESTACT_QUOTA_VERBS` failed; answered as a store error.
@@ -895,6 +939,7 @@ pub(crate) async fn upload_module(
     // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
     raw_query: RawQuery,
+    deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -930,7 +975,8 @@ pub(crate) async fn upload_module(
         // `UNRESOLVED_ROUTE` sentinel instead.
         let route_pattern = p.verb.clone();
         let caller_kind = crate::telemetry::facade::caller_kind_for(&principal, deleg.as_ref());
-        let resp = upload_module_inner(state, p, raw_query, headers, body, principal, deleg)
+        let deadline = deadline.map(|axum::Extension(d)| d);
+        let resp = upload_module_inner(state, p, raw_query, deadline, headers, body, principal, deleg)
             .instrument(deploy_span)
             .await;
         let success = resp.status().is_success();
@@ -948,10 +994,12 @@ pub(crate) async fn upload_module(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_module_inner(
     State(state): State<Arc<AppState>>,
     Query(p): Query<UploadParams>,
     RawQuery(raw_query): RawQuery,
+    request_deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     headers: HeaderMap,
     body: Bytes,
     principal: Principal,
@@ -1286,12 +1334,48 @@ async fn upload_module_inner(
     // The ancestor-creation guard's origin: a direct operator request may be exempt.
     let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
     let advisory_on = state.accessor_dispatch;
+    // ADR-0164 D4: one charge for the whole deploy, armed by the work it costs the host.
+    let charge = {
+        let (exec, tenant) = (state.exec.clone(), principal.label().to_string());
+        crate::compile_cache::ChargeHandle::new(move |fuel| exec.quota_debit(&tenant, fuel))
+    };
+    // A component upload's compile resolves here, under the scheduler: no wasm permit, no lock. A refusal
+    // that needs no compile is decided first and costs nothing.
+    let resolved = match state.exec.deploy_compiler() {
+        Some(dc) if want_wasm && bad_precondition.is_none() => {
+            let free = {
+                let (exec, who, verb, opts) = (exec.clone(), who.clone(), verb.clone(), opts.clone());
+                move || {
+                    let readers = crate::executors::ExecutorReaders(&*exec);
+                    let anon_refused = who.is_anonymous()
+                        && exec
+                            .verb_registration_at(&verb)
+                            .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers));
+                    if anon_refused {
+                        return crate::compile_cache::Free::Skip;
+                    }
+                    match exec.precheck_deploy(&verb, &opts) {
+                        Ok(()) => crate::compile_cache::Free::Go,
+                        Err(e) => crate::compile_cache::Free::Refuse(e),
+                    }
+                }
+            };
+            let left = request_deadline.map(|d| d.0.saturating_duration_since(std::time::Instant::now()));
+            Some(dc.resolve(principal.label(), body.clone(), left, &charge, free).await)
+        }
+        _ => None,
+    };
     let result: std::result::Result<(crate::wasm_exec::DeployInfo, Option<crate::executors::AccessorAdvisory>), GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         let _slot = slot;
+        let mut charge = charge;
+        charge.mark_inline();
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
         // MOD-D1 / restact#541: every deploy that ran validation is charged, whatever its outcome.
-        let _debit = ValidationDebit::begin(&exec, &tenant);
+        crate::wasm_exec::begin_validation_ledger();
+        let _fold = LedgerFold(&charge);
+        #[cfg(test)]
+        exec.deploy_closure_gate();
         // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
         // inside the verb's critical section, in both the owner and non-owner branches.
         // A definition is anchored at the object its route hangs from. Under a coupled
@@ -1319,7 +1403,10 @@ async fn upload_module_inner(
         let prepared = if bad_precondition.is_some() || anon_refused {
             None
         } else {
-            Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts))
+            match resolved {
+                None => Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts).map_err(GateOrDeploy::Deploy)),
+                Some(r) => prepared_from(&*exec, &verb, &bytes, &opts, r),
+            }
         };
         let run = || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
@@ -1502,7 +1589,7 @@ async fn upload_module_inner(
         // request itself made, so it carries the actor like any data-plane write.
         let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
         let prepared = match prepared {
-            Some(done) => done.map_err(GateOrDeploy::Deploy)?,
+            Some(done) => done?,
             None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
         };
         // Auto-create: the backing object is created HERE, inside the same critical
@@ -1614,6 +1701,11 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
         // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
         Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
+        Err(GateOrDeploy::Busy(m)) => {
+            let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m, &p.verb);
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
         Err(GateOrDeploy::CountFailed(d)) => store_error_problem("count the owner's verbs", &d, &p.verb),
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,

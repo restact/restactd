@@ -298,9 +298,14 @@ pub(crate) struct DriveOptions {
     pub lease: Option<Box<dyn Any + Send>>,
     /// Receives the child's pid right after the spawn.
     pub pid_sink: Option<Arc<AtomicU32>>,
+    /// Called right after a successful spawn: the point a compile starts to cost the host.
+    pub on_spawn: Option<Box<dyn Fn() + Send>>,
     /// Panic right after the spawn, to prove the guard reaps before the lease is released.
     #[cfg(test)]
     pub panic_after_spawn: bool,
+    /// Parking points and an injected spawn error for the deploy tests.
+    #[cfg(test)]
+    pub seams: Option<Arc<crate::compile_cache::TestSeams>>,
 }
 
 impl DriveOptions {
@@ -312,8 +317,11 @@ impl DriveOptions {
             cancel: Arc::new(AtomicBool::new(false)),
             lease: None,
             pid_sink: None,
+            on_spawn: None,
             #[cfg(test)]
             panic_after_spawn: false,
+            #[cfg(test)]
+            seams: None,
         }
     }
 }
@@ -371,12 +379,24 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     // Declared before the guard, so on an unwind the child is gone before the slot frees.
     let _lease = opts.lease;
     let mut driven = Driven { status: None, kill: None, frame: FrameState::None, pid: None, spawn_failed: None };
+    #[cfg(test)]
+    if let Some(s) = &opts.seams {
+        s.pass(crate::compile_cache::GateStage::AfterGrant);
+    }
     if opts.cancel.load(Ordering::SeqCst) {
         driven.kill = Some(KillReason::Cancelled);
         return then(driven);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = match cmd.spawn() {
+    #[cfg(test)]
+    let injected = opts.seams.as_ref().and_then(|s| s.spawn_errno()).map(std::io::Error::from_raw_os_error);
+    #[cfg(not(test))]
+    let injected: Option<std::io::Error> = None;
+    let spawned_child = match injected {
+        Some(e) => Err(e),
+        None => cmd.spawn(),
+    };
+    let mut child = match spawned_child {
         Ok(c) => c,
         Err(e) => {
             let busy = matches!(e.raw_os_error(), Some(code) if code == rustix::io::Errno::AGAIN.raw_os_error() || code == rustix::io::Errno::NOMEM.raw_os_error());
@@ -385,6 +405,9 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
         }
     };
     let spawned = Instant::now();
+    if let Some(f) = &opts.on_spawn {
+        f();
+    }
     driven.pid = Some(child.id());
     if let Some(sink) = &opts.pid_sink {
         sink.store(child.id(), Ordering::SeqCst);
@@ -392,11 +415,6 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let guard = ChildGuard(child);
-    #[cfg(test)]
-    if opts.panic_after_spawn {
-        inject_panic();
-    }
-
     // Detached threads: they end by themselves (EPIPE, EOF) once the child is gone, so a panic here
     // cannot leave the driver waiting on them.
     // A thread that cannot be spawned (EAGAIN) ends the child as busy, like a process that cannot.
@@ -460,6 +478,11 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
+        // Once the child has had time to start, so a test sees it run before the unwind kills it.
+        #[cfg(test)]
+        if opts.panic_after_spawn && spawned.elapsed() >= Duration::from_millis(100) {
+            inject_panic();
+        }
     }
     if kill.is_some() {
         let _ = guard.0.kill();
@@ -476,6 +499,10 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     driven.status = status;
     driven.kill = kill;
     driven.frame = frame;
+    #[cfg(test)]
+    if let (Some(s), FrameState::Ok(_)) = (&opts.seams, &driven.frame) {
+        s.pass(crate::compile_cache::GateStage::BeforeHandoff);
+    }
     let out = then(driven);
     drop(guard);
     out
@@ -491,6 +518,14 @@ pub(crate) enum CompileMode {
 }
 
 impl CompileMode {
+    /// The same mode with the child's compile threads set (a boot compile may use them).
+    pub(crate) fn with_parallel(&self, parallel: bool) -> CompileMode {
+        match self {
+            CompileMode::InProcess => CompileMode::InProcess,
+            CompileMode::Child(c) => CompileMode::Child(c.clone().parallel(parallel)),
+        }
+    }
+
     /// The same mode with the function-count limit set, for the compile that counts.
     pub(crate) fn with_count_limit(&self, limit: Option<usize>) -> CompileMode {
         match self {
@@ -562,6 +597,10 @@ impl ChildConfig {
     pub(crate) fn deadline(mut self, v: Duration) -> Self {
         self.deadline = v;
         self
+    }
+
+    pub(crate) fn count_limit_or_zero(&self) -> u64 {
+        self.count_limit.map_or(0, |n| n as u64)
     }
 
     pub(crate) fn limits(&self) -> (u64, u32, u64) {

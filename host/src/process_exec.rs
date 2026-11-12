@@ -985,6 +985,25 @@ impl Executor for ProcessExecutor {
     ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.inner.prepare_deploy(route, bytes, want_wasm, opts)
     }
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        self.inner.deploy_compiler()
+    }
+    fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> Result<(), DeployError> {
+        self.inner.precheck_deploy(route, opts)
+    }
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        component: wasmtime::component::Component,
+    ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+        self.inner.prepare_deploy_compiled(route, bytes, opts, component)
+    }
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {
+        self.inner.deploy_closure_gate()
+    }
     fn commit_deploy(
         &self,
         route: &str,

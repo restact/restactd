@@ -121,6 +121,33 @@ pub(crate) trait Executor: Send + Sync {
         opts: &DeployOptions,
     ) -> Result<PreparedDeploy, DeployError>;
 
+    /// How a deploy gets its component without a wasm permit or a lock (ADR-0164 D4): `Some` when this
+    /// executor compiles uploads in a compile child. The default compiles in the closure that prepares.
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        None
+    }
+
+    /// The cheap, bytes-independent refusals of [`Self::prepare_deploy`] for a component upload, run before
+    /// any compile is paid for. Default: none.
+    fn precheck_deploy(&self, _route: &str, _opts: &DeployOptions) -> Result<(), DeployError> {
+        Ok(())
+    }
+
+    /// [`Self::prepare_deploy`] for a component upload whose compile already ran ([`Self::deploy_compiler`]).
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        _component: wasmtime::component::Component,
+    ) -> Result<PreparedDeploy, DeployError> {
+        self.prepare_deploy(route, bytes, true, opts)
+    }
+
+    /// Test seam: park inside the deploy's blocking closure.
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {}
+
     /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
     /// validated. `deploy`/`deploy_source` are the two halves back to back.
     fn commit_deploy(
