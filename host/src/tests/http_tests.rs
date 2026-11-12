@@ -176,6 +176,7 @@ pub(crate) fn mk_state_bound(
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
     })
 }
 
@@ -620,6 +621,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
     })
 }
 
@@ -12904,6 +12906,7 @@ fn oidc_state() -> Arc<AppState> {
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
     })
 }
 

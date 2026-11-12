@@ -315,6 +315,28 @@ poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=
 pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
 
+# 4b. Idempotency-Key on the async path, cross-node: the repeat on B replays A's 202 (same Location and
+# body) and the verb ran once.
+ar1=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$A/v1/counters/aidem:increment" | tr -d '\r')
+ar2=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$B/v1/counters/aidem:increment" | tr -d '\r')
+al1=$(printf '%s' "$ar1" | sed -n 's/^[Ll]ocation: *//p'); al2=$(printf '%s' "$ar2" | sed -n 's/^[Ll]ocation: *//p')
+case "$ar1" in HTTP/*" 202"*) ok "keyed async POST on A -> 202" ;; *) bad "keyed async POST on A: $(printf '%s' "$ar1" | head -1)" ;; esac
+case "$ar2" in HTTP/*" 202"*) ok "keyed async repeat on B -> 202" ;; *) bad "keyed async repeat on B: $(printf '%s' "$ar2" | head -1)" ;; esac
+{ [ -n "$al1" ] && [ "$al1" = "$al2" ]; } && ok "the repeat on B names A's operation ($al1)" || bad "async replay across nodes: A=$al1 B=$al2"
+[ "$(printf '%s' "$ar1" | tail -1)" = "$(printf '%s' "$ar2" | tail -1)" ] && ok "the replayed 202 body equals the original" || bad "async replay body differs"
+# Wait for the operation to settle (then any second run would have landed) before reading the counter.
+poll_eq 1 sh -c "curl -s -m 10 -H 'Authorization: Bearer $ALICE' '$B$al1' | grep -cE '\"done\": ?true'" && ok "the keyed async operation settled" || bad "the keyed async operation never settled"
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/aidem")
+printf '%s' "$c" | grep -q '"1"' && ok "the async side effect ran once across the repeat (count=$c)" || bad "async keyed repeat ran the verb again: count=$c (want 1)"
+# A non-ASCII key is refused on either node before the shared claim table is touched.
+for n in "$A" "$B"; do
+  ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H $'Idempotency-Key: caf\303\251-1' "$n/v1/counters/idem:increment")
+  [ "$ic" = "400" ] && ok "non-ASCII Idempotency-Key refused 400 on $n" || bad "non-ASCII Idempotency-Key on $n: HTTP $ic (want 400)"
+done
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idem")
+# The accepted 255-byte key above ran once, so the counter stands at 2; the refusals add nothing.
+printf '%s' "$c" | grep -q '"2"' && ok "the non-ASCII keys ran no verb (count still 2)" || bad "non-ASCII keys changed the counter: $c"
+
 # 5. Cross-node SSE: create the topic on A (so the bare-object SSE GET streams), then
 # subscribe on B and publish again on A — B sees the onCreate via shared-event_log
 # replay AND the live onChange via NOTIFY/LISTEN.
