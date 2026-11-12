@@ -1013,7 +1013,7 @@ fn t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache
     assert!(on.expect("not fatal").is_some());
 }
 
-// ======================================================================= verb-property writes (U17, U20)
+// ======================================================================= verb-property writes
 //
 // Code replace, rollback and a policy write on a Wasm verb resolve their compile the way a deploy does
 // (ADR-0164 D4): a plan hop with no permit and no lock, the compile through the scheduler under the
@@ -1242,7 +1242,10 @@ async fn t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1c_u17_a_rollback_whose_blob_is_gone_when_it_holds_the_slot_is_the_race_503_and_free() {
+async fn t1c_u17_a_rollback_whose_entry_was_pruned_while_it_waited_is_the_race_503_and_free() {
+    // The entry leaves the history while the write waits for its slot (here: a direct rollback makes version A
+    // the live code), and the blob is unreadable when the slot is granted. The grant only says "re-check"; the
+    // commit finds no entry and answers the race.
     let (r, fs) = fault_rig(RigOpts { exe: probe_exe, fuel_cap: Some(3 * 50_000_000 + 50_000_000), ..RigOpts::default() });
     let verb = vname();
     verb_with_history(&r, &verb, 260, 261).await; // alice: two charges
@@ -1251,11 +1254,17 @@ async fn t1c_u17_a_rollback_whose_blob_is_gone_when_it_holds_the_slot_is_the_rac
     let (st, v) = (r.st.clone(), verb.clone());
     let pending = tokio::spawn(async move { write(&st, "alice", Write::Rollback, &v, 260, 0, Some(Duration::from_secs(60))).await });
     until("the rollback waits in the scheduler", Duration::from_secs(4), || r.sched.waiting() == 1).await;
+    let (st, v, a) = (r.st.clone(), verb.clone(), sha_a.clone());
+    tokio::task::spawn_blocking(move || st.exec.rollback(&v, &a, None, None, None, None, None).expect("verb exists").expect("the direct rollback"))
+        .await
+        .unwrap();
     fs.hide_blob(&sha_a);
+    let compiled = spawns(&r);
     drop(held);
     let reply = pending.await.unwrap();
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "the blob is gone once the slot is granted: {}", reply.text);
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "the entry is gone once the slot is granted: {}", reply.text);
     assert!(reply.text.contains("the verb changed while this write was being prepared; retry"), "{}", reply.text);
+    assert_eq!(spawns(&r), compiled, "the refused write compiled nothing");
     // The cap was sized so that the two setup charges leave room for exactly two more: a free refusal adds none.
     assert!(!exceeded(&r, "alice"), "no compile ran, so the refusal is not charged");
     fs.heal();
@@ -1264,6 +1273,70 @@ async fn t1c_u17_a_rollback_whose_blob_is_gone_when_it_holds_the_slot_is_the_rac
         assert_eq!(more.status, StatusCode::CREATED, "{}", more.text);
     }
     assert!(exceeded(&r, "alice"), "the cap is reached by the setup and these two deploys alone, so the refused rollback cost nothing");
+}
+
+/// ADR-0089 D7: after a restore a history entry can name a blob that is gone, and that is a 409 whatever
+/// the hint. A 503 would loop a client that honours Retry-After, and with a warm cache charge it each lap.
+async fn gone_blob_is_409(cache: bool) {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache, ..RigOpts::default() });
+    let verb = vname();
+    verb_with_history(&r, &verb, 265, 266).await;
+    fs.hide_blob(&crate::store::sha256_hex(&wat_unique(265)));
+    for attempt in 1..=2 {
+        let reply = write(&r.st, "alice", Write::Rollback, &verb, 265, 0, Some(Duration::from_secs(60))).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "cache={cache} attempt {attempt}: an intact history entry with a missing blob is D7's 409: {}", reply.text);
+        assert!(!reply.headers.contains_key(header::RETRY_AFTER), "cache={cache} attempt {attempt}: a 409 does not invite a retry");
+        assert!(!reply.text.contains("retry"), "cache={cache} attempt {attempt}: no retry wording: {}", reply.text);
+    }
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache() {
+    gone_blob_is_409(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_warm_cache() {
+    gone_blob_is_409(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its_target_enters_the_history() {
+    // Cache off, so a compile in the commit would be an unleased child under the verb key. The rollback names B,
+    // which is no history entry when it is planned (so it has no plan); two direct writes put B into the history
+    // before its commit runs. It must answer the race, never compile B itself.
+    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(268), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+    let (st, v) = (r.st.clone(), verb.clone());
+    let holder = std::thread::spawn(move || {
+        crate::management::verb_section(&*st.coordinator, None, &[], &v, || {
+            in_tx.send(()).unwrap();
+            let _ = hold_rx.recv_timeout(Duration::from_secs(60));
+        })
+        .unwrap();
+    });
+    in_rx.recv_timeout(Duration::from_secs(5)).expect("the holder took the verb key");
+    let (st, v) = (r.st.clone(), verb.clone());
+    let pending = tokio::spawn(async move { write(&st, "alice", Write::Rollback, &v, 269, 0, Some(Duration::from_secs(60))).await });
+    until("the rollback holds a wasm permit, past its plan and blocked on the key", Duration::from_secs(10), || r.st.wasm_limiter.available_permits() == 255).await;
+    for i in [269usize, 274] {
+        let (st, v) = (r.st.clone(), verb.clone());
+        tokio::task::spawn_blocking(move || st.exec.replace_code(&v, &wat_unique(i), None, None, None).expect("verb exists").expect("the direct replace"))
+            .await
+            .unwrap();
+    }
+    let compiled = spawns(&r);
+    hold_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let reply = pending.await.unwrap();
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "the target entered the history after the plan: {}", reply.text);
+    assert!(reply.text.contains("the verb changed while this write was being prepared; retry"), "the fixed detail: {}", reply.text);
+    assert_eq!(spawns(&r), compiled, "the commit spawned no child under the object lock and the verb key");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1364,7 +1437,7 @@ async fn t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker() {
     }
 }
 
-// ============================================================================ the operator reset (U19)
+// ============================================================================ the operator reset
 //
 // The reset takes one priority lease after its quiesce and before its wipe, waits at most one wall backstop
 // for it (`2 x CPU limit + 1 s`), answers 503 having changed nothing when it gets none, and holds the lease
@@ -1470,18 +1543,53 @@ async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing
 
 static RUNNER_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them() {
+/// Puts the process environment variables the runner cells set back as they were, even on a panic.
+struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, Option<&Path>)]) -> EnvGuard {
+        let saved = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+        for (k, v) in vars {
+            match v {
+                Some(p) => std::env::set_var(k, p),
+                None => std::env::remove_var(k),
+            }
+        }
+        EnvGuard(saved)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.0 {
+            match v {
+                Some(o) => std::env::set_var(k, o),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+/// Both runner paths pointed at the built runners and the example verbs off, serialised against other cells
+/// that do the same. `None` (a SKIP) only when a runner is unbuilt and `RESTACT_REQUIRE_JS` is not `1`.
+async fn runner_env() -> Option<(tokio::sync::MutexGuard<'static, ()>, EnvGuard)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let (js, py) = (root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), root.join("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"));
     if !js.exists() || !py.exists() {
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but a runner is not built ({} / {})", js.display(), py.display());
+        }
         eprintln!("SKIP: the runners are not built");
-        return;
+        return None;
     }
-    let _env = RUNNER_ENV.lock().await;
-    std::env::set_var("RESTACT_JS_RUNNER_WASM", &js);
-    std::env::set_var("RESTACT_PY_RUNNER_WASM", &py);
-    std::env::remove_var("RESTACT_EXAMPLES");
+    let lock = RUNNER_ENV.lock().await;
+    let guard = EnvGuard::set(&[("RESTACT_JS_RUNNER_WASM", Some(js.as_path())), ("RESTACT_PY_RUNNER_WASM", Some(py.as_path())), ("RESTACT_EXAMPLES", None)]);
+    Some((lock, guard))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them() {
+    let Some(_env) = runner_env().await else { return };
     // Neither runner is registered: both are cold, so the reseed compiles both through the child. The CPU limit
     // is generous (a debug build compiles a runner slowly), and a site that asked the scheduler for its own turn
     // would wait behind the reset's lease and fail busy.
@@ -1499,8 +1607,6 @@ async fn t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy
     });
     let (reply, done) = tokio::time::timeout(Duration::from_secs(300), ops).await.expect("the reset ends").unwrap();
     let (deployed, carol_done) = carol.await.unwrap();
-    std::env::remove_var("RESTACT_JS_RUNNER_WASM");
-    std::env::remove_var("RESTACT_PY_RUNNER_WASM");
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
     assert_eq!(deployed.status, StatusCode::CREATED, "{}", deployed.text);
     let langs = r.st.exec.script_languages();
@@ -1508,4 +1614,32 @@ async fn t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy
     assert!(spawns(&r) >= 3, "both runners and carol's deploy compiled in the child: {}", spawns(&r));
     // A deploy that got a turn between two built-ins would finish before the reset does.
     assert!(carol_done >= done, "carol's deploy took the slot only after the reseed released it");
+}
+
+/// The real child behind a spawn counter that records the thread count it was given (`none` when it got none).
+fn threads_exe(dir: &Path) -> PathBuf {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
+    let exe = dir.join("threads.sh");
+    let d = dir.display();
+    script(&exe, &format!("#!/bin/sh\necho s >> {d}/COUNT\necho \"${{RAYON_NUM_THREADS:-none}}\" >> {d}/THREADS\nexec {r}\n", r = real.display()));
+    exe
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the_held_lease() {
+    // D3 budgets the boot and reseed compiles at 4 threads; the lease the reseed holds is that budget's turn.
+    // The rig's flag starts cleared, as a served host's does after boot.
+    let Some(_env) = runner_env().await else { return };
+    let (r, _fs) = reset_rig(RigOpts { exe: threads_exe, cpu_seconds: 120, memory_mb: 1024, ..RigOpts::default() });
+    let reply = tokio::time::timeout(Duration::from_secs(300), reset(&r.st)).await.expect("the reset ends");
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let threads = std::fs::read_to_string(r.dir.path().join("THREADS")).unwrap_or_default();
+    let seen: Vec<&str> = threads.lines().collect();
+    assert!(seen.len() >= 2, "both cold runners compiled in the child during the reseed: {seen:?}");
+    assert!(seen.iter().all(|t| *t == "4"), "every reseed compile ran at the parallel thread count, not one thread: {seen:?}");
+    assert_eq!(r.sched.running(), 0, "the lease is released at the end");
+    let after = deploy_at(&r.st, "carol", &vname(), &wat_unique(331), Some(Duration::from_secs(120))).await;
+    assert_eq!(after.status, StatusCode::CREATED, "{}", after.text);
+    let last = std::fs::read_to_string(r.dir.path().join("THREADS")).unwrap_or_default().lines().last().map(str::to_string);
+    assert_eq!(last.as_deref(), Some("none"), "a request's compile after the reseed is back to one thread");
 }
