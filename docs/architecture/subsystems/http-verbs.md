@@ -5,6 +5,7 @@ sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
+  - path: host/src/http_verb/request.rs
   - path: host/src/invoke.rs
   - path: host/src/server/dispatch.rs
   - path: host/src/wasm_exec.rs
@@ -220,6 +221,20 @@ request's own method (`PUT`, `PATCH`, `DELETE`, `POST` or `GET`) as the entry's,
 it from `request.method()`, in process and across `WireRequest.http_entry`. The verb's status and
 header fields are the data-plane response, under the accessor subset of the status table, and a
 status of 400 or more discards the commit, so the object stays unchanged.
+
+Request header fields are extracted once, at the seam after the record resolves and before the verb runs
+(`http_verb/request.rs::extract`). A route entry carries the raw `HeaderMap` with the server's effective
+ceiling and deny (`invoke::route_entry`); `HttpEntry::extracted` selects the declared pairs, trimmed, and
+refuses a bad byte or a repeated field with `400`, and a name outside the ceiling or on the deny with `501`
+(the deny's detail does not name the field). In process the engine does this in `invoke_entered`; under
+isolation the parent does it in `HttpRun::new` and ships the pairs in `WireHttpEntry.fields`, which the worker
+does not filter again, since the pin fixes the record. Both run it only for a caller the verb's execute policy
+admits and a method that matches the kind, so a refusal never discloses a declaration. The entry kind decides
+who may carry fields: only `EntryKind::Route` does; an accessor entry and the MCP facet's entry never extract,
+and `HttpEntry::from_wire` refuses an unknown kind. The root frame holds the pairs and every other frame none;
+`HttpFrame::call_header` answers a declared name from them and any other name with an `invalid-input` that names
+the call and `request_headers`. At boot `warn_lowered_ceiling` logs a `warning:` per stored verb whose names the
+ceiling no longer holds.
 
 The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
 `http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it

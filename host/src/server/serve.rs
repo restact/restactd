@@ -791,6 +791,9 @@ pub(crate) async fn serve(
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state);
+    if let Some(cfg) = &state.http_verbs {
+        crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
+    }
 
     // The runners are code blobs again now, so every stored blob that no row, deployment or runner
     // names is a leftover (an overwrite or crash before blobs were reclaimed, a snapshot's orphans).

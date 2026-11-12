@@ -509,6 +509,16 @@ pub(crate) fn is_http_route(state: &AppState, route: &str) -> bool {
     state.http_verbs.is_some() && state.exec.verb_info(route).is_some_and(|i| i.http.is_some())
 }
 
+/// The entry for a `:verb` route request: it carries the raw header map when the host serves HTTP
+/// verbs, so the executor can extract the declared fields once the record resolves (ADR-0161 D12).
+pub(crate) fn route_entry(state: &AppState, method: &str, headers: &axum::http::HeaderMap) -> crate::http_verb::frame::HttpEntry {
+    let entry = crate::http_verb::frame::HttpEntry::new(method);
+    match &state.http_verbs {
+        Some(cfg) => entry.with_request(headers, cfg),
+        None => entry,
+    }
+}
+
 /// The ETag of an HTTP verb's `200`: the SHA-256 of the length-prefixed media type, content language,
 /// built disposition and body, so a changed header field is a changed representation (D14).
 fn http_etag(ct: &str, language: &str, disposition: &str, body: &[u8]) -> String {
@@ -580,7 +590,14 @@ fn http_verb_response(
         resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, hv);
     }
     if kind == VerbKind::Function {
-        resp.headers_mut().insert(axum::http::header::VARY, HeaderValue::from_static("Authorization"));
+        let mut vary = "Authorization".to_string();
+        for n in state.exec.verb_info(route).and_then(|i| i.http).map(|h| h.request_headers).unwrap_or_default() {
+            vary.push_str(", ");
+            vary.push_str(&n);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&vary) {
+            resp.headers_mut().insert(axum::http::header::VARY, hv);
+        }
         if status == 200 {
             let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             let etag = http_etag(

@@ -97,7 +97,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
     let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
-    st.http_verbs = Some(HttpVerbsConfig::for_test(&[], &[], false));
+    st.http_verbs = Some(HttpVerbsConfig::for_test(&["accept"], &[], false));
     st.mcp_enabled = true;
     let st = Arc::new(st);
     crate::discovery::refresh_advertised_features(&st);

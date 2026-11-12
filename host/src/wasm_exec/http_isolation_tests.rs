@@ -781,3 +781,47 @@ fn listed_redirect_origins_hold_under_isolation() {
         assert_eq!(served(e).1, "invalid-verb-response", "[{be:?}] none listed");
     }
 }
+
+/// The server's request-header configuration with the default ceiling, as the switch alone gives it.
+fn header_cfg(deny_identity: &[crate::http_verb::IdentityHeader], extra_ceiling: &[&str]) -> crate::http_verb::HttpVerbsConfig {
+    let v = crate::http_verb::EnvValues { handlers: Some("on"), ..Default::default() };
+    let mut cfg = crate::http_verb::config_from_values(&v).expect("config").expect("the switch is on");
+    Arc::make_mut(&mut cfg.ceiling).extend(extra_ceiling.iter().map(|s| s.to_string()));
+    cfg.deny = Arc::new(crate::http_verb::fixed_deny(deny_identity));
+    cfg
+}
+
+/// A stored record naming a denied field is refused `501` by the parent before any worker runs (the stub worker
+/// would answer something else), on both backends, and the detail names neither the field nor its value
+/// (ADR-0161 D12, D13).
+#[test]
+fn a_stored_cookie_is_501_from_the_parent_under_isolation() {
+    for be in backends() {
+        let r = if be == Be::Proc { Rig::stubbed(&json!({})) } else { Rig::new(be, "conditional") };
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["cookie".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("cookie", "session=s3cr3t".parse().unwrap());
+        let e = entry("POST").with_request(&raw, &header_cfg(&[], &[]));
+        let err = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e).expect_err("refused");
+        let (status, code, detail, _) = served(err);
+        assert_eq!((status, code.as_str()), (501, "unsupported-feature"), "[{be:?}] {detail}");
+        assert!(!detail.to_ascii_lowercase().contains("cookie") && !detail.contains("s3cr3t"), "[{be:?}] {detail}");
+    }
+}
+
+/// The same for the OIDC token header: the deny holds it, so a record naming it never reaches a worker with the token.
+#[test]
+fn a_stored_oidc_token_header_is_501_from_the_parent_under_isolation() {
+    for be in backends() {
+        let r = if be == Be::Proc { Rig::stubbed(&json!({})) } else { Rig::new(be, "conditional") };
+        let w = world(&r, Some(HttpDecl { request_headers: vec!["x-id-token".into()], ..decl() }), &[]);
+        let mut raw = axum::http::HeaderMap::new();
+        raw.insert("x-id-token", "eyJ.tok.en".parse().unwrap());
+        let idh = [crate::http_verb::IdentityHeader { name: "X-Id-Token".into(), source: "RESTACT_OIDC_JWT_HEADER" }];
+        let e = entry("POST").with_request(&raw, &header_cfg(&idh, &["x-id-token"]));
+        let err = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), e).expect_err("refused");
+        let (status, code, detail, _) = served(err);
+        assert_eq!((status, code.as_str()), (501, "unsupported-feature"), "[{be:?}] {detail}");
+        assert!(!detail.to_ascii_lowercase().contains("x-id-token") && !detail.contains("eyJ"), "[{be:?}] {detail}");
+    }
+}

@@ -13,44 +13,116 @@ use super::response::{self, AssembledResponse, RedirectGrant, ResponseRules};
 use crate::request::RequestContext;
 use crate::wasm_exec::{InvokeError, VerbKind};
 
+/// Which request an entry stands for. Only a route entry carries header fields (ADR-0161 D12): the
+/// others see the synthetic request whatever the caller passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    /// A `:verb` route request.
+    Route,
+    /// An accessor a data-plane request dispatched to.
+    Accessor,
+    /// The MCP facet's `invoke_verb`.
+    Facet,
+}
+
+/// The raw request a route entry carries until the record resolves: the header map and the server's
+/// effective ceiling and deny, which `extract` reads (ADR-0161 D12).
+#[derive(Clone)]
+struct RouteRequest {
+    raw: axum::http::HeaderMap,
+    ceiling: std::sync::Arc<Vec<String>>,
+    deny: std::sync::Arc<std::collections::BTreeSet<String>>,
+}
+
+impl std::fmt::Debug for RouteRequest {
+    // The map holds credentials, so it is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RouteRequest({} fields)", self.raw.len())
+    }
+}
+
 /// What the edge hands `invoke_http`: the request's method and the account the quota check and
-/// debit use. The header fields a verb sees are only those it declares (ADR-0161 D12); the edge
-/// builds the entry from the raw header map (D8).
+/// debit use. The header fields a verb sees are only those it declares (ADR-0161 D12): a route
+/// entry holds the raw map until `extracted` selects them, after the record resolves.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpEntry {
     method: String,
     cost_account: Option<String>,
-    accessor: bool,
+    kind: EntryKind,
+    request: Option<RouteRequest>,
+    fields: Vec<(String, String)>,
 }
 
 impl HttpEntry {
     pub(crate) fn new(method: &str) -> Self {
-        Self { method: method.to_string(), cost_account: None, accessor: false }
+        Self { method: method.to_string(), cost_account: None, kind: EntryKind::Route, request: None, fields: Vec::new() }
+    }
+
+    /// A route entry carrying the request's raw header map for `extracted`.
+    pub(crate) fn with_request(mut self, raw: &axum::http::HeaderMap, cfg: &super::HttpVerbsConfig) -> Self {
+        if self.kind == EntryKind::Route {
+            self.request = Some(RouteRequest { raw: raw.clone(), ceiling: cfg.ceiling.clone(), deny: cfg.deny.clone() });
+        }
+        self
     }
 
     /// An accessor a data-plane request dispatched to: the request's own method, the root for the
     /// response, and no route request, so it sees the synthetic request (ADR-0161 D8, D15).
     pub(crate) fn accessor(method: &str) -> Self {
-        Self { accessor: true, ..Self::new(method) }
+        Self { kind: EntryKind::Accessor, ..Self::new(method) }
     }
 
-    /// The entry a worker rebuilds from the wire's kind.
-    pub(crate) fn from_wire(method: &str, kind: &str) -> Self {
-        if kind == "accessor" { Self::accessor(method) } else { Self::new(method) }
+    /// The MCP facet's entry: the kind's method and no header fields, whatever a caller passes.
+    pub(crate) fn facet(method: &str) -> Self {
+        Self { kind: EntryKind::Facet, ..Self::new(method) }
+    }
+
+    /// The entry a worker rebuilds from the wire's kind and the pairs the parent extracted. An unknown
+    /// kind is refused, never read as a route.
+    pub(crate) fn from_wire(method: &str, kind: &str, fields: &[(String, String)]) -> Result<Self, String> {
+        match kind {
+            "http" => Ok(Self { fields: fields.to_vec(), ..Self::new(method) }),
+            "accessor" => Ok(Self::accessor(method)),
+            "facet" => Ok(Self::facet(method)),
+            _ => Err("the worker received an HTTP entry of an unknown kind".to_string()),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> EntryKind {
+        self.kind
     }
 
     pub(crate) fn is_accessor(&self) -> bool {
-        self.accessor
+        self.kind == EntryKind::Accessor
     }
 
     pub(crate) fn wire_kind(&self) -> &'static str {
-        if self.accessor { "accessor" } else { "http" }
+        match self.kind {
+            EntryKind::Route => "http",
+            EntryKind::Accessor => "accessor",
+            EntryKind::Facet => "facet",
+        }
+    }
+
+    /// The pairs a route entry hands its root frame, to ship to a worker.
+    pub(crate) fn fields(&self) -> &[(String, String)] {
+        &self.fields
+    }
+
+    /// A copy with the declared header fields selected from the raw request (ADR-0161 D12). Only a route
+    /// entry that carries a request extracts; the copy never holds the raw map, so it travels no further.
+    pub(crate) fn extracted(&self, decl: &super::HttpDecl) -> Result<Self, super::request::Refusal> {
+        let fields = match (self.kind, &self.request) {
+            (EntryKind::Route, Some(r)) => super::request::extract(decl, &r.ceiling, &r.deny, &r.raw)?,
+            _ => self.fields.clone(),
+        };
+        Ok(Self { method: self.method.clone(), cost_account: self.cost_account.clone(), kind: self.kind, request: None, fields })
     }
 
     /// The request context the run's tree-wide collector holds: a route entry keeps the request's
-    /// header fields, an accessor entry none.
+    /// header fields, any other entry none.
     pub(crate) fn request_context(&self, headers: Vec<(String, String)>) -> RequestContext {
-        RequestContext::new(&self.method, if self.accessor { Vec::new() } else { headers })
+        RequestContext::new(&self.method, if self.kind == EntryKind::Route { headers } else { Vec::new() })
     }
 
     /// Bill `account` instead of the caller's own label.
@@ -88,6 +160,8 @@ pub(crate) struct FrameRules {
     pub grant: RedirectGrant,
     pub listed_origins: Vec<String>,
     pub declared_types: Vec<String>,
+    /// The request header names the record declares (lowercased).
+    pub request_headers: Vec<String>,
 }
 
 impl FrameRules {
@@ -173,7 +247,8 @@ pub(crate) struct HttpFrame {
 impl HttpFrame {
     /// The root frame: the entry's request.
     pub(crate) fn root(entry: &HttpEntry) -> Self {
-        Self { root: true, method: entry.method.clone(), ..Self::blank() }
+        let headers = if entry.kind == EntryKind::Route { entry.fields.clone() } else { Vec::new() };
+        Self { root: true, method: entry.method.clone(), headers, ..Self::blank() }
     }
 
     /// Any other frame: the kind's method.
@@ -262,6 +337,25 @@ impl HttpFrame {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         let name = name.to_ascii_lowercase();
         self.headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// `request.header`: a declared name reads the pair the root frame was handed, or none (every other
+    /// frame holds no pairs); any other name, and every name for a verb that is not an HTTP verb, is an
+    /// error naming the call and the declaration it needs, never a request value (ADR-0161 D6, D12).
+    pub(crate) fn call_header(&self, name: &str) -> Result<Option<String>, String> {
+        let call = self.spelling.call(HttpCall::RequestHeader);
+        let mut end = name.len().min(64);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let shown = &name[..end];
+        match &self.rules {
+            None => Err(format!("{call}('{shown}') is available only to a verb deployed with http=true that declares the header in request_headers")),
+            Some(r) if !r.request_headers.iter().any(|d| d.eq_ignore_ascii_case(name)) => {
+                Err(format!("{call}('{shown}') is available only to a verb that declares the header in request_headers"))
+            }
+            Some(_) => Ok(self.header(name).map(str::to_string)),
+        }
     }
 
     /// Keep the first refusal; a later one never replaces it.

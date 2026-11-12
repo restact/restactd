@@ -103,6 +103,10 @@ pub struct WireHttpEntry {
     /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub redirect_origins: Vec<String>,
+    /// The header field pairs the parent extracted for a route entry (ADR-0161 D12, D13). The worker
+    /// does not filter them again: the pin guarantees it runs the record the parent resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<(String, String)>,
 }
 
 /// The response a worker's root frame assembled, which the parent checks again against its own record
@@ -183,8 +187,22 @@ pub(crate) struct HttpRun {
 }
 
 impl HttpRun {
-    pub(crate) fn new(exec: &WasmtimeExecutor, route: &str, entry: &crate::http_verb::frame::HttpEntry) -> Result<Self, InvokeError> {
+    /// `may_execute` is the caller's execute decision: the declared fields are selected only for a caller
+    /// the verb admits and only when `required` matches the record's kind, so a `501` or `400` is never
+    /// answered where the run would answer `401`, `403` or `405`. The refusal comes from the parent,
+    /// before any worker runs.
+    pub(crate) fn new(
+        exec: &WasmtimeExecutor,
+        route: &str,
+        entry: &crate::http_verb::frame::HttpEntry,
+        required: Option<VerbKind>,
+        may_execute: bool,
+    ) -> Result<Self, InvokeError> {
         let pinned = deployment_pin(exec, route)?;
+        let entry = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
+            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl)?,
+            _ => entry.extracted(&crate::http_verb::HttpDecl::default())?,
+        };
         let rules = pinned.as_ref().and_then(|p| {
             let h = p.rec.http.as_ref()?;
             Some(crate::wasm_exec::record_frame_rules(VerbKind::from_str(&p.rec.kind), &p.rec.route, p.rec.produces.as_ref(), h))
@@ -198,6 +216,7 @@ impl HttpRun {
                 cost_account: None,
                 pin: pinned.map(|p| p.digest),
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
+                fields: entry.fields().to_vec(),
             },
             rules,
             produces,
@@ -1570,7 +1589,11 @@ impl Executor for ProcessExecutor {
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         let account = entry.cost_account(principal.label()).to_string();
-        let mut run = HttpRun::new(&self.inner, route, &entry)?;
+        let may_execute = self
+            .inner
+            .verb_policy(route)
+            .is_some_and(|p| p.allows(Action::Execute, principal, &crate::executors::ExecutorReaders(&self.inner)));
+        let mut run = HttpRun::new(&self.inner, route, &entry, required, may_execute)?;
         let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
         // The response is what the parent checked, never what the worker's reply claims.
         let a = run.answer.take().unwrap_or(WireHttp { status: 200, headers: Vec::new(), content_type: None });

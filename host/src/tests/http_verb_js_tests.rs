@@ -407,7 +407,7 @@ cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
     assert!(o.text.contains("request_headers") && !o.text.contains("leaked") && !o.text.contains("nope"), "[{be}] {}", o.text);
 });
 
-/// An error the script lets escape is a guest-raised `invalid-input`, which the host answers 422.
+// An error the script lets escape is a guest-raised `invalid-input`, which the host answers 422.
 cell!(an_escaped_request_header_error_answers_422_naming_the_declaration, |st, tok, be| {
     let route = http_action(&st, &tok, "&request_headers=x-a", "function handle(i){ request.header('x-b'); return {body: 'unreached'}; }").await;
     let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
@@ -415,7 +415,7 @@ cell!(an_escaped_request_header_error_answers_422_naming_the_declaration, |st, t
     assert!(o.text.contains("request_headers") && !o.text.contains("unreached") && !o.text.contains("nope"), "[{be}] {}", o.text);
 });
 
-/// A verb that is not an HTTP verb declares nothing: every name is the error, naming the call and `http=true`.
+// A verb that is not an HTTP verb declares nothing: every name is the error, naming the call and `http=true`.
 cell!(request_header_in_a_non_http_verb_names_the_call_and_http_true, |st, tok, be| {
     let src = "function invoke(i){ try { request.header('x-a'); } catch (e) { return String(e.message); } return 'no-error'; }";
     let route = deploy(&st, &tok, "action", "", src, "t15n").await;
@@ -424,7 +424,7 @@ cell!(request_header_in_a_non_http_verb_names_the_call_and_http_true, |st, tok, 
     assert!(!o.text.contains("alpha") && !o.text.contains("no-error"), "[{be}] {}", o.text);
 });
 
-/// The control for the composition and hook cells: the root frame of the route entry reads the value.
+// The control for the composition and hook cells: the root frame of the route entry reads the value.
 cell!(a_composed_child_declaring_the_same_name_reads_none_in_javascript, |st, tok, be| {
     let q = "&request_headers=x-a";
     let child_src = "function handle(i){ return {body: String(request.header('x-a'))}; } function invoke(i){ return String(request.header('x-a')); }";
@@ -438,7 +438,7 @@ cell!(a_composed_child_declaring_the_same_name_reads_none_in_javascript, |st, to
     assert!(tail.contains("null") && !tail.contains("alpha"), "[{be}] the composed child reads none: {}", o.text);
 });
 
-/// A hook that a write in an HTTP verb fires sees the synthetic request, never the triggering one.
+// A hook that a write in an HTTP verb fires sees the synthetic request, never the triggering one.
 cell!(a_lifecycle_hook_fired_by_an_http_verb_reads_none, |st, tok, be| {
     let root = uniq("t15h").replace('-', "");
     let log = format!("{root}log");

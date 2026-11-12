@@ -24,8 +24,9 @@ pub(crate) mod frame_tests;
 #[cfg(test)]
 mod release_gate_tests;
 
-// Un-gate with `request::extract` (T15).
-#[cfg(any())]
+pub(crate) mod request;
+
+#[cfg(test)]
 mod request_tests;
 
 // Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
@@ -126,12 +127,12 @@ pub(crate) struct EnvValues<'a> {
 #[derive(Debug)]
 pub(crate) struct HttpVerbsConfig {
     /// The ceiling: lowercased exact names a deployment may declare.
-    pub(crate) ceiling: Vec<String>,
+    pub(crate) ceiling: std::sync::Arc<Vec<String>>,
     /// Origins `redirects=listed-origins` may name, as the `url` crate serializes them.
     // Read by the edge's Location check (ADR-0161 D11).
     #[allow(dead_code)]
     pub(crate) redirect_origins: Vec<String>,
-    pub(crate) deny: BTreeSet<String>,
+    pub(crate) deny: std::sync::Arc<BTreeSet<String>>,
     pub(crate) webhooks: Option<WebhookConfig>,
 }
 
@@ -143,9 +144,9 @@ impl HttpVerbsConfig {
     #[cfg(test)]
     pub(crate) fn for_test(ceiling: &[&str], redirect_origins: &[&str], webhooks: bool) -> Self {
         Self {
-            ceiling: ceiling.iter().map(|s| s.to_string()).collect(),
+            ceiling: std::sync::Arc::new(ceiling.iter().map(|s| s.to_string()).collect()),
             redirect_origins: redirect_origins.iter().map(|s| s.to_string()).collect(),
-            deny: fixed_deny(&[]),
+            deny: std::sync::Arc::new(fixed_deny(&[])),
             webhooks: webhooks.then(WebhookConfig::default),
         }
     }
@@ -296,9 +297,9 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
         );
     }
     Ok(Some(HttpVerbsConfig {
-        ceiling,
+        ceiling: std::sync::Arc::new(ceiling),
         redirect_origins,
-        deny,
+        deny: std::sync::Arc::new(deny),
         webhooks: (webhook && v.secrets_mount).then(WebhookConfig::default),
     }))
 }

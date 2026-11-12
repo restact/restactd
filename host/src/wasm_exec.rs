@@ -3677,24 +3677,13 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 }
 
 /// `request` for every frame (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
-/// `invoke_http` root, else its kind's) and `header()` refuses every name.
+/// `invoke_http` root, else its kind's) and `header()` reads a declared name from the pairs the frame was handed.
 impl rest_act::plugin::request::Host for HostState {
     fn method(&mut self) -> String {
         self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
     }
     fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
-        // The name is the guest's, so the echo is bounded: the tree keeps each distinct detail.
-        let mut end = name.len().min(64);
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        let shown = &name[..end];
-        let call = self.http.as_ref().map_or(crate::http_verb::frame::Spelling::Component, |h| h.spelling())
-            .call(crate::http_verb::frame::HttpCall::RequestHeader);
-        Err(ie(
-            "invalid-input",
-            format!("{call}('{shown}') is available only to a verb that declares the header in request_headers"),
-        ))
+        self.http_frame().call_header(&name).map_err(|d| ie("invalid-input", d))
     }
 }
 
@@ -3763,6 +3752,7 @@ pub(crate) fn record_frame_rules(
         },
         listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
         declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
+        request_headers: h.request_headers.clone(),
     }
 }
 
@@ -5640,10 +5630,12 @@ impl WasmtimeExecutor {
         // One label for the span AND the duration metric, so a test of the span
         // pins the metric's value too.
         let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
+        let mut may_execute = false;
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
             if dv.policy.allows(Action::Execute, principal, readers_resolver) {
+                may_execute = true;
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
                 crate::telemetry::facade::record_policy_deny(
@@ -5692,6 +5684,23 @@ impl WasmtimeExecutor {
             record_outcome(&result);
             return result;
         }
+        // The declared header fields are selected only for a caller the verb's execute policy admits, so a
+        // refusal never tells another caller what a verb declares (ADR-0161 D12). The raw map goes no further.
+        let extracted;
+        let entry = match (entry, dv.http.as_ref()) {
+            (Some(e), Some(decl)) if may_execute => match e.extracted(decl) {
+                Ok(x) => {
+                    extracted = x;
+                    Some(&extracted)
+                }
+                Err(r) => {
+                    let result = Err(InvokeError::from(r));
+                    record_outcome(&result);
+                    return result;
+                }
+            },
+            (e, _) => e,
+        };
         // Authorization (execute) is enforced uniformly in invoke_core, so it
         // also covers every composed sub-invocation against this caller. The
         // root starts with the full capability grant; attenuation narrows it
@@ -6944,6 +6953,8 @@ mod http_mcp_tests;
 
 #[cfg(test)]
 mod http_request_tests;
+#[cfg(test)]
+mod http_entry_kind_tests;
 
 #[cfg(test)]
 mod js_tick_env_tests;

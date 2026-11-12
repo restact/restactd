@@ -242,7 +242,7 @@ async fn a_stored_name_outside_the_ceiling_is_501_naming_the_field_and_the_varia
         assert!(!r.text.contains("v-secret") && !r.text.contains("x-custom=["), "[{}] the verb did not run: {}", be.name, r.text);
         // Control: the same name on the ceiling is read.
         let mut cfg = switch_only();
-        cfg.ceiling.push("x-custom".to_string());
+        std::sync::Arc::make_mut(&mut cfg.ceiling).push("x-custom".to_string());
         let f = fix_with(be.store.clone(), cfg);
         f.plant(&route, "action", &["x-custom"], &[]);
         let r = call(&f, &route, "POST", &[("x-custom", b"v-ok")], &peek("x-custom")).await;
@@ -256,7 +256,7 @@ async fn a_stored_name_outside_the_ceiling_is_501_naming_the_field_and_the_varia
 async fn a_stored_cookie_is_501_and_the_detail_does_not_say_cookie() {
     for be in backends() {
         let f = fix_with(be.store.clone(), cfg_default());
-        let route = format!("{}/m:cookie", uniq("t15"));
+        let route = format!("{}/m:declared", uniq("t15"));
         f.plant(&route, "action", &["cookie"], &[]);
         let r = call(&f, &route, "POST", &[("cookie", b"session=s3cr3t")], &peek("cookie")).await;
         assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "[{}] {}", be.name, r.text);
@@ -271,8 +271,8 @@ async fn a_stored_cookie_is_501_and_the_detail_does_not_say_cookie() {
 async fn a_stored_oidc_token_header_is_501_and_the_verb_never_sees_the_token() {
     for be in backends() {
         let mut cfg = switch_only();
-        cfg.deny = crate::http_verb::fixed_deny(&[IdentityHeader { name: "X-Id-Token".into(), source: "RESTACT_OIDC_JWT_HEADER" }]);
-        cfg.ceiling.push("x-id-token".to_string());
+        cfg.deny = std::sync::Arc::new(crate::http_verb::fixed_deny(&[IdentityHeader { name: "X-Id-Token".into(), source: "RESTACT_OIDC_JWT_HEADER" }]));
+        std::sync::Arc::make_mut(&mut cfg.ceiling).push("x-id-token".to_string());
         let f = fix_with(be.store.clone(), cfg);
         let route = format!("{}/m:idtoken", uniq("t15"));
         f.plant(&route, "action", &["x-id-token"], &[]);

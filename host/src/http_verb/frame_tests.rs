@@ -50,9 +50,32 @@ fn an_accessor_entry_carries_the_data_plane_method_and_its_own_kind() {
 /// The worker rebuilds the entry from the wire's kind, so an accessor stays one under isolation.
 #[test]
 fn the_wire_kind_round_trips_to_the_entry_kind() {
-    assert!(HttpEntry::from_wire("PUT", "accessor").is_accessor());
-    assert!(!HttpEntry::from_wire("PUT", "http").is_accessor());
-    assert_eq!(HttpEntry::from_wire("PUT", "accessor").method(), "PUT");
+    assert!(HttpEntry::from_wire("PUT", "accessor", &[]).unwrap().is_accessor());
+    assert!(!HttpEntry::from_wire("PUT", "http", &[]).unwrap().is_accessor());
+    assert_eq!(HttpEntry::from_wire("PUT", "accessor", &[]).unwrap().method(), "PUT");
+    assert_eq!(HttpEntry::from_wire("GET", "facet", &[]).unwrap().kind(), EntryKind::Facet);
+}
+
+/// A kind the worker does not know is refused, never read as a route: a route entry is the only one that
+/// carries header fields, so the default must not be the permissive kind.
+#[test]
+fn an_unknown_wire_kind_is_refused() {
+    assert!(HttpEntry::from_wire("GET", "htp", &[]).is_err());
+}
+
+#[test]
+fn an_empty_wire_kind_is_refused() {
+    assert!(HttpEntry::from_wire("GET", "", &[]).is_err());
+}
+
+/// Only a route entry hands its fields to the frame: an accessor or facet entry reads none whatever the wire held.
+#[test]
+fn only_a_route_entry_keeps_the_pairs_it_was_sent() {
+    let pairs = vec![("x-a".to_string(), "v".to_string())];
+    for (kind, kept) in [("http", true), ("accessor", false), ("facet", false)] {
+        let e = HttpEntry::from_wire("POST", kind, &pairs).unwrap();
+        assert_eq!(e.fields().len(), usize::from(kept), "{kind}");
+    }
 }
 
 /// An accessor entry's request context holds none of the data-plane request's header fields.
@@ -113,7 +136,7 @@ fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
 #[test]
 fn a_setter_refusal_detail_names_the_callers_spelling() {
     use crate::http_verb::response::RedirectGrant;
-    let rules = || FrameRules { kind: VerbKind::Action, verb_name: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new() };
+    let rules = || FrameRules { kind: VerbKind::Action, verb_name: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new(), request_headers: Vec::new() };
     for (sp, [status, header, ctype, _]) in spellings() {
         let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[..3].to_vec()).collect();
 
