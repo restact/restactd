@@ -1037,3 +1037,19 @@ pub(crate) fn floor_cells_on(e: &Arc<WasmtimeExecutor>) -> (FloorRun, String) {
     ok(run_http(e, &w.route, &[publish(&w.topic, "note"), status(201), body("done")]));
     (dropped, w.topic)
 }
+
+/// A plain action composing an HTTP action that writes and then answers 409 sees `conflict`, and the
+/// child's write does not land when the root commits (ADR-0161 D15, D9).
+#[test]
+fn a_plain_root_composing_an_http_action_that_answers_409_sees_conflict_and_nothing_lands() {
+    let e = rig(false);
+    seed(&e, "mx/k", None);
+    put(&e, "mx/k", "act", VerbKind::Action, Some(decl()), &[]);
+    put(&e, "mx/r", "go", VerbKind::Action, None, &["mx/k:act"]);
+    let child_ops = serde_json::to_string(&[set("child-wrote"), status(409), body("taken")]).unwrap();
+    let out = run_plain(&e, "mx/r:go", &[compose("mx/k:act", &child_ops)]).expect("the root ran");
+    let text = String::from_utf8_lossy(&out).to_string();
+    assert!(text.starts_with("ERR:conflict:") && text.contains("409"), "the caller sees the table's code: {text}");
+    assert!(!text.contains("taken"), "the child's body is not passed up: {text}");
+    assert_eq!(value_of(&e, "mx/k"), None, "the child's write is discarded with its 409");
+}

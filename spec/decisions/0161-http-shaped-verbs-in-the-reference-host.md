@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [24, 25, 36, 44, 46, 50, 61, 87, 94, 125, 127, 137, 144, 147, 153, 158]
+amends: [24, 25, 36, 44, 46, 50, 61, 87, 94, 125, 127, 137, 144, 146, 147, 153, 158]
 summary: >-
   How the reference host implements HTTP verbs and webhook verification: strict switches, requires
   stamped from the record's shape, per-frame request and response state, an always-atomic HTTP frame

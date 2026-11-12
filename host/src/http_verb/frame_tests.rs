@@ -28,16 +28,41 @@ fn a_root_frame_sees_the_entrys_method_and_no_header_fields() {
 
 #[test]
 fn a_synthetic_frame_sees_the_kinds_method_and_no_header_fields() {
-    assert_eq!(HttpFrame::synthetic(VerbKind::Function, None).method(), "GET");
-    assert_eq!(HttpFrame::synthetic(VerbKind::Action, None).method(), "POST");
-    assert_eq!(HttpFrame::synthetic(VerbKind::Action, None).header("authorization"), None);
+    assert_eq!(HttpFrame::synthetic(VerbKind::Function).method(), "GET");
+    assert_eq!(HttpFrame::synthetic(VerbKind::Action).method(), "POST");
+    assert_eq!(HttpFrame::synthetic(VerbKind::Action).header("authorization"), None);
 }
 
+/// An accessor a data-plane request dispatched to is an entry of its own kind: the data-plane method, the
+/// root for the response, and no route request (ADR-0161 D8, D15).
 #[test]
-fn a_dispatched_accessors_data_plane_method_replaces_the_kinds() {
-    for m in ["PUT", "PATCH", "DELETE"] {
-        assert_eq!(HttpFrame::synthetic(VerbKind::Action, Some(m)).method(), m);
+fn an_accessor_entry_carries_the_data_plane_method_and_its_own_kind() {
+    for m in ["PUT", "PATCH", "DELETE", "POST", "GET"] {
+        let e = HttpEntry::accessor(m);
+        assert!(e.is_accessor(), "{m}");
+        assert_eq!(e.wire_kind(), "accessor");
+        assert_eq!(HttpFrame::root(&e).method(), m);
     }
+    assert!(!HttpEntry::new("POST").is_accessor());
+    assert_eq!(HttpEntry::new("POST").wire_kind(), "http");
+}
+
+/// The worker rebuilds the entry from the wire's kind, so an accessor stays one under isolation.
+#[test]
+fn the_wire_kind_round_trips_to_the_entry_kind() {
+    assert!(HttpEntry::from_wire("PUT", "accessor").is_accessor());
+    assert!(!HttpEntry::from_wire("PUT", "http").is_accessor());
+    assert_eq!(HttpEntry::from_wire("PUT", "accessor").method(), "PUT");
+}
+
+/// An accessor entry's request context holds none of the data-plane request's header fields.
+#[test]
+fn an_accessor_entrys_request_context_holds_no_header_fields() {
+    let sent = vec![("x-github-event".to_string(), "push".to_string())];
+    let route = HttpEntry::new("POST").request_context(sent.clone());
+    assert_eq!(route.header("x-github-event"), Some("push"), "control: a route entry keeps them");
+    let acc = HttpEntry::accessor("PUT").request_context(sent);
+    assert_eq!(acc.header("x-github-event"), None);
 }
 
 /// Negative: the thread-local request belongs to the tree-wide collectors only. A synthetic frame
@@ -45,7 +70,7 @@ fn a_dispatched_accessors_data_plane_method_replaces_the_kinds() {
 #[test]
 fn a_synthetic_frame_never_reads_the_thread_local_request() {
     let ctx = Arc::new(RequestContext::new("DELETE", vec![("x-secret".into(), "v".into())]));
-    let f = with_request(ctx, || HttpFrame::synthetic(VerbKind::Action, None));
+    let f = with_request(ctx, || HttpFrame::synthetic(VerbKind::Action));
     assert_eq!(f.method(), "POST");
     assert_eq!(f.header("x-secret"), None);
 }
@@ -93,7 +118,7 @@ fn a_setter_refusal_detail_names_the_callers_spelling() {
         let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[..3].to_vec()).collect();
 
         // No declaration: every setter is refused naming the declaration it needs.
-        let mut f = HttpFrame::synthetic(VerbKind::Action, None).with_spelling(sp);
+        let mut f = HttpFrame::synthetic(VerbKind::Action).with_spelling(sp);
         for (call, want) in [(f.call_set_status(201), status), (f.call_set_header("content-language", "en"), header), (f.call_set_content_type("text/csv"), ctype)] {
             let d = call.expect_err("a plain verb's setter is refused");
             assert!(d.contains(want) && d.contains("http=true"), "{sp:?}: {d}");
@@ -103,13 +128,13 @@ fn a_setter_refusal_detail_names_the_callers_spelling() {
         }
 
         // Declared, but the value is outside the rules.
-        let mut f = HttpFrame::synthetic(VerbKind::Action, None).with_rules(Some(rules())).with_spelling(sp);
+        let mut f = HttpFrame::synthetic(VerbKind::Action).with_rules(Some(rules())).with_spelling(sp);
         let d = f.call_set_status(99).expect_err("99 is outside the table");
         assert!(d.contains(status) && d.contains("99"), "{sp:?}: {d}");
         let d = f.call_set_header("x-foo", "1").expect_err("x-foo is not settable");
         assert!(d.contains(header) && d.contains("x-foo"), "{sp:?}: {d}");
         assert!(f.refusal().is_some_and(|r| r.contains(status)), "{sp:?}: the sticky detail is the first call's, spelled the same");
-        let d = HttpFrame::synthetic(VerbKind::Action, None).with_rules(Some(rules())).with_spelling(sp).call_set_content_type("text/x-undeclared").expect_err("undeclared type");
+        let d = HttpFrame::synthetic(VerbKind::Action).with_rules(Some(rules())).with_spelling(sp).call_set_content_type("text/x-undeclared").expect_err("undeclared type");
         assert!(d.contains(ctype), "{sp:?}: {d}");
     }
 }
@@ -179,7 +204,7 @@ fn a_root_frame_writes_its_content_type_through_the_request_context() {
 #[test]
 fn a_synthetic_frame_never_writes_the_content_type_channel() {
     let ctx = RequestContext::new("POST", vec![]);
-    let mut f = HttpFrame::synthetic(VerbKind::Action, None);
+    let mut f = HttpFrame::synthetic(VerbKind::Action);
     f.set_content_type("text/csv");
     f.finish_root(&ctx);
     assert_eq!(ctx.response_content_type(), None);

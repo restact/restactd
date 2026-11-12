@@ -20,11 +20,37 @@ use crate::wasm_exec::{InvokeError, VerbKind};
 pub(crate) struct HttpEntry {
     method: String,
     cost_account: Option<String>,
+    accessor: bool,
 }
 
 impl HttpEntry {
     pub(crate) fn new(method: &str) -> Self {
-        Self { method: method.to_string(), cost_account: None }
+        Self { method: method.to_string(), cost_account: None, accessor: false }
+    }
+
+    /// An accessor a data-plane request dispatched to: the request's own method, the root for the
+    /// response, and no route request, so it sees the synthetic request (ADR-0161 D8, D15).
+    pub(crate) fn accessor(method: &str) -> Self {
+        Self { accessor: true, ..Self::new(method) }
+    }
+
+    /// The entry a worker rebuilds from the wire's kind.
+    pub(crate) fn from_wire(method: &str, kind: &str) -> Self {
+        if kind == "accessor" { Self::accessor(method) } else { Self::new(method) }
+    }
+
+    pub(crate) fn is_accessor(&self) -> bool {
+        self.accessor
+    }
+
+    pub(crate) fn wire_kind(&self) -> &'static str {
+        if self.accessor { "accessor" } else { "http" }
+    }
+
+    /// The request context the run's tree-wide collector holds: a route entry keeps the request's
+    /// header fields, an accessor entry none.
+    pub(crate) fn request_context(&self, headers: Vec<(String, String)>) -> RequestContext {
+        RequestContext::new(&self.method, if self.accessor { Vec::new() } else { headers })
     }
 
     /// Bill `account` instead of the caller's own label.
@@ -150,13 +176,9 @@ impl HttpFrame {
         Self { root: true, method: entry.method.clone(), ..Self::blank() }
     }
 
-    /// Any other frame: the kind's method, or the accessor's data-plane method when one is passed.
-    pub(crate) fn synthetic(kind: VerbKind, accessor_method: Option<&str>) -> Self {
-        Self {
-            root: false,
-            method: accessor_method.unwrap_or_else(|| kind.method()).to_string(),
-            ..Self::blank()
-        }
+    /// Any other frame: the kind's method.
+    pub(crate) fn synthetic(kind: VerbKind) -> Self {
+        Self { root: false, method: kind.method().to_string(), ..Self::blank() }
     }
 
     fn blank() -> Self {
@@ -200,6 +222,20 @@ impl HttpFrame {
     /// events are dropped, while the body is still served (ADR-0161 D9).
     pub(crate) fn discards_commit(&self) -> bool {
         self.is_http() && self.status.is_some_and(|s| s >= 400)
+    }
+
+    /// The failure a frame that is not the entry's root answers with a status of 400 or more: the
+    /// draft's composition table maps the status to a code, and the header fields and content type
+    /// are dropped (ADR-0161 D15). The root keeps its status for the edge.
+    pub(crate) fn failed_outcome(&self) -> Option<InvokeError> {
+        let status = self.status.filter(|s| *s >= 400 && self.is_http() && !self.root)?;
+        let code = match status {
+            403 => "forbidden",
+            404 | 410 => "not-found",
+            409 => "conflict",
+            _ => "invalid-input",
+        };
+        Some(InvokeError::Guest { code: code.to_string(), message: format!("the verb answered {status}") })
     }
 
     pub(crate) fn set_marks(&mut self, marks: FrameMarks) {
