@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const VAR: &str = "RESTACT_MAX_INFLIGHT_RESPONSE_BYTES";
-const SEND_VAR: &str = "RESTACT_SEND_BUFFER_BYTES";
+pub(crate) const SEND_BUFFER_VAR: &str = "RESTACT_SEND_BUFFER_BYTES";
 const KIB: usize = 1024;
 
 /// 256 MiB, the same as the request-body budget.
@@ -211,7 +211,6 @@ pub(crate) fn parse(raw: Option<&str>) -> Result<Option<usize>, String> {
 }
 
 /// `RESTACT_SEND_BUFFER_BYTES`: unset is the default, `off` or `0` leaves the kernel to autotune.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_send_buffer(raw: Option<&str>) -> Result<Option<usize>, String> {
     let Some(raw) = raw else { return Ok(Some(DEFAULT_SEND_BUFFER)) };
     let v = raw.trim();
@@ -229,7 +228,7 @@ pub(crate) fn parse_send_buffer(raw: Option<&str>) -> Result<Option<usize>, Stri
         }
     }
     Err(format!(
-        "{SEND_VAR}='{}' is not `0`, `off` or a whole number of bytes from {SEND_BUFFER_MIN} to {SEND_BUFFER_MAX}; refusing to start",
+        "{SEND_BUFFER_VAR}='{}' is not `0`, `off` or a whole number of bytes from {SEND_BUFFER_MIN} to {SEND_BUFFER_MAX}; refusing to start",
         crate::egress::escape_field(raw)
     ))
 }

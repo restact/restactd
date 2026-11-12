@@ -176,11 +176,13 @@ elif mode == "slow":
 elif mode == "txq":
     # txq PORT : the largest send queue of a server-side socket on PORT, from /proc/net/tcp.
     best = 0
+    seen = False
     for f in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             rows = open(f).read().split("\n")[1:]
         except OSError:
             continue
+        seen = True
         for row in rows:
             p = row.split()
             if len(p) < 5:
@@ -188,7 +190,7 @@ elif mode == "txq":
             lport = int(p[1].split(":")[1], 16)
             if lport == port and p[3] == "01":
                 best = max(best, int(p[4].split(":")[0], 16))
-    print("TXQ", best)
+    print("TXQ", best if seen else "none")
 PYEOF
 
 DEPLOYED_JS=0
@@ -340,7 +342,10 @@ matrix() { # LABEL MODE [KEY=VAL...]
     readers 1 /v1/rb-blob 60
     sleep 2
     out="$(py txq)"
-    [ "${out#TXQ }" -le 131072 ] 2>/dev/null && ok "B2 the stalled reader's send queue is at most 131072 bytes ($out)" || bad "B2 the send queue is not bounded: $out"
+    if [ "$out" = "TXQ none" ]; then echo "  (skip) B2: no /proc/net/tcp on this platform"
+    elif [ "$(count_status 200)" != 1 ]; then bad "B2 the stalled reader did not get 200 ($(count_status 200))"
+    elif [ "${out#TXQ }" -lt 16384 ]; then bad "B2 the send queue never filled, so the bound proves nothing: $out"
+    else [ "${out#TXQ }" -le 131072 ] && ok "B2 the stalled reader's send queue is at most 131072 bytes ($out)" || bad "B2 the send queue is not bounded: $out"; fi
     stop_readers
   fi
 }
@@ -419,7 +424,8 @@ if [ "$SENDBUF" = 1 ]; then
     readers 1 /v1/rb-blob 30
     sleep 2
     out="$(py txq)"
-    [ "${out#TXQ }" -gt 262144 ] 2>/dev/null && ok "B6 send buffer off: the send queue exceeds 262144 bytes ($out)" || bad "B6 send buffer off: $out"
+    if [ "$out" = "TXQ none" ]; then echo "  (skip) B6 off: no /proc/net/tcp on this platform"
+    else [ "${out#TXQ }" -gt 262144 ] 2>/dev/null && ok "B6 send buffer off: the send queue exceeds 262144 bytes ($out)" || bad "B6 send buffer off: $out"; fi
     grep -q 'net.ipv4.tcp_wmem' "$LOG" && ok "B6 send buffer off: the boot warning names tcp_wmem" || bad "B6 send buffer off: no boot warning"
     stop_readers
   }

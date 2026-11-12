@@ -1,11 +1,13 @@
 //! The response budget through a real connection: the charge is released when hyper has written the last
 //! byte, not when the body is handed over.
 //!
-//! The listener is served with `axum::serve`. A 16 KiB send buffer on the listener (inherited by accepted
-//! sockets) and a 4 KiB receive buffer on the client keep the kernel's share of a response near 40 KiB, so
-//! hyper holds the rest of the body.
+//! The listener is served by the production accept loop. Its 16 KiB send buffer, set on each accepted socket,
+//! and a 4 KiB receive buffer on the client keep the kernel's share of a response near 40 KiB, so hyper holds
+//! the rest of the body; without the accept loop's call the socket autotunes to megabytes and the charge
+//! returns early.
 use crate::app_state::AppState;
 use crate::response_budget::ResponseBudget;
+use crate::server::listen::{serve_with_limits, ConnLimits, ConnStats, MAX_REQUEST_HEAD_BYTES};
 use socket2::{Domain, Socket, Type};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -23,19 +25,19 @@ fn state() -> Arc<AppState> {
     Arc::new(st)
 }
 
-/// Serve `st` on a loopback listener with a small send buffer; returns its address.
+/// Serve `st` through the accept loop with `send_buf` as its configured send buffer; returns its address.
 async fn serve(st: &Arc<AppState>, send_buf: usize) -> std::net::SocketAddr {
-    let sock = Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
-    sock.set_send_buffer_size(send_buf).expect("SO_SNDBUF");
-    sock.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().expect("addr").into()).expect("bind");
-    sock.listen(64).expect("listen");
-    sock.set_nonblocking(true).expect("nonblocking");
-    let listener = tokio::net::TcpListener::from_std(sock.into()).expect("tokio listener");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let app = crate::build_router(st.clone(), Vec::new());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
-    });
+    let limits = ConnLimits {
+        max_connections: None,
+        header_read: None,
+        send_stall: Some(Duration::from_secs(60)),
+        head_bytes: MAX_REQUEST_HEAD_BYTES,
+        send_buffer: Some(send_buf),
+    };
+    tokio::spawn(serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), std::future::pending()));
     addr
 }
 
@@ -124,5 +126,8 @@ async fn an_accepted_socket_reads_back_the_configured_send_buffer() {
     let (stream, _) = listener.accept().await.expect("accept");
     crate::server::serve::apply_send_buffer(&stream, Some(65_536)).expect("set SO_SNDBUF");
     let got = socket2::SockRef::from(&stream).send_buffer_size().expect("read back");
-    assert!(got >= 65_536, "the kernel reports at least the requested size (Linux doubles it): {got}");
+    // Exact, not a floor: loopback autotunes an accepted socket far above 64 KiB before accept returns, so a
+    // lower bound passes with the call removed.
+    let want = if cfg!(target_os = "linux") { 2 * 65_536 } else { 65_536 };
+    assert_eq!(got, want, "the kernel's value for the configured request (Linux doubles it)");
 }

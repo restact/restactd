@@ -265,3 +265,28 @@ async fn u10c_tokios_lag_and_expired_references_are_one_lag() {
     assert_eq!(*n as usize + tail.len(), 300);
     assert!(tail.windows(2).all(|w| w[1] == w[0] + 1) && tail.last().copied() == Some(last), "{tail:?}");
 }
+
+/// U10d. The same scenario through `recv()`, the path every SSE stream takes.
+/// Kills: a `recv` that returns tokio's own count as a `Lagged` of its own instead of owing it.
+#[tokio::test]
+async fn u10d_recv_coalesces_tokios_lag_and_expired_references_into_one_lag() {
+    let bus = bus();
+    let mut rx = bus.subscribe("a", 0).1;
+    let small = "x".repeat(KIB);
+    let mut last = 0;
+    for _ in 0..300 {
+        last = bus.publish("a", "say", &small).seq;
+    }
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("no wait");
+    let Err(RecvError::Lagged(n)) = first else { panic!("a lagging reader's first item is a Lagged: {first:?}") };
+    let mut tail = Vec::new();
+    while let Ok(item) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+        match item {
+            Ok(ev) => tail.push(ev.seq),
+            Err(e) => panic!("exactly one Lagged, coalesced: {e:?}"),
+        }
+    }
+    assert!(n > 44, "the lag includes tokio's 44 overwritten slots and the expired references: {n}");
+    assert_eq!(n as usize + tail.len(), 300);
+    assert!(tail.windows(2).all(|w| w[1] == w[0] + 1) && tail.last().copied() == Some(last), "{tail:?}");
+}

@@ -3,6 +3,7 @@
 //! open-file plan that backs the cap, and the two-loop shutdown contract. axum's own loop reaches
 //! none of hyper's connection options, so this one builds the HTTP/1 connection itself (ADR-0166).
 
+use crate::response_budget::SEND_BUFFER_VAR;
 use crate::telemetry::facade::TARGET_BOOT;
 use axum::Router;
 use hyper::server::conn::http1;
@@ -42,7 +43,6 @@ const REFUSAL_LOG_SECS: u64 = 10;
 const MAX_CONNECTIONS_VAR: &str = "RESTACT_MAX_CONNECTIONS";
 const HEADER_VAR: &str = "RESTACT_HEADER_READ_TIMEOUT_MS";
 const SEND_VAR: &str = "RESTACT_SEND_TIMEOUT_MS";
-const SNDBUF_VAR: &str = "RESTACT_SEND_BUFFER_BYTES";
 
 // ------------------------------------------------------------------ parsing
 
@@ -238,7 +238,7 @@ pub(crate) fn limits_from_env(
     let configured = parse_max_connections(raw_env(MAX_CONNECTIONS_VAR).as_deref())?;
     let header_read = parse_deadline_ms(HEADER_VAR, raw_env(HEADER_VAR).as_deref(), DEFAULT_HEADER_READ_TIMEOUT_MS)?;
     let send_stall = parse_deadline_ms(SEND_VAR, raw_env(SEND_VAR).as_deref(), DEFAULT_SEND_TIMEOUT_MS)?;
-    let send_buffer = crate::response_budget::parse_send_buffer(raw_env(SNDBUF_VAR).as_deref())?;
+    let send_buffer = crate::response_budget::parse_send_buffer(raw_env(SEND_BUFFER_VAR).as_deref())?;
 
     let mut infos = Vec::new();
     let mut warnings = Vec::new();
@@ -285,7 +285,7 @@ pub(crate) fn limits_from_env(
         None => {
             infos.push("send buffer: kernel default (autotuning)".to_string());
             warnings.push(format!(
-                "warning: {SNDBUF_VAR} is off; each connection's kernel send queue is bounded only by net.ipv4.tcp_wmem"
+                "warning: {SEND_BUFFER_VAR} is off; each connection's kernel send queue is bounded only by net.ipv4.tcp_wmem"
             ));
         }
     }
@@ -314,14 +314,15 @@ pub(crate) fn limits_from_env(
 /// Sets `SO_SNDBUF` on an unconnected socket and reads it back, so a platform that cannot set it fails once at
 /// boot. Returns the kernel's value and a warning when it is lower than asked (Linux doubles the request and
 /// clamps it to `net.core.wmem_max` silently).
-fn probe_send_buffer(want: usize) -> Result<(usize, Option<String>), String> {
-    let fatal = |e: io::Error| format!("{SNDBUF_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start");
+pub(crate) fn probe_send_buffer(want: usize) -> Result<(usize, Option<String>), String> {
+    let fatal = |e: io::Error| format!("{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start");
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(fatal)?;
     sock.set_send_buffer_size(want).map_err(fatal)?;
     let got = sock.send_buffer_size().map_err(fatal)?;
-    let expect = if cfg!(target_os = "linux") { want.saturating_mul(2) } else { want };
+    // Linux doubles the request but clamps the stored value to i32::MAX / 2 before doubling (ADR-0169).
+    let expect = if cfg!(target_os = "linux") { want.min(i32::MAX as usize / 2) * 2 } else { want };
     let warning = (got < expect).then(|| {
-        format!("warning: the kernel reports a send buffer of {got} bytes for {SNDBUF_VAR}={want}, below the {expect} expected; net.core.wmem_max may cap it")
+        format!("warning: the kernel reports a send buffer of {got} bytes for {SEND_BUFFER_VAR}={want}, below the {expect} expected; net.core.wmem_max may cap it")
     });
     Ok((got, warning))
 }
@@ -385,7 +386,6 @@ pub(crate) struct ConnStats {
     finished: AtomicBool,
     refusals: RefusalLog,
     /// Connections reset because the send buffer could not be set, throttled apart from the cap's refusals.
-    send_buffer_failed: AtomicUsize,
     send_buffer_refusals: RefusalLog,
 }
 
@@ -586,11 +586,10 @@ pub(crate) async fn serve_with_limits(
         if let Err(e) = apply_send_buffer(&stream, limits.send_buffer) {
             let _ = stream.set_zero_linger();
             drop(stream);
-            stats.send_buffer_failed.fetch_add(1, Ordering::AcqRel);
             if let Some(n) = stats.send_buffer_refusals.note_now() {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_CONNECTIONS,
-                    "warning: could not set {SNDBUF_VAR} on an accepted connection ({e}): refused {n} connection(s) since the last report"
+                    "warning: could not set {SEND_BUFFER_VAR} on an accepted connection ({e}): refused {n} connection(s) since the last report"
                 );
             }
             continue;
