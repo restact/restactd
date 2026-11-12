@@ -105,6 +105,12 @@ grep -q "^FAIL - commit='NOTHEX1' is not 7 lowercase hex" "$tmp/out" && ok "a ni
 tn6="$(mk nightlydev 0.1.0-nightly.20261112 none dev)"
 c="$(rc "$tn6" --flavour slim)"
 grep -q '^FAIL - version token' "$tmp/out" && ok "a nightly binary reporting dev fails the version-token check (only *-dev tarballs report dev)" || bad "a nightly binary reporting dev must fail the version-token check"
+# Only the exact nightly shape (D = 8 digits, N >= 1 without a leading zero) has the crate-version token; anything else expects the full version.
+for badn in 0.0.0-nightly.garbage 0.0.0-nightly.2026111 0.0.0-nightly.20261112.0 0.0.0-nightly.20261112.01 0.0.0-nightly.20261112x 0.0-nightly.20261112; do
+  tg="$(mk "bad$badn" "$badn" none 0.0.0)"
+  c="$(rc "$tg" --flavour slim)"
+  grep -q '^FAIL - version token' "$tmp/out" && ok "[$badn] is not a nightly: a binary printing 0.0.0 fails the version token" || bad "[$badn] must not be treated as a nightly (the token must equal the full version): $(grep -i 'version token' "$tmp/out" | head -2)"
+done
 # the existing shapes keep their token: a final version is itself, a -dev version reports dev
 td="$(mk devtar 0.1.0-dev none dev abc123f)"
 c="$(rc "$td" --flavour slim)"

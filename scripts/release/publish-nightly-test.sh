@@ -146,8 +146,10 @@ setlist() { # setlist ITEM... : ITEM is TAG, TAG:np (not a prerelease) or TAG:dr
   done
   printf '[%s]\n' "$out" > "$ST/list.json"
 }
+TOKEN_VAL=ghs_T1445distinctiveTokenValue
+PNENV=()   # extra NAME=value pairs for the next pn call (the workflow exports TAG, VERSION and SHA beside the flags)
 pn() { # pn ARGS... : run the script from a neutral directory with the stub gh first on PATH; sets OUT ERR RC
-  OUT="$(cd "$TMP/cwd" && PATH="$TMP/bin:$PATH" STATE="$ST" GH_TOKEN=t GH_REPO=acme/widgets "$S" "$@" 2>"$TMP/err")"; RC=$?
+  OUT="$(cd "$TMP/cwd" && env ${PNENV[@]+"${PNENV[@]}"} PATH="$TMP/bin:$PATH" STATE="$ST" GH_TOKEN="$TOKEN_VAL" GH_REPO=acme/widgets "$S" "$@" 2>"$TMP/err")"; RC=$?
   ERR="$(cat "$TMP/err")"
 }
 std() { # std [TAG] [VERSION] [SHA] : the default arguments for the current case
@@ -199,6 +201,27 @@ if [ "$RC" -ne 0 ] && [ "$(nwrites)" -eq 0 ] && printf '%s' "$ERR" | grep -q 'GH
 newcase; mapfile -t A < <(std)
 OUT="$(cd "$TMP/cwd" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" STATE="$ST" GH_REPO=acme/widgets "$S" "${A[@]}" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"
 if [ "$RC" -ne 0 ] && [ "$(nwrites)" -eq 0 ] && printf '%s' "$ERR" | grep -q 'GH_TOKEN'; then ok "a missing GH_TOKEN is refused, naming it, with no write"; else bad "a missing GH_TOKEN is refused" "rc=$RC stderr=[$ERR] writes=$(nwrites)"; fi
+
+# ---- the workflow's environment ------------------------------------------------------------------------
+# The workflow step exports TAG, VERSION and SHA and passes the same values as flags: the script must parse flags only.
+newcase; PNENV=("TAG=nightly-$TODAY" "VERSION=0.0.0-nightly.$TODAY" "SHA=$GOODSHA"); runstd; PNENV=()
+if [ "$RC" -eq 0 ] && grep -qE '^release create ' "$ST/calls"; then ok "TAG, VERSION and SHA exported beside the same flags do not make the flags a repeat (exit 0, release created)"
+else bad "TAG, VERSION and SHA exported beside the same flags must still publish" "rc=$RC stderr=[$ERR]"; fi
+newcase; PNENV=("TAG=nightly-20200101" "VERSION=9.9.9" "SHA=$OTHERSHA"); runstd; PNENV=()
+if [ "$RC" -eq 0 ] && grep -qE "^release create nightly-$TODAY( |\$)" "$ST/calls" && grep -q "sha=$GOODSHA" "$ST/calls" && ! grep -q "$OTHERSHA\|nightly-20200101" "$ST/calls"; then ok "exported TAG, VERSION and SHA that differ from the flags are ignored: the flags win"
+else bad "exported TAG/VERSION/SHA must be ignored in favour of the flags" "rc=$RC stderr=[$ERR] calls=[$(tr '\n' ';' < "$ST/calls")]"; fi
+for miss in --tag --version --sha; do
+  newcase; mapfile -t A < <(std); B=(); skip=0
+  for ((i = 0; i < ${#A[@]}; i++)); do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    if [ "${A[$i]}" = "$miss" ]; then skip=1; continue; fi
+    B+=("${A[$i]}")
+  done
+  # only the omitted flag's variable is exported, so a read from the environment is the one thing that could satisfy it
+  case "$miss" in --tag) PNENV=("TAG=nightly-$TODAY") ;; --version) PNENV=("VERSION=0.0.0-nightly.$TODAY") ;; --sha) PNENV=("SHA=$GOODSHA") ;; esac
+  pn "${B[@]}" --today "$TODAY"; PNENV=()
+  if [ "$RC" -eq 2 ] && [ "$(nwrites)" -eq 0 ]; then ok "a call without $miss is a usage error even when the variable is exported"; else bad "a call without $miss is a usage error even when the variable is exported" "rc=$RC stderr=[$ERR] writes=$(nwrites)"; fi
+done
 
 # ---- validation before any write ------------------------------------------------------------------
 # A bad TAG, each with a version and asset set that agree with it, so only the tag shape is wrong.
@@ -322,9 +345,13 @@ if grep -E '^release list ' "$ST/calls" | grep -q -- '--limit 1000' && grep -E '
 else bad "the prune lists releases with --limit 1000 and tagName, isPrerelease, isDraft" "$(grep '^release list' "$ST/calls")"; fi
 if [ "$(lineno '^release create')" -lt "$(lineno '^release list')" ] 2>/dev/null; then ok "the prune runs after the create"; else bad "the prune runs after the create"; fi
 # The number-suffixed tag is the same call shape.
-newcase "0.0.0-nightly.$TODAY.2"; runstd 2>/dev/null; pn --tag "nightly-$TODAY.2" --version "0.0.0-nightly.$TODAY.2" --sha "$GOODSHA" --assets "$ASSETS" --today "$TODAY"
+newcase "0.0.0-nightly.$TODAY.2"; pn --tag "nightly-$TODAY.2" --version "0.0.0-nightly.$TODAY.2" --sha "$GOODSHA" --assets "$ASSETS" --today "$TODAY"
 check_create "nightly-$TODAY.2" "0.0.0-nightly.$TODAY.2"
-if [ "$RC" -eq 0 ] && [ -z "$CREATE_WHY" ] || { [ "$RC" -eq 0 ] && [ "$(grep -c '^release create' "$ST/calls")" -ge 1 ]; }; then ok "a numbered nightly (.2) publishes"; else bad "a numbered nightly (.2) publishes" "rc=$RC err=[$ERR] why=$CREATE_WHY"; fi
+if [ "$RC" -eq 0 ] && [ -z "$CREATE_WHY" ]; then ok "a numbered nightly (.2) publishes"; else bad "a numbered nightly (.2) publishes" "rc=$RC err=[$ERR] why=$CREATE_WHY"; fi
+
+# A --keep-days that date cannot use fails before the first write, not after the release is published.
+newcase; runstd --keep-days 99999999999999
+if [ "$RC" -ne 0 ] && [ "$(nwrites)" -eq 0 ]; then ok "an unusable --keep-days fails with no write call"; else bad "an unusable --keep-days must fail before any write" "rc=$RC stderr=[$ERR] writes=$(nwrites) [$(writes | tr '\n' ';')]"; fi
 
 # ---- the tag ref -----------------------------------------------------------------------------------
 newcase; echo "sha:$GOODSHA" > "$ST/tag"; runstd
@@ -413,7 +440,7 @@ if ! grep -qE "^release delete $TAG( |\$)" "$ST/calls"; then ok "the tag just pu
 # The draft cleanup is not a prune: a prune delete carries --cleanup-tag, the draft delete does not (checked above), and the
 # token never reaches stdout or stderr.
 newcase; echo "sha:$GOODSHA" > "$ST/tag"; runstd
-if ! printf '%s%s' "$OUT" "$ERR" | grep -q 'GH_TOKEN'; then ok "the token variable is not echoed"; else bad "the token variable is echoed" "$OUT $ERR"; fi
+if [ "$RC" -eq 0 ] && ! printf '%s%s' "$OUT" "$ERR" | grep -qF "$TOKEN_VAL" && ! grep -qF "$TOKEN_VAL" "$ST/calls"; then ok "the token value reaches neither stdout, stderr nor a gh argument"; else bad "the token value leaked, or the run failed" "rc=$RC $OUT $ERR"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

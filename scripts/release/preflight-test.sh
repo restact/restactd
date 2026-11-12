@@ -267,9 +267,14 @@ printf 'interface request {}\n' > "$N/wit/http.wit"
 printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\n' > "$N/host/src/http_verb/mod.rs"
 ( cd "$N" && git add -A && "${GIT_T[@]}" commit -qm wit && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 expect_nightly "nightly: the tag-only release gate is not run" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
-# A candidate or -dev workspace version is not an error either: no exact-version rule applies.
+# No exact-version rule applies, so a plain 0.0.0 workspace is fine. A workspace prerelease or -dev version is refused here, early:
+# publish-nightly.sh accepts only X.Y.Z-nightly.<suffix>, so a build of 0.1.0-rc.1-nightly.D would die after the whole build.
 N="$(fx_repo "$TMP" r-ws 0.0.0 missing)"
 expect_nightly "nightly: a 0.0.0 workspace gives 0.0.0-nightly.D" "$N" "0.0.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
+for wsv in 0.1.0-rc.1 0.1.0-dev 0.1.0-beta; do
+  N="$(fx_repo "$TMP" "r-ws-$wsv" "$wsv" missing)"
+  expect_refused "nightly: a $wsv workspace is refused (only a plain X.Y.Z base can be published)" "$N" "$wsv|X\\.Y\\.Z|plain" --nightly --ref $MAIN --date $D
+done
 # Stdout stays empty on every failure (a half-written GITHUB_OUTPUT must not be possible).
 N="$(fx_repo "$TMP" r-nomain 0.1.0 rc-empty)"
 ( cd "$N" && git update-ref -d refs/remotes/origin/main ) >/dev/null 2>&1
