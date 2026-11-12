@@ -16,7 +16,8 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
-pays no storage. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -218,16 +219,18 @@ Several of the draft's rules meet the engine as it stands:
 - **D8 — Per-frame state with explicit provenance.**
   - **The frame state.** `HostState` gains `http: Option<HttpFrame>`. It holds the request the frame
     sees and its response state: status, header fields, content type and the first refusal.
-  - **The entry.** Only the `:verb` arm of `lib.rs` builds an `HttpEntry`, from the method, the raw
-    `HeaderMap`, the verified mark and the cost account. It passes the entry by value to a new
-    `Executor::invoke_http`.
+  - **The entry.** An `HttpEntry` has one of three kinds. The `:verb` arm of `lib.rs` builds a route
+    entry from the method, the raw `HeaderMap`, the verified mark and the cost account. Accessor dispatch
+    builds an accessor entry and the MCP facet a facet entry; both carry the method and no request header
+    fields. The entry passes by value to a new `Executor::invoke_http`. *(Amended 2026-11-12.)*
   - **One path.** `invoke_http` is `invoke_core` plus the entry and the extraction of the outcome,
     on all three executors. The cost account parameterizes the existing tenant quota check and
     debit, never a second quota path.
   - **Who sees the request.** The explicit entry sets the root frame's request for every verb kind,
     in place of reading the thread-local when the call stack is empty. Every other frame, including
     a hook started inside the call, sees the synthetic request: no header fields, and `GET` or
-    `POST` by kind, or the data-plane method for a dispatched accessor. The `request.rs`
+    `POST` by kind, or the data-plane method for a dispatched accessor. An accessor or facet entry is
+    itself a root, so its frame sees that synthetic request. The `request.rs`
     thread-local stays only for the collectors that span the tree (the read set, the `produces`
     the root ran).
   - **One content-type channel.** `HttpFrame` holds an HTTP verb's response state.
@@ -327,7 +330,8 @@ Several of the draft's rules meet the engine as it stands:
     declared name outside the ceiling or on the deny gives `501`, its detail naming the field and
     `RESTACT_VERB_HTTP_REQUEST_HEADERS` (except for a denied field); a value with a byte other than
     visible ASCII, space or tab gives `400`; a field on more than one line gives `400` unless it is
-    a known list field (`accept`, `accept-language`); each value is trimmed.
+    a known list field (`accept`, `accept-language`); each value is trimmed. It runs after the execute check and the
+    method/kind check, so a refusal never discloses a declaration. *(Amended 2026-11-12.)*
   - **At boot.** The host logs an info line with the effective ceiling, and a `warning:` line for
     each stored verb whose declared names fall outside it, naming the verb and the missing field,
     since that verb will answer `501`.
@@ -392,9 +396,12 @@ Several of the draft's rules meet the engine as it stands:
   - **Accessors.** Accessor dispatch passes the real method into the synthetic request. It returns
     the verb's status and header fields as the data-plane response, under the accessor subset of the
     status table.
-  - **The MCP facet.** It builds no `HttpEntry`, so an HTTP verb never sees the MCP request's own
-    header fields. Its result carries `_meta["restact/http-response"]`. A status of 400 or more is a
-    tool error that opens with the draft's sentence and carries no structured content.
+  - **The MCP facet.** It builds an `HttpEntry` of the facet kind, which carries no request header
+    fields, so an HTTP verb never sees the MCP request's own. Its result carries `structuredContent`
+    `{status, location?, body?}` at every status and `_meta["restact/http-response"]`. A status of 400 or
+    more is a tool error that opens with the draft's sentence. A body that is not valid UTF-8 has no `body`
+    member and rides base64 in a second content item (image, audio, or an embedded resource at the route's
+    URI), as the draft says. *(Amended 2026-11-12.)*
   - **Native verbs.** A native verb is never an HTTP verb; an embedder that needs its own statuses
     or header fields uses a custom route (ADR-0052). `NativeCtx::compose` goes through
     `invoke_core`, so D7's refusal, the entry gate (D18) and this table apply to a native caller as
@@ -707,8 +714,10 @@ Several of the draft's rules meet the engine as it stands:
     with no grants reports `plugin-identity`); `interfaces` lists `request` and `response` for every
     HTTP verb. An author needing another combination builds against the smallest of the four that
     includes it; the component imports only what it uses, so its descriptor stays exact.
-  - **OpenAPI.** Each operation lists the statuses its kind and grant admit, and the declared fields
-    as header parameters.
+  - **OpenAPI.** Each operation lists the statuses its kind and grant admit, narrowed by an accessor's
+    name as `response::check_status` does (`201` for `:create` only, `204` for the writers only), and the
+    declared fields as header parameters, except `Accept`, `Content-Type` and `Authorization`, which
+    OpenAPI 3.1 ignores. `302` and `303` carry a `Location` response header. *(Amended 2026-11-12.)*
 
 ## Alternatives considered
 
@@ -940,6 +949,10 @@ Several of the draft's rules meet the engine as it stands:
   slot and the MAC permits are per node, so N nodes admit N times the cap. PostgreSQL's per-owner
   count can overshoot between its 10-second refreshes. Nodes need NTP. `docs/configuration.md` has a
   row; a follow-up adds a discovery hash so a mismatch shows.
+- **A default name on the identity deny.** When an operator names one of the 14 default ceiling fields as
+  an identity header, `service.httpVerbs.requestHeaders` leaves it out (D12), so diffing the advert against the
+  published defaults shows it, though both deploy refusals give the same detail. It needs an unusual
+  configuration, and the boot warning states it.
 - **Whose error it is, in the bridge.** A `400` that axum or hyper answers itself, with no
   problem body, to a request for a verb that declares `text/plain` passes the bridge's test and is
   shown as the verb's own.
