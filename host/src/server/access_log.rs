@@ -69,9 +69,15 @@ pub(crate) fn body_incomplete(method: &str, path: &str, subject: &str, actor: Op
     if access_log_enabled() {
         let path = crate::egress::escape_field(path);
         let subject = crate::egress::escape_field(subject);
+        let actor_field = actor.map(crate::egress::escape_field).unwrap_or_default();
         let actor = actor.map(|a| format!(" actor={}", crate::egress::escape_field(a))).unwrap_or_default();
         tracing::info!(
             target: telemetry::facade::TARGET_ACCESS,
+            method = %method,
+            path = %path,
+            subject = %subject,
+            actor = %actor_field,
+            held = held,
             "access body-incomplete method={method} path={path} subject={subject}{actor} held={held}"
         );
     }

@@ -207,6 +207,10 @@ fn cases(key: &OidcKey) -> Vec<(&'static str, HeaderMap)> {
         ("oidc delegated audience", bearer(&key.token_with("alice", json!({"aud": crate::auth::DELEGATED_AUD})))),
         ("oidc reserved prefix", bearer(&key.token("agent:x"))),
         ("oidc colon", bearer(&key.token("a:b"))),
+        ("oidc no subject", bearer(&key.token_with("alice", json!({"sub": null})))),
+        ("delegated, no act", bearer(&hs(json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "grant": "g-none", "exp": FAR})))),
+        ("delegated, no grant claim", bearer(&hs(json!({"sub": "alice", "aud": crate::auth::DELEGATED_AUD, "act": {"sub": "client:abc"}, "exp": FAR})))),
+        ("delegated, no subject", bearer(&hs(json!({"aud": crate::auth::DELEGATED_AUD, "act": {"sub": "client:abc"}, "grant": "g-none", "exp": FAR})))),
     ]
 }
 
@@ -219,7 +223,7 @@ fn is_delegated_without_grant_check(st: &AppState, h: &HeaderMap) -> bool {
         && !trusted_wins
         && crate::edge_auth::bearer_token(h)
             .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix()))
-            .is_some_and(|c| c.sub.is_some_and(|s| s != "anonymous") && c.act_sub.is_some())
+            .is_some_and(|c| c.sub.is_some_and(|s| s != "anonymous") && c.act_sub.is_some() && c.grant.is_some())
 }
 
 /// Never more generous than the chain: a subject only where the chain authenticates that same
@@ -281,7 +285,7 @@ async fn k10_the_classifier_never_outranks_the_chain() {
 fn p1_the_classifier_functions_never_touch_the_chain_or_log() {
     let src = include_str!("../edge_auth.rs");
     let lines: Vec<&str> = src.lines().collect();
-    let forbidden = ["authenticate_request", "authenticate_in_span", "reserve_subject", "record_auth", "tracing::", ".store"];
+    let forbidden = ["authenticate_request", "authenticate_in_span", "reserve_subject", "record_auth", "tracing::", ".store", ".verify("];
     let mut found = 0;
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
@@ -302,4 +306,25 @@ fn p1_the_classifier_functions_never_touch_the_chain_or_log() {
         }
     }
     assert!(found >= 1, "edge_auth.rs defines no `fn budget_class*`");
+}
+
+/// A delegated token the chain accepts (a live grant) classifies as the chain's principal: the grantor
+/// as subject and the client as actor, field for field.
+#[tokio::test(flavor = "multi_thread")]
+async fn k11_a_delegated_token_the_chain_accepts_classifies_as_the_same_subject_and_actor() {
+    use crate::tests::grants_exchange_tests::{xchg, ACCESS_TYPE};
+    use crate::tests::grants_tests::{create, state_on};
+    let st = state_on(Arc::new(MemStore::new()));
+    let g = create(&st, &token("ops"), "bob", json!({"read_only": true})).await;
+    let id = g["id"].as_str().expect("grant id").to_string();
+    let x = xchg(&st, &id, &token("bob"), ACCESS_TYPE).await;
+    assert_eq!(x.status, axum::http::StatusCode::OK, "exchange: {}", x.text);
+    let h = bearer(x.json["access_token"].as_str().expect("access_token"));
+    let (chain, class) = crate::with_delegation_recognised(true, async {
+        (crate::authenticate_request_inner(&st, &h).await, crate::edge_auth::budget_class(&st, &h).await)
+    })
+    .await;
+    let (p, _, deleg) = chain.unwrap_or_else(|_| panic!("the chain accepts the token"));
+    let deleg = deleg.expect("a delegation");
+    assert_eq!(who(&class), Some((p.subject.expect("subject"), Some(deleg.actor))));
 }

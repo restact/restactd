@@ -12,6 +12,8 @@ pub(crate) mod body_share_http_tests;
 #[cfg(test)]
 pub(crate) mod inflight_share_tests;
 #[cfg(test)]
+pub(crate) mod oidc_refresh_tests;
+#[cfg(test)]
 pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;

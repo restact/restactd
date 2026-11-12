@@ -378,8 +378,15 @@ pub(crate) async fn budget_class(state: &AppState, headers: &HeaderMap) -> Optio
         if let Some(token) = verifier.extract_bearer(headers) {
             let verifier = verifier.clone();
             let now = store::now_unix();
+            let for_refresh = verifier.clone();
+            let tok = token.clone();
             match tokio::task::spawn_blocking(move || verifier.verify_cached(&token, now)).await {
                 Ok(Ok(p)) => return budget_class_subject(state, p, "oidc"),
+                Ok(Err(crate::oidc::OidcError::UnknownKid)) => {
+                    // This request stays anonymous; the next one finds the key.
+                    for_refresh.refresh_detached(&tok, now);
+                    return None;
+                }
                 Ok(Err(e)) if !e.is_benign_fallthrough() => return None,
                 Ok(Err(_)) => {}
                 Err(_) => return None,

@@ -21,12 +21,18 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
             _ => {
                 let store = state.store.clone();
                 let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let flag = done.clone();
+                // Set on drop, so a ping that panics still frees the slot for the next probe.
+                struct Finished(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Finished {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let flag = Finished(done.clone());
                 let fresh = async move {
                     let ran = tokio::task::spawn_blocking(move || {
-                        let r = store.ping();
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        r
+                        let _finished = flag;
+                        store.ping()
                     })
                     .await;
                     match ran {

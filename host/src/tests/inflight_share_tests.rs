@@ -398,6 +398,7 @@ struct PingStore {
     calls: AtomicUsize,
     active: AtomicUsize,
     max_active: AtomicUsize,
+    panic_in_ping: std::sync::atomic::AtomicBool,
     open: Mutex<bool>,
     cv: Condvar,
 }
@@ -409,6 +410,7 @@ impl PingStore {
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
+            panic_in_ping: std::sync::atomic::AtomicBool::new(false),
             open: Mutex::new(false),
             cv: Condvar::new(),
         })
@@ -419,6 +421,9 @@ impl PingStore {
     }
     fn block_in_ping(&self) -> io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.panic_in_ping.load(Ordering::SeqCst) {
+            panic!("ping panic");
+        }
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(now, Ordering::SeqCst);
         let g = self.open.lock().unwrap();
@@ -601,4 +606,18 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
     assert_slot_quota(&r, "OPTIONS with CORS off");
     gate.release_all();
     finish(held, "held").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn n12_a_ping_that_panics_does_not_wedge_the_probe() {
+    let store = PingStore::new();
+    store.set_open(true);
+    let st = build(store.clone(), Cfg::default());
+    let app = crate::build_router_with(st, Vec::new(), false);
+    store.panic_in_ping.store(true, Ordering::SeqCst);
+    let r = at_once(spawn(&app, get_req("/readyz", None)), "the probe whose ping panicked").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    store.panic_in_ping.store(false, Ordering::SeqCst);
+    let r = at_once(spawn(&app, get_req("/readyz", None)), "the next probe").await;
+    assert_eq!(r.status, StatusCode::OK, "the next probe pings again: {}", r.body);
 }

@@ -313,12 +313,15 @@ pub(crate) async fn layer(
         return next.run(axum::extract::Request::from_parts(parts, body)).await;
     }
     // The class the slot step decided wins; without one (no slot step, or a router built without
-    // serve.rs) classify here, before the body is polled. Off an authenticated host, or with no
-    // share, everyone counts against the node only.
-    let verified = if budget.has_share() && state.auth_configured() {
+    // serve.rs) classify here, before the body is polled, when the share or the holder line needs
+    // it. Off an authenticated host everyone counts against the node only.
+    let verified = if state.auth_configured() {
         match parts.extensions.get::<crate::server::inflight::CallerClass>() {
             Some(class) => Some(class.0.clone()),
-            None => Some(crate::edge_auth::budget_class(&state, &parts.headers).await),
+            None if budget.has_share() || crate::server::access_log::access_log_enabled() => {
+                Some(crate::edge_auth::budget_class(&state, &parts.headers).await)
+            }
+            None => None,
         }
     } else {
         None

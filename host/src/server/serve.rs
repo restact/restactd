@@ -1082,8 +1082,8 @@ fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usiz
         "anonymous shares: inactive (no authentication configured)".to_string()
     } else {
         let requests = match (slots, permits) {
+            (_, 0) => "inactive".to_string(),
             (Some(n), p) => format!("{n} of {p} requests"),
-            (None, 0) => "inactive".to_string(),
             (None, _) => "off".to_string(),
         };
         let bytes = match budget {
