@@ -1781,6 +1781,8 @@ pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// credential findings) — never guest-authored, so rule 8 never applies to
 /// this target itself (contrast [`TARGET_GUEST_AUDIT_SECRETS`] below).
 pub(crate) const TARGET_SECRETS: &str = "restact.secrets";
+/// The webhook replay guard's audit lines (capacity warning, lost claim). Host-authored.
+pub(crate) const TARGET_WEBHOOK_AUDIT: &str = "restact.webhook.audit";
 /// ADR-0100 D4, rule 8 (superseding this pin file's own original `TARGET_SECRETS_AUDIT` host-target
 /// proposal): `secrets.rs`'s D8 metadata-only audit line (`secrets-audit:`)
 /// rides this `restact.guest.`-prefixed target because its `path`

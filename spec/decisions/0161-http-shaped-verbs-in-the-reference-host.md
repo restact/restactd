@@ -886,6 +886,7 @@ Several of the draft's rules meet the engine as it stands:
   backup, forgets identities accepted after it was taken, and each such delivery can run once more
   while its retention lasts. The draft's "anti-replay, not deduplication" note already tells a verb
   to deduplicate on the event's own identifier, which covers both.
+  A live checkpoint can miss an identity whose delivery committed during the copy, so a restore runs it once more.
 - **`github` has no timestamp.** Its identities are kept for 72 hours. After that, a captured
   delivery is accepted once more, and again every 72 hours, for as long as the secret is unchanged.
   - GitHub's delivery identifier travels in `X-GitHub-Delivery`, which is not signed, so a verb

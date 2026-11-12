@@ -43,6 +43,9 @@ pub(crate) mod budget_read_fault_tests;
 pub(crate) mod test_support;
 
 #[cfg(test)]
+pub(crate) mod webhook_replay_tests;
+
+#[cfg(test)]
 pub(crate) mod require_artifact;
 #[cfg(test)]
 pub(crate) mod bootstrap_allowlist_tests;
