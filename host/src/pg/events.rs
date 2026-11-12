@@ -3003,6 +3003,27 @@ mod tests {
         .await;
     }
 
+    /// Under isolation the parent reserves the frame's mark from the cluster's sequence before it starts the
+    /// worker, and the worker's buffered event is dropped, with a seq-0 gap, when a `$policy` change lands
+    /// between the two. The worker reaches the same database.
+    /// Kills: a parent that reserves nothing (or reads the sequence's high-water) and republishes the
+    /// worker's events unchecked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_an_isolated_http_frame_reserves_its_mark_before_the_worker_starts_and_drops_a_governed_event() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let r = crate::wasm_exec::http_isolation_tests::Rig::held_on_pg(pg.store.clone(), &url);
+            r.set_transport(pg.event_transport.clone());
+            let t = pg.event_transport.clone();
+            let f = tokio::task::block_in_place(|| crate::wasm_exec::http_isolation_tests::floor_across_a_policy_change(&r));
+            let kept = |topic: &str| t.replay(topic, 0, 256, 1 << 20).0.into_iter().filter(|ev| ev.name == "note").count();
+            assert_eq!(kept(&f.topic), 0, "the worker's event built before the mid-frame change was published across it");
+            assert!(f.topic_live.iter().any(|x| x.0 == 0 && x.1 == "gap"), "its subscriber got no seq-0 gap: {:?}", f.topic_live);
+            assert_eq!(kept(&f.other), 1, "control: the topic no change touched keeps its event");
+            assert_eq!(kept(&f.before), 1, "control: a change made before the frame started does not drop its event");
+        })
+        .await;
+    }
+
     // ---- ADR-0158 D7/D10: a dispatch reserves its sequence value, so a mark can never equal it -------------
 
     /// A dispatch takes a value of its own from the cluster's sequence rather than reading its high-water, so

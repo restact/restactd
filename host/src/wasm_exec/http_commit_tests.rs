@@ -134,7 +134,7 @@ fn value_of(e: &WasmtimeExecutor, path: &str) -> Option<String> {
 
 /// A guest that, when run, writes `m = "1"` on `marker`: a hook that records that it fired. It imports
 /// only `object`, so a real deploy accepts it.
-fn hook_guest(marker: &str) -> Vec<u8> {
+pub(crate) fn hook_guest(marker: &str) -> Vec<u8> {
     assert!(marker.len() <= 16, "the fixture's path slot is 16 bytes");
     let src = format!(
         r#"(component

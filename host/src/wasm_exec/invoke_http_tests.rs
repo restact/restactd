@@ -32,7 +32,7 @@ fn exec_with(quotas: Option<(Option<u64>, Option<u64>)>) -> WasmtimeExecutor {
 /// A guest whose `invoke` runs `body` and returns the bytes at `[64]` (ptr) and `[68]` (len).
 /// With `http`, it imports `request.method` and `object.set-at`; the memory holds the paths the
 /// bodies below use. Without it the component imports nothing, so a real deploy accepts it.
-fn guest(http: bool, body: &str) -> Vec<u8> {
+pub(crate) fn guest(http: bool, body: &str) -> Vec<u8> {
     let (imports, lowers, core_imports, inst) = if http {
         (
             r#"(import "rest-act:plugin/request@0.1.0" (instance $req (export "method" (func (result string)))))
@@ -96,7 +96,7 @@ const ECHO_METHOD: &str = "(call $method (i32.const 64))";
 const ECHO_THEN_WRITE: &str = "(call $method (i32.const 64))
       (call $setat (i32.const 148) (i32.const 6) (i32.const 160) (i32.const 1) (i32.const 0) (i32.const 164) (i32.const 1) (i32.const 96))";
 /// The hook: records the method it sees as `m` on `hk/probe`.
-const HOOK_RECORDS_METHOD: &str = "(call $method (i32.const 64))
+pub(crate) const HOOK_RECORDS_METHOD: &str = "(call $method (i32.const 64))
       (call $setat (i32.const 128) (i32.const 8) (i32.const 144) (i32.const 1) (i32.const 0) (i32.load (i32.const 64)) (i32.load (i32.const 68)) (i32.const 96))";
 
 /// Register `bytes` as the verb `object:verb`, owned by alice, with the data capability.
