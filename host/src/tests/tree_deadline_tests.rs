@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 ///
 /// The `pre_ms` sleep is repeated `repeat` times as straight-line code (no loop, so no epoch check
 /// between the waits).
-fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
+fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>, write: bool) -> Vec<u8> {
     let compose_import = if child.is_some() {
         r#"(import "rest-act:plugin/compose@0.1.0" (instance $comp
     (type $e (record (field "code" string) (field "message" string)))
@@ -29,6 +29,26 @@ fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
     (export "invoke" (func (param "verb" string) (param "input" (list u8)) (result (result (list u8) (error $e2)))))))"#
     } else {
         ""
+    };
+    let object_import = if write {
+        r#"(import "rest-act:plugin/object@0.1.0" (instance $obj
+    (type $e (record (field "code" string) (field "message" string)))
+    (export "invocation-error" (type $e2 (eq $e)))
+    (type $pv (variant (case "text" string) (case "json" string)))
+    (export "property-value" (type $pv2 (eq $pv)))
+    (export "set" (func (param "name" string) (param "value" $pv2) (result (result (error $e2)))))))"#
+    } else {
+        ""
+    };
+    let (obj_lower, obj_core_import, obj_core_with, obj_call) = if write {
+        (
+            r#"(core func $oset (canon lower (func $obj "set") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#,
+            r#"(import "h" "set" (func $set (param i32 i32 i32 i32 i32 i32)))"#,
+            r#"(export "set" (func $oset))"#,
+            "i32.const 3000 i32.const 5 i32.const 0 i32.const 3005 i32.const 1 i32.const 512 call $set ",
+        )
+    } else {
+        ("", "", "", "")
     };
     let (data, lower, core_import, core_with, call) = match child {
         Some(c) => (
@@ -40,6 +60,7 @@ fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
         ),
         None => Default::default(),
     };
+    let data = format!(r#"{data} (data (i32.const 3000) "titlev")"#);
     let sleep = if pre_ms > 0 { format!("i64.const {} call $sub call $block ", pre_ms * 1_000_000).repeat(repeat) } else { String::new() };
     let src = format!(
         r#"(component
@@ -52,6 +73,7 @@ fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
     (export "pollable" (type $pe (eq $pp)))
     (export "subscribe-duration" (func (param "when" u64) (result (own $pe))))))
   {compose_import}
+  {object_import}
   (core module $libc
     (memory (export "memory") 1)
     {data}
@@ -64,16 +86,19 @@ fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
   (core func $sub (canon lower (func $clk "subscribe-duration")))
   (core func $block (canon lower (func $poll "[method]pollable.block")))
   {lower}
+  {obj_lower}
   (core module $m
     (import "h" "sub" (func $sub (param i64) (result i32)))
     (import "h" "block" (func $block (param i32)))
     {core_import}
+    {obj_core_import}
     (func (export "invoke") (param i32 i32) (result i32)
+      {obj_call}
       {sleep}
       {call}
       i32.const 0))
   (core instance $i (instantiate $m
-    (with "h" (instance (export "sub" (func $sub)) (export "block" (func $block)) {core_with}))))
+    (with "h" (instance (export "sub" (func $sub)) (export "block" (func $block)) {core_with} {obj_core_with}))))
   (type $err0 (record (field "code" string) (field "message" string)))
   (export $err "invocation-error" (type $err0))
   (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
@@ -86,8 +111,9 @@ fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
 /// (route, wall_ms, pre-sleep ms, child route)
 type Frame = (&'static str, u64, u64, Option<&'static str>);
 
-fn opts(wall_ms: u64, child: Option<&str>) -> DeployOptions {
+fn opts(wall_ms: u64, child: Option<&str>, data: bool) -> DeployOptions {
     DeployOptions {
+        grant_data: data,
         limits: Limits { wall_clock_ms: wall_ms, ..Limits::default() },
         grant_compose: child.is_some(),
         allowed_calls: child.map(|c| c.to_string()).into_iter().collect(),
@@ -130,7 +156,7 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
         let mut res = Vec::new();
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
             for (route, wall, pre, child) in frames.iter().rev() {
-                exec.deploy(route, &chain_component(*pre, repeat, *child), opts(*wall, *child)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
+                exec.deploy(route, &chain_component(*pre, repeat, *child, false), opts(*wall, *child, false)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
             }
             let t = Instant::now();
             let r = exec.invoke(frames[0].0, Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
@@ -242,5 +268,59 @@ fn a_composed_frame_returning_ok_inside_every_wall_answers_ok() {
     let tree = vec![("wl:r", 20_000, 0, Some("wl:d")), ("wl:d", 5_000, 5, None)];
     for (name, r, took) in run_tree_n("drip child in time", tree, 80) {
         assert!(r.is_ok(), "{name}: want Ok, got {r:?} after {took:?}");
+        assert!(took >= Duration::from_millis(350), "{name}: the drip did not run ({took:?})");
+    }
+}
+
+/// Deploy a frame that writes a bound property, then drips 400 ms under `wall_ms`; return, per
+/// backend, the result and the object's stored data afterwards.
+fn run_write_drip(what: &'static str, wall_ms: u64) -> Vec<(&'static str, Result<Vec<u8>, InvokeError>, Option<crate::store::Attrs>)> {
+    let Some(bin) = crate::tests::delegation_stamp_tests::host_binary() else {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
+        return Vec::new();
+    };
+    bounded(what, move |_rt| {
+        let dir = tempfile::tempdir().unwrap();
+        let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
+        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
+        pe.set_exe(bin);
+        pe.set_worker_timeout_ms(30_000);
+        let process: Arc<dyn Executor> = Arc::new(pe);
+        let mut res = Vec::new();
+        for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
+            let alice = Principal { subject: Some("alice".into()), ..Default::default() };
+            let seed: crate::store::Attrs = [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
+            exec.object_put("wl", &alice, seed, None).unwrap_or_else(|e| panic!("{what} / {name}: seed: {e:?}"));
+            let mut o = opts(wall_ms, None, true);
+            o.policy = crate::policy::Policy::default_for("alice");
+            exec.deploy("wl:w", &chain_component(5, 80, None, true), o).unwrap_or_else(|e| panic!("{what} / {name}: deploy: {e:?}"));
+            let r = exec.invoke("wl:w", Some(VerbKind::Action), &alice, Vec::new());
+            let stored = exec.object_get("wl", &alice);
+            res.push((name, r, stored));
+        }
+        res
+    })
+}
+
+/// A write buffered by a frame that then returns Ok past its wall is discarded with the timeout:
+/// the verdict comes before the commit.
+#[test]
+fn a_late_success_discards_the_writes_it_buffered() {
+    for (name, r, stored) in run_write_drip("late write", 200) {
+        assert!(is_timeout(&r), "{name}: want a timeout, got {r:?}");
+        let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
+        assert_eq!(title, Some("old"), "{name}: the timed-out frame's write landed: {stored:?}");
+    }
+}
+
+/// Control: the same frame inside its wall commits the write, so the cell above can fail.
+#[test]
+fn an_in_time_success_commits_the_write() {
+    for (name, r, stored) in run_write_drip("in-time write", 5_000) {
+        assert!(r.is_ok(), "{name}: want Ok, got {r:?}");
+        let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
+        assert_eq!(title, Some("v"), "{name}: the in-time frame's write did not land: {stored:?}");
     }
 }

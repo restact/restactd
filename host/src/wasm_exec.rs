@@ -4103,11 +4103,8 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
-    // Epoch interruption only fires at a guest epoch check, so host calls (a cut or uncut clock wait,
-    // any slow import) can carry a frame past its armed wall and return Ok without reaching one. A
-    // success past the frame's own armed limit (the tree's when that is tighter) is a timeout; a
-    // frame that finished in time is never penalised for the request's outer budget.
-    // A guest error past the limit needs no conversion: it commits nothing anyway.
+    // Host calls can carry a frame past its wall without reaching a guest epoch check, so a success
+    // returned past this frame's armed deadline is a timeout; an error keeps its own code.
     let r = if r.is_ok() && store.data().wall.expired() { Err(InvokeError::Timeout) } else { r };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins.
     let r = match (r, store.data().setter_refusal.as_ref()) {
