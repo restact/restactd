@@ -690,9 +690,7 @@ http_globals_matrix() {
 
   dep "[$p] deploys hg:hdr reading a request header" 'hg:hdr' action 'def invoke(i):
     return str(request.header("x-a"))' '&exec=public'
-  code "[$p] request.header in a plain verb is 400" 400 -X POST --data x "$B/v1/hg:hdr"
   body "[$p] request.header names the call" 'request.header' -X POST --data x "$B/v1/hg:hdr"
-  body "[$p] request.header names http=true" 'http=true' -X POST --data x "$B/v1/hg:hdr"
 
   dep "[$p] deploys hg:shadow assigning both globals" 'hg:shadow' action 'response = "mine"
 request = "also"

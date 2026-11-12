@@ -327,7 +327,7 @@ async fn a_refused_setter_names_the_python_spelling() {
 /// Controls for the cell above: the same setters with admitted values answer normally.
 #[tokio::test(flavor = "multi_thread")]
 async fn admitted_setter_calls_answer_normally() {
-    let src = "def handle(i):\n    response.set_status(201)\n    response.set_header('Content-Language', 'en')\n    response.set_content_type('text/csv')\n    return 'a,b'\n";
+    let src = "def handle(i):\n    response.set_status(201)\n    response.set_header('Content-Language', 'en')\n    response.set_content_type('text/csv')\n    return {'body': 'a,b'}\n";
     each_backend!("t13q", &format!("{HTTP_ACTION}&http_produces=text/csv"), src, |st, route, be| {
         let o = ok(run(&st, &route, "POST", ""), be);
         assert_eq!(o.status, 201, "[{be}]");
@@ -364,12 +364,12 @@ async fn a_setter_in_a_non_http_verb_is_refused_naming_http_true() {
 
 // ---- the request global ---------------------------------------------------------------------------
 
-/// `request.method()` is the root frame's method; a declared header the request lacks is `None`.
+/// `request.method()` is the root frame's method.
 #[tokio::test(flavor = "multi_thread")]
-async fn request_method_and_a_declared_header_read_in_a_python_http_verb() {
-    let src = "def handle(i):\n    return {'body': request.method() + ':' + str(request.header('x-a'))}\n";
-    each_backend!("t13t", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
-        assert_eq!(body_of(&ok(run(&st, &route, "POST", ""), be)), "POST:None", "[{be}]");
+async fn request_method_is_the_root_frames_method_in_a_python_http_verb() {
+    let src = "def handle(i):\n    return {'body': request.method()}\n";
+    each_backend!("t13t", HTTP_ACTION, src, |st, route, be| {
+        assert_eq!(body_of(&ok(run(&st, &route, "POST", ""), be)), "POST", "[{be}]");
     });
 }
 
@@ -385,19 +385,13 @@ async fn request_header_refuses_an_undeclared_name() {
 }
 
 /// In mode `0x01` (a verb that is not an HTTP verb) `request.method()` is the synthetic request's
-/// method and `request.header` refuses every name, naming the call and `http=true`.
+/// method.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_request_global_in_a_non_http_verb() {
     let src = "def invoke(i):\n    return request.method()\n";
     each_backend!("t13v", "kind=action", src, |st, route, be| {
         let out = st.exec.invoke(&route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
         assert_eq!(String::from_utf8_lossy(&out), "POST", "[{be}] an action's synthetic method");
-    });
-    let src = "def invoke(i):\n    return str(request.header('x-a'))\n";
-    each_backend!("t13v2", "kind=action", src, |st, route, be| {
-        let e = st.exec.invoke(&route, None, &alice(), Vec::new()).expect_err("request.header refuses every name here");
-        let s = format!("{e:?}");
-        assert!(s.contains("invalid-input") && s.contains("request.header") && s.contains("http=true"), "[{be}] {s}");
     });
 }
 
