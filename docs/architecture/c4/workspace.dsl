@@ -34,6 +34,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     replay_floor = component "replay_floor" "The authorization floor of event replay: a mark recorded with every change to the authority that governs…" "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
+                    unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
                 }
                 group "Execution engine" {
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
@@ -382,6 +383,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_telemetry_auth = restactd.host.telemetry -> restactd.host.auth "uses" "" "Minor"
         r_telemetry_egress = restactd.host.telemetry -> restactd.host.egress "uses" "" "Minor"
         r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_unread_body_lib = restactd.host.unread_body -> restactd.host.lib "uses" "" "Minor"
         r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
         r_wasm_exec_app_state = restactd.host.wasm_exec -> restactd.host.app_state "uses" "" "Minor"
@@ -560,6 +562,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.site
             include restactd.host.sse
             include restactd.host.store
+            include restactd.host.unread_body
             include restactd.host.wasm_exec
             exclude r_lib_app_state
             exclude r_lib_store
