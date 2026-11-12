@@ -118,13 +118,15 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/py-parity-test.sh    # Python-tier parity (needs the py runner): obj.path()/obj.query()/obj.set_at_if(), caller.actor()/caller.invoker(), ACL parity under HS256 auth; the object cells run on both backends, the cap and HS256 legs in-process only
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
 ./scripts/transport-test.sh     # Host allowlist (forged Host refused, /healthz exempt), cross-origin (CSRF) refusal incl. /mcp and the identity-header case, non-loopback bind interlock; both backends (ADR-0117)
+./scripts/body-budget-test.sh   # per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES) and the anonymous shares of it and of the request slots (429): 503 + Retry-After when full, bodiless exempt, async inputs stay charged, `off`, boot refusal of malformed limit variables, both backends (ADR-0165, ADR-0170)
+./scripts/connection-limit-test.sh # connection bounds (ADR-0166): the cap resets at accept, the header deadline and keep-alive idle close, the send-stall deadline, the 128 KiB head limit (`414`/`431`), the open-file raise, the probe listener, boot refusals; both backends
 ./scripts/body-deadline-test.sh  # total request-body deadline: a trickled body is cut with 408 (SSE-shaped GET and POST), a verb that outlives the outer request deadline answers 504, permits return, a bodyless SSE subscribe stays exempt; both backends (restact#215)
 ./scripts/plugins-e2e.sh        # `restact`, `restactd token mint` and the remaining plugin scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
-make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's sixteen milestone black-box suites (cli/scripts/mcp/m0..m13); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
@@ -144,7 +146,7 @@ below are the ones a session can break by not knowing them:
   is refused `401` unconditionally (delegated tokens are HS256-only), and is not a fall-through to HS256.
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
-  public action invocation stay open. With no auth configured the deployment is intentionally
+  public action invocation stay open (but `?meta=policy` is `404` to it, since it may set no `$policy`). With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
   stored grant whose subject is `anonymous` never yields a delegated principal. An anonymous
   caller also owns no async operations, schedules or subscriptions (respond-async ignored,
@@ -165,6 +167,8 @@ below are the ones a session can break by not knowing them:
   entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
   relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
   every path.
+- **Request-body budget is on by default (ADR-0165, ADR-0170).** `RESTACT_MAX_INFLIGHT_BODY_BYTES` (256 MiB per node, floor 12 MiB): concurrent large uploads past it get `503` + `Retry-After: 1`, so a test that sends many at once needs it raised or `off`. Under authentication, anonymous requests also have shares: past half of `RESTACT_MAX_INFLIGHT` slots, or half the budget, they get `429` `quota`, so a test that sends many anonymous requests at once needs `RESTACT_MAX_INFLIGHT_ANONYMOUS` / `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` raised or `off`.
+- **Connection cap is on by default (ADR-0166).** `RESTACT_MAX_CONNECTIONS` (1024): a connection over it is reset at accept, main-port health probes included, so a test that opens many connections needs it raised or `off`. `RESTACT_HEADER_READ_TIMEOUT_MS` (75 s) is also the keep-alive idle close, so a test that idles a connection past it sees it closed. `RESTACT_SEND_TIMEOUT_MS` (60 s) resets a client that stopped reading. The image sets `RESTACT_PROBE_BIND=127.0.0.1:8081`, a loopback listener for `/healthz` and `/readyz` outside the cap; the binary leaves it off.
 - **Per-principal wasm cap is on by default.** One principal may run at most a quarter of `RESTACT_MAX_WASM_INFLIGHT` verbs at once (anonymous callers, only under auth: half); the rest get an immediate `429` `quota`, not a queue. With a small global cap, one principal's concurrent calls are refused. `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` / `_ANONYMOUS` tune or disable it.
 - **The trusted identity headers are unsigned.** `RESTACT_TRUSTED_IDENTITY_HEADER` (and any
   configured `RESTACT_TRUSTED_ROLES_HEADER`, `_GROUPS_HEADER` or `_SCOPES_HEADER`) is safe only when

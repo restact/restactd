@@ -781,10 +781,13 @@ pub struct QueryRow {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct QueryObject {
+    /// The object's full path.
     pub path: String,
+    /// The object's attributes already filtered to what the caller may read.
     pub readable: Attrs,
+    /// The raw `order_by` value for this row.
     pub order_value: String,
-    /// D4 type rank of `order_value` (see [`order_key`]).
+    /// D4 type rank of `order_value` (see `order_key`).
     pub order_rank: u8,
 }
 
@@ -799,7 +802,7 @@ pub struct Cursor {
     /// A string value verbatim; any other value its canonical JSON text (ADR-0136 D4).
     pub order_value: String,
     pub path: String,
-    /// D4 type rank of `order_value` (see [`order_key`]); `1` (string) unless built by the engine.
+    /// D4 type rank of `order_value` (see `order_key`); `1` (string) unless built by the engine.
     pub rank: u8,
 }
 
@@ -810,7 +813,7 @@ impl Cursor {
         Self { order_value: order_value.into(), path: path.into(), rank: 1 }
     }
 
-    /// A cursor whose order value has D4 type rank `rank` (see [`order_key`]).
+    /// A cursor whose order value has D4 type rank `rank` (see `order_key`).
     pub fn with_rank(order_value: impl Into<String>, path: impl Into<String>, rank: u8) -> Self {
         Self { order_value: order_value.into(), path: path.into(), rank }
     }
@@ -4586,7 +4589,7 @@ impl Store for FsStore {
                             fs::remove_file(entry.path())?;
                         }
                     }
-                } else if name != FORMAT_FILE {
+                } else if name != FORMAT_FILE && name != WEBHOOK_REPLAY_LOG {
                     match fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -4707,8 +4710,20 @@ pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
 /// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
 /// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
 /// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
-pub(crate) const STORE_ARTIFACTS: [&str; 7] =
-    ["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", FORMAT_FILE];
+pub(crate) const STORE_ARTIFACTS: [&str; 8] = [
+    "blobs",
+    "state",
+    "deployments.json",
+    "objects.json",
+    "registrations.json",
+    "grants.json",
+    WEBHOOK_REPLAY_LOG,
+    FORMAT_FILE,
+];
+
+/// The webhook replay guard's append-only log (ADR-0161 D21). A reset never unlinks it: the open guard
+/// appends to it, and forgetting accepted identities would reopen replay.
+pub(crate) const WEBHOOK_REPLAY_LOG: &str = "webhook-replay.log";
 
 /// Whether an artifact is a directory of content files (`blobs/`, `state/`).
 pub(crate) fn is_dir_artifact(name: &str) -> bool {
@@ -4717,12 +4732,15 @@ pub(crate) fn is_dir_artifact(name: &str) -> bool {
 
 /// The artifacts of a store root in the order a live copy takes them: the index files first, then
 /// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
-/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+/// manifest or object naming a blob it lacks. The webhook replay log follows `state/`: a delivery that
+/// commits during the copy may be missing from the snapshot, and its identity is copied after its effect,
+/// which narrows replay after a restore to a delivery whose commit and identity append straddle the log
+/// copy. Pure: it names paths and touches nothing.
 pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
     STORE_ARTIFACTS
         .iter()
-        .filter(|n| !is_dir_artifact(n))
-        .chain(["state", "blobs"].iter())
+        .filter(|n| !is_dir_artifact(n) && **n != WEBHOOK_REPLAY_LOG)
+        .chain(["state", WEBHOOK_REPLAY_LOG, "blobs"].iter())
         .map(|n| root.join(n))
         .collect()
 }
@@ -4852,7 +4870,7 @@ pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
 }
 
 /// [`copy_store_root`] calling `after` with each artifact path once it is copied.
-fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
+pub(crate) fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
     let existed = dest.exists();
     let r = copy_plan(&checkpoint_plan(src_root), dest, after);
     if r.is_err() && !existed {

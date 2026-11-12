@@ -54,6 +54,19 @@ use crate::store::{RegistrationRecord, Store};
 use crate::sync::LockExt;
 use crate::wasm_exec::InvokeError;
 
+/// One subscription's outcome in a topic claim ([`Coordinator::claim_subscription_fires_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// This node advanced the cursor and delivers.
+    Won,
+    /// This node advanced the cursor, but the topic was deleted after the event: it is skipped, and this node,
+    /// the only one that can say so, logs it. Only a transport with a shared log can report it.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    Refused,
+    /// A peer decided the pair, or the claim failed (fail closed).
+    Lost,
+}
+
 /// Coordinates object-write critical sections + schedule firing across the
 /// deployment. The single-node default is [`InProcessCoordinator`]; the clustered
 /// impl is the PostgreSQL backend (ADR-0050).
@@ -146,6 +159,17 @@ pub trait Coordinator: Send + Sync {
         sub_ids.iter().map(|id| self.claim_subscription_fire(id, ev_seq)).collect()
     }
 
+    /// [`Self::claim_subscription_fires`] for an event on `topic`, which also decides under the claim's own row
+    /// lock whether the topic was deleted after `ev_seq`: a subscription so refused still advances its cursor,
+    /// so no node delivers the pair later, and is reported [`Claim::Refused`] to the one node that advanced it.
+    /// Only PostgreSQL has a delete a peer can commit during the claim; the default has none.
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, _topic: &str) -> Vec<Claim> {
+        self.claim_subscription_fires(sub_ids, ev_seq)
+            .into_iter()
+            .map(|won| if won { Claim::Won } else { Claim::Lost })
+            .collect()
+    }
+
     /// Signal peer nodes that the deployment record for `route` changed (a runtime
     /// deploy / remove / policy / property edit), so each peer reloads that route's
     /// in-memory registry entry from the shared store (ADR-0050 cross-node control
@@ -180,20 +204,34 @@ pub(crate) struct LockStripes {
     key: ring::hmac::Key,
 }
 
+/// The OS random source failed, so the lock stripes cannot be seeded unpredictably.
+#[derive(Debug)]
+pub(crate) struct RandomSourceError;
+
+impl std::fmt::Display for RandomSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the OS random source failed; cannot seed the lock stripes")
+    }
+}
+
+impl std::error::Error for RandomSourceError {}
+
+impl From<RandomSourceError> for std::io::Error {
+    fn from(e: RandomSourceError) -> Self {
+        std::io::Error::other(e)
+    }
+}
+
 impl LockStripes {
-    /// Stripes keyed by a random per-process seed (no data directory to persist one in).
-    pub(crate) fn new() -> Self {
+    /// Stripes keyed by a random per-process seed (no data directory to persist one in). A fixed
+    /// fallback would make the stripe mapping predictable, so a dead OS random source refuses
+    /// startup; the caller logs it.
+    pub(crate) fn new() -> Result<Self, RandomSourceError> {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        // `new` is infallible (it has many callers), and a fixed fallback would reintroduce
-        // a predictable mapping, so a failing OS random source stops startup loudly.
         if getrandom::fill(&mut seed[..]).is_err() {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "fatal: the OS random source failed; cannot seed the lock stripes"
-            );
-            std::process::exit(1);
+            return Err(RandomSourceError);
         }
-        Self::with_seed(&seed)
+        Ok(Self::with_seed(&seed))
     }
 
     /// Stripes keyed by `seed` (the data directory's `locks/stripe.key`).
@@ -237,8 +275,8 @@ pub struct InProcessCoordinator {
 }
 
 impl InProcessCoordinator {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self { stripes: LockStripes::new(), store }
+    pub(crate) fn new(store: Arc<dyn Store>) -> Result<Self, RandomSourceError> {
+        Ok(Self { stripes: LockStripes::new()?, store })
     }
 
     /// A coordinator whose stripe hash is keyed by `seed`.
@@ -610,6 +648,10 @@ impl Coordinator for FileLockCoordinator {
         self.inner.claim_subscription_fires(sub_ids, ev_seq)
     }
 
+    fn claim_subscription_fires_on(&self, sub_ids: &[&str], ev_seq: u64, topic: &str) -> Vec<Claim> {
+        self.inner.claim_subscription_fires_on(sub_ids, ev_seq, topic)
+    }
+
     fn notify_registry_change(&self, route: &str) {
         self.inner.notify_registry_change(route)
     }
@@ -668,7 +710,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_lock_array_is_bounded_however_many_keys_are_seen() {
-        let stripes = LockStripes::new();
+        let stripes = LockStripes::new().expect("stripes");
         let mut distinct: Vec<Arc<Mutex<()>>> = Vec::new();
         for n in 0..10_000 {
             let m = stripes.lock_for(&format!("bound/{n}"));
@@ -793,7 +835,7 @@ mod tests {
     }
 
     fn coord() -> InProcessCoordinator {
-        InProcessCoordinator::new(Arc::new(MemStore::new()))
+        InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")
     }
 
     /// Poll `f` until it is true or `ms` elapses; returns whether it became true.
@@ -884,7 +926,7 @@ mod tests {
     #[test]
     fn claim_schedule_single_node_always_wins_and_persists() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let c = InProcessCoordinator::new(store.clone());
+        let c = InProcessCoordinator::new(store.clone()).expect("coordinator");
         let rec = RegistrationRecord {
             id: "sch-1".into(),
             kind: "schedule".into(),

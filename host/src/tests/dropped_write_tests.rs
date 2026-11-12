@@ -651,7 +651,7 @@ impl crate::coordinator::Coordinator for LockFailCoordinator {
 fn lock_failure_at_commit(atomic: bool) {
     use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
-    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(store.clone()), Arc::new(std::sync::atomic::AtomicU8::new(1))));
+    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"), Arc::new(std::sync::atomic::AtomicU8::new(1))));
     let mut exec = WasmtimeExecutor::with_backends(store.clone(), coord, Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Worker).expect("executor");
     exec.set_atomic_invocation(atomic);
     let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
@@ -683,7 +683,7 @@ async fn r947_shared_scope_lock_failure_at_commit_answers_unavailable() {
     let Some(runner) = have_runner() else { return };
     let mem: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
     let armed = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(mem.clone()), armed.clone()));
+    let coord = Arc::new(LockFailCoordinator(crate::coordinator::InProcessCoordinator::new(mem.clone()).expect("coordinator"), armed.clone()));
     let fx = Fx::new_with(mem, &runner, false, Some(coord)).await;
     fx.deploy_fault_verbs().await;
     let obj = fx.seed("bnd", "sub:bob").await;

@@ -26,6 +26,13 @@ the prefix are `AUTHZ/DELEG-*`, `REG/*` and `DISCOVERY/SUBTOKEN-EMPTY`. Checks t
 extension and carry `OPT/` include `OPT/EVENT-PURE-PUBLISH`, `OPT/OBJBIND-TOKEN` and
 `OPT/OBJBIND-IMPLICIT-DELETE`.
 
+## Base URL with a path prefix
+
+When `RESTACT_BASE_URL` has a non-empty path (a server mounted under a prefix such as `/restact`), four core
+checks run: `CORE/BASE-01` (discovery at the base is a discovery document), `CORE/BASE-02` (the `Location` of an async 202, `service.openapi`, and the `$links` and `$verbs` of an object the run writes each resolve, per RFC 3986, to a URL with the base's origin and path prefix),
+`CORE/BASE-03` (no discovery `route` carries the prefix) and `CORE/BASE-04` (verb output carries a strict
+Content-Security-Policy). At a root base URL they are not recorded, so the report is unchanged.
+
 ## Profiles
 
 `restact-conformance --profile core` runs only the checks whose defining document is `core`, which

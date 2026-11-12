@@ -226,6 +226,10 @@ jobs:
         run: make check-static-gates
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
+      - name: no workflow step installs from the distro mirrors
+        run: make check-no-apt-test
+      - name: the docs build image matches the locked Playwright version
+        run: make check-playwright-image-test
       - name: pins-behind-cooldown report self-test (offline)
         run: make check-pins-current-test
       - name: pins issue updater self-test (stubbed gh)
@@ -303,6 +307,8 @@ jobs:
         run: make check-mktemp check-mktemp-selftest check-tmp-leaks
       - name: the demos publish an open host on loopback only (+ self-test)
         run: make check-loopback-publish check-loopback-publish-selftest
+      - name: suites keep per-run files in their own mktemp -d directory (+ self-test)
+        run: make check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
       - name: the release gate holds (no release profile sets debug-assertions; WIT is not taggable while unfinished)
         run: make check-release-gate
       - name: image scripts contract static check
@@ -408,6 +414,9 @@ jobs:
       # missing doc fails here, not on the first publish.
       - name: restact-sdk docs build clean (restact#497)
         run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml
+      # The restactd library's docs are its embedding API: a missing doc or a broken intra-doc link fails here.
+      - name: restactd library docs build clean
+        run: make host-doc
       # `cargo publish --dry-run` on the crate, then word-count-sdk and summarize-sdk built against the
       # unpacked package instead of the path dependency (restact#497). Uploads nothing.
       - name: restact-sdk packages and builds from the packed crate (restact#497)
@@ -602,15 +611,12 @@ jobs:
         uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
           tool: shellcheck@0.11.0
+      # The pinned PyYAML from PyPI (not a distro package), the way the static job gets it.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
       - name: Install PyYAML
-        # A mirror mid-sync fails the index refresh for a minute or two; retry rather than fail the job.
-        run: |
-          for i in 1 2 3 4; do
-            sudo apt-get -o Acquire::Retries=3 update -q && break
-            [ "$i" = 4 ] && exit 1
-            sleep 30
-          done
-          sudo apt-get install -y -q python3-yaml
+        run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: plugins-check
         run: make plugins-check
 
@@ -720,11 +726,20 @@ jobs:
         # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
         # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167).
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
+        # `pg::webhook_replay_tests` is the webhook replay guard on PostgreSQL; each test makes its own scratch database.
         # `pg::blob_gc_tests` is the orphaned-blob reclaim on PostgreSQL (restactd#722); without the URL it SKIPs.
         # `pg::test_support::tests` is the PG test connection budget itself; a filter ending in `::` would end the YAML scalar.
         # `process_exec::tests::pg_` is the isolation republish's database check (stub worker, so the URL is not inherited by a real one).
+        # `claim_race_tests` is the subscription claim's deletion check under the cursor row lock (SKIPs without the URL).
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::test_support::tests process_exec::tests::pg_
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests
+      # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
+      - name: Webhook verification boots on PostgreSQL
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: cargo test -p restactd --features postgres --test webhook_durable_store_boot
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -765,6 +780,13 @@ jobs:
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
         run: bash scripts/postgres-test.sh
+      # ADR-0158: the replay floor and late-delivery cases over the PostgreSQL backend, in-process and under
+      # isolation, each host start on a fresh database of the service container. The JS runner (built above) is required.
+      - name: replay floor against PostgreSQL (ADR-0158)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_REQUIRE_JS: "1"
+        run: bash scripts/replay-floor-test.sh
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

@@ -24,6 +24,7 @@ A|conformance-iso|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_
 A|schedule|./scripts/schedule-test.sh
 A|accessor|RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 A|body-deadline|./scripts/body-deadline-test.sh
+A|connection-limit|./scripts/connection-limit-test.sh
 A|source-validate|./scripts/source-validate-test.sh
 A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|remove|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
@@ -41,6 +42,7 @@ A|policy-inheritance|./scripts/policy-inheritance-test.sh
 A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 
 # --- lane B: spinners and many host boots -------------------------------------------------------
+B|body-budget|./scripts/body-budget-test.sh
 B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh
 B|object-binding|./scripts/object-binding-test.sh
 B|quota|./scripts/quota-test.sh

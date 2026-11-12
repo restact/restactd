@@ -34,6 +34,8 @@ access method=GET path=/v1/demo:run subject=alice status=405
 
 The access log is the complete per-route record. Metric route labels fold into an overflow series when a host has very many distinct routes, and the access line does not.
 
+When the connection cap is full, the host logs `warning: connection cap reached (RESTACT_MAX_CONNECTIONS=N): refused M connection(s) since the last report, K open` on the `restact.connections` target: the first refusal at once, then at most one line every 10 seconds. It names no client address. Header timeouts, send stalls and client resets log at debug on the same target.
+
 Values that callers control (paths, subjects, error text from a verb) are escaped before they are logged, so one request cannot forge a second log line. Verb `log` output is rate-limited per tenant and in total (`RESTACT_GUEST_LOG_RATE_PER_SEC`, `RESTACT_GUEST_LOG_BURST`, `RESTACT_GUEST_LOG_CEILING_PER_SEC`).
 
 ## Health and readiness
@@ -43,10 +45,12 @@ curl -i localhost:8080/healthz    # 200 ok
 curl -i localhost:8080/readyz     # 200 ready
 ```
 
-- `/healthz` answers `200` with `ok` as long as the process is serving HTTP. It checks nothing else. Use it as the liveness probe.
+- `/healthz` answers `200` with `ok` as long as the process is serving HTTP. It checks nothing else. Use it as the liveness probe, through the probe listener when you have one (below).
 - `/readyz` answers `200` with `ready` when the backing store responds. On PostgreSQL it runs `SELECT 1`; if the database is unreachable it answers `503` and logs a warning. Memory and filesystem stores are always ready. Use it as the readiness probe so a node that lost its database is taken out of rotation.
 
-Both are exempt from the `RESTACT_ALLOWED_HOSTS` check, so a probe that addresses the container by IP works. The Docker image's built-in `HEALTHCHECK` uses `/healthz`.
+Both are exempt from the `RESTACT_ALLOWED_HOSTS` check, so a probe that addresses the container by IP works. The Docker image's built-in `HEALTHCHECK` runs `restactd healthcheck`, which requests `/healthz` on the probe listener.
+
+`RESTACT_PROBE_BIND` (a loopback address and port, `127.0.0.1:8081` in the image, off by default) starts a second listener that serves only `/healthz` and `/readyz`. It has its own small connection limit and short deadlines and is outside `RESTACT_MAX_CONNECTIONS`, so liveness stays green while the main port is full. Readiness belongs on the main port: a node at its cap should fail it and shed load. The probe listener shows that the process answers, not that the main port is accepting. See [Production checklist](production.md#monitoring).
 
 ## OpenTelemetry
 
@@ -142,6 +146,7 @@ Count `429`, `504` and `507` responses in your proxy or from the access log to s
 ## What to alert on
 
 - `/readyz` failing for more than a few probe intervals.
+- The `connection cap reached` warning repeating: the node is at `RESTACT_MAX_CONNECTIONS`, from load, slow clients or a flood.
 - A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.

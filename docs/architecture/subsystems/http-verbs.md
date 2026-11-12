@@ -28,7 +28,7 @@ Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICAT
 They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
+secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
@@ -147,6 +147,9 @@ detail names the rule and the field, never the value the verb supplied.
   `Location` and a grant.
 
 ## Webhook schemes and the MAC
+
+A delivery is anonymous until its signature verifies, so under authentication it holds the anonymous shares of the
+request slots and the body budget from its arrival until its response head (ADR-0170); a full share answers it `429`.
 
 `host/src/http_verb/webhook/schemes.rs` is pure: it knows no executor, store or secrets backend,
 so the whole check is unit-testable against the registry's vectors.

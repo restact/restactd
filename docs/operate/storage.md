@@ -146,6 +146,9 @@ Details of process isolation:
 | `RESTACT_QUOTA_VERBS` | unset | Deployed verbs one owner holds (stored deployment records). A write that creates a record over the cap gets `429` with no `Retry-After`; replaces, rollbacks, policy and props writes on an existing record, and deletes are never refused. Boot deploys are never refused but count toward `anonymous`. The cap is soft: concurrent creates can overshoot it. |
 | `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the calls and fuel caps into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. Storage bytes and the object count are levels, not rates, and are never windowed. |
 | `RESTACT_MAX_INFLIGHT` | 256 | Concurrent HTTP requests. |
+| `RESTACT_MAX_INFLIGHT_ANONYMOUS` | half of `RESTACT_MAX_INFLIGHT` | Under authentication, the requests without a verified identity that may be in flight at once; past it they get `429` `quota`. `off` or `0` removes it. |
+| `RESTACT_MAX_INFLIGHT_BODY_BYTES` | 268435456 (256 MiB) | Bytes of request bodies buffered at once on one node, not shared across nodes. A body that does not fit gets `503` with `Retry-After: 1` and is not acted on. At least 12582912; `off` or `0` removes it. |
+| `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` | half of the budget | Under authentication, the part of the budget that requests without a verified identity may hold; past it they get `429` `quota`. At least 12582912; `off` or `0` removes it. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408` for a body still arriving, `504` otherwise). |
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
@@ -231,7 +234,7 @@ Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `REST
 
 #### Copy by hand
 
-With the host stopped, copying the data directory (or the store files in it: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json` and `format.json`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
+With the host stopped, copying the data directory (or the store files in it: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json`, `webhook-replay.log` and `format.json`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
 A damaged `objects.json` is never read as an empty index. The host refuses to start on one and names the file, and a running host answers any request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged, not only a write of a new object. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the call answers `503`, as that mode does for any store failure at commit. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.json` is an empty index.
 

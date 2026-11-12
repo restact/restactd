@@ -23,7 +23,7 @@ An unrecognised parameter is refused `400 invalid-input` and nothing is deployed
 | `wall_ms` | integer ms | requested wall-clock; clamped (the real CPU-time bound; a root verb's value bounds its whole call tree) |
 | `exec` | `public` \| `owner` | sets the verb's `execute` policy only. `public` = anyone may invoke it (with `verb-private-default`, `read` stays `owner`). On a host advertising `verb-private-default` (ADR-0108) a new verb is born owner-only for `read`/`execute`/`write`, so pass `exec=public` if anyone else must call it; any other value, empty included, is `400`. On older hosts anything but `owner` was silently public. A non-owner replacement carrying `exec` is `400` |
 | `runs_as` | `caller` (default) \| `owner` | `owner` = setuid-style (feature `runs-as-owner`): executes with the owner's subject-only authority; execute policy still checked against the real caller; billing stays the caller's |
-| `object` / `compose` / `event` / `llm` | `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way. Each takes exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter |
+| `object` / `compose` / `event` / `llm` | `allow` \| `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way. Each takes exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter |
 
 Success is `201 Created`; its body carries a `warnings` array, empty when the deploy drew none. Deploying over an existing route you own replaces it. On a host
 advertising `verb-private-default`, the replacement **keeps the verb's current policy** (`exec`, if
@@ -64,7 +64,7 @@ not accept deployment this way, and do not retry.
 - `strict`: deploy requires the object to exist AND be owned by the deployer
   (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to every
   verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
-  if any is not yours to remove.
+  unless you may manage (own) every one.
 
 ## Requesting limits sensibly
 

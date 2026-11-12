@@ -315,6 +315,28 @@ poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=
 pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
 
+# 4b. Idempotency-Key on the async path, cross-node: the repeat on B replays A's 202 (same Location and
+# body) and the verb ran once.
+ar1=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$A/v1/counters/aidem:increment" | tr -d '\r')
+ar2=$(curl -si -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-pg' "$B/v1/counters/aidem:increment" | tr -d '\r')
+al1=$(printf '%s' "$ar1" | sed -n 's/^[Ll]ocation: *//p'); al2=$(printf '%s' "$ar2" | sed -n 's/^[Ll]ocation: *//p')
+case "$ar1" in HTTP/*" 202"*) ok "keyed async POST on A -> 202" ;; *) bad "keyed async POST on A: $(printf '%s' "$ar1" | head -1)" ;; esac
+case "$ar2" in HTTP/*" 202"*) ok "keyed async repeat on B -> 202" ;; *) bad "keyed async repeat on B: $(printf '%s' "$ar2" | head -1)" ;; esac
+{ [ -n "$al1" ] && [ "$al1" = "$al2" ]; } && ok "the repeat on B names A's operation ($al1)" || bad "async replay across nodes: A=$al1 B=$al2"
+[ "$(printf '%s' "$ar1" | tail -1)" = "$(printf '%s' "$ar2" | tail -1)" ] && ok "the replayed 202 body equals the original" || bad "async replay body differs"
+# Wait for the operation to settle (then any second run would have landed) before reading the counter.
+poll_eq 1 sh -c "curl -s -m 10 -H 'Authorization: Bearer $ALICE' '$B$al1' | grep -cE '\"done\": ?true'" && ok "the keyed async operation settled" || bad "the keyed async operation never settled"
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/aidem")
+printf '%s' "$c" | grep -q '"1"' && ok "the async side effect ran once across the repeat (count=$c)" || bad "async keyed repeat ran the verb again: count=$c (want 1)"
+# A non-ASCII key is refused on either node before the shared claim table is touched.
+for n in "$A" "$B"; do
+  ic=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H $'Idempotency-Key: caf\303\251-1' "$n/v1/counters/idem:increment")
+  [ "$ic" = "400" ] && ok "non-ASCII Idempotency-Key refused 400 on $n" || bad "non-ASCII Idempotency-Key on $n: HTTP $ic (want 400)"
+done
+c=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/counters/idem")
+# The accepted 255-byte key above ran once, so the counter stands at 2; the refusals add nothing.
+printf '%s' "$c" | grep -q '"2"' && ok "the non-ASCII keys ran no verb (count still 2)" || bad "non-ASCII keys changed the counter: $c"
+
 # 5. Cross-node SSE: create the topic on A (so the bare-object SSE GET streams), then
 # subscribe on B and publish again on A — B sees the onCreate via shared-event_log
 # replay AND the live onChange via NOTIFY/LISTEN.
@@ -1179,7 +1201,7 @@ sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
 [ "$pev" = 3 ] \
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
-  || bad "bounded log: replay returned $pev events (want exactly 3)"
+  || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
 # A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
 sse_events kq$$/1
@@ -1217,7 +1239,7 @@ start_two RESTACT_PG_EVENT_LOG_CAP=6 || exit 2
 KD="k2del$$/1"
 KJ() { curl -sf -m 10 -X PUT -H "Authorization: Bearer $1" -H 'content-type: application/json' -d "$2" "$A/v1/$KD" -o /dev/null; }
 KJ "$ALICE" '{"a":"1"}'
-PF="${TMPDIR:-/tmp}/restact-pg-k2-sse.txt"
+PF="$RUN_DIR/restact-pg-k2-sse.txt"
 sse_k2() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $MALLORY" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/$KD" >/dev/null
 sse_k2 "$KD"
@@ -1399,7 +1421,7 @@ else
   truncate_all
   start_two || exit 2
   CAP=6291456
-  ncap="${TMPDIR:-/tmp}/restact-pg-cap.$$"; nover="${TMPDIR:-/tmp}/restact-pg-over.$$"
+  ncap="$RUN_DIR/restact-pg-cap.$$"; nover="$RUN_DIR/restact-pg-over.$$"
   head -c "$CAP" /dev/zero | LC_ALL=C tr '\0' '\253' > "$ncap"
   head -c $((CAP + 1)) /dev/zero | LC_ALL=C tr '\0' '\253' > "$nover"
   c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
@@ -1832,9 +1854,9 @@ fi
 say "Phase P: a damaged blob row is a 500 on PostgreSQL (restact#999)"
 truncate_all
 start_two || exit 2
-printf 'PGBLOBDATA999' > "${TMPDIR:-/tmp}/restact-pg-999.$$"
-p999_sha=$(sha256sum "${TMPDIR:-/tmp}/restact-pg-999.$$" | cut -d' ' -f1)
-c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"${TMPDIR:-/tmp}/restact-pg-999.$$" "$A/v1/media/p999")
+printf 'PGBLOBDATA999' > "$RUN_DIR/restact-pg-999.$$"
+p999_sha=$(sha256sum "$RUN_DIR/restact-pg-999.$$" | cut -d' ' -f1)
+c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$RUN_DIR/restact-pg-999.$$" "$A/v1/media/p999")
 [ "$c" = 201 ] && ok "P: PUT the binary value ($c)" || bad "P: PUT: HTTP $c (want 201)"
 c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999")
 [ "$c" = 200 ] && ok "P: control: the value reads ($c)" || bad "P: control GET: HTTP $c (want 200)"
@@ -1862,7 +1884,7 @@ case "$n" in "DELETE 1") ok "P: the blob row deleted" ;; *) bad "P: could not de
 p999_read "deleted row (dangling ref)" 500
 c=$(code_of -H "Authorization: Bearer $ALICE" "$A/v1/media/p999-absent")
 [ "$c" = 404 ] && ok "P: an absent object stays 404 ($c)" || bad "P: absent GET: HTTP $c (want 404)"
-rm -f "${TMPDIR:-/tmp}/restact-pg-999.$$"
+rm -f "$RUN_DIR/restact-pg-999.$$"
 stop_hosts
 
 # ============================================================================
@@ -2091,7 +2113,7 @@ if [ -n "$TOP" ]; then
   [ "$r" = $'ok\nok' ] && ok "V7: the isolated invocation succeeds" || bad "V7: answered '$r'"
   t_blob "V7: the worker's superseded write is reclaimed" absent "$(t_sha "$one")"
   t_blob "V7: the committed write is present" present "$(t_sha "$two")"
-  spin="t7-spin-$VTAG"; ssha=$(t_sha "$spin"); seen="${TMPDIR:-/tmp}/restact-pg-t7.seen.$$"; rm -f "$seen"
+  spin="t7-spin-$VTAG"; ssha=$(t_sha "$spin"); seen="$RUN_DIR/restact-pg-t7.seen.$$"; rm -f "$seen"
   ( for _ in $(seq 1 600); do [ "$(t_count "$ssha")" = 1 ] && { : > "$seen"; break; }; sleep 0.05; done ) &
   tw=$!
   c=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" --data-binary "setbytes-spin text/plain $spin" "$A/v1/gct/t7s:probe")
@@ -2130,15 +2152,19 @@ for kind in plain anchor; do
   [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
   # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
   PF="$RUN_DIR/wcap.txt"; : > "$PF"
-  ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
+  ( curl -gN -s -m 30 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
   sleep 0.5
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
   [ "$c" = 204 ] && ok "W: ... and changed from node B (HTTP $c)" || bad "W: $kind change at 1024 bytes on B: HTTP $c (want 204)"
+  # A stream that has not read its pre-delete events loses them once the delete reaches its node (ADR-0156 D6).
+  poll_file_has "$PF" '^event: onChange' \
+    || bad "W: $kind: B's stream showed no onChange within ${POLL_CAP}s of the change, so the delete would race it"
   c=$(code_of -X DELETE "${WH[@]}" "$A/v1/$wp")
   [ "$c" = 204 ] && ok "W: ... and deleted (HTTP $c)" || bad "W: $kind delete at 1024 bytes: HTTP $c (want 204)"
   c=$(code_of "${WH[@]}" "$B/v1/$wp")
   [ "$c" = 404 ] && ok "W: ... and gone on node B" || bad "W: $kind read after delete on B: HTTP $c (want 404)"
-  wait "$wr" 2>/dev/null
+  poll_file_has "$PF" '^event: onDelete'   # the stream stays open after a delete, so stop it once the onDelete is in
+  kill "$wr" 2>/dev/null; wait "$wr" 2>/dev/null
   for ev in onCreate onChange onDelete; do
     grep -aq "^event: $ev" "$PF" && ok "W: $kind: the $ev event is in the shared event_log" || bad "W: $kind: no $ev event for a 1024-byte topic (stream: $(head -c 200 "$PF" | tr '\n' ' '))"
   done

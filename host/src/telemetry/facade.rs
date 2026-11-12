@@ -1568,7 +1568,7 @@ pub(crate) const TARGET_MGMT: &str = "restact.mgmt";
 /// a count, never guest/caller text.
 pub(crate) const TARGET_INVOKE: &str = "restact.invoke";
 /// ADR-0100 B.6 cluster 4: `egress.rs`'s boot-time diagnostics
-/// (`EgressBoot::Fatal`'s exit(1) line and `EgressBoot::On`'s loopback
+/// (`EgressBoot::Fatal`'s refusal line and `EgressBoot::On`'s loopback
 /// acknowledgement warning) — both built entirely from
 /// operator-configured `RESTACT_EGRESS_*` env values at boot, never
 /// guest/caller text.
@@ -1713,6 +1713,14 @@ pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
 /// compile-time string literal, no interpolation, INFO level. Listed in
 /// [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
+/// `server/listen.rs`'s connection events: the throttled "connection cap reached" warning and the
+/// debug line for a connection that ended on an error. Both messages carry host-computed numbers
+/// and hyper's own error text only; no peer address, path or caller value.
+///
+/// **body exported: path-free** (two production sites in `host/src/server/listen.rs`, each a
+/// literal with inline-captured numbers or a hyper error, no field and no argument). Listed in
+/// [`EXPORT_BODY_TARGETS`] below.
+pub(crate) const TARGET_CONNECTIONS: &str = "restact.connections";
 /// ADR-0100 B.6 cluster 6: `edge_auth.rs`'s per-request auth diagnostic — today,
 /// only the OIDC-token-rejection warning (`auth: OIDC rejected token:
 /// {e}`). `{e}` is `oidc::OidcError`'s own `Display` (`oidc.rs`) — MOST
@@ -1781,6 +1789,8 @@ pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// credential findings) — never guest-authored, so rule 8 never applies to
 /// this target itself (contrast [`TARGET_GUEST_AUDIT_SECRETS`] below).
 pub(crate) const TARGET_SECRETS: &str = "restact.secrets";
+/// The webhook replay guard's audit lines (capacity warning, lost claim). Host-authored.
+pub(crate) const TARGET_WEBHOOK_AUDIT: &str = "restact.webhook.audit";
 /// ADR-0100 D4, rule 8 (superseding this pin file's own original `TARGET_SECRETS_AUDIT` host-target
 /// proposal): `secrets.rs`'s D8 metadata-only audit line (`secrets-audit:`)
 /// rides this `restact.guest.`-prefixed target because its `path`
@@ -1818,10 +1828,8 @@ pub(crate) const TARGET_GUEST_AUDIT_SECRETS: &str = "restact.guest.audit.secrets
 /// only, whose `DisallowedImport` variant can carry a WASM **component
 /// author's own import name** (m-6): still ruled a HOST
 /// target, because these are operator-configured artifacts and the
-/// mechanism is host validation, not guest output, and the name itself is
-/// confined to wasmparser's extern-name grammar — a name containing a
-/// newline is rejected outright with a fixed message, so no line can be
-/// forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
+/// mechanism is host validation, not guest output, and `DeployError`'s `Display` cleans the
+/// name, so no line can be forged this way (see `adr0100_b6_c7a_secrets_bootstrap.rs`'s verdict
 /// table for the per-site trace and its live-driven `DisallowedImport` pins).
 pub(crate) const TARGET_GUEST_BOOT: &str = "restact.guest.boot";
 /// The prefix every `restact.<area>`-targeted EVENT (never a span — spans
@@ -1894,7 +1902,7 @@ pub(crate) const LOG_QUERY: &str = "restact.query";
 /// it. An embedder that reuses either literal target string is responsible
 /// for its own re-audit against the path-free criterion above.
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
-pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE];
+pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE, TARGET_CONNECTIONS];
 
 #[cfg(test)]
 mod tests {

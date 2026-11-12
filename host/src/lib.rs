@@ -1,45 +1,42 @@
-//! REST:ACT reference host.
+//! REST:ACT reference host, as a library.
 //!
-//! Management plane:  `POST /v1/modules?verb=<id>&calls=<a,b>` — validate,
-//! import-allow-list, content-address, persist, and register an uploaded
-//! component (the durable store is selected by `RESTACT_DATA_DIR`; ADR-0016).
-//! Invocation plane:  `GET /v1/<path>:<function>` or `POST /v1/<path>:<action>`
-//! — resolve the verb up the path hierarchy (with `{id}` patterns), enforce the
-//! function/action method taxonomy, and run it under its limits, including
-//! composition (`compose.invoke`) with a shared budget.
+//! restactd serves the REST:ACT protocol: sandboxed WebAssembly verbs invoked as
+//! `GET /v1/<obj>:<function>` and `POST /v1/<obj>:<action>`, over objects that are also plain
+//! `GET`/`PUT` nouns. The `restactd` binary is a thin wrapper over this crate, so an
+//! application can embed the same host and add its own verbs and routes.
 //!
-//! This is the library crate root: the [`run`]/[`run_default`] entry points and
-//! [`HostBuilder`]. The server wiring lives in `server/` (`serve`, the `build_router`
-//! route table, the middleware and the `handle_v1` dispatcher), process boot in `boot`,
-//! request authentication in `edge_auth`, the SSE endpoints in `sse`, the
-//! `RESTACT_WORKER` side in `worker` and embedder routes in `custom_routes`.
-//! The thin `restactd` binary (`main.rs`) just calls [`run_default`];
-//! a downstream crate embeds the host by building a [`HostBuilder`] and calling
-//! [`run`] (ADR-0052 Phase 3). The HTTP handlers `build_router` dispatches to live in
-//! per-concern sibling modules — [`discovery`], [`management`] (upload + verb-property
-//! CRUD), [`invoke`] (invocation + async operations), and [`data_plane`] (the
-//! bare-object noun) — over the shared [`app_state::AppState`]. The execution backend
-//! is behind the [`executors`] `Executor` seam ([`wasm_exec`] is the in-process
-//! implementation).
+//! # Embedding
 //!
-//! ## Embedding surface (ADR-0052 Phase 3)
+//! - [`run_default`] runs the stock host, as the binary does.
+//! - [`run`] takes a [`HostBuilder`]: register native (host-implemented) verbs with
+//!   [`HostBuilder::register_native_verb`] and custom HTTP routes with
+//!   [`HostBuilder::register_route`]. Build the builder the same way on every start, because the
+//!   isolation worker re-executes the binary and must resolve the same verbs.
+//! - Both block until the host stops and return a [`BootError`] on a refusal or failure. The host
+//!   has already logged it once, so map it with `fn main() -> ExitCode` and print nothing more.
 //!
-//! The curated public API for embedders: [`run`]/[`run_default`], [`HostBuilder`]
-//! (`.register_native_verb` / `.register_route`), the custom-route types
-//! [`RouteContext`]/[`RouteResponse`]/[`RouteHandler`] — including
-//! [`RouteContext::mediated_call`], the ADR-0094 mediated outbound call and its
-//! [`MediatedRequest`]/[`MediatedResponse`]/[`EgressError`] types — and the re-exports below
-//! ([`NativeCtx`], [`NativeVerbSpec`], [`VerbKind`], [`Policy`], [`Principal`], …).
-//! Everything else stays crate-private and may churn (0.x).
+//! The curated public surface is the entry points, the builder, the custom-route types
+//! ([`RouteContext`], [`RouteResponse`], [`RouteHandler`], including the mediated outbound call
+//! [`RouteContext::mediated_call`]) and the re-exports below ([`NativeCtx`], [`NativeVerbSpec`],
+//! [`VerbKind`], [`Policy`], [`Principal`], ...), plus [`telemetry`] (install the subscriber
+//! yourself before `run` if you log first). Everything else is crate-private and may change
+//! between 0.x releases.
+//!
+//! Configuration is by `RESTACT_*` environment variables, listed in
+//! <https://github.com/stackumi/restactd/blob/main/docs/configuration.md>.
+#![warn(missing_docs)]
 
 // ---- the curated embedding surface (ADR-0052 Phase 3) ----------------------
 pub use auth::Principal;
+pub use boot_error::BootError;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use policy::{Policy, PropertyDef};
+pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use page_token::PageTokenError;
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
-pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
+// The struct itself: bindgen's world alias cannot carry a doc comment.
+pub use wasm_exec::rest_act::plugin::types::InvocationError;
+pub use wasm_exec::{Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
 pub(crate) use executors::Executor;
 
@@ -54,6 +51,8 @@ mod ancestry_guard;
 mod strict_json;
 mod app_state;
 mod auth;
+mod body_budget;
+mod boot_error;
 mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
@@ -143,6 +142,9 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+mod webhook_replay;
+mod webhook_replay_fs;
+
 #[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
@@ -161,7 +163,6 @@ mod server;
 mod sse;
 mod worker;
 
-use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -237,6 +238,9 @@ const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
+/// The largest request body the host buffers: the module cap plus room for the deploy envelope.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = MAX_MODULE_BYTES + 2 * 1024 * 1024;
+
 /// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
 /// so the validate/compile work + durable storage on the upload path is metered
 /// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
@@ -270,6 +274,7 @@ pub struct HostBuilder {
 }
 
 impl HostBuilder {
+    /// An empty builder: no native verbs, no custom routes, no reserved subject prefixes.
     pub fn new() -> Self {
         Self::default()
     }
@@ -283,7 +288,7 @@ impl HostBuilder {
         self
     }
 
-    /// Reserve a subject prefix (restact#325): a subject from OIDC or the trusted identity
+    /// Reserve a subject prefix: a subject from OIDC or the trusted identity
     /// header that starts with `prefix` is refused `401`. An HS256 bearer is exempt, which
     /// is how an embedder's own principals in that namespace authenticate. Chainable and
     /// consuming. The entry is validated in `serve()`, with the environment's: an empty
@@ -387,11 +392,15 @@ impl HostBuilder {
     }
 }
 
-/// Run the host with the stock extension set ([`configure_host`] — the native demo
+/// Run the host with the stock extension set (`configure_host` — the native demo
 /// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing; the built-in static
 /// site + repo-doc fallback gated by `RESTACT_BUILTIN_SITE`, ADR-0106, otherwise
 /// off). The `restactd` binary's entry point.
-pub fn run_default() -> anyhow::Result<()> {
+///
+/// A boot refusal or a failure comes back as a [`BootError`]; this never ends the process. Map it
+/// with `fn main() -> ExitCode` (see [`BootError`]), not by returning the `Result` from `main`,
+/// which would print a second line after the one the host already logged.
+pub fn run_default() -> Result<(), BootError> {
     run(configure_host())
 }
 
@@ -401,6 +410,10 @@ pub fn run_default() -> anyhow::Result<()> {
 /// isolation-worker subprocess (`RESTACT_WORKER`, which re-execs the same binary), so
 /// the embedder's native verbs resolve in both processes — the binary must construct
 /// the builder identically each time it is exec'd (the worker re-runs `main`).
+///
+/// A boot refusal or a failure comes back as a [`BootError`] and the library never ends the
+/// process itself. Map it with `fn main() -> ExitCode` (see [`BootError`]); returning the
+/// `Result` from `main` would print a second `Error:` line after the one already logged.
 ///
 /// # Embedding example
 ///
@@ -429,10 +442,13 @@ pub fn run_default() -> anyhow::Result<()> {
 ///         }),
 ///     );
 ///
-/// restactd::run(builder)?;
-/// # Ok::<(), anyhow::Error>(())
+/// // The host logs every failure once; the embedder only maps it to an exit status.
+/// let _status: std::process::ExitCode = match restactd::run(builder) {
+///     Ok(()) => std::process::ExitCode::SUCCESS,
+///     Err(e) => e.into(),
+/// };
 /// ```
-pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
+pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();
@@ -462,14 +478,17 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
             Ok(guard) => guard,
             Err(e) => {
                 eprintln!("fatal: telemetry initialization failed: {e}");
-                std::process::exit(1);
+                return Err(BootError::refused(format!("telemetry initialization failed: {e}")));
             }
         };
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.
     if std::env::var("RESTACT_WORKER").is_ok() {
-        let result = run_worker(&builder);
+        let result = run_worker(&builder).map_err(BootError::from);
+        if let Err(e) = &result {
+            e.log_if_runtime();
+        }
         drop(telemetry_guard);
         return result;
     }
@@ -484,8 +503,18 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     // the directory must stay locked until then (ADR-0125 D1). The slot is declared BEFORE the
     // runtime so an unwind (a panic in `serve`) drops the runtime first, as the normal path does.
     let mut data_dir_lock = None;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            let e = BootError::from(e);
+            e.log_if_runtime();
+            return Err(e);
+        }
+    };
     let result = rt.block_on(serve(builder, &mut data_dir_lock));
+    if let Err(e) = &result {
+        e.log_if_runtime();
+    }
     drop(rt);
     drop(data_dir_lock);
     // Outside the runtime by choice, not necessity (see the guard comment above).
