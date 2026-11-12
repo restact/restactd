@@ -975,25 +975,30 @@ async fn webhook_pipeline(
     let mac = v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
     // Step 7: the identity is the verb's defining route, never the request's spelling.
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
-    // On PostgreSQL the claim is a round trip, so it runs off the reactor too.
+    // On PostgreSQL the claim is a round trip, so it runs off the reactor too. The guard is built on the
+    // blocking thread, so a request dropped during the hop still releases the claim (ADR-0161 D21).
     let claimed = {
-        let (shared, retention) = (state.shared.clone(), v::retention(&parsed));
-        run_with_permit(InflightPermit(None), move || shared.webhook_claim(&id, &tag, retention)).await
+        let (state, retention) = (state.clone(), v::retention(&parsed));
+        run_with_permit(InflightPermit(None), move || match state.shared.webhook_claim(&id, &tag, retention) {
+            WebhookClaim::Claimed(token) => Ok(ReplayGuard { state, id, token, settled: false }),
+            other => Err(other),
+        })
+        .await
     };
-    let claim = claimed.map_err(|_| refuse(v::unavailable("secret-unavailable")))?;
-    let token = match claim {
-        WebhookClaim::Claimed(t) => t,
-        WebhookClaim::Accepted => {
+    let claimed = claimed.map_err(|_| refuse(v::unavailable("secret-unavailable")))?;
+    let guard = match claimed {
+        Ok(g) => g,
+        Err(WebhookClaim::Accepted) => {
             audit("replay", None);
             return Err(Box::new(accepted_replay_response()));
         }
-        WebhookClaim::InFlight => {
+        Err(WebhookClaim::InFlight) => {
             audit("in-flight", None);
             return Err(Box::new(in_flight_response(route)));
         }
-        WebhookClaim::Full(scope) => return Err(refuse(v::guard_full(scope))),
+        Err(WebhookClaim::Full(scope)) => return Err(refuse(v::guard_full(scope))),
+        Err(WebhookClaim::Claimed(_)) => return Err(refuse(v::unavailable("secret-unavailable"))),
     };
-    let guard = ReplayGuard { state: state.clone(), id, token, settled: false };
     // Step 8: the owner's webhook account; a refusal drops the guard, which releases the claim.
     let account = crate::http_verb::webhook::account::CostAccount::webhook(owner);
     let slot = state.principal_inflight.try_slot_account(&account).map_err(|()| {

@@ -18,14 +18,6 @@ use crate::*;
 /// predicate the parent uses, so parent and workers contend on ONE set of locks. Note the
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
-/// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
-/// reply can tell the parent (ADR-0161 D21).
-pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
-    let r = request::with_request(ctx.clone(), f);
-    (r, ctx.unknown_outcome())
-}
-
 fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
@@ -57,6 +49,14 @@ fn build_worker_executor(
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
+}
+
+/// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
+/// reply can tell the parent (ADR-0161 D21).
+pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
+    let r = request::with_request(ctx.clone(), f);
+    (r, ctx.unknown_outcome())
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this
