@@ -120,32 +120,25 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
 /// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
 /// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
-/// no value. It scans only a request that would reach rmcp's parse (`Content-Type:
-/// application/json`, an `Accept` naming both JSON and an event stream, a body within
-/// `MCP_MAX_BODY_BYTES`); anything else goes to rmcp unchanged, so it answers its own
-/// 406/415/413. A body that is not JSON at all is left to rmcp's own answer.
+/// no value. Every `POST` is scanned whatever its headers say (rmcp matches media types and
+/// `Accept` values more loosely than a header test here could, so a narrower scan would leave
+/// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
+/// body that is not JSON is left to its own answer. A declared length over `MCP_MAX_BODY_BYTES`
+/// is a 413 here, and so is a body that outgrows it, so a read failure never reaches rmcp
+/// (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
-    let h = req.headers();
-    let text = |n| h.get(n).and_then(|v| v.to_str().ok());
-    // A declared length over the cap is a 413 here: rmcp turns a body read error into a 500, which
-    // would hide a request-body budget refusal that arrives before the cap does.
-    if req.method() == axum::http::Method::POST
-        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_some_and(|l| l > MCP_MAX_BODY_BYTES)
-    {
+    if req.method() != axum::http::Method::POST {
+        return next.run(req).await;
+    }
+    let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|l| l.parse::<usize>().ok());
+    if declared.is_some_and(|l| l > MCP_MAX_BODY_BYTES) {
         return crate::http_util::problem(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             "payload-too-large",
             "request body too large".into(),
             "mcp",
         );
-    }
-    let reaches_parse = req.method() == axum::http::Method::POST
-        && text(header::ACCEPT).is_some_and(|a| a.contains("application/json") && a.contains("text/event-stream"))
-        && text(header::CONTENT_TYPE).is_some_and(|c| c.starts_with("application/json"))
-        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_none_or(|l| l <= MCP_MAX_BODY_BYTES);
-    if !reaches_parse {
-        return next.run(req).await;
     }
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
@@ -2036,5 +2029,66 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "listed origin: {b}");
         let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "unlisted origin: {b}");
+    }
+
+    /// A state whose request-body budget is `cap` bytes.
+    fn with_budget(state: Arc<AppState>, cap: usize) -> Arc<AppState> {
+        let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+        st.body_budget = Some(Arc::new(crate::body_budget::BodyBudget::new(cap)));
+        Arc::new(st)
+    }
+
+    fn mcp_post(content_type: &str, accept: &[&str], body: Body, len: Option<usize>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, content_type)
+            .header("mcp-protocol-version", TEST_PROTOCOL_VERSION);
+        for a in accept {
+            b = b.header(header::ACCEPT, *a);
+        }
+        if let Some(n) = len {
+            b = b.header(header::CONTENT_LENGTH, n);
+        }
+        b.body(body).unwrap()
+    }
+
+    const REPEATED: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"a":1,"a":2}}}"#;
+
+    #[tokio::test]
+    async fn mcp_post_declaring_over_the_cap_is_413_without_reaching_rmcp() {
+        let state = with_mcp_enabled(fresh_state());
+        let req = mcp_post("application/json", &["application/json, text/event-stream"], Body::from(vec![b' '; 16]), Some(super::MCP_MAX_BODY_BYTES + 1));
+        let (s, v) = send(&state, req).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    }
+
+    #[tokio::test]
+    async fn mcp_repeated_member_is_refused_whatever_the_header_casing_or_accept_layout() {
+        let state = with_mcp_enabled(fresh_state());
+        for (ct, accept) in [
+            ("Application/JSON", vec!["application/json, text/event-stream"]),
+            ("application/json", vec!["Application/JSON", "Text/Event-Stream"]),
+            ("application/json", vec!["application/json", "text/event-stream"]),
+        ] {
+            let (s, v) = send(&state, mcp_post(ct, &accept, Body::from(REPEATED), None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{ct} {accept:?}: {v}");
+            assert_eq!(v["error"]["code"], -32700, "{ct} {accept:?}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_body_refused_part_way_by_the_budget_is_503_not_500() {
+        let state = with_budget(with_mcp_enabled(fresh_state()), 64 * 1024);
+        let held = state.body_budget.clone().unwrap().charge();
+        assert!(held.try_add(60 * 1024));
+        for ct in ["application/json", "Application/JSON"] {
+            let frames: Vec<Result<axum::body::Bytes, std::io::Error>> =
+                (0..4).map(|_| Ok(axum::body::Bytes::from(vec![b' '; 8 * 1024]))).collect();
+            let body = Body::from_stream(futures_util::stream::iter(frames));
+            let (s, v) = send(&state, mcp_post(ct, &["application/json, text/event-stream"], body, None)).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ct}: {v}");
+        }
     }
 }

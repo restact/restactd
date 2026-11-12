@@ -246,16 +246,17 @@ matrix() {
   has "$out" '"restact_code": *"unavailable"' && ok "C1 restact_code unavailable" || bad "C1 lacks restact_code unavailable: $out"
   has "$out" '^RETRY-AFTER 1$' && ok "C1 Retry-After: 1" || bad "C1 lacks Retry-After: 1: $out"
 
+  out="$(py post /v1/bb-none:act "$BODY" '' expect)"
+  [ "$(status_of "$out")" = 503 ] && ok "C2 Expect: 100-continue is refused 503" || bad "C2 wanted 503, got: $out"
+  has "$out" '^CONTINUE no$' && ok "C2 no 100 Continue was sent (the upload never started)" || bad "C2 the host invited the body: $out"
+
   say "[$label] a chunked body with no Content-Length is refused part-way"
   out="$(py chunked /v1/bb-none:act "$BODY")"
   [ "$(status_of "$out")" = 503 ] && ok "C11 a chunked 9 MB POST is refused 503 part-way" || bad "C11 wanted 503, got: $out"
   has "$out" '"restact_code": *"unavailable"' && has "$out" '^RETRY-AFTER 1$' && ok "C11 unavailable with Retry-After: 1" || bad "C11 lacks unavailable or Retry-After: $out"
-  out="$(py post /v1/bb-none:act 1000 '')"
-  [ "$(status_of "$out")" = 404 ] && ok "C11 the refused request returned its charge: a small POST is admitted (404)" || bad "C11 wanted 404, got: $out"
-
-  out="$(py post /v1/bb-none:act "$BODY" '' expect)"
-  [ "$(status_of "$out")" = 503 ] && ok "C2 Expect: 100-continue is refused 503" || bad "C2 wanted 503, got: $out"
-  has "$out" '^CONTINUE no$' && ok "C2 no 100 Continue was sent (the upload never started)" || bad "C2 the host invited the body: $out"
+  # 3 MB fits in the 3.58 MB left only once the chunked request has returned what it charged
+  out="$(py post /v1/bb-none:act 3000000 '')"
+  [ "$(status_of "$out")" = 404 ] && ok "C11 the refused request returned its charge: a 3 MB POST is admitted (404)" || bad "C11 wanted 404, got: $out"
 
   [ -z "$(curl -s -o /dev/null -w '%{http_code}' "$B/healthz" | grep -v 200)" ] && ok "C3 /healthz is served" || bad "C3 /healthz not served"
   out="$(py sse /v1/bb-obj)"

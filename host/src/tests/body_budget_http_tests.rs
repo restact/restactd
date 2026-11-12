@@ -273,3 +273,27 @@ async fn a_body_within_the_free_room_is_admitted_and_returns_its_charge() {
     put_ok(&st, "/v1/bb-obj", "application/json", json_of(20 * KIB)).await;
     assert_eq!(settled_used(&b, 30 * KIB).await, 30 * KIB);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedder_route_body_refused_part_way_is_503_and_the_handler_does_not_run() {
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    let mut builder = crate::HostBuilder::new().register_route(
+        "POST",
+        "/probe/sink",
+        Arc::new(move |_rc: crate::RouteContext| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(crate::RouteResponse::status(200, "ran"))
+        }),
+    );
+    let routes = builder.take_routes();
+    let st = state(Some(CAP));
+    let b = budget(&st);
+    let held = b.charge();
+    assert!(held.try_add(60 * KIB));
+    let rq = req("POST", "/probe/sink", None, streamed(32 * KIB, b'a'));
+    let r = collect(crate::build_router(st.clone(), routes).oneshot(rq).await.expect("router")).await;
+    assert_unavailable(&r, "an embedder route body refused part-way (its own read answers 413)");
+    assert!(!ran.load(Ordering::SeqCst), "the handler must not run on a refused body");
+    assert_eq!(settled_used(&b, 60 * KIB).await, 60 * KIB);
+}
