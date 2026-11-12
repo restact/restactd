@@ -1450,6 +1450,38 @@ mod http_mode_tests {
     }
 
     #[test]
+    fn a_status_that_is_not_an_integer_status_is_a_bad_return() {
+        for ret in ["{ status: null }", "{ status: '201' }", "{ status: 201.5 }", "{ status: NaN }", "{ status: 70000 }", "{ status: -1 }"] {
+            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
+            assert!(m.contains("handle returned a status that is not an HTTP status code"), "{ret}: {m}");
+        }
+    }
+
+    #[test]
+    fn headers_that_are_not_an_object_of_strings_are_a_bad_return() {
+        for ret in ["{ headers: null }", "{ headers: [] }", "{ headers: 5 }", "{ headers: 'a: b' }"] {
+            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
+            assert!(m.contains("handle returned headers that are not an object of names to strings"), "{ret}: {m}");
+        }
+        let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
+        assert!(m.contains("a value that is not a string"), "{m}");
+    }
+
+    #[test]
+    fn members_left_undefined_are_absent() {
+        let ok = call(HTTP, "function handle(i){ return { status: undefined, headers: undefined, body: 'x' }; }").unwrap();
+        assert_eq!(ok, b"x");
+    }
+
+    #[test]
+    fn a_function_a_symbol_and_a_bigint_are_not_objects() {
+        for (expr, what) in [("function(){}", "a function"), ("Symbol()", "a symbol"), ("10n", "a bigint")] {
+            let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
+            assert!(m.contains(&format!("handle returned {what}; return {{status, headers, body}}")), "{expr}: {m}");
+        }
+    }
+
+    #[test]
     fn undefined_counts_as_an_empty_object() {
         for script in [
             "function handle(i){ }",
