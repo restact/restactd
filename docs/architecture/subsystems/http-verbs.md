@@ -198,6 +198,8 @@ drops the events and marks the request's outcome unknown (`mark_unknown_outcome`
 accepts the claim with the unknown marker instead of releasing it, because the worker may have
 committed.
 
+The atomic commit also marks the outcome unknown when the store faults. The worker reports the mark in its reply's `unknown_outcome`, and its HTTP frame carries the mark out of its own request context.
+
 In process the root frame's request is the entry, whichever kind it is; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
 thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
@@ -291,7 +293,7 @@ response (status, media type, built header fields, body), stored only below `400
 unknown outcome. Anything else, including a legacy envelope on an HTTP route, answers `500 internal`
 and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
 worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
-marker: a resend answers `409 conflict` and the verb does not run again.
+marker: a resend answers `409 conflict` and the verb does not run again. So does a store fault at an atomic commit, which the worker passes on in `unknown_outcome`.
 
 ## The webhook delivery
 

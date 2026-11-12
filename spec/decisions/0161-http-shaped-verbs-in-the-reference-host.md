@@ -574,8 +574,8 @@ Several of the draft's rules meet the engine as it stands:
       the pin refusal (D13), or a `Command::spawn` error.
     - **An unknown outcome is accepted**, and the audit line records `outcome=unknown`. That covers
       a worker killed at the deadline with no decodable response, killed by a signal, exiting with
-      unreadable or over-limit stdout, or lost to a wait error. Such a worker may have committed
-      before it died, and on Fs a kill can leave a partial commit.
+      unreadable or over-limit stdout, lost to a wait error, or a store fault at its commit. Such a worker may have committed
+      before it died, and on Fs a kill can leave a partial commit. A fault that landed nothing is included on purpose: the host doesn't classify store errors further and fails closed.
     - An `Idempotency-Key` claim follows the same rules, on every store and under both backends.
   - **Retention.** Under a timestamped scheme, an identity is kept until the signed timestamp plus
     360 seconds: the draft's 300, plus a 60-second margin for clock skew. Under `github` it is kept

@@ -734,7 +734,7 @@ must be `none`). A status of `400` or more discards the commit, so the object st
   the content type, language, disposition and body.
 - An action answers `Cache-Control: no-store`. With an `Idempotency-Key` the stored response is replayed whole
   (status, header fields, content type and body), but only a response below `400` is stored; an error releases the
-  key, except an unknown outcome under process isolation, whose retry answers `409`. See [Idempotency](http-api.md#idempotency).
+  key, except an unknown outcome (a worker lost without a reply under process isolation, or a store fault at the commit, when the host can't tell what was written), whose retry answers `409`. See [Idempotency](http-api.md#idempotency).
 
 ### Composition, hooks and schedules
 
