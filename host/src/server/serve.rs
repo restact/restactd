@@ -669,13 +669,31 @@ pub(crate) async fn serve(
     // `egress` was computed earlier (moved up, see the comment there)
     // so it could be wired into `wexec` before the executor moved into the
     // `Executor` arc; used here unchanged for the `AppState` field below.
-    // 0 = unbounded — the reset quiesce skips permit acquisition.
-    let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
-    // restact#1026: junk in either per-principal cap refuses boot.
-    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| {
+    let boot_fatal = |e: String| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         BootError::refused(e)
-    })?;
+    };
+    let boot_u64 = |key: &str, default: u64| env_u64_strict(key, default).map_err(boot_fatal);
+    let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
+    // 0 = unbounded — the reset quiesce skips permit acquisition.
+    let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
+    let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
+    let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
+    let body_budget = body_budget::from_env().map_err(boot_fatal)?;
+    match &body_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: {} bytes", b.cap());
+            if request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_REQUEST_TIMEOUT_MS=0 turns the body deadline off; a client that stops sending mid-body keeps its share of RESTACT_MAX_INFLIGHT_BODY_BYTES until it disconnects");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_BODY_BYTES is off; buffered request bodies are bounded only by RESTACT_MAX_INFLIGHT and RESTACT_REQUEST_TIMEOUT_MS, and by nothing when either is 0");
+        }
+    }
+    // restact#1026: junk in either per-principal cap refuses boot.
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -740,7 +758,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone())),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
@@ -749,6 +767,7 @@ pub(crate) async fn serve(
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
         principal_inflight: Arc::new(principal_inflight),
+        body_budget,
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -853,8 +872,6 @@ pub(crate) async fn serve(
     // applied OUTERMOST so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
-    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
-    let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
         // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
         // subscribe (a bare-object GET with Accept: text/event-stream, ADR-0039) is
