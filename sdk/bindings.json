@@ -120,38 +120,23 @@
     },
     "request.method": {
       "js": "request.method",
-      "py": null,
-      "exempt": {
-        "py": { "issue": 975 }
-      }
+      "py": "request.method"
     },
     "request.header": {
       "js": "request.header",
-      "py": null,
-      "exempt": {
-        "py": { "issue": 975 }
-      }
+      "py": "request.header"
     },
     "response.set-status": {
       "js": "response.setStatus",
-      "py": null,
-      "exempt": {
-        "py": { "issue": 975 }
-      }
+      "py": "response.set_status"
     },
     "response.set-header": {
       "js": "response.setHeader",
-      "py": null,
-      "exempt": {
-        "py": { "issue": 975 }
-      }
+      "py": "response.set_header"
     },
     "response.set-content-type": {
       "js": "response.setContentType",
-      "py": null,
-      "exempt": {
-        "py": { "issue": 975 }
-      }
+      "py": "response.set_content_type"
     }
   },
   "extras": {

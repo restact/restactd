@@ -672,6 +672,10 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// An isolated worker found the verb's deployment changed between the parent's resolution and its
+    /// own, so it ran nothing and committed nothing (ADR-0161 D13) → `503 unavailable` with
+    /// `Retry-After: 1`. The one error a caller may treat as "the verb never ran".
+    Superseded(String),
     /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
     /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
     /// store error go to the log, never the caller (restact#999).
@@ -709,7 +713,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
-            InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }

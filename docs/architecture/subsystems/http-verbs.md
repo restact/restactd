@@ -7,6 +7,8 @@ sources:
   - path: host/src/http_verb/frame.rs
   - path: host/src/invoke.rs
   - path: host/src/wasm_exec.rs
+  - path: host/src/process_exec.rs
+  - path: host/src/worker.rs
   - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
@@ -139,10 +141,26 @@ detail names the rule and the field, never the value the verb supplied.
 `Executor::invoke_http` is `invoke` plus an explicit `HttpEntry` (the method, and a cost account that
 defaults to the caller's label) and an `HttpOutcome` (status, header fields, content type, body)
 extracted afterwards. It runs the `invoke` path on each backend, so the refusals, the quota check and
-the debit are the ones `invoke` makes; the account only changes the quota key. Under
-`RESTACT_ISOLATION=process` the account is only the parent's quota key and never reaches the worker:
-the worker's root sees its kind's method, the outcome is status `200` with no header fields and a
-content type of `None`, and no assembled check runs. `frame.rs` holds the frame's state.
+the debit are the ones `invoke` makes; the account only changes the quota key. `frame.rs` holds the
+frame's state.
+
+Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
+kind, the operator's listed redirect origins, the verified webhook mark and the cost account (both
+reserved: the parent sends none until webhook verification fills them) and the pin, the SHA-256 of the whole resolved
+`DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
+from its environment. Before any guest code it computes the pin over the record its own store
+resolves; on a difference it runs and commits nothing and answers `superseded`, which the parent
+serves as `503 unavailable` with `Retry-After: 1` (`InvokeError::Superseded`, the one error that
+means the verb never ran; an error return releases the edge's claim). The worker returns the
+response its frame assembled as `WireResponse.http` (status, header pairs, content type). The parent
+never reads the status or an account from the reply: it checks `http` with `check_response` against
+the rules of the record it pinned, serves the checked fields, serves the pinned record's `produces`
+when the verb set no type, and publishes the worker's events only when that status is below 400. A
+breach is audited `webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`,
+drops the events and marks the request's outcome unknown (`mark_unknown_outcome`), so the edge
+accepts the claim with the unknown marker instead of releasing it, because the worker may have
+committed.
+
 In process the root frame's request is the entry, for every verb kind; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
 thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
@@ -186,6 +204,10 @@ A `:verb` route whose deployed verb has an `http` declaration, on a host with `h
 plain path unchanged. `Prefer: respond-async` is ignored for an HTTP verb. The request context
 carries the operator's listed redirect origins, which `frame_rules` hands every frame's `Location`
 check.
+
+The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
+`http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it
+with the draft's envelope; refusals are unmarked.
 
 `http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
 `Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers

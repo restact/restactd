@@ -9,6 +9,8 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Added
 
+- The JavaScript runner reads one WASI environment value, `RESTACT_JS_MAX_TICKS`, so an embedder without wasm fuel can lower its interrupt-tick cap. It can only lower the built-in cap; a larger value is clamped, and a malformed value or `0` fails every frame with `internal`. restactd gives guests an empty environment, so it never applies there.
+- `restact deploy` and the bridge's `deploy_verb` refuse a request target over 65,534 bytes before sending it, and name the limit and the largest field, instead of failing with a transport error or a bare `414`.
 - `Subject`, `PropScope` and `PropAcl` are re-exported at the crate root, so the types of `Policy`'s and `PropertyDef`'s public fields can be named and their values built.
 - An object path is at most 1024 bytes, the same bound as an event topic. A longer path answers `400 invalid-input` naming the cap on the data plane, `:verb` routes, deploys and a verb's writes. An object already stored at a longer path becomes unreachable: it is no longer listed, read or deletable over HTTP.
 - Deploying a `get` or `list` accessor, or narrowing its `execute` policy, answers with a `Restact-Warning` header when that policy is narrower than the read it fronts, because an accessor's policy does not guard the object's other read paths. The `restact` command line and the `restact mcp` bridge show it.
@@ -41,6 +43,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A verb that returns success after its wall-clock deadline now ends `504` `timeout`, even when the time went on host calls such as a clock wait or an object write; its buffered writes are discarded.
 - A store read fault on a budget's state or ledger row, or on an `llm` connector's record, answers `503 unavailable` instead of `budget-unconfigured` or `egress-denied`. A reconcile or release that cannot read its ledger row no longer settles the totals as if the row were absent; the reservation stays open and the expiry fold settles it at the estimate.
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
 - A verb's bound `get` on an object with no stored data of its own now reads absent: no inherited value and no declared `default`, matching `GET` and `get-at`. After the verb's own `set` on that object, its later reads inherit and default as before (#539).

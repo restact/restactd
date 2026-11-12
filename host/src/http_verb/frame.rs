@@ -28,7 +28,6 @@ impl HttpEntry {
     }
 
     /// Bill `account` instead of the caller's own label.
-    #[cfg(test)]
     pub(crate) fn with_cost_account(mut self, account: &str) -> Self {
         self.cost_account = Some(account.to_string());
         self

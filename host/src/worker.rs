@@ -149,8 +149,27 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
-            exec.invoke_metered(&req.root, required, &principal, input)
+        let (result, consumed_fuel, ran_produces, http, superseded) = delegation::with_invoke_actor(req.actor, || match &req.http_entry {
+            None => {
+                let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
+                (r, f, p, None, false)
+            }
+            Some(h) => {
+                // The pin is checked before any guest code: a record that changed since the parent resolved
+                // it runs nothing and commits nothing (ADR-0161 D13).
+                match process_exec::deployment_pin(&exec, &req.root) {
+                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true),
+                    Err(e) => (Err(e), 0, None, None, false),
+                    Ok(_) => {
+                        let mut entry = http_verb::frame::HttpEntry::new(&h.method);
+                        if let Some(a) = &h.cost_account {
+                            entry = entry.with_cost_account(a);
+                        }
+                        let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
+                        (r, f, p, http, false)
+                    }
+                }
+            }
         });
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
@@ -180,6 +199,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
                 ran_produces,
+                http,
+                superseded: false,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -200,6 +221,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     hook_usage,
                     unlinkable,
                     ran_produces,
+                    http: None,
+                    superseded,
                 }
             }
         };

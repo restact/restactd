@@ -84,7 +84,8 @@ pub(crate) use data::WritePrecondition;
 pub(crate) use data::BlobReadError;
 pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
-use data::{store_fault, store_fault_def_key};
+use data::store_fault;
+pub(crate) use data::store_fault_def_key;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -3738,10 +3739,21 @@ fn http_compose_detail(callee: &str, why: &str) -> String {
 
 /// The response rules a deployed HTTP verb's record fixes (ADR-0161 D11).
 fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::HttpDecl) -> crate::http_verb::frame::FrameRules {
+    record_frame_rules(dv.kind, route_pattern, dv.produces.as_ref(), h)
+}
+
+/// The same rules from the fields a stored record carries, so the process parent judges a worker's
+/// answer by the record it pinned (ADR-0161 D13).
+pub(crate) fn record_frame_rules(
+    kind: VerbKind,
+    route_pattern: &str,
+    produces: Option<&String>,
+    h: &crate::http_verb::HttpDecl,
+) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
     use crate::http_verb::Redirects;
     crate::http_verb::frame::FrameRules {
-        kind: dv.kind,
+        kind,
         // The verb's own name: an accessor-named verb gets the accessor's status subset whatever entry invoked it.
         verb_name: Some(split_route(route_pattern).1.to_string()),
         grant: match h.redirects {
@@ -3750,7 +3762,7 @@ fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::Htt
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
         listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
-        declared_types: dv.produces.iter().chain(h.produces.iter()).cloned().collect(),
+        declared_types: produces.into_iter().chain(h.produces.iter()).cloned().collect(),
     }
 }
 
@@ -4018,7 +4030,7 @@ pub(crate) fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // A store fault or unresolvable governing policy (restact#205) reaches a
         // guest through the synchronous `set-at` and `require_resolved` in
         // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
-        InvokeError::Unavailable(m) => ie("unavailable", m),
+        InvokeError::Unavailable(m) | InvokeError::Superseded(m) => ie("unavailable", m),
         InvokeError::Internal(m) => ie("internal", m),
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
@@ -4188,10 +4200,9 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
-    // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
-    // deadline and may return before the next epoch check. A success past the limit is a timeout.
-    // A guest error after a cut wait needs no conversion: it commits nothing anyway.
-    let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
+    // Host calls can carry a frame past its wall without reaching a guest epoch check, so a success
+    // returned past this frame's armed deadline is a timeout; an error keeps its own code.
+    let r = if r.is_ok() && store.data().wall.expired() { Err(InvokeError::Timeout) } else { r };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
     let r = match store.data_mut().http.as_mut() {
         Some(h) => {
@@ -4208,12 +4219,12 @@ fn instantiate_and_call(
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
+/// past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
     slack: std::time::Duration,
-    clamped: bool,
 }
 
 impl WallGuard {
@@ -4225,19 +4236,14 @@ impl WallGuard {
     }
 
     /// The longest a subscription may wait, from now, given the guest asked for `want`.
-    fn clamp(&mut self, want: std::time::Duration) -> std::time::Duration {
+    fn clamp(&self, want: std::time::Duration) -> std::time::Duration {
         let Some(deadline) = self.deadline else { return want };
         let cap = deadline.saturating_duration_since(std::time::Instant::now()) + self.slack;
-        if want > cap {
-            self.clamped = true;
-            cap
-        } else {
-            want
-        }
+        want.min(cap)
     }
 
-    fn expired_in_host_call(&self) -> bool {
-        self.clamped && self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
     }
 }
 
@@ -5411,6 +5417,13 @@ impl WasmtimeExecutor {
         self.ctx.atomic_invocation = on;
     }
 
+    /// The consistency level the executor was set to; a test-spawned worker is handed it, since its
+    /// inherited environment is scrubbed.
+    #[cfg(test)]
+    pub fn atomic_invocation(&self) -> bool {
+        self.ctx.atomic_invocation
+    }
+
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.
     pub fn set_verb_cap(&mut self, cap: Option<u64>) {
         self.ctx.verb_cap = cap;
@@ -5722,6 +5735,39 @@ impl WasmtimeExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
+        self.invoke_metered_entered(route, required, principal, input, None)
+    }
+
+    /// [`invoke_metered`](Self::invoke_metered) for an HTTP entry (ADR-0161 D10): the root frame sees the
+    /// entry's request, and the response its frame assembled comes back for the parent to check again.
+    pub fn invoke_metered_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: &crate::http_verb::frame::HttpEntry,
+        redirect_origins: Vec<String>,
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>, Option<crate::process_exec::WireHttp>) {
+        let ctx = Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins));
+        let (result, fuel, produces) =
+            crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
+        let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
+            status,
+            headers,
+            content_type: ctx.response_content_type(),
+        });
+        (result, fuel, produces, http)
+    }
+
+    fn invoke_metered_entered(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: Option<&crate::http_verb::frame::HttpEntry>,
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>) {
         let (object_path, verb) = split_route(route);
         let resolved = match resolve_route_def(&self.ctx.registry, object_path, verb) {
             Ok(r) => r,
@@ -5743,7 +5789,7 @@ impl WasmtimeExecutor {
             principal,
             crate::delegation::invoke_actor(),
             resolved,
-            None,
+            entry,
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
@@ -6870,7 +6916,10 @@ mod set_at_if_non_reader_tests;
 mod http_world_tests;
 
 #[cfg(test)]
-mod invoke_http_tests;
+pub(crate) mod invoke_http_tests;
+
+#[cfg(test)]
+pub(crate) mod http_isolation_tests;
 
 #[cfg(test)]
 mod http_response_tests;
@@ -6880,6 +6929,12 @@ pub(crate) mod http_commit_tests;
 
 #[cfg(test)]
 mod http_edge_tests;
+
+#[cfg(test)]
+mod http_mcp_tests;
+
+#[cfg(test)]
+mod js_tick_env_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

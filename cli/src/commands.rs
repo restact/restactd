@@ -458,6 +458,8 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         }
         ("POST", with_query("/v1/modules", &q))
     };
+    restact::cmdargs::check_request_url(cx.client.base(), &path)
+        .map_err(|e| CliError::new(exit::USAGE, e.to_string()))?;
     let reply = cx
         .client
         .request(

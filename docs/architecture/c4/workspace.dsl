@@ -391,7 +391,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
         r_wasm_exec_process_exec = restactd.host.wasm_exec -> restactd.host.process_exec "uses" "" "Minor"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
-        r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses" "" "Minor"
+        r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
         r_wasm_exec_request = restactd.host.wasm_exec -> restactd.host.request "uses" "" "Minor"
@@ -515,6 +515,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.registrations
+            include restactd.host.registry
             include restactd.host.server
             include restactd.host.shared_state
             include restactd.host.store

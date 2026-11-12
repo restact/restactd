@@ -76,6 +76,7 @@ fn late(topic: &str, seq: u64, marker: &str) -> Event {
         name: "note".to_string(),
         data: format!(r#"{{"m":"{marker}"}}"#),
         pre_delete_read: None,
+        trimmed_to: 0,
         late: Some(Arc::new(std::sync::OnceLock::new())),
     }
 }
