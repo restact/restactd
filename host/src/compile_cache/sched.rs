@@ -170,17 +170,16 @@ impl Scheduler {
             st.waiting += 1;
             (rx, id)
         };
-        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, armed: true };
+        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true };
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
         let wait = match deadline {
             Some(d) => d.saturating_sub(cpu),
             None => cpu,
         };
-        let mut rx = rx;
-        let granted = match tokio::time::timeout(wait, &mut rx).await {
+        let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(())) => true,
             // The grant can land as the timer fires.
-            _ => matches!(rx.try_recv(), Ok(())),
+            _ => matches!(guard.rx.try_recv(), Ok(())),
         };
         if granted {
             guard.armed = false;
@@ -196,6 +195,8 @@ struct WaitGuard {
     sched: Arc<Scheduler>,
     key: String,
     id: u64,
+    /// Owned here so it outlives the check in `drop`: a grant sent in the gap before the lock is seen.
+    rx: oneshot::Receiver<()>,
     armed: bool,
 }
 
@@ -204,6 +205,8 @@ impl Drop for WaitGuard {
         if !self.armed {
             return;
         }
+        #[cfg(test)]
+        run_drop_hook();
         let mut st = self.sched.state.lock_safe();
         let mut found = false;
         if let Some(q) = st.queues.get_mut(&self.key) {
@@ -218,10 +221,25 @@ impl Drop for WaitGuard {
         }
         if found {
             st.waiting -= 1;
-        } else {
+        } else if self.rx.try_recv().is_ok() {
+            // A grant was delivered and never taken: hand the slot on. Otherwise `dispatch` already took
+            // this waiter off the queue and counted nothing for it.
             st.running = st.running.saturating_sub(1);
             Scheduler::dispatch(&mut st, self.sched.slots);
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: runs once at the start of a waiter's drop, where another thread's release can land.
+#[cfg(test)]
+fn run_drop_hook() {
+    if let Some(h) = DROP_HOOK.with(|c| c.borrow_mut().take()) {
+        h();
     }
 }
 
@@ -299,5 +317,43 @@ impl NegativeCache {
             Some((_, d)) => Some(d.clone()),
             None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    /// A dropped waiter whose turn comes in the gap before its guard takes the lock must not free a slot
+    /// it never held (ADR-0164 D4: running never undercounts, or more children run than the slots allow).
+    #[test]
+    fn a_waiter_dropped_as_its_turn_comes_does_not_free_a_slot_it_never_held() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 30);
+            let a = sched.acquire("k", None).await.expect("a free slot");
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut b = Box::pin(sched.acquire("k", None));
+            assert!(matches!(b.as_mut().poll(&mut cx), Poll::Pending));
+            let mut c = Box::pin(sched.acquire("k", None));
+            assert!(matches!(c.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!((sched.running(), sched.waiting()), (1, 2));
+            // The slot frees while B's future is being dropped.
+            let hold = std::cell::RefCell::new(Some(a));
+            let release = Box::new(move || drop(hold.borrow_mut().take()));
+            DROP_HOOK.with(|h| *h.borrow_mut() = Some(release));
+            drop(b);
+            let lease_c = match c.as_mut().poll(&mut cx) {
+                Poll::Ready(r) => r.expect("C takes the slot"),
+                Poll::Pending => panic!("C was not granted"),
+            };
+            assert_eq!((sched.running(), sched.waiting()), (1, 0), "C holds the one slot, nobody waits");
+            let mut d = pin!(sched.acquire("k", None));
+            assert!(matches!(d.as_mut().poll(&mut cx), Poll::Pending), "D waits behind C");
+            drop(lease_c);
+        });
     }
 }
