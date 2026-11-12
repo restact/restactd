@@ -210,7 +210,7 @@ fn a_status_outside_the_table_is_refused_and_an_admitted_one_is_not() {
     let r = http_action(&e, "pb/bad");
     for s in [500u16, 429, 304, 101, 301, 999] {
         let d = refused(run(&e, &r, vec![status(s)]));
-        assert!(d.contains("response.setStatus") && d.contains(&s.to_string()), "{s}: {d}");
+        assert!(d.contains("response.set-status") && d.contains(&s.to_string()), "{s}: {d}");
     }
     for s in [200u16, 201, 202, 204, 400, 404, 422] {
         assert_eq!(ok(run(&e, &r, vec![status(s)])).status, s, "control: {s} is in an action's baseline");
@@ -223,7 +223,7 @@ fn a_function_may_not_answer_201_and_an_action_may() {
     let e = rig();
     put(&e, "pb/fn", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
     let d = refused(run(&e, "pb/fn:view", vec![status(201)]));
-    assert!(d.contains("response.setStatus") && d.contains("201"), "{d}");
+    assert!(d.contains("response.set-status") && d.contains("201"), "{d}");
     assert_eq!(ok(run(&e, "pb/fn:view", vec![status(200)])).status, 200, "control: a function answers 200");
     let r = http_action(&e, "pb/ac");
     assert_eq!(ok(run(&e, &r, vec![status(201)])).status, 201, "control: an action answers 201");
@@ -238,11 +238,11 @@ fn a_refused_setter_makes_the_outcome_500_with_the_first_refusals_detail() {
     let e = rig();
     let r = http_action(&e, "pb/sticky");
     let d = refused(run(&e, &r, vec![hdr("x-foo", "1"), status(500), status(201), body("ignored")]));
-    assert!(d.contains("response.setHeader") && d.contains("x-foo"), "names the first refused call and field: {d}");
-    assert!(!d.contains("setStatus"), "a later refusal never replaces the first: {d}");
+    assert!(d.contains("response.set-header") && d.contains("x-foo"), "names the first refused call and field: {d}");
+    assert!(!d.contains("set-status"), "a later refusal never replaces the first: {d}");
 
     let d = refused(run(&e, &r, vec![status(500), status(201), hdr("x-foo", "1")]));
-    assert!(d.contains("response.setStatus") && d.contains("500") && !d.contains("x-foo"), "{d}");
+    assert!(d.contains("response.set-status") && d.contains("500") && !d.contains("x-foo"), "{d}");
 
     // Control: the same script without the refused calls is the verb's own answer.
     let o = ok(run(&e, &r, vec![status(201), hdr("content-language", "en"), body("fine")]));
@@ -261,7 +261,7 @@ fn a_guest_error_after_a_refused_setter_is_still_the_refusal() {
         other => panic!("control: with nothing refused the guest's error stands: {other:?}"),
     }
     let d = refused(run(&e, &r, vec![status(500), fail]));
-    assert!(d.contains("response.setStatus"), "{d}");
+    assert!(d.contains("response.set-status"), "{d}");
 }
 
 /// A trap, or a limit failure, wins over the refusal. Control: the trap alone is the same outcome.
@@ -339,14 +339,14 @@ fn a_header_outside_the_allowed_set_is_refused_and_an_allowed_one_is_sent() {
     let r = http_action(&e, "pb/hd");
     for name in ["x-foo", "set-cookie", "etag", "content-length"] {
         let d = refused(run(&e, &r, vec![hdr(name, "v")]));
-        assert!(d.contains("response.setHeader") && d.contains(name), "{name}: {d}");
+        assert!(d.contains("response.set-header") && d.contains(name), "{name}: {d}");
     }
     let o = ok(run(&e, &r, vec![hdr("content-language", "en")]));
     assert_eq!(header(&o, "content-language"), Some("en"), "control: {:?}", o.headers);
 
     // Cache-Control is a function's alone: an action's is refused, a function's is sent.
     let d = refused(run(&e, &r, vec![hdr("cache-control", "no-store")]));
-    assert!(d.contains("response.setHeader") && d.contains("cache-control") && d.contains("action"), "{d}");
+    assert!(d.contains("response.set-header") && d.contains("cache-control") && d.contains("action"), "{d}");
     put(&e, "pb/hdf", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
     let o = ok(run(&e, "pb/hdf:view", vec![hdr("cache-control", "no-store")]));
     assert_eq!(header(&o, "cache-control"), Some("no-store"), "control: {:?}", o.headers);
@@ -359,7 +359,7 @@ fn a_header_name_with_a_bidi_control_is_refused_without_echoing_it() {
     let e = rig();
     let r = http_action(&e, "pb/bidi");
     let d = refused(run(&e, &r, vec![hdr("x foo\u{202e}", "v")]));
-    assert!(d.contains("response.setHeader") && d.contains("(unprintable field name)"), "{d}");
+    assert!(d.contains("response.set-header") && d.contains("(unprintable field name)"), "{d}");
     assert!(!d.chars().any(|c| c.is_control() || c == '\u{202e}') && !d.contains("x foo"), "{d}");
 }
 
@@ -372,9 +372,9 @@ fn an_accessor_named_verb_gets_the_accessor_status_subset_on_its_route() {
     put(&e, "pb/acu", "update", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
     put(&e, "pb/acc", "create", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
     let d = refused(run(&e, "pb/acg:get", vec![status(204)]));
-    assert!(d.contains("response.setStatus") && d.contains("204") && d.contains("get"), "{d}");
+    assert!(d.contains("response.set-status") && d.contains("204") && d.contains("get"), "{d}");
     let d = refused(run(&e, "pb/acu:update", vec![status(201)]));
-    assert!(d.contains("response.setStatus") && d.contains("201") && d.contains("update"), "{d}");
+    assert!(d.contains("response.set-status") && d.contains("201") && d.contains("update"), "{d}");
     assert_eq!(ok(run(&e, "pb/acc:create", vec![status(201)])).status, 201, "control: create answers 201");
     assert_eq!(ok(run(&e, "pb/acu:update", vec![status(204)])).status, 204, "control: update answers 204");
     assert_eq!(ok(run(&e, "pb/acg:get", vec![status(200)])).status, 200, "control: get answers 200");
@@ -387,9 +387,9 @@ fn a_header_value_is_checked_at_the_call_and_a_disposition_is_rebuilt() {
     let e = rig();
     let r = http_action(&e, "pb/hv");
     let d = refused(run(&e, &r, vec![hdr("content-language", "en\r\nx-evil: 1")]));
-    assert!(d.contains("response.setHeader") && d.contains("content-language"), "{d}");
+    assert!(d.contains("response.set-header") && d.contains("content-language"), "{d}");
     let d = refused(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=\"../x\"")]));
-    assert!(d.contains("response.setHeader"), "{d}");
+    assert!(d.contains("response.set-header"), "{d}");
 
     let o = ok(run(&e, &r, vec![hdr("content-disposition", "attachment; filename=report.csv")]));
     let cd = header(&o, "content-disposition").expect("sent");
@@ -405,7 +405,7 @@ fn a_content_type_must_be_one_the_verb_declares() {
     let route = "pb/ct:run";
     for bad in ["text/html", "application/problem+json", "text/event-stream", "text/csv, text/plain", "text/csv\r\nx: y"] {
         let d = refused(run(&e, route, vec![ctype(bad)]));
-        assert!(d.contains("response.setContentType"), "{bad}: {d}");
+        assert!(d.contains("response.set-content-type"), "{bad}: {d}");
     }
     // Controls: the produces type, an http_produces type, and one with a parameter.
     for good in ["text/plain", "text/csv", "text/csv; charset=utf-8"] {
@@ -467,9 +467,9 @@ fn a_plain_verb_calling_a_setter_is_refused_naming_the_call_and_the_declaration(
     put(&e, "pb/plain", "run", VerbKind::Action, None, None, &[]);
     put(&e, "pb/http", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
     let cases: [(&str, Value, &str); 3] = [
-        ("setStatus", status(201), "response.setStatus"),
-        ("setHeader", hdr("content-language", "en"), "response.setHeader"),
-        ("setContentType", ctype("text/csv"), "response.setContentType"),
+        ("setStatus", status(201), "response.set-status"),
+        ("setHeader", hdr("content-language", "en"), "response.set-header"),
+        ("setContentType", ctype("text/csv"), "response.set-content-type"),
     ];
     for (what, op, call) in cases {
         let d = refused(run(&e, "pb/plain:run", vec![op.clone()]));
@@ -518,7 +518,7 @@ fn a_childs_refused_setter_does_not_poison_the_roots_response() {
     let o = ok(run(&e, "pb/root2:run", vec![status(202), bad_child]));
     assert_eq!(o.status, 202, "the root's own status stands");
     let text = String::from_utf8_lossy(&o.body).to_string();
-    assert!(text.starts_with("ERR:") && text.contains("response.setStatus"), "the root saw the child's refusal: {text}");
+    assert!(text.starts_with("ERR:") && text.contains("response.set-status"), "the root saw the child's refusal: {text}");
 }
 
 /// A non-HTTP child calling a setter is refused with the declaration it lacks, and that does not
@@ -532,5 +532,41 @@ fn a_plain_child_calling_a_setter_is_refused_in_its_own_frame_only() {
     let o = ok(run(&e, "pb/root3:run", vec![status(202), child]));
     assert_eq!(o.status, 202);
     let text = String::from_utf8_lossy(&o.body).to_string();
-    assert!(text.contains("ERR:") && text.contains("response.setStatus") && text.contains("http=true"), "{text}");
+    assert!(text.contains("ERR:") && text.contains("response.set-status") && text.contains("http=true"), "{text}");
+}
+
+// ---- the spelling a component's refusal uses, and the frame mode a run is sent in ----
+
+/// A component's refused setter names the WIT call it made, kebab-case, and never the camelCase
+/// the JavaScript runner spells. The control is the same call with an admitted status.
+#[test]
+fn a_component_setter_refusal_names_the_wit_spelling() {
+    let e = rig();
+    let r = http_action(&e, "pb/spell");
+    let d = refused(run(&e, &r, vec![status(99)]));
+    assert!(d.contains("response.set-status") && d.contains("99"), "{d}");
+    assert!(!d.contains("setStatus") && !d.contains("set_status"), "{d}");
+    let d = refused(run(&e, &r, vec![hdr("x-foo", "1")]));
+    assert!(d.contains("response.set-header") && d.contains("x-foo") && !d.contains("setHeader"), "{d}");
+    let d = refused(run(&e, &r, vec![ctype("text/x-undeclared")]));
+    assert!(d.contains("response.set-content-type") && !d.contains("setContentType"), "{d}");
+    assert_eq!(ok(run(&e, &r, vec![status(200)])).status, 200, "control: an admitted status is not refused");
+}
+
+/// The host picks the frame mode for a run: an HTTP verb's is 0x03, every other script verb's 0x01.
+/// Validate stays 0x02. This pins the choice itself, from the deployed
+/// record.
+#[test]
+fn an_http_verb_runs_in_mode_0x03_and_a_plain_verb_in_0x01() {
+    use crate::wasm_exec::frame::{run_mode, FRAME_VALIDATE};
+    let e = rig();
+    put(&e, "pb/m", "web", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/m", "plain", VerbKind::Action, None, None, &[]);
+    put(&e, "pb/m", "fweb", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/m", "fplain", VerbKind::Function, None, None, &[]);
+    for (verb, want) in [("web", 0x03u8), ("fweb", 0x03), ("plain", 0x01), ("fplain", 0x01)] {
+        let dv = e.ctx.registry.resolve("pb/m", verb).expect("registered");
+        assert_eq!(run_mode(&dv), want, "{verb}");
+    }
+    assert_eq!(FRAME_VALIDATE, 0x02, "validate keeps its byte");
 }

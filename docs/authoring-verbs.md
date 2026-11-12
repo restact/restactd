@@ -183,13 +183,13 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
   data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
-  its caller could not. Each `set-at` commits when it is called.
+  its caller could not. Each `set-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
   `set`, so a verb cannot remove what its caller could not write. Removing a property that is not
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
-  `remove-at` commits when it is called (buffered under `atomic-invocation`).
+  `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
@@ -309,14 +309,14 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
-| `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property) |
+| `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property); an HTTP verb's call throws `unsupported-consistency`, since its writes commit only when it returns |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
 | `caller.subject()` | `identity.subject` | the caller's id, or `undefined` when anonymous |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
-| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied |
+| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
 | `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id when a delegation bounds this frame, else `undefined` |

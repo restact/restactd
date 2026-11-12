@@ -8,6 +8,13 @@
 //!   {"op":"compose","route":..,"input":<string>}       -> compose.invoke, append the output
 //!   {"op":"set","value":<json>}                        -> object.set("value", ..)
 //!   {"op":"set-at","path":..,"value":<json>}           -> object.set-at(path, "value", ..)
+//!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
+//!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
+//!   {"op":"remove","name":..}                          -> object.remove
+//!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
+//!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!   {"op":"method"}                                    -> append request.method()
+//!   {"op":"header","name":..}                          -> append request.header(name), or ERR:<code>:<message>;
 //!   {"op":"trap"}                                      -> a Wasm trap
 //!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
 //!
@@ -16,7 +23,7 @@
 #[allow(warnings)]
 mod bindings;
 
-use bindings::rest_act::plugin::{compose, object, response};
+use bindings::rest_act::plugin::{compose, event, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
 use serde_json::Value;
 
@@ -81,6 +88,41 @@ impl Guest for Component {
                         note(&mut out, &e.code, &e.message);
                     }
                 }
+                "publish" => {
+                    let data = op.get("data").and_then(Value::as_str).unwrap_or("");
+                    if let Err(e) = event::publish(text(op, "topic")?, text(op, "name")?, data) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-at-if" => {
+                    let expected = op.get("expected").map(property);
+                    let v = property(op.get("value").ok_or_else(|| err("invalid-input", "set-at-if needs a `value`"))?);
+                    if let Err(e) = object::set_at_if(text(op, "path")?, "value", &v, expected.as_ref()) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "remove" => {
+                    if let Err(e) = object::remove(text(op, "name")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "remove-at" => {
+                    if let Err(e) = object::remove_at(text(op, "path")?, text(op, "name")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-bytes-at" => {
+                    let data = text(op, "data")?.as_bytes().to_vec();
+                    if let Err(e) = object::set_bytes_at(text(op, "path")?, text(op, "content_type")?, &data) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "method" => out.extend_from_slice(request::method().as_bytes()),
+                "header" => match request::header(text(op, "name")?) {
+                    Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
+                    Ok(None) => {}
+                    Err(e) => note(&mut out, &e.code, &e.message),
+                },
                 "trap" => unreachable!("http-probe was asked to trap"),
                 "fail" => return Err(err(text(op, "code")?, text(op, "message")?)),
                 other => return Err(err("invalid-input", &format!("unknown op `{other}`"))),

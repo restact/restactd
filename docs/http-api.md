@@ -88,6 +88,8 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
   committed at its call. A retry can therefore re-apply writes that already landed.
 - Composed frames commit per frame in both modes.
+- An HTTP verb (`http=true`) commits like `atomic-invocation` at every level, and a status of 400 or more discards the
+  write set, the hooks and the events it buffered.
 - Policy discards at commit (a `final` property, a `$policy` veto, a size cap) are not store failures; the
   call answers as it would without them.
 

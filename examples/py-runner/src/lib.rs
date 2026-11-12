@@ -81,12 +81,14 @@ static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 struct Component;
 
-/// Frame prefix: ASCII "RA". Byte 2 is the mode (run vs. compile-only validate).
+/// Frame prefix: ASCII "RA". Byte 2 is the mode: run, compile-only validate, or the run of an HTTP verb.
 const FRAME_PREFIX: [u8; 2] = [0x52, 0x41];
 /// Run mode: evaluate the script and call its `invoke(input)`.
 const FRAME_RUN: u8 = 0x01;
 /// Validate mode: parse-only syntax check, no execution (ADR-0025).
 const FRAME_VALIDATE: u8 = 0x02;
+/// Run mode of a verb deployed with `http=true` (ADR-0161 D16).
+const FRAME_HTTP: u8 = 0x03;
 
 /// Heap memory cap set BELOW the host's 32 MiB Store limiter, so a runaway
 /// allocation faults catchably here before tripping the outer wasm memory trap.
@@ -162,7 +164,7 @@ fn host_exc(code: &str, message: &str) -> MontyException {
 }
 
 /// Codes the host trusts only from a runner that raised them itself (pinned to the host's list).
-const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
+const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 thread_local! {
     /// The tagged messages `host_exc` built for a runner code, so a script that types the tag
@@ -1073,7 +1075,8 @@ impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
         let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
-            FRAME_RUN => run(script, input),
+            // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
+            FRAME_RUN | FRAME_HTTP => run(script, input),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
         }
@@ -1145,6 +1148,40 @@ mod tests {
             assert_eq!(e.code, "internal", "{label}");
             assert!(!e.message.is_empty(), "{label}: the message names the fault");
         }
+    }
+
+    /// A script that types the host-error tag for a runner-minted code is refused, so only the
+    /// runner itself can raise one (ADR-0147).
+    #[test]
+    fn a_hand_built_tag_for_a_runner_code_is_a_forgery() {
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let script = format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}\\x01x')\n");
+            let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
+            assert_eq!(e.code, "invalid-input", "{code}: {}", e.message);
+            assert!(e.message.contains(code) && e.message.contains("only the host may raise"), "{}", e.message);
+        }
+    }
+
+    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
+    /// `handle`, so the mode is accepted and behaves as a run.
+    #[test]
+    fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
+        use super::{Component, Guest};
+        let script = b"def invoke(i):\n    return 'A' + i\n";
+        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
+        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
+            .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
+        assert_eq!(http, plain, "0x03 answers what 0x01 answers");
+        assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
+    }
+
+    /// Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
+    #[test]
+    fn mode_0x04_is_still_an_unknown_script_frame_mode() {
+        use super::{Component, Guest};
+        let e = <Component as Guest>::invoke(frame(0x04, b"def invoke(i):\n    return 1\n", b"")).expect_err("0x04 is no mode");
+        assert_eq!(e.code, "internal");
+        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
     }
 
     #[test]
