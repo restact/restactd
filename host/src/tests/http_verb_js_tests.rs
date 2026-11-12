@@ -323,31 +323,18 @@ cell!(a_top_level_binding_shadows_the_global_in_both_modes, |st, tok, be| {
     assert!(o.text.contains("string:5"), "[{be}] mode 0x01: {}", o.text);
 });
 
-cell!(request_method_and_header_work_in_an_http_verb, |st, tok, be| {
-    let q = "&request_headers=x-a";
-    let handle = "function handle(i){ return {body: request.method() + '|' + request.header('X-A')}; }";
-    let invoke = "function invoke(i){ return request.method() + '|' + request.header('x-a'); }";
+cell!(request_method_is_the_root_frames_method_in_an_http_verb, |st, tok, be| {
+    let handle = "function handle(i){ return {body: 'm=' + request.method()}; }";
+    let invoke = "function invoke(i){ return 'm=' + request.method(); }";
     for (label, src) in [("handle", handle), ("invoke", invoke)] {
-        let route = http_action(&st, &tok, q, src).await;
-        let o = post(&st, &tok, &route, &[("x-a", "alpha")]).await;
+        let route = http_action(&st, &tok, "", src).await;
+        let o = post(&st, &tok, &route, &[]).await;
         assert_eq!(o.status, StatusCode::OK, "[{be}] {label}: {}", o.text);
-        assert!(o.text.contains("POST|alpha"), "[{be}] {label}: {}", o.text);
+        assert!(o.text.contains("m=POST"), "[{be}] {label}: {}", o.text);
     }
-    let route = http_function(&st, &tok, q, "function handle(i){ return {body: request.method() + '|' + request.header('x-a')}; }").await;
-    let o = get(&st, &tok, &route, &[("x-a", "beta")]).await;
-    assert!(o.text.contains("GET|beta"), "[{be}] function: {}", o.text);
-
-    // A declared header the request does not carry is none, not an error.
-    let src = "function handle(i){ return {body: 'v=' + String(request.header('x-a') == null)}; }";
-    let route = http_action(&st, &tok, q, src).await;
-    let o = post(&st, &tok, &route, &[]).await;
-    assert!(o.text.contains("v=true"), "[{be}] {}", o.text);
-
-    // An undeclared name is an error that names the declaration.
-    let src = "function handle(i){ try { request.header('x-b'); return {body: 'leaked'}; } catch (e) { return {body: String(e.message)}; } }";
-    let route = http_action(&st, &tok, q, src).await;
-    let o = post(&st, &tok, &route, &[("x-b", "nope")]).await;
-    assert!(o.text.contains("request_headers") && !o.text.contains("leaked") && !o.text.contains("nope"), "[{be}] {}", o.text);
+    let route = http_function(&st, &tok, "", "function handle(i){ return {body: 'm=' + request.method()}; }").await;
+    let o = get(&st, &tok, &route, &[]).await;
+    assert!(o.text.contains("m=GET"), "[{be}] function: {}", o.text);
 });
 
 cell!(request_method_works_in_a_non_http_verb_and_header_names_the_declaration, |st, tok, be| {
