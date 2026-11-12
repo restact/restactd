@@ -720,7 +720,7 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "notify_failed err={e}",
         "WARN by meaning (no `warning:` prefix, but same best-effort NOTIFY-loss reasoning as the site above)",
     ),
-    // ---- pg/events.rs (12) ----
+    // ---- pg/events.rs (13) ----
     (
         "src/pg/events.rs",
         "event listener connect failed: {e}; retrying",
@@ -775,6 +775,11 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "src/pg/events.rs",
         "event publish failed: {e}",
         "WARN by meaning (the doc comment's own \"best-effort (events are push notifications)\" framing — lost work, not a hard failure of the publish caller)",
+    ),
+    (
+        "src/pg/events.rs",
+        "worker event republish failed: {e}",
+        "WARN by meaning (the republish append failed and the run's events on that topic are lost; the verb's response is unaffected)",
     ),
     (
         "src/pg/events.rs",
@@ -909,10 +914,10 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
             m
         });
     assert_eq!(counts.get("src/pg/coordinator.rs").copied().unwrap_or(0), 3);
-    assert_eq!(counts.get("src/pg/events.rs").copied().unwrap_or(0), 12);
+    assert_eq!(counts.get("src/pg/events.rs").copied().unwrap_or(0), 13);
     assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 13);
     assert_eq!(counts.get("src/pg/mod.rs").copied().unwrap_or(0), 5);
-    assert_eq!(PG_SITES.len(), 33);
+    assert_eq!(PG_SITES.len(), 34);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -983,7 +988,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_REGISTRATIONS",
         args: "crate::telemetry::facade::LOG_PG_REGISTRATIONS",
     },
-    // ---- pg/events.rs (12) ----
+    // ---- pg/events.rs (13) ----
     site_pin::SitePin {
         file: "src/pg/events.rs",
         fragment: "event listener connect failed: {e}; retrying",
@@ -1057,6 +1062,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/pg/events.rs",
         fragment: "event publish failed: {e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/pg/events.rs",
+        fragment: "worker event republish failed: {e}",
         level: "warn",
         target: "TARGET_STORE_PG",
         args: "",
@@ -1200,7 +1212,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 
 #[test]
 fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 36, "the brief names 36 sites for cluster 2 (3 + 33)");
+    assert_eq!(SITE_TABLE.len(), 37, "cluster 2 has 37 sites (3 + 34)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),

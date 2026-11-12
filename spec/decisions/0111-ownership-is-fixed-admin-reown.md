@@ -8,6 +8,9 @@ summary: >-
 ---
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
+The per-verb section of D3 and Consequence 7 spans PostgreSQL nodes and takes the anchor lock per verb: [ADR-0155](0155-verb-management-writes-serialized-across-postgres-nodes.md).
+Amended by [ADR-0158](0158-sse-replay-authorization-floor.md): the object owner write records a replay mark.
+
 Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
@@ -244,7 +247,9 @@ open to a real owner.
   counted (D5).
 
 **Per verb**, one deployment-record write inside ADR-0108 D11's per-verb critical section (the
-`verb_key_locks` key that `POST /v1/modules` and every verb-management write take):
+`verb_key_locks` key that `POST /v1/modules` and every verb-management write take; under a coupled
+object binding it also takes the anchor object's lock, on every backend, so a reown serializes with
+a cascade `DELETE` of the anchor; amended 2026-11-07, below):
 
 - `owner := to`;
 - `runs_as_owner := false`;
@@ -482,7 +487,8 @@ The item numbers are cited by code and tests; they are stable labels.
    nothing runs with the new owner's authority until the new owner acts (D3, D4). An operator who
    holds the host can already do worse with `/admin/reset` or the store itself.
 7. **Concurrent deploys.** A redeploy by `from` that races the reown is serialized by the per-verb
-   critical section, which is per process like every other management write (ADR-0108 D11). If
+   critical section, which spans nodes on PostgreSQL like every other management write (ADR-0108
+   D11, amended 2026-11-04 for restact#204). If
    `from` wins, the reown sees the new record and moves it. If the reown wins, `from` is no longer
    the owner, and its redeploy of a hook or of an elevated verb is refused.
 8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in
@@ -499,6 +505,13 @@ The item numbers are cited by code and tests; they are stable labels.
    `runs_as`/`paused` AND the pre-reown owner, which undoes the move for that verb. A retry of the
    reown or the new owner's re-registration closes these windows.
 10. **Ownerless objects.** A bearer with `sub=anonymous` acts as the owner of every ownerless object, because D1 gates ownerless objects as if `anonymous` owned them (restact#276). `secret_mount_put` still claims a legacy ownerless slot, contrary to D1's rule that no write records an owner on an existing ownerless object (restact#275). Bootstrap re-deploys demo routes as anonymous-owned, so a reown of one reverts on restart (restact#286).
+
+## Amendment (2026-11-11)
+
+A `$policy` write on an existing object is owner-only: no `write` grant admits a non-owner, so the
+sentence above that a named caller is admitted when the object's `write` policy admits them no
+longer holds for `$policy`. An ownerless object is owned by `anonymous`, so no authenticated caller
+sets it. A refusal is `403` to a caller who may read the object and `404` to one who may not.
 
 ## References
 

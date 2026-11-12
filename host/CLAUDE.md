@@ -7,11 +7,20 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
 
 ## Architecture (`host/src/`)
 
-- **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
+- **`lib.rs`** — the **library crate root**: the `run`/`run_default` entry points and `HostBuilder`
   (ADR-0052 §3 — the embedding boundary: a downstream crate depends on `restactd`, builds a
   `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
-  and calls `restactd::run(builder)`), `run_worker`, the `build_router` route table, the
-  `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
+  and calls `restactd::run(builder)`), the curated `pub use` block, and the `pub(crate) use` re-exports
+  that keep every item below reachable as `crate::<name>`. The server wiring lives in sibling modules:
+  **`boot.rs`** (env helpers, auth-env and OIDC checks, the data-dir lock, coordinator selection,
+  `open_backends`, the `fatal_*` boot refusals), **`server/`** (`serve.rs` the `serve()` boot sequence and
+  shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
+  CORS layers, `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
+  **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
+  framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
+  **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
+  and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
+  **`tests.rs`** and live under **`tests/`**. **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
@@ -19,7 +28,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
   ADR-0023; `DELETE` + the coupled-mode verb cascade (`Store::deployments_anchored_under`, built on `Store::deployments_where`, refined by `registry::anchored_at`: every definition anchored at the object, read from the store, so one another node deployed counts before this node has loaded it) are ADR-0030/0118; after a successful mutation the
-  engine's `on_object_write`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
+  engine's `publish_write_event`/`fire_write_hook`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features
@@ -51,7 +60,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
-  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Fuel/epoch/memory
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
@@ -112,8 +121,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   shadows (`most_specific` ranks `(rank, is_uploaded)`, `rank` the per-segment literal flags compared from the left; un-deploying re-exposes the native).
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`).
-- **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed
-  `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
+- **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed,
+  reference-counted and pinned `blobs/` — ADR-0151 —, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
   backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
   path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
   `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` (`query_objects` adds
@@ -121,8 +130,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
   to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
   PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
-  the content-addressed bytes (`object_put_blob`/`object_get_blob`, ADR-0053). The per-key write lock
-  is a fixed striped array (`coordinator.rs`), not an unbounded map.
+  the content-addressed bytes (`object_put_blob`/`object_get_blob_checked`, ADR-0053). The per-key write lock
+  is a fixed striped array (`coordinator.rs`), not an unbounded map; its key-to-stripe hash is HMAC-SHA256 under a seed: `locks/stripe.key` under `RESTACT_ISOLATION=process` (created by the server, only loaded by workers), else a random per-process seed.
 - **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
   (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
   per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
@@ -140,7 +149,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
   it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
   a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
-  `quota.rs` = per-tenant quotas, including the per-owner object-count cap (carried by the store as `Store::object_cap`).
+  `quota.rs` = per-tenant quotas, including the per-owner object-count cap and the per-owner storage residency cap (`RESTACT_QUOTA_STORAGE_BYTES`, bytes held), both carried by the store (`Store::object_cap`, `storage_cap`).
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.

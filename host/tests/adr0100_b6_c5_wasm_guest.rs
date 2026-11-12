@@ -308,7 +308,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -577,7 +577,7 @@ fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_lo
             .query("kind", "action")
             .query("lang", "text/javascript")
             .query("calls", "*:touch")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000")
             .send(r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#),
     );
@@ -973,7 +973,7 @@ fn b6c5_every_site_has_pinned_level_target_and_args() {
 // Facade constants — a source-text check, no compile dependency. GREEN
 // since 0ca8676 minted the three constants alongside converting this
 // cluster's seventeen sites (fix round 1, m-3: this comment previously said
-// "RED today" and that `src/spans_tests.rs`'s BEHAVIORAL export-filter half
+// "RED today" and that `src/tests/spans_tests.rs`'s BEHAVIORAL export-filter half
 // "uses bare string literals instead" — both were written BEFORE the
 // implementer ran and are stale now; `spans_tests.rs`'s cluster-5 probes
 // reference the real `facade::TARGET_WASM`/`TARGET_GUEST_WASM`/
@@ -1121,7 +1121,7 @@ impl PipedHostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }

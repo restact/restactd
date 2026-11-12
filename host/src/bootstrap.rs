@@ -45,7 +45,20 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
     if let Some(obj) = crate::registry::concrete_ancestor(route) {
         // `object_owner` is `Some` iff the object exists — an O(1) state read, not
         // an O(N) index scan (PERF-2).
-        if state.exec.object_owner(&obj).is_none() {
+        // A store fault is not "absent": skip the create (it could not tell whether the object
+        // exists), leaving the verb to deploy without its backing object, as any other boot miss.
+        let absent = match state.exec.object_owner(&obj) {
+            Ok(o) => o.is_none(),
+            Err(e) => {
+                let obj = crate::egress::escape_field(&obj);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: bootstrap could not check the backing object '{obj}': {e}"
+                );
+                false
+            }
+        };
+        if absent {
             // The ancestor-creation guard may refuse this create (a stored object another
             // principal owns sits below it). That degrades like any other bootstrap miss: a
             // boot warning, and the verb deploys without its backing object.
@@ -90,6 +103,7 @@ impl BootVerb {
     /// Bootstrap deploys are host-owned, anonymous and not caller-attributable (ADR-0089).
     fn options(&self) -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: self.kind,
             limits: Limits::default(),
             allowed_calls: self.allowed_calls.iter().map(|c| c.to_string()).collect(),
@@ -101,6 +115,7 @@ impl BootVerb {
             grant_llm: true,
             produces: self.produces.map(String::from),
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -121,7 +136,7 @@ impl BootVerb {
     /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
     /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
     /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
-    /// (a grant is the capability the component declares AND the option), produces, description, the declared input/output
+    /// (a grant is the capability the component declares AND the option), produces, no HTTP declaration, description, the declared input/output
     /// schemas, runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
     /// property. The times, the provenance of the version and the history ring are not compared.
     pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
@@ -150,8 +165,10 @@ impl BootVerb {
             granted_data,
             granted_event,
             granted_llm,
+            http,
             produces,
             description,
+            requires,
             input_schema,
             output_schema,
             source_sha256,
@@ -171,7 +188,7 @@ impl BootVerb {
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
         let llm = declares_llm(imports) && o.grant_llm && !(source && o.kind == VerbKind::Function);
-        code && *kind == o.kind.as_str()
+        code && http.is_none() && *kind == o.kind.as_str()
             && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
             && *allowed_calls == calls
             && *source_media_type == o.source_media_type
@@ -187,6 +204,7 @@ impl BootVerb {
             && (*granted_llm == llm || (source && !*granted_llm))
             && *produces == o.produces
             && *description == o.description
+            && *requires == o.requires
             && input_schema.as_ref() == o.schemas.input.as_deref()
             && output_schema.as_ref() == o.schemas.output.as_deref()
             && *runs_as_owner == o.runs_as_owner
@@ -643,6 +661,14 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
+    // Taken first so a hook the seeding writes fire sees the set, and again once the runners
+    // have registered, since they change `source-languages`.
+    crate::discovery::refresh_advertised_features(state);
+    bootstrap_content(state);
+    crate::discovery::refresh_advertised_features(state);
+}
+
+fn bootstrap_content(state: &AppState) {
     let paths = BootPaths::from_env();
     let tier = |t: Tier, choice: &RunnerChoice| bootstrap_tier(state, t, choice, &tier_pin(t));
     // The scripting-tier runners are not example content: they register whenever built.
@@ -696,6 +722,16 @@ mod tests {
             "produces": v.produces,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_record_that_declares_http_is_not_the_hosts_own_verb() {
+        let paths = BootPaths::from_env();
+        let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
+        let mut rec = stored_like(&v, "h");
+        assert!(v.matches_record("h", &rec), "control: the record the bootstrap deploy writes");
+        rec.http = Some(crate::http_verb::HttpDecl::default());
+        assert!(!v.matches_record("h", &rec), "a bootstrap route someone redeclared as an HTTP verb is not the host's own");
     }
 
     #[test]

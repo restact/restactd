@@ -105,6 +105,7 @@ updates:
     multi-ecosystem-group: "weekly-tooling"
     patterns: ["*"]
     directories:
+      - "/examples/bytes-sdk"
       - "/examples/clock-probe-sdk"
       - "/examples/demo"
       - "/examples/netizen"
@@ -149,11 +150,14 @@ updates:
     cooldown:
       default-days: 3
 
-  # --- Docker: the host image (/Dockerfile) and the release build container (/release/build.Dockerfile) -----
+  # --- Docker: the host image (/Dockerfile), the release build container (/release/build.Dockerfile)
+  # and the tracker of images pinned only in scripts, the Makefile and workflows
+  # (/.github/image-pins/Dockerfile, never built; check-image-pins.sh holds every copy to it) -----
   - package-ecosystem: "docker"
     directories:
       - "/"
       - "/release"
+      - "/.github/image-pins"
     multi-ecosystem-group: "weekly-tooling"
     patterns: ["*"]
     # Docker tags are not semver, so the docker ecosystem accepts only

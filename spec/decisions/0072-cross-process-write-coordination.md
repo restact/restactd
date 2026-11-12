@@ -171,6 +171,32 @@ Every object write on a filesystem-backed host under process isolation (data pla
 Multiple hosts over one filesystem data dir: D-4 removes torn writes and D-1 spans processes on one
 machine, but cross-host coordination is the PostgreSQL backend's.
 
+## Amendment (2026-11-04, restactd#956): the stripe hash is keyed
+
+Accepted 2026-11-10 by Chris Byrd.
+
+D-1's shared `stripe_index` was an unkeyed hash, so every host mapped a storage key to the same
+stripe. A caller who can create objects could choose keys that land on one stripe and slow every
+write that shares it. That is contention, not deadlock: the sorted, deduped acquisition order is
+unchanged.
+
+- `stripe_index` uses a keyed hash (HMAC-SHA256 of the storage key under a 32-byte key, truncated
+  to the stripe count) whose key is scoped to the data directory. The server creates the key and
+  every worker uses the server's; a worker never generates one. The stripe count, the lock files
+  and the acquisition order are unchanged.
+- Under `RESTACT_ISOLATION=process` the seed is `<RESTACT_DATA_DIR>/locks/stripe.key` (mode 0600).
+  The server creates it at boot when absent and otherwise loads it. It also refuses to boot on
+  an invalid file and never rewrites one. A worker only loads it and refuses to start on the
+  same conditions. The file is invalid when it is absent (for a worker), not exactly 32 bytes,
+  not a regular file, a symlink, owned by another user, or has a mode looser than 0600. Every
+  process on the directory, and every restart, therefore maps a key to the same stripe, which D-1
+  requires.
+- Without process isolation, and on PostgreSQL, the stripes never leave the process, so the host
+  draws a random seed per process and writes no file.
+- Deleting `stripe.key` is safe while no process holds the data-directory lock (ADR-0125 D1): the
+  next boot creates a new seed. Workers inherit that lock, so the leftover workers of a killed
+  server still hold it, and a new boot cannot start until they have exited.
+
 ## References
 
 ADR-0019, ADR-0031, ADR-0046, ADR-0047, ADR-0050, ADR-0061; draft §Consistency.

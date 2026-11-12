@@ -9,26 +9,29 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 
 | Status | Typical `restact_code` | Meaning | Do this |
 |---|---|---|---|
-| `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, oversize `mem_mb`, an `If-Match`/`If-None-Match` on an action or an accessor-served write (`invalid-input`) | fix the request; don't retry as-is |
+| `400` | `invalid-input`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, an `on` + uppercase name (`onFoo`, a hook name) deployed as a `function` (it must be `kind=action`), oversize `mem_mb`, an `If-Match`/`If-None-Match` on an action or an accessor-served write (`invalid-input`) | fix the request; don't retry as-is |
 | `401` | — | unauthenticated. Once ANY auth is configured, anonymous callers may not MUTATE (deploy, `:verb` writes, data-plane PUT/PATCH/DELETE) | obtain/pass a bearer token (restact-auth-tokens skill) |
 | `403` | `forbidden`, `disallowed-import`, `forbidden-side-effect` | authenticated but denied: policy mismatch (or a subscription topic only a role/group matcher lets you read), not the owner, a wasm upload importing outside the allow-list or something the host does not provide, an undeclared compose edge, or a *function* attempting a write | check `:verb/policy` and ownership; declare `?calls=`; make it an action |
-| `403` | `delegation-bound` | the credential is bound by delegation: a sub-token or delegated token calling the grants API, the exchange or sub-token minting, or the actor of a live grant it has exchanged creating/renewing a grant or minting a sub-token; or a delegated request outside its grant (read-only grant + write) | use the subject's own ordinary credential; or widen the grant (`PATCH /v1/tokens/grants/{id}`) |
+| `403` | `delegation-bound` | the credential is bound by delegation: a delegated token calling the grants API, the exchange or sub-token minting, a sub-token calling the grants API or the exchange, or the actor of a live grant it has exchanged creating/renewing a grant or minting a sub-token; or a delegated request outside its grant (read-only grant + write) | use the subject's own ordinary credential; or widen the grant (`PATCH /v1/tokens/grants/{id}`) |
+| `403` | `forbidden` | a sub-token's own confinement: a write, delete or management request, any verb invocation (`obj:verb`, `GET` included), a custom route, an event stream, a metadata read, a path outside its prefix, an endpoint with no object path (listing, operations, schedules, subscriptions, admin), and minting another sub-token | use the minting principal's own credential, or mint a sub-token with the scope you need |
 | `403` | `forbidden` | the `Host` is not one the server serves (`RESTACT_ALLOWED_HOSTS`), or a browser cross-origin unsafe request / `/mcp` request from an unlisted origin (ADR-0117); the detail names the variable | call by a listed name; non-browser clients send no `Origin` and are unaffected |
 | `404` | `verb-not-deployed` | the route resolves to no verb, whoever you are and whatever is stored at the object. A verb that ran never returns this code to its caller (it becomes `not-found`) | verify the route via `restact discover`; deploy the verb |
 | `404` | `not-found` | no such object/operation — or a resource you may not see (operations are owner-scoped); `POST /v1/subscriptions` on a topic that is absent or unreadable | verify the route via `restact discover`; check whose token you're using |
 | `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, POST on a plain data object, or PATCH on one without an accessor | switch method (the `Allow` header lists the valid ones); functions=GET, actions=POST |
-| `408` | — | wall-clock limit hit mid-invocation (sleeping or waiting on a WASI clock counts) | optimize the verb or raise `?wall_ms=` (server-clamped) |
+| `408` | — | the request body did not arrive before the body deadline | send it faster, or raise `RESTACT_REQUEST_TIMEOUT_MS` |
 | `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
 | `409` | `ancestor-claim` | creating an object that sits above another principal's object or verb definition (the guard is on only when the host advertises `ancestor-creation-guard`) | create it under your own path; the owner (or the host operator) creates the parent |
 | `412` | — | `If-Match` precondition failed (someone else wrote), or `If-None-Match: *` on an object that already exists | re-GET, re-apply, retry with the fresh ETag |
-| `413` | — | module/input/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
+| `413` | `payload-too-large`, `object-too-large` | module/request body/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
 | `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
 | `415` | `invalid-input` | a non-empty data-plane `PUT` body, on a path no `:update` accessor serves, has no `Content-Type`, a blank or malformed one (a comma anywhere in it, or not `type/subtype`), or any `PUT` has more than one `Content-Type` line | send `application/json` (or a `+json` type) to merge properties, or the value's own media type for a binary value |
 | `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
-| `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
+| `429` | — | fuel budget or per-tenant quota (calls/fuel/storage/objects) exhausted, a deploy (or a `:code`/`:policy` write at a new `{id}` instance path) that would create a verb past the owner's verb cap (`quota`, no `Retry-After`; delete a verb to free a slot), a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or too many of the caller's verbs already executing, or of its in-flight `Idempotency-Key` requests | back off; quotas are cumulative per tenant; the concurrency refusal clears when one finishes (`Retry-After: 1`) |
+| `500` | `internal` | the runner failed while validating your upload (not your source); nothing was stored | retry, or tell the operator; do not rewrite the source |
 | `500` | `verb-unlinkable` | a stored verb no longer links against this host (an interface it imports was removed or changed); it still shows in discovery and never ran | redeploy the verb against this host, or delete it |
-| `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
-| `503` | `unavailable` | at capacity (e.g. SSE stream cap), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
+| `501` | `unsupported-feature` | feature not supported by this host (or disabled: schedules/subscriptions off), or a needed setting is absent (no HS256 secret to issue a token) | gate on `service.features` before using an optional feature |
+| `503` | `unavailable` | the store is unreachable or refuses a write, at capacity (e.g. SSE stream cap, the outbound-call concurrency cap), an SSE stream whose event log cannot be read, a store failure while a verb's buffered writes commit (under `conditional` a retry can re-apply writes that already landed), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
+| `504` | — | wall-clock limit hit mid-invocation (sleeping or waiting on a WASI clock counts), or the request deadline (`RESTACT_REQUEST_TIMEOUT_MS`) | optimize the verb or raise `?wall_ms=` (server-clamped); in a call tree the root's `wall_ms` bounds the whole tree, so raise the root's |
 | `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
 
@@ -37,6 +40,11 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 A deployed JS/Python verb that throws/raises at invoke returns `script-error`
 with the exception message in `detail` (source location included). That text is
 caller-visible by design — treat it as the debugging channel.
+
+A verb may raise only `invalid-input`, `forbidden`, `not-found` and `conflict` (plus codes of its own).
+Any other host-reserved code it returns (`unauthorized`, `quota`, `cpu-budget`, `timeout`, `egress-*`)
+answers `422` `invalid-input` naming the attempted code, with no `WWW-Authenticate` or `Retry-After`;
+only a refusal the host itself raised in the same request keeps its status and headers.
 
 ## Decoding quickly
 

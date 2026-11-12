@@ -251,7 +251,7 @@ Hard ceilings apply to every call. A connector can only lower them.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_EGRESS_MAX_INFLIGHT` | `8` | Concurrent calls in the process. Beyond it a call is refused with `egress-busy`. |
+| `RESTACT_EGRESS_MAX_INFLIGHT` | `8` | Concurrent calls in the process. Beyond it a call is refused with `503` `unavailable`. |
 | `RESTACT_EGRESS_MAX_REQUEST_BYTES` | 1 MiB | Request body ceiling. |
 | `RESTACT_EGRESS_MAX_RESPONSE_BYTES` | 2 MiB | Response body ceiling. |
 | `RESTACT_EGRESS_MAX_WALL_MS` | `30000` | Wall-clock ceiling for one call. |

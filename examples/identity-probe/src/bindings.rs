@@ -107,7 +107,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object`: the existing `host`/`compose`/`types` interfaces and
-        /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
+        /// the `plugin`/`plugin-compose` worlds keep their contract, so
         /// already-compiled components keep linking.
         ///
         /// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new

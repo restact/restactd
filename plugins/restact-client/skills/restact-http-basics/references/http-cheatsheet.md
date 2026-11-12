@@ -4,6 +4,9 @@ Distilled from the reference host's `docs/http-api.md`. Everything here is
 feature-gated: confirm the relevant token in `service.features` (see
 `discovery.md`) before relying on an endpoint.
 
+Every path here is relative to the base URL you were given, which may carry a path
+prefix. Append it as text; resolve `Location` and `service.openapi` against the request URL.
+
 All API routes live under `/v1`. Always pass `curl -g` (globoff) when a route
 contains literal `{id}` braces, or percent-encode them (`%7Bid%7D`).
 
@@ -24,7 +27,7 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 
 | What | Request | Notes |
 |---|---|---|
-| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=` (body wins) |
+| Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=`; both at once is `400 invalid-input` |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
 | Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below |
@@ -43,11 +46,11 @@ discovery descriptor.
 | Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges typed properties (any JSON value), a top-level `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
-| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |
+| Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + an opaque ETag (not the content hash, ADR-0148); capped by the server (`413` over); sits beside the object's JSON properties, neither `PUT` touches the other; a compiled verb writes one with `set-bytes` (`object-binary-write`) |
 | List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
-| Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | gated on the object's write policy |
+| Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
 | SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:
@@ -74,6 +77,8 @@ Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
 ```
 
+An unrecognised query parameter is `400 invalid-input` (named in `detail`); nothing is deployed.
+
 Verb properties (a verb is an object; discover the Allow set with `OPTIONS`):
 
 | Property | GET | PUT | DELETE |
@@ -94,7 +99,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | Poll an operation | `GET /operations/{id}` → AIP-151 `{done, result?, error?, metadata}` |
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped; with auth configured an anonymous caller gets no operations: respond-async ignored, list empty, `GET` 404, `DELETE` 401) |
 | Cancel | `DELETE /operations/{id}` |
-| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
+| Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; a repeat while the first is still running (even if its client timed out) → `409`, then a replay; `503` `unavailable` while the whole server's table of in-flight keys is full, `429` `quota` (`Retry-After: 1`) while the caller holds its share of them (retry with backoff) |
 | Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
@@ -117,5 +122,5 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | Allowed methods for a verb (`204` + `Allow`) | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry; on PostgreSQL stop the other nodes and have no management writes in flight) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

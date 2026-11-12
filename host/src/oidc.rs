@@ -113,6 +113,9 @@ pub(crate) enum OidcError {
     Time(String),
     /// The configured subject claim is absent or empty.
     MissingSubject,
+    /// A verified token whose `aud` names `restact-delegated` (#1092): delegated tokens are
+    /// HS256-only on this host, so an OIDC credential naming that audience is never valid.
+    DelegatedAudience,
 }
 
 impl OidcError {
@@ -137,6 +140,7 @@ impl std::fmt::Display for OidcError {
             OidcError::Verify(m) => write!(f, "verification failed: {m}"),
             OidcError::Time(m) => write!(f, "{m}"),
             OidcError::MissingSubject => write!(f, "token has no usable subject claim"),
+            OidcError::DelegatedAudience => write!(f, "delegated tokens are not accepted by this server"),
         }
     }
 }
@@ -190,7 +194,7 @@ impl HttpJwksProvider {
         // per MIN_REFETCH_SECS). `timeout_global` is an overall deadline, applied to
         // every read, so a slow-drip response cannot outlast it.
         //
-        // F1 item 6: never follow a redirect. `secure_jwks_url` (`lib.rs`)
+        // F1 item 6: never follow a redirect. `secure_jwks_url` (`boot.rs`)
         // validates only the CONFIGURED url — the first hop — so a followed
         // redirect would fetch keys from a target that check never saw. The
         // JWKS URL is operator-configured and has no legitimate need to
@@ -447,6 +451,11 @@ impl OidcVerifier {
         let claims = data.claims;
 
         verify_time(&claims, now)?;
+        // #1092: refuse a delegated audience unconditionally (after signature/aud verification, so
+        // only a token the issuer really signed is classified). Never a benign fall-through.
+        if crate::auth::aud_names_delegated(&claims) {
+            return Err(OidcError::DelegatedAudience);
+        }
         self.principal_from_claims(&claims)
     }
 
@@ -941,7 +950,7 @@ mod tests {
 
     // ---- F1 item 6: the JWKS fetch must not follow redirects ----------------
     //
-    // `jwks_url_is_secure` (`lib.rs`) only ever validates the CONFIGURED URL —
+    // `jwks_url_is_secure` (`boot.rs`) only ever validates the CONFIGURED URL —
     // the first hop. If the HTTP client itself followed redirects, a
     // secure-looking `https://` (or loopback `http://`) JWKS URL could 302 to
     // an attacker-controlled, unvalidated target and the secure-URL check

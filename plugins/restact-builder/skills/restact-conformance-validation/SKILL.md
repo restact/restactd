@@ -12,6 +12,10 @@ Conformance is defined **black-box**: a runner drives any REST:ACT server over H
 asserts the mandatory core plus each advertised feature. It is the executable definition of
 "compliant." Validate in two steps, cheapest first.
 
+The target is a base URL and may carry a path (`https://h.example/restact`). The scripts append paths to
+it as text, and the runner resolves `Location` and `service.openapi` against the request URL, so a prefix
+survives. Never point either at the origin's root when the server has a prefix.
+
 ## Step 1 — discovery vs schema (cheap, seconds)
 
 Before spinning up the full suite, check the server's discovery document is structurally valid
@@ -42,8 +46,9 @@ fixture setup.
 
 ## Reading the results
 
-Each check has an id mapped to a draft section (`CORE/METH-03`, `OPT/COMP-03`, `OPT/ASYNC-02`) and
-one of four outcomes:
+Each check has an id and a `<document> §<section>` label naming the draft section that defines it
+(`CORE/METH-03`, `OPT/COMP-03`, `OPT/ASYNC-02`); `--profile core` runs only the core document's checks.
+A check ends in one of four outcomes:
 
 | Outcome | Meaning | Action |
 |---|---|---|

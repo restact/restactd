@@ -1,0 +1,60 @@
+package rest-act:plugin@0.1.0;
+
+// REST:ACT HTTP verbs (feature `verb-http-handler`): the request that started a
+// frame, and the verb's own HTTP response. Added as two gated interfaces in the
+// same package, like `object` and `llm`; the `invoke` export is unchanged and its
+// payload is the response body. Only a verb deployed with `http=true` may set a
+// response; the host validates every setter (ADR-0161).
+
+interface request {
+    use types.{invocation-error};
+
+    /// The method of the request that started this frame, or the
+    /// method of the synthetic request every other frame sees.
+    method: func() -> string;
+
+    /// The value of a request header field that the verb declared
+    /// in `request_headers`, matched case-insensitively; none when
+    /// the request does not carry it. An undeclared name is an
+    /// error (`invalid-input`) that names `request_headers`.
+    header: func(name: string) -> result<option<string>, invocation-error>;
+}
+
+interface response {
+    use types.{invocation-error};
+
+    /// Set the response status. Refused (`invalid-verb-response`)
+    /// when the status is outside what this verb may answer.
+    set-status: func(status: u16) -> result<_, invocation-error>;
+
+    /// Set a response header field from the allowed set.
+    set-header: func(name: string, value: string) -> result<_, invocation-error>;
+
+    /// Set the content type, one of the verb's declared types.
+    set-content-type: func(value: string) -> result<_, invocation-error>;
+}
+
+world plugin-http-handler {
+    include plugin;
+    import request;
+    import response;
+}
+
+world plugin-object-http-handler {
+    include plugin-object;
+    import request;
+    import response;
+}
+
+world plugin-object-compose-event-http-handler {
+    include plugin-object-compose-event;
+    import request;
+    import response;
+}
+
+/// The superset: the world the host binds and the script runners import.
+world plugin-object-compose-event-llm-http-handler {
+    include plugin-object-compose-event-llm;
+    import request;
+    import response;
+}

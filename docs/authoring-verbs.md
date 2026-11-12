@@ -2,7 +2,7 @@
 
 A verb is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it is a
 `wasm32-wasip2` WebAssembly component implementing the
-[`rest-act:plugin@0.1.0`](../wit/world.wit) contract. You write it directly in Rust, or as a
+[`rest-act:plugin@0.1.0`](../wit/) contract. You write it directly in Rust, or as a
 JavaScript or Python file that the host interprets through a shared runner component, with no
 toolchain ([JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain)).
 This page is the reference for all three. For a task-shaped walkthrough, start with
@@ -36,7 +36,7 @@ The world a verb is built against is its capability manifest.
 | `plugin-object-compose-event` | `plugin-object-compose` + gated `event` | Data access, composition and events. |
 | `plugin-llm` | `plugin` + gated `llm` | A verb that makes bounded model completions through a configured connector. |
 | `plugin-object-llm` | `plugin-object` + gated `llm` | A data verb that also makes model completions. |
-| `plugin-object-compose-event-llm` | `plugin-object-compose-event` + gated `llm` | Every capability. The reference host binds this superset, so a verb built against any narrower world still links. |
+| `plugin-object-compose-event-llm` | `plugin-object-compose-event` + gated `llm` | Every capability except HTTP verbs. The reference host binds the HTTP superset, which includes this world, so a verb built against any narrower world still links. |
 
 No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. A verb that does not import a capability
 cannot reach it. Targeting `plugin-compose` is itself the composition declaration: the host links
@@ -118,7 +118,12 @@ The contract is `invoke(payload) -> result<payload, invocation-error>`. The payl
 opaque bytes (`list<u8>`); encoding is an HTTP-layer concern. An `invocation-error` carries a
 stable machine `code` and a human-readable `message`, which the host maps onto an HTTP status +
 RFC 9457 Problem Details response. The code is a lower-kebab-case token of at most 64 bytes; any
-other code is reported as `invalid-input`.
+other code is reported as `invalid-input`. A verb may raise `invalid-input`, `forbidden`,
+`not-found` and `conflict`, and any code of its own. A verb that returns another code the host
+reserves (`unauthorized`, `quota`, `cpu-budget`, an `egress-*` code, and so on) is answered `422`
+`invalid-input` with the attempted code in the detail, and no host header: only the host attests
+those. A code the host raised in the same request, such as a refusal from a call the verb made and
+passed up, keeps its status.
 
 ### 3. Build and deploy
 
@@ -160,16 +165,22 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `get(name)` returns the property's value, or `None` if it is absent or the caller may not read
   it. A read-denied property is indistinguishable from an absent one.
   A declared `inherit` property the object does not store returns the nearest ancestor's value
-  that the caller could read on that ancestor directly, else the declared default.
+  that the caller could read on that ancestor directly, else the declared default. This applies
+  only to an object that exists, meaning one holding stored data of its own: on an absent object
+  `get` returns `None` with no inherited value and no default, as `get-at` does. After the verb's
+  own `set` on the object in the same invocation, the object counts as existing.
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).
   A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
   refuse a name starting with `$` or `@` with `forbidden`, and a path, property name or value
-  containing U+0000 with `invalid-input` before anything is buffered.
+  containing U+0000, or a path over 1024 bytes, with `invalid-input` before anything is buffered.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
-  inheritance chain, gated by that object's read ACL.
+  inheritance chain, gated by that object's read ACL. A property that is absent or not readable
+  returns `None`; a store fault while reading it ends the invocation with `503`, as it does for
+  `get`, `shape` and `shape-at` (including the listing of an object's children) and for the load of the
+  bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
   data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
   its caller could not. Each `set-at` commits when it is called.
@@ -190,6 +201,17 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   bytes. Compiled verbs and both script tiers can read binary values; a script read is capped at
   a quarter of the script heap (6 MiB). A store fault ends the invocation with `503`, and a dangling
   or corrupt blob reference with `500`; neither reads as `None`.
+- `set-bytes(content-type, data)` and `set-bytes-at(path, content-type, data)` write an object's binary
+  value (feature `object-binary-write`; compiled verbs only, the script tiers can read but not write).
+  Each is authorized as a binary `PUT` of that object by the principal the verb runs as would be.
+  The SDK exposes them as `object::set_bytes` and `object::set_bytes_at`.
+  As with `set-at`, `set-bytes-at` writes only where that principal could have written directly. A JSON media type or a malformed one
+  fails `invalid-input`, a value over the size cap `object-too-large`, a write over the storage quota
+  `quota`, and a refused write `forbidden`; a `function` verb gets `forbidden-side-effect`. The
+  object's properties are left as they are. `set-bytes` commits with the verb's own writes, and
+  `set-bytes-at` commits as `set-at` does. A later `get-bytes` in the same invocation sees the staged
+  value. The full rules are in the
+  [HTTP API](http-api.md#binary-object-values).
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
 `instance`-scoped (per concrete object, the default) or `shared` (one value on the definition
@@ -287,7 +309,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
-| `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise |
+| `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise (always, without comparing, when the caller may write but not read the property) |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
 | `caller.subject()` | `identity.subject` | the caller's id, or `undefined` when anonymous |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
@@ -369,11 +391,16 @@ one longer than 64 bytes, is reported as `invalid-input` with its message kept. 
 first `\u0001` after it, and anything past that is part of the message. An exception without a tag
 is reported as `script-error`.
 
-Three codes are asserted by the host:
+Every host-reserved code other than the four a verb may raise is asserted by the host, and a
+script that builds its tag by hand is answered `invalid-input`:
 
-- `delegation-bound` and `verb-unlinkable` reach the request's caller only when the host recorded
-  the refusal in the same request. A composing verb can still receive either from a callee, so treat
-  them from a composed call as a refusal like any other code.
+- A reserved code reaches the request's caller only when the host recorded raising it in the same
+  request (`delegation-bound` and `verb-unlinkable` are examples), and the caller sees the host's
+  detail. A composing verb sees a forged code as `invalid-input` at the callee's boundary, but can
+  still receive a real refusal from a callee, so treat a reserved code from a composed call as a
+  refusal like any other code.
+- The runners also refuse a hand-built tag for `cpu-budget`, `memory-limit` and
+  `internal`, which only the runner or the host raises.
 - `verb-not-deployed` means that no verb is deployed at the route the caller named. A verb that
   ran cannot produce it: the host answers that verb's caller `not-found` and keeps the message, at
   every level of a composition.
@@ -451,7 +478,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
-| `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent) |
+| `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
@@ -542,7 +569,10 @@ which source languages a host accepts; an unsupported one returns `415`.
 - A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
   else to invoke it.
 - Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
-  matching data-plane requests on their object instead of being ordinary verbs.
+  matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
+  read boundary: its `execute` policy governs only the method it serves, and every other read of the
+  object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
+  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)).
 - Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 

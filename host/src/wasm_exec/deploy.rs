@@ -41,11 +41,10 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
             )));
         }
     }
-    // Lifecycle hooks (ADR-0035) are side-effecting → must be actions, so the
-    // host can invoke `onCreate`/`onChange`/`onDelete` as the action they are.
-    if is_lifecycle_hook(verb) && kind != VerbKind::Action {
+    // Hook names (ADR-0035; every `on` + uppercase name) are side-effecting → must be actions.
+    if is_hook_name(verb) && kind != VerbKind::Action {
         return Err(DeployError::InvalidAccessor(format!(
-            "lifecycle hook '{verb}' must be an action (got {})",
+            "'{verb}' is a lifecycle hook name and must be an action (got {})",
             kind.as_str()
         )));
     }
@@ -78,7 +77,8 @@ fn validate_verb_name(route: &str) -> std::result::Result<(), DeployError> {
 /// schema enforces this), and the contradiction is caught fast at deploy rather
 /// than only at the runtime compose refusal in `invoke_core`. A callee declared
 /// before it exists, or one later redeployed as an action, is still caught at
-/// runtime; the full per-edge-kind call-graph model is M11.
+/// runtime; the full per-edge-kind call-graph model is M11. On a multi-node coordinator the
+/// registry may also lag a peer's deploy; the runtime refusal is the guarantee.
 fn validate_function_call_edges(
     registry: &Registry,
     kind: VerbKind,
@@ -95,6 +95,32 @@ fn validate_function_call_edges(
                     "a function may not declare a call to the action '{callee}'"
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+/// An HTTP verb composes functions only (ADR-0161 D7): a declared call to a deployed action, or
+/// a `*:` pattern, is refused. A function is already held to this by the checks above.
+fn validate_http_calls(
+    registry: &Registry,
+    is_http: bool,
+    allowed_calls: &HashSet<String>,
+) -> std::result::Result<(), DeployError> {
+    if !is_http {
+        return Ok(());
+    }
+    for callee in allowed_calls {
+        if callee.starts_with('*') {
+            return Err(DeployError::InvalidCallGraph(format!(
+                "an HTTP verb may not declare the dynamic call pattern '{callee}'"
+            )));
+        }
+        let (op, v) = split_route(callee);
+        if registry.resolve(op, v).is_some_and(|dv| dv.kind == VerbKind::Action) {
+            return Err(DeployError::InvalidCallGraph(format!(
+                "an HTTP verb may not declare a call to the action '{callee}'"
+            )));
         }
     }
     Ok(())
@@ -397,6 +423,7 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)?;
         // Past the cheap name and call-graph checks: the compile below is validation work.
         note_validation_spend(0);
         // Validate + introspect the component.
@@ -432,6 +459,12 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
+        // ADR-0161 D2/D6: the host does not advertise `verb-http-handler`, so these imports are
+        // not granted. Wasm components only: a script verb's declared imports are the shared
+        // runner's superset world.
+        if let Some(bad) = imports.iter().find(|i| is_http_import(i)) {
+            return Err(DeployError::DisallowedImport(bad.clone()));
+        }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
         // `validate_function_call_edges` above (same purity-contradiction shape,
@@ -457,8 +490,8 @@ impl WasmtimeExecutor {
             let text = format!("{e:#}");
             DeployError::DisallowedImport(unlinked_import(&text))
         })?;
-        let pre = PluginObjectComposeEventLlmPre::new(ip)
-            .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
+        let pre = PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
+            .map_err(|e| DeployError::invalid_component("the component does not implement the verb world: ", &e))?;
         Ok(Some(Arc::new(pre)))
     }
 
@@ -482,17 +515,22 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            requires,
             schemas,
             runs_as_owner,
             invoker_grant,
             paused,
             deployed_by,
+            http,
             stamp: stamp_ctx,
         } = opts;
+        // The server stamps the tokens the shape implies; a deployer cannot remove them (ADR-0161 D4).
+        let requires = crate::http_verb::stamped(&requires, http.as_ref());
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -547,8 +585,10 @@ impl WasmtimeExecutor {
             granted_data,
             granted_event,
             granted_llm,
+            http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
+            requires: requires.clone(),
             input_schema: schemas.input.as_deref().cloned(),
             output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
@@ -571,6 +611,7 @@ impl WasmtimeExecutor {
         rec.apply_history(prior_rec.as_ref(), deployed_by);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+        crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         // We linked the component to validate it; warm the lazy pre-cache with the result so
@@ -599,6 +640,7 @@ impl WasmtimeExecutor {
                 source_sha256: None,
                 produces,
                 description,
+                requires,
                 schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
@@ -606,6 +648,7 @@ impl WasmtimeExecutor {
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 native: None,
+                http,
             },
         );
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
@@ -627,12 +670,13 @@ impl WasmtimeExecutor {
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
         let pre = match self.ctx.pre_for_sha(runner_sha) {
             Ok(p) => p,
-            Err(e) => return (Err(e), 0),
+            // A missing runner blob / store read / link failure is the host's fault, not the source's.
+            Err(e) => return (Err(InvokeError::Internal(e.to_string())), 0),
         };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             wall: WallGuard::default(),
-            wasi: super::clocks::verb_wasi_ctx(),
+            wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
             table: ResourceTable::new(),
             max_memory: limits.memory_bytes,
             tally: LimitTally::default(),
@@ -642,8 +686,9 @@ impl WasmtimeExecutor {
             // Throwaway (single validate-only call, never shared) — ADR-0095's
             // per-tree call counter, minted fresh like `pool` just above.
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            tree_deadline: Arc::new(super::TreeDeadline::new(std::time::Duration::from_millis(limits.wall_clock_ms))),
             delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
-            call_stack: Arc::new(Mutex::new(Vec::new())),
+            call_stack: Arc::new(super::CallStack::new()),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
             route_pattern: "<validate>".to_string(),
@@ -654,6 +699,7 @@ impl WasmtimeExecutor {
             invoker: Principal::anonymous(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
+            setter_refusal: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
@@ -709,6 +755,7 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, opts.http.is_some(), allowed_calls)?;
         // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
         // here — see `validate_function_llm_purity`'s doc comment (scope
         // note, resolved in fix round 1): the shared runner's
@@ -757,10 +804,7 @@ impl WasmtimeExecutor {
             Ok(_) => {}
             // The operator's window elapsed: not a verdict on the source (restact#491).
             Err(InvokeError::Timeout) => return Err(DeployError::ValidationTimeout),
-            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
-            // A trap / limit hit while *parsing* means the source is rejected, not
-            // a clean syntax diagnostic — still 422, with the engine's detail.
-            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
+            Err(e) => return Err(validation_failure(e)),
         }
 
         Ok(PreparedDeploy(Prepared::Source { runtime }))
@@ -785,17 +829,22 @@ impl WasmtimeExecutor {
             grant_llm,
             produces,
             description,
+            requires,
             schemas,
             runs_as_owner,
             invoker_grant,
             paused,
             deployed_by,
+            http,
             stamp: stamp_ctx,
         } = opts;
+        // The server stamps the tokens the shape implies; a deployer cannot remove them (ADR-0161 D4).
+        let requires = crate::http_verb::stamped(&requires, http.as_ref());
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
+        validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
         // Store the source (content-addressed); the executable is the shared
         // runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);
@@ -859,8 +908,10 @@ impl WasmtimeExecutor {
             granted_data,
             granted_event,
             granted_llm,
+            http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
+            requires: requires.clone(),
             input_schema: schemas.input.as_deref().cloned(),
             output_schema: schemas.output.as_deref().cloned(),
             data_properties: prior_props.clone(),
@@ -881,6 +932,7 @@ impl WasmtimeExecutor {
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
         apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
+        crate::http_verb::stamp_record(&mut rec);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         let (object_path, verb) = split_route(route);
@@ -902,6 +954,7 @@ impl WasmtimeExecutor {
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
+                requires,
                 schemas,
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
@@ -909,6 +962,7 @@ impl WasmtimeExecutor {
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 native: None,
+                http,
             },
         );
         // Tell peer nodes to reload this route (ADR-0050); no-op single-node.
@@ -978,6 +1032,22 @@ impl WasmtimeExecutor {
     }
 }
 
+/// Map a failed validate run to a deploy error (restact#1150). Validation never runs the script,
+/// so only a `syntax-error` describes the source (422); any other runner code (`internal`,
+/// an unknown one) or a host-side fault is the server's (500). A trap or limit
+/// hit while *parsing* still rejects the source, with the engine's detail.
+fn validation_failure(e: InvokeError) -> DeployError {
+    match e {
+        InvokeError::Guest { code, message } if code == "syntax-error" => DeployError::InvalidSource(message),
+        InvokeError::Guest { code, message } => DeployError::Internal(format!("{code}: {message}")),
+        InvokeError::Internal(m) => DeployError::Internal(m),
+        e => DeployError::InvalidSource(format!("source rejected during validation: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod runner_frame_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,6 +1055,7 @@ mod tests {
 
     fn opts(kind: VerbKind, grant_llm: bool) -> DeployOptions {
         DeployOptions {
+            http: None,
             kind,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -996,6 +1067,7 @@ mod tests {
             grant_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -1011,7 +1083,7 @@ mod tests {
     /// `component_importing` helper uses at the HTTP layer, exercised here
     /// directly against the executor.
     fn component_importing(interface: &str) -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
+        crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
     }
 
     /// A minimal, valid `EgressConfig` (ADR-0095 D8's own condition for
@@ -1246,7 +1318,7 @@ mod tests {
         let mut o = opts(VerbKind::Action, false);
         o.description = Some("Counts the words.".to_string());
         node_a
-            .deploy("persist:desc", &crate::link_at_deploy_tests::verb_component(""), o)
+            .deploy("persist:desc", &crate::tests::link_at_deploy_tests::verb_component(""), o)
             .expect("deploy with description");
         drop(node_a);
 
@@ -1418,7 +1490,7 @@ mod tests {
         // SAME bytes through `deploy`) never trips the D8 gate instead.
         exec.set_egress_config(configured_egress());
         let llm_wasm = component_importing("rest-act:plugin/llm@0.1.0");
-        let plain = crate::link_at_deploy_tests::verb_component("");
+        let plain = crate::tests::link_at_deploy_tests::verb_component("");
         let sha_llm = exec
             .deploy("rb:probe", &llm_wasm, opts(VerbKind::Action, true))
             .map(|i| i.sha256)
@@ -1460,5 +1532,17 @@ mod tests {
             !source_granted_llm(VerbKind::Function, &[], true),
             "no llm import at all must never grant, regardless of kind"
         );
+    }
+
+    /// restact#1150: only a `syntax-error` is the source's fault; any other runner code is a 500.
+    #[test]
+    fn validation_failure_blames_the_source_only_for_syntax_errors() {
+        let g = |c: &str| InvokeError::Guest { code: c.into(), message: "m".into() };
+        assert!(matches!(validation_failure(g("syntax-error")), DeployError::InvalidSource(_)));
+        for c in ["internal", "never-heard-of-it"] {
+            assert!(matches!(validation_failure(g(c)), DeployError::Internal(_)), "{c}");
+        }
+        assert!(matches!(validation_failure(InvokeError::Internal("x".into())), DeployError::Internal(_)));
+        assert!(matches!(validation_failure(InvokeError::OutOfFuel), DeployError::InvalidSource(_)));
     }
 }

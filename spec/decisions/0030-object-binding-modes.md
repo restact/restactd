@@ -87,7 +87,7 @@ Design points:
   state of each removed definition. Deleting the last verb
   never deletes the object. Object-DELETE is **owner-gated**. The cascade is **fail-closed**: before
   removing anything, `object_delete` verifies the caller may delete *every* bound verb (the same
-  `write` authority a direct `DELETE :verb/code` requires) and refuses the whole delete (`403`)
+  `manage` authority a direct `DELETE :verb/code` requires, see the 2026-11-11 amendment) and refuses the whole delete (`403`)
   otherwise, so it never escalates past per-verb policy. The check, the cascade and the data delete
   run under the object's per-key lock, so the decision can't race a concurrent mutation. `Store`
   gains `delete_attrs` (both backends; `FsStore` prunes `objects.json`).
@@ -119,8 +119,8 @@ Design points:
   mode.
 - The frozen WIT contract is untouched — an HTTP/storage policy, not a guest capability.
 - Advertised in discovery (`service.objectBinding` + `object-binding`), enumerated in the x-restact
-  schema (`objectBindingMode` $def + `serviceConfig.objectBinding`), specified in the draft (§Object
-  binding), exercised by `scripts/object-binding-test.sh` and gated in conformance (a discovery check).
+  schema (`objectBindingMode` $def + `serviceConfig.objectBinding`), specified in the Objects draft (§Object
+  Binding), exercised by `scripts/object-binding-test.sh` and gated in conformance (a discovery check).
 
 ## Alternatives considered
 
@@ -150,3 +150,10 @@ The coupled-mode `DELETE` cascade lists the definitions anchored at the object f
 registry, so a verb another node deployed is removed and checked by the fail-closed precheck
 before this node has loaded it. Detail: [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md)'s
 2026-10-27 amendment.
+
+## Amendment (2026-11-11, restact#1382): the cascade needs `manage`, not `write`
+
+The fail-closed precheck asks for `manage` on each anchored definition, the owner-only authority
+[ADR-0060](0060-verb-redeploy-write-acl.md) D3 puts on a direct `DELETE :verb/code`. Asking for `write`
+let a `write` grantee of a verb remove it by deleting the object, which direct removal refuses. The
+design point above is corrected to `manage`.

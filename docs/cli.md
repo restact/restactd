@@ -65,6 +65,7 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 |---|---|
 | `--kind function\|action` | Left out, the server's default applies. |
 | `--calls ROUTE:VERB` | A verb this one composes. Repeat it or separate the values with commas. |
+| `--requires TOKEN,...` | Feature tokens the verb needs. Repeat it or separate the values with commas. A token the server does not advertise is refused with `501`. A redeploy without `--update` that leaves the flag out clears the list on the server, so repeat it to keep it (`--update` keeps it); `--requires ''` clears it explicitly. Not allowed with `--update`. |
 | `--produces TYPE`, `--description TEXT` | The output media type, and a description for people and models. |
 | `--input-schema FILE`, `--output-schema FILE` | A JSON Schema file for the verb's input or output, sent compact as `input_schema`/`output_schema`. The file is read and parsed first (subject to `--max-bytes`; not JSON is exit 2). A server that does not advertise `verb-schemas` is refused with exit 3. Not allowed with `--update`. |
 | `--exec public\|owner` | Who may invoke the verb. The default is `owner`. |
@@ -87,6 +88,8 @@ restact call greeter:hello -o greeting.txt
 
 The method comes from the server's discovery document, matched against the route the way a client would. A host lists a verb in discovery only to a caller who may read or invoke it, so a route missing from the listing may still be deployed. For such a route the command sends a credential-free `OPTIONS` and reads `Allow`: `GET` means a function and `POST` an action, and the call then goes out with your token, so a caller who may not use the verb gets the host's own 401 or 403 (exit 4). A 404 to the probe is a not-found failure (exit 1). When the probe gives no single kind (a 405, 501 or an `Allow` naming both) or discovery lists the route with conflicting kinds, the command stops with exit 2 and asks for `--get` or `--post`; either flag skips the probe. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers, and `-o FILE` writes the response body to a file.
 
+When the server answers a `get` or `list` accessor deploy with a `Restact-Warning` header (its `execute` policy is narrower than the read it fronts, which does not make it a read boundary), the command prints a `warning:` line on stderr; stdout and the exit status are unchanged. With `--json`, the document gains a `warnings` array of `{"code": "accessor-read-boundary", "verb": "get"|"list", "target": "object"|"instance"}`. Only members the client knows are kept, rebuilt from fixed text. `restact put` prints the same line for a verb policy write, such as `restact put 'notes/{id}:get/policy'`. See [HTTP API](http-api.md#deploy-a-verb).
+
 When stdout is piped or redirected, the response body goes out byte for byte, with no newline added. On a terminal, control characters are replaced, a newline is added if the body lacks one, and a binary body is refused unless you give `-o`.
 
 ### Objects
@@ -102,7 +105,7 @@ restact rm notes/x --yes
 
 ## Choosing the server
 
-The target comes from the first of these that is set:
+The target is a base URL and may carry a path prefix. It comes from the first of these that is set:
 
 1. `--url`
 2. `--context`
@@ -172,7 +175,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 | Variable | Meaning |
 |---|---|
-| `RESTACT_URL` | Server URL, below `--url` and `--context` in precedence. A target set this way gets no stored token. |
+| `RESTACT_URL` | Server base URL, which may carry a path (`https://h.example/restact`). Below `--url` and `--context` in precedence. A target set this way gets no stored token. |
 | `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. |
 | `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
 | `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |

@@ -19,7 +19,11 @@ A world imports interfaces and exports one function, `invoke`. A host links only
 | `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | Object data, composition and events. |
 | `plugin-llm` | `host`, `llm` | Model completions only. |
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | Object data and model completions. |
-| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | Everything above. The reference host binds this world, so it can instantiate a verb built against any of the others. |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | Everything above except HTTP verbs. |
+| `plugin-http-handler` | `host`, `request`, `response` | An HTTP-shaped verb. Gated `request` and `response`, feature `verb-http-handler`. |
+| `plugin-object-http-handler` | `host`, `object`, `identity`, `request`, `response` | Object data and an HTTP response. |
+| `plugin-object-compose-event-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `request`, `response` | Object data, composition, events and an HTTP response. |
+| `plugin-object-compose-event-llm-http-handler` | `host`, `compose`, `object`, `identity`, `event`, `llm`, `request`, `response` | Everything above. The reference host binds this world, so it can instantiate a verb built against any of the others. |
 
 No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories, so a verb has nothing to read or write. Outbound network access goes through the host, not through the guest; see [Outbound calls and secrets](../guides/egress.md).
 
@@ -65,9 +69,10 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
 | `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
 | `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |
-| `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. | `object-cas` |
+| `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. A caller who may write but not read the property always gets `precondition-failed` and `expected` is never compared. | `object-cas` |
 | `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. | `object-data-access` |
 | `get-bytes()` / `get-bytes-at(path)` | Read a stored binary value as a content type and bytes. | `object-binary` |
+| `set-bytes(content-type, data)` / `set-bytes-at(path, content-type, data)` | Write a binary value, authorized as a binary `PUT` by the caller. A JSON media type is `invalid-input`; over the size cap is `object-too-large`. | `object-binary-write` |
 | `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix. The host caps `limit`. | `verb-object-query` |
 | `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb, or when the object grant is withheld. | `object-self-path` |
 
@@ -102,9 +107,13 @@ Gated.
 
 Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedules.md).
 
+### request and response
+
+Gated by `verb-http-handler`. `request` has `method()` and `header(name)`; `response` has `set-status`, `set-header` and `set-content-type`. A verb that does not declare itself an HTTP verb has its setters refused (`invalid-verb-response`) and `header` answers `invalid-input`. A component that imports either interface is refused at upload (`disallowed-import`) while the host does not advertise the token.
+
 ### llm
 
-Gated. Present only in the `plugin-llm`, `plugin-object-llm` and `plugin-object-compose-event-llm` worlds.
+Gated. Present only in the `plugin-llm`, `plugin-object-llm`, `plugin-object-compose-event-llm` and `plugin-object-compose-event-llm-http-handler` worlds.
 
 | Function | Meaning |
 |---|---|
@@ -114,9 +123,9 @@ A completion request names the connector path, an optional system prompt, a list
 
 ## Stability
 
-The package is `0.1.0` and is not frozen yet. It freezes at outside adoption: the first public release, or earlier if the maintainer declares it. Until then a change to any file under `wit/` needs the maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the freeze `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) is not edited at all, so components compiled then keep linking. A breaking change after the freeze means a new package version.
+The package is `0.1.0` and is not frozen yet. It freezes at outside adoption: the first public release, or earlier if the maintainer declares it. Until then a change to any file under `wit/` needs the maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the freeze `world.wit` (the `plugin` and `plugin-compose` worlds) is not edited at all, so components compiled then keep linking. A breaking change after the freeze means a new package version.
 
-New capabilities, before and after the freeze, arrive as additions in the same package `0.1.0`, each behind its own feature token: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface outside `world.wit`. Adding an import never breaks an existing component, because the host binds the superset world.
+New capabilities, before and after the freeze, arrive as additions in the same package `0.1.0`, each behind its own feature token: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface (every interface is in its own file, none in `world.wit`). Adding an import never breaks an existing component, because the host binds the superset world.
 
 A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method. The host checks linking at deploy: an upload that imports something the host does not provide is refused with `403` `disallowed-import` naming the import, and a component that links but lacks the world's `invoke` export is refused with `400` `invalid-component` naming the export. Nothing is stored for a refused upload.
 

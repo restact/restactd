@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone D — authentication & authorization test (ADR-0017, ADR-0026).
 #
 # Runs the host with an HS256 bearer secret + a durable data dir, mints test
@@ -23,13 +24,14 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
 SECRET="test-secret-$$-padding-to-32-bytes"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-auth.log"
+run_dir_init auth
+LOG="$RUN_DIR/host.log"
 PASS=0; FAIL=0; HOST=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -92,13 +94,13 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
-( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
-( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
+build_guest component identity-probe || { echo "identity-probe build failed"; exit 2; }
+build_guest component obj-probe || { echo "obj-probe build failed"; exit 2; }
 start_host || { echo "host did not start; see $LOG"; exit 2; }
 
 ALICE="$(mint alice)"
@@ -400,9 +402,9 @@ OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PYR=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 DISC_DATA=
-DISC_BASE="${TMPDIR:-/tmp}/restact-auth-base.$$.json"
+DISC_BASE="$RUN_DIR/auth-base.json"
 disc_data_rm() { [ -n "$DISC_DATA" ] && rm -rf "$DISC_DATA"; DISC_DATA=; }
-disc_cleanup() { disc_data_rm; rm -f "$DISC_BASE"; }
+disc_cleanup() { disc_data_rm; }
 trap 'cleanup; disc_cleanup' EXIT
 
 # The operator base documents alice's private verb and a route nothing ever deploys, with the same
@@ -645,7 +647,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
   local l; l="$(curl -gs "$B/operations" | tr -d ' \n')"
   [ "$l" = '{"operations":[]}' ] && ok "[$lbl] anonymous GET /operations is empty" || bad "[$lbl] anonymous GET /operations wanted empty, got '$l'"
   # alice's real operation is the realistic leak target.
-  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)"
+  local opid; opid="$(curl -gs -X POST "${AH[@]}" -H 'Prefer: respond-async' --data-binary 'echo hi' "$B/v1/anonops:run" | python3 -c "import sys,json;print(json.load(sys.stdin).get('name','').rpartition('/')[2])" 2>/dev/null)"
   [ -n "$opid" ] && ok "[$lbl] alice's respond-async still yields an operation ($opid)" || bad "[$lbl] alice's respond-async yielded no operation id"
   code "[$lbl] alice polls her op" 200 "${AH[@]}" "$B/operations/$opid"
   body "[$lbl] alice lists her op" "$opid" "${AH[@]}" "$B/operations"

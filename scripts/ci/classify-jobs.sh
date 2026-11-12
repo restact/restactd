@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# classify-jobs.sh — which gated CI jobs a pull request needs (restact#439).
+# classify-jobs.sh — which gated CI jobs and suite entries a pull request needs (restact#439).
 #
 # stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
 #         Run from the repo root of the checked-out tree (the PR merge ref in CI): a changed file's CONTENT is checked.
@@ -8,7 +8,8 @@
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
 # classify-event.sh prints all `true` for push / manual runs and all `false` for a draft PR; the
-# jobs test `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
+# jobs (otel, postgres) and scripts/ci/lanes.sh (the mcp and plugins_e2e entries of the suites job) test
+# `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
 # counts by path only.
 #
 # Trigger sets. Evidence from an rg sweep at origin/main bb52966 (2026-10-19):
@@ -23,12 +24,13 @@
 #            executors.rs, http_tests.rs, ...), host/src/pg/** (incl. migrations), store.rs,
 #            grants*, delegation* (all delegation_*_tests; the prov_/idactor_ filters live in
 #            delegation_provenance_tests.rs and delegation_actor_tests.rs, their backends() helper
-#            in grants_tests.rs), provenance.rs (code under the prov_ tests), postgres-test.sh,
+#            in grants_tests.rs), provenance.rs (code under the prov_ tests), postgres-test.sh, replay-floor-test.sh,
 #            and examples/js-runner/** (the job builds and deploys it).
 #   plugins_e2e  plugins/**, .claude-plugin/**, cli/** (the client and its `restact mcp` bridge), scripts/plugins-e2e.sh,
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
 #   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
 #   postgres also: host/src/shared_state.rs (the ADR-0050 cross-node seam).
+#   postgres also: host/src/server/*, custom_routes, demo, edge_auth and sse.rs (they carry no `feature = "postgres"` text, so the content match does not reach them).
 #   plugins_e2e also: host/src/cli/token.rs (`restactd token mint`, which the suite mints its tokens with).
 #   mcp and plugins_e2e also: host/src/{openapi_doc,discovery,registrations,provenance}.rs (the
 #            discovery/OpenAPI/registration surface the bridge and plugin scripts read).
@@ -54,7 +56,8 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
     host/src/cli/token.rs) plugins=true ;;
     host/src/shared_state.rs) postgres=true ;;
-    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|scripts/postgres-test.sh) postgres=true ;;
+    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|host/src/tests/grants*|host/src/tests/delegation*|scripts/postgres-test.sh|scripts/replay-floor-test.sh) postgres=true ;;
+    host/src/server/*|host/src/custom_routes.rs|host/src/demo.rs|host/src/edge_auth.rs|host/src/sse.rs) postgres=true ;;
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;
     plugins/*|.claude-plugin/*|scripts/plugins-e2e.sh) plugins=true ;;
     cli/*) plugins=true; mcp=true ;;

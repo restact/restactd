@@ -118,7 +118,7 @@ guards its descendants. C5 applies only when none holds one.
 | B1 | Unbound `/:verb` | resolves at the root only; `verb-not-deployed` when the root has none, even if `a:verb` exists |
 | B2 | Bound literal `a/b:verb` | the walk `a/b`, `a`, root |
 | B3 | Entity `counters/{id}:incr` | resolves for every `counters/<x>`, stored or not, readable or not, so the code says nothing about instances |
-| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (draft §Object Binding) |
+| B4 | Object-binding modes | unchanged; they govern deployment and deletion, not invocation (Objects draft §Object Binding) |
 | P1 | Execute denied | `401` / `403` (H7, C7) |
 | P2 | `read` denied on `code`/`meta`, execute allowed | the verb runs |
 | P3 | Bound to an object the caller may not read | resolution ignores objects; the verb runs or is refused by execute policy, and its reads of that object answer `not-found` |
@@ -352,7 +352,7 @@ public surfaces (the router, `Executor::invoke`), so they compile today and fail
   and `invoke_error_to_ie`, with `not-found` kept for objects; the D3 rewrite of `Guest`, `Remote`
   and `Refused`, other codes untouched; the telemetry outcome `VerbError`; A3 at the bare-path
   mapping.
-- **HTTP, in-process** (`host/src/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
+- **HTTP, in-process** (`host/src/tests/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
   `GET`, `HEAD` and `POST`, bound and unbound (B1), with the B2 and B3 controls running; H1 (`..`)
   and H3 (`@`, the edge's `400 invalid-input`); H2 (a sub-token and a read-only grant get the same `403` on an
   absent and a present route); H5; H7 (bob `403`, anonymous `401`, born-private `403`); H9 (an
@@ -428,6 +428,6 @@ restactd#737, #803, #750, #627; stackumi/restact#30; ADR-0012, ADR-0023
 (#583 amendment), ADR-0030, ADR-0043, ADR-0052, ADR-0092, ADR-0093, ADR-0108, ADR-0109,
 ADR-0116, ADR-0117, ADR-0130. Code: `host/src/wasm_exec.rs` (`invoke_core`, `compose_invoke_inner`,
 `invoke_error_to_ie`, `WasmtimeExecutor::invoke`, `invoke_metered`), `host/src/registry.rs`,
-`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/lib.rs`
+`host/src/http_util.rs`, `host/src/process_exec.rs`, `host/src/mcp_facet.rs`, `host/src/server/dispatch.rs`
 (bare-path dispatch), `host/src/discovery.rs`, `examples/js-runner/src/lib.rs`,
 `examples/py-runner/src/lib.rs`, `wit/world.wit`.

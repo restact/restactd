@@ -9,13 +9,18 @@ sources:
   - path: host/src/wasm_exec/manage.rs
   - path: host/src/wasm_exec/frame.rs
   - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/clocks.rs
   - path: host/src/wasm_exec/native.rs
   - path: host/src/registry.rs
   - path: wit/world.wit
+  - path: wit/types.wit
+  - path: wit/host.wit
+  - path: wit/compose.wit
   - path: wit/object.wit
   - path: wit/identity.wit
   - path: wit/event.wit
   - path: wit/llm.wit
+  - path: wit/http.wit
   - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
   - path: spec/decisions/0024-js-scripting-embed-interpret.md
   - path: spec/decisions/0052-native-verbs-and-embedding-api.md
@@ -24,20 +29,20 @@ sources:
 # Execution engine: one wasip2 component path for every verb
 
 Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE superset WIT world
-with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
+with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm-http-handler`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
 only links the imports a component actually declares, so deny-by-default falls out of the linker
-for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the plugin world: `wit/world.wit`
-(`rest-act:plugin@0.1.0`) is not frozen until outside adoption (changes need a maintainer's approval; ADR-0116), and new capabilities are added additively in
-sibling files (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
+for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the `rest-act:plugin@0.1.0` package, which is not frozen until outside adoption (changes need a
+maintainer's approval; ADR-0116): `wit/world.wit` the two worlds, `wit/types.wit`, `wit/host.wit` and `wit/compose.wit` their interfaces, and each
+later capability additively in its own file (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`, `wit/http.wit`).
 
 The engine's entry points are `invoke_core` (the single route-resolution step, `resolve_route_def`,
 which answers `verb-not-deployed` when no verb is deployed at the route, then `invoke_core_resolved`,
 then a per-frame rewrite: an error from a verb that ran is never `verb-not-deployed`, it is answered
-`not-found`), `invoke_core_resolved` (execute-policy check against the real caller, the `runs_as=owner`
-switch AFTER that check, limits, then dispatch — component or native) and `run_tree`
-(one composition tree under one shared fuel budget). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
+`not-found`, and a host-reserved code a verb may not raise survives only if the host minted it in this tree, else it is `invalid-input` naming the code; ADR-0147), `invoke_core_resolved` (execute-policy check against the real caller, the required-features refusal (`501 unsupported-feature` for a verb requiring a token the server does not advertise, from the set the host gives the executor), the `runs_as=owner`
+switch AFTER those checks, limits, then dispatch — component or native) and `run_tree`
+(one composition tree under one shared fuel budget, and the tree's record of the codes the host minted: `TreeScope` makes it the thread's current record so `ie` can note every error the host hands a guest, and the root judges its result against it). A root (a request or a lifecycle hook) enters `run_tree` with the definition it resolved and checked, and `run_tree` calls `invoke_core_resolved` with it, so a root's run never re-resolves its route; only composed sub-invocations resolve through `invoke_core`. `build_linker` wraps `compose.invoke` by hand
 rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
-shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. `HostState` is the per-store state carrying the
+shared pool at each compose call (C3, ADR-0022). It also shadows the two `monotonic-clock` subscribe functions so a wait on a WASI clock is cut to the frame's wall-clock deadline: time a verb spends sleeping or waiting on a WASI clock counts against its wall-clock limit. The wall-clock deadline is one instant for the whole composition tree, created by `run_tree` from the root verb's limit (a tree started inside another, a lifecycle hook fired by a write in that tree, is also capped by that tree's deadline: `DeadlineScope` makes the deadline the thread's current one, as `TreeScope` does for the record) and started when the root frame is armed (so a wasm root's compile and snapshot load don't spend it), carried in `HostState`: each frame arms the lesser of its own limit and what remains, and a frame that would start after it returns a timeout. `clocks.rs` also caps a `wasi:random` call, `instantiate_and_call` caps the live component handles per verb store, and the linker shadows `wasi:io/streams` `write`, `check-write`, `blocking-write-and-flush`, the zero-fill and splice forms, and `wasi:io/poll.poll` so the guest's list length is checked before it is lifted into host memory. Those caps and the table-element cap are the `RESTACT_WASI_MAX_*` and `RESTACT_WASM_MAX_TABLE_ELEMENTS` settings (`wasi_limits.rs`, defaults 64 KiB, 10,000, 10,000, 64 KiB, 4096 bytes and 100,000), parsed once at boot into `ExecCtx` and handed to each isolation worker by its parent. `HostState` is the per-store state carrying the
 principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
 cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
 
