@@ -37,6 +37,10 @@ The world a verb is built against is its capability manifest.
 | `plugin-llm` | `plugin` + gated `llm` | A verb that makes bounded model completions through a configured connector. |
 | `plugin-object-llm` | `plugin-object` + gated `llm` | A data verb that also makes model completions. |
 | `plugin-object-compose-event-llm` | `plugin-object-compose-event` + gated `llm` | Every capability except HTTP verbs. The reference host binds the HTTP superset, which includes this world, so a verb built against any narrower world still links. |
+| `plugin-http-handler` | `plugin` + gated `request` and `response` | An [HTTP verb](#http-verbs-status-header-fields-and-redirects) with no other capability. |
+| `plugin-object-http-handler` | `plugin-object` + `request` and `response` | An HTTP verb that reads and writes its object's data. |
+| `plugin-object-compose-event-http-handler` | `plugin-object-compose-event` + `request` and `response` | An HTTP verb with data access, composition and events. |
+| `plugin-object-compose-event-llm-http-handler` | `plugin-object-compose-event-llm` + `request` and `response` | Every capability. The superset the reference host binds and the script runners import. |
 
 No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. A verb that does not import a capability
 cannot reach it. Targeting `plugin-compose` is itself the composition declaration: the host links
@@ -543,6 +547,187 @@ The Python tier is interpreted, so the same properties as the JS tier apply:
 - The runner is trusted (TCB). Every Python verb shares the one monty runner component, so a
   script's capability surface is enforced by the host's runtime gates (`allowed_calls`, property
   ACLs, grants, policy), not by a per-verb WIT world.
+
+## HTTP verbs (status, header fields and redirects)
+
+A verb answers `200` with its output as the body unless it says otherwise. A verb deployed with `http=true` can
+read the request that started it and shape its own HTTP response: the status, a small set of header fields, a
+`Location` and the content type. Use it when the caller is a browser, a webhook sender or any client that cares
+about `201 Created`, `404`, a redirect or a download name. The host offers this when discovery lists
+`verb-http-handler` in `service.features`; on a host that does not, `http=true` is refused `400` naming it, and a
+component that imports `request` or `response` is refused `403` `disallowed-import`. The HTTP Verbs draft defines the rules; this page is how to meet them.
+
+### Declare it at deploy
+
+`http=true` turns the feature on for one verb. Three more parameters need it:
+
+| Parameter | Meaning |
+|---|---|
+| `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery. A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
+| `http_produces` | Media types the verb may set as its content type, besides its `produces` type: at most 16, each one type. The types only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. |
+| `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed. Accessor verbs take only `none`. |
+
+```sh
+restact deploy make.js --verb 'demo:make' --kind action --exec public \
+  --http --request-header accept-language --http-produces text/plain
+```
+
+The same deploy over HTTP is `POST /v1/modules?verb=demo:make&kind=action&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain`.
+A code replacement and a rollback keep the declaration; a profile deployment states it again.
+
+### Read the request
+
+The request body is the verb's input, as for any verb. Two more reads exist, in every tier:
+
+- `request.method()` is the method of the request that started this frame: `GET` for a function, `POST` for an
+  action, or the data-plane method (`PUT`, `PATCH`, `DELETE`) when the verb is an accessor. A frame that no
+  request started, such as a composed call or a hook, sees `GET` or `POST` by its kind.
+- `request.header(name)` is the value of a header field the verb declared in `request_headers`, or none when the
+  request does not carry it. A name that was not declared is an error (`invalid-input`) that names
+  `request_headers`. A field sent twice is `400` before the verb runs, except `accept` and `accept-language`, which
+  join; a value with a byte other than visible ASCII, space or tab is `400`. Values are trimmed.
+
+If the host's ceiling is later narrowed below a stored verb's declaration, the verb answers `501` naming the
+field until it is redeployed.
+
+### Shape the response
+
+Call the setters, then return the body as usual. Each call is checked when you make it, and the whole response
+is checked again when the verb returns.
+
+| Setter | Rules |
+|---|---|
+| `set-status` | A function may answer `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415`, `422` and, with a `redirects` grant, `302`. An action may also answer `201` and `202`, and `303` (not `302`) with a grant. Everything else is refused: a `1xx`, `3xx` other than the one above, `401`, `407`, `408`, `429`, `5xx` and the rest, because the host speaks for its own errors, quota and credentials. |
+| `set-header` | Only `Content-Disposition`, `Cache-Control`, `Content-Language` and `Location`, each once, in visible ASCII, space and tab, at most 8192 bytes together counting names. The host rebuilds `Content-Disposition` itself (an RFC 8187 `filename*` carries a non-ASCII name) and never echoes your text. A function's `Cache-Control` may hold only `no-store` and `must-revalidate`; an action sets none, since the host answers `no-store`. |
+| `set-content-type` | One media type from `produces` or `http_produces`, parameters allowed. With none set, the response is the `produces` type. |
+
+Whole-response rules:
+
+- `204` has no body. `Location` comes only with `201`, `302` or `303`, `302` and `303` need one, and `202` never
+  has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
+  `Prefer: respond-async` is ignored for an HTTP verb.)
+- A `Location` is a path (`/v1/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
+  origin the operator listed (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`). The host re-parses it, resolves it against
+  the request and sends the value it checked, never your text. A path that resolves to another host, such as
+  `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
+  than 2048 bytes is too. `same-origin` admits only a path.
+- A refused setter makes the whole call fail `500` `invalid-verb-response`. Its detail names the rule and the
+  field, never the value you gave. The first refusal sticks, even when the script catches it.
+- A status of `400` or more discards what the call buffered: its writes, the hooks they would have fired and its
+  events. The body is still sent, so a `404` can say why.
+
+### Scripts: `handle`
+
+A JavaScript or Python verb defines `handle(input)` in place of `invoke(input)` and returns the response:
+
+| Member | Meaning |
+|---|---|
+| `status` | An integer status. Absent keeps what `response.setStatus` set; present replaces it. |
+| `headers` | An object of header names to strings. `content-type` goes to the content-type setter, every other name to the header setter, so each passes the same rules. |
+| `body` | What `invoke` may return: a string, an object (sent as JSON) or bytes. |
+
+Any other key (for example `statusCode`) is `500` `invalid-verb-response`. Returning `undefined` (Python `None`) is
+the same as `{}`, so a `handle` that only calls the setters works. A verb deployed without `http=true` never has
+`handle` called, and `request` and `response` are available in both modes. The globals are `request.method()`,
+`request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
+`set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
+`sdk/python/restact.pyi`. `handle` runs synchronously: do not make it `async`.
+
+### JavaScript example: create a note and answer `201`
+
+```js
+// make.js: an action on `demo`, declared with http=true and request_headers=accept-language.
+function handle(input) {
+  if (input === "") {
+    return { status: 422, headers: { "content-type": "text/plain" }, body: "send the note text" };
+  }
+  obj.set("note", input);
+  const lang = request.header("accept-language");        // null when the request has none
+  return {
+    status: 201,
+    headers: { "location": "/v1/demo", "content-type": "text/plain" },
+    body: lang === null ? "created" : "created (" + lang + ")",
+  };
+}
+```
+
+```sh
+curl -gX PUT -H 'Content-Type: application/json' -d '{}' localhost:8080/v1/demo        # the object the verb is bound to
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @make.js \
+  'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&lang=text/javascript&http=true&request_headers=accept-language&http_produces=text/plain'
+curl -si -X POST -H 'Accept-Language: en' --data 'buy milk' localhost:8080/v1/demo:make
+# HTTP/1.1 201 Created, Location: /v1/demo, Cache-Control: no-store, body "created (en)"
+```
+
+### Python example: a function with a `404`
+
+```python
+# lookup.py: a function on `demo`, declared with http=true and http_produces=text/plain.
+def handle(input):
+    value = obj.get("note")
+    if value is None:
+        return {"status": 404, "headers": {"content-type": "text/plain"}, "body": "no note yet"}
+    response.set_header("Content-Language", "en")
+    return {"headers": {"content-type": "text/plain"}, "body": value}
+```
+
+Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
+
+### Rust and other components
+
+The SDK does not wrap `request` and `response` yet. Build against the smallest of the four `*-http-handler` worlds
+in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
+`plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and the superset), with generated
+bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
+`request::method()` (a `String`), `request::header(name)` and the three setters `response::set_status(status)`,
+`response::set_header(name, value)` and `response::set_content_type(value)`, each returning
+`Result<_, InvocationError>`; the body is the `invoke` return. `examples/http-probe/` is a working component. The descriptor reports the world that extends your base
+world.
+
+### Accessor verbs
+
+An accessor (`get`, `list`, `create`, `update`, `set`, `delete`) that is an HTTP verb answers the data-plane
+request with its own status and header fields. `request.method()` is that request's method. The status table is
+narrowed by the accessor's name: `get` and `list` are functions, the others actions; `201` is admitted from
+`create` only, `204` from `create`, `update`, `set` and `delete` only, and `302` and `303` from none (`redirects`
+must be `none`). A status of `400` or more discards the commit, so the object stays unchanged.
+
+### Caching, validators and replay
+
+- A function answers `Cache-Control: private, no-cache`, plus `no-store` or `must-revalidate` if you set them, and
+  `Vary: Authorization` followed by the header names you declared. A verb's own directive is never proof that its
+  response does not depend on the caller.
+- An `ETag` is sent only for a `200`, and `If-None-Match` and `If-Match` are evaluated only then: the tag covers
+  the content type, language, disposition and body.
+- An action answers `Cache-Control: no-store`. With an `Idempotency-Key` the stored response is replayed whole
+  (status, header fields, content type and body), but only a response below `400` is stored; an error releases the
+  key. See [Idempotency](http-api.md#idempotency).
+
+### Composition, hooks and schedules
+
+An HTTP verb composes functions only: a call to an action, or one admitted only by a `*:` pattern, is refused
+`forbidden-side-effect`. `set-at-if` is refused in an HTTP verb (`unsupported-consistency`), because its writes
+commit when it returns. A composed HTTP verb's header fields and content type are dropped; if it answered `400` or
+more, the caller sees an error code that status names (`400`, `415`, `422` `invalid-input`; `403` `forbidden`;
+`404`, `410` `not-found`; `409` `conflict`). A hook, schedule or subscription that runs an HTTP verb records the
+same failure when it answers `400` or more. A native verb is never an HTTP verb.
+
+### How a client sees it
+
+- `restact call` reports the status and a `Location`: a `201`, or a granted `302` or `303` with a `Location`, exits
+  `0` and prints `Location: ...` on stderr; it never follows one. See [the CLI](cli.md#call).
+- The remote MCP facet (`/mcp`) and the `restact mcp` bridge answer an HTTP verb's `tools/call` with the status in
+  `structuredContent`: `{status, location?, body?}` at every status, where `body` is the verb's JSON value or its
+  text. A status of `400` or more is a tool error whose first content item begins `the verb answered NNN`. A body
+  that is not valid UTF-8 has no `body` member: it follows as one base64 item (an image or audio item for those
+  media types, otherwise an embedded resource). The same facts are in `_meta["restact/http-response"]`
+  (`status`, `location`, `contentType`). The bridge never follows a redirect and marks a cross-origin one.
+  See [the bridge guide](../cli/docs/mcp/README.md).
+- `GET /openapi.json` lists, per operation, the statuses the verb's kind and grant admit (narrowed by an accessor's
+  name), the declared request header fields as header parameters (not `Accept`, `Content-Type` or
+  `Authorization`, which OpenAPI ignores), and a `Location` response header on `302` and `303`.
+- Discovery gives the verb an `httpVerb` member (`requestHeaders`, `produces` with its own type first,
+  `redirects`) and lists `request` and `response` in its `interfaces`.
 
 ## Language-agnostic uploads
 
