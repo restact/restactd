@@ -386,6 +386,10 @@ impl ProcessExecutor {
         for (k, v) in self.inner.wasi_limits().as_env() {
             cmd.env(k, v);
         }
+        #[cfg(test)]
+        if self.inner.atomic_invocation() {
+            cmd.env("RESTACT_CONSISTENCY", "atomic-invocation");
+        }
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_QUOTA_FUEL")
