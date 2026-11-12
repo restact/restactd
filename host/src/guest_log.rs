@@ -268,7 +268,7 @@ impl GuestLogLimiter {
     /// Test seam: the keys that hold a per-tenant bucket.
     #[cfg(test)]
     pub(crate) fn bucket_keys(&self) -> Vec<String> {
-        todo!("GuestLogLimiter::bucket_keys")
+        self.tenant_buckets.lock_safe().keys().cloned().collect()
     }
 
     /// Fix round 2, R10/I2': if this key's CURRENTLY OPEN window has

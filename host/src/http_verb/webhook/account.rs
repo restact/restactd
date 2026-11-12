@@ -2,13 +2,13 @@
 //! webhook account of a verb owner. The two never meet as strings until the quota-key and storage
 //! boundary, so no later path can treat a webhook account as a principal.
 
-/// The key prefix of a webhook account in the quota ledger and storage.
-#[cfg_attr(not(test), allow(dead_code))] // the billing sites use it
+/// The key prefix of a webhook account in the quota ledger and the guest-log and in-flight keys. It
+/// starts with a control character, which every identity path refuses in a subject, so no principal
+/// label equals a webhook key.
 pub(crate) const WEBHOOK_KEY_PREFIX: &str = "\u{1}webhook\u{1}";
 
 /// Who pays for a call tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))] // the billing sites use it
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CostAccount {
     /// A principal's own label.
     Principal(String),
@@ -16,22 +16,24 @@ pub(crate) enum CostAccount {
     Webhook(String),
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // the billing sites use it
 impl CostAccount {
-    pub(crate) fn principal(_label: &str) -> Self {
-        todo!("CostAccount::principal")
+    pub(crate) fn principal(label: &str) -> Self {
+        Self::Principal(label.to_string())
     }
 
-    pub(crate) fn webhook(_owner: &str) -> Self {
-        todo!("CostAccount::webhook")
+    pub(crate) fn webhook(owner: &str) -> Self {
+        Self::Webhook(owner.to_string())
     }
 
-    /// The ledger and storage key: the label for a principal, the prefix and owner for a webhook account.
+    /// The ledger and bucket key: the label for a principal, the prefix and owner for a webhook account.
     pub(crate) fn quota_key(&self) -> String {
-        todo!("CostAccount::quota_key")
+        match self {
+            Self::Principal(label) => label.clone(),
+            Self::Webhook(owner) => format!("{WEBHOOK_KEY_PREFIX}{owner}"),
+        }
     }
 
     pub(crate) fn is_webhook(&self) -> bool {
-        todo!("CostAccount::is_webhook")
+        matches!(self, Self::Webhook(_))
     }
 }

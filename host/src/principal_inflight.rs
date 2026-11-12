@@ -78,8 +78,11 @@ impl PrincipalInflight {
         } else {
             self.cap
         };
+        self.take(cap, principal.label().to_string())
+    }
+
+    fn take(self: &Arc<Self>, cap: Option<u32>, key: String) -> Result<Option<Slot>, ()> {
         let Some(cap) = cap else { return Ok(None) };
-        let key = principal.label().to_string();
         {
             let mut m = self.map.lock_safe();
             let n = m.entry(key.clone()).or_insert(0);
@@ -97,12 +100,18 @@ impl PrincipalInflight {
 
     /// A verified delivery's slot, taken under the account's key at the per-principal cap (ADR-0161 D20).
     /// `Err(())` = the account is at its cap.
-    #[cfg_attr(not(test), allow(dead_code))] // the edge takes it
+    #[cfg_attr(not(test), allow(dead_code))] // the webhook edge takes it
     pub(crate) fn try_slot_account(
         self: &Arc<Self>,
-        _account: &crate::http_verb::webhook::account::CostAccount,
+        account: &crate::http_verb::webhook::account::CostAccount,
     ) -> Result<Option<Slot>, ()> {
-        todo!("PrincipalInflight::try_slot_account")
+        use crate::http_verb::webhook::account::CostAccount;
+        let cap = match account {
+            CostAccount::Webhook(_) => self.cap,
+            CostAccount::Principal(label) if label == "anonymous" => self.anon_cap,
+            CostAccount::Principal(_) => self.cap,
+        };
+        self.take(cap, account.quota_key())
     }
 
     #[cfg(test)]

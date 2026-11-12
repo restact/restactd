@@ -9,6 +9,7 @@
 //! call through the pure rules of `response.rs` (D11) and the whole response again when the root
 //! returns; the first refusal is sticky (D9).
 
+use super::webhook::account::CostAccount;
 use super::response::{self, AssembledResponse, RedirectGrant, ResponseRules};
 use crate::request::RequestContext;
 use crate::wasm_exec::{InvokeError, VerbKind};
@@ -19,7 +20,7 @@ use crate::wasm_exec::{InvokeError, VerbKind};
 #[derive(Clone, Debug)]
 pub(crate) struct HttpEntry {
     method: String,
-    cost_account: Option<String>,
+    cost_account: Option<CostAccount>,
 }
 
 impl HttpEntry {
@@ -28,24 +29,23 @@ impl HttpEntry {
     }
 
     /// Bill `account` instead of the caller's own label.
-    pub(crate) fn with_cost_account(mut self, account: &str) -> Self {
-        self.cost_account = Some(account.to_string());
+    pub(crate) fn with_account(mut self, account: CostAccount) -> Self {
+        self.cost_account = Some(account);
         self
-    }
-
-    /// Bill `account` instead of the caller's own label.
-    #[cfg_attr(not(test), allow(dead_code))] // the edge builds the account
-    pub(crate) fn with_account(self, _account: super::webhook::account::CostAccount) -> Self {
-        todo!("HttpEntry::with_account")
     }
 
     pub(crate) fn method(&self) -> &str {
         &self.method
     }
 
-    /// The quota key: the entry's account, else the caller's label.
-    pub(crate) fn cost_account<'a>(&'a self, caller_label: &'a str) -> &'a str {
-        self.cost_account.as_deref().unwrap_or(caller_label)
+    /// The entry's account, if the edge set one.
+    pub(crate) fn account(&self) -> Option<&CostAccount> {
+        self.cost_account.as_ref()
+    }
+
+    /// The account the tree pays: the entry's, else the caller's own label.
+    pub(crate) fn cost_account(&self, caller_label: &str) -> CostAccount {
+        self.cost_account.clone().unwrap_or_else(|| CostAccount::principal(caller_label))
     }
 }
 

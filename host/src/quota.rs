@@ -28,7 +28,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::http_verb::webhook::account::{CostAccount, WEBHOOK_KEY_PREFIX};
 use crate::sync::LockExt;
+
+/// A webhook account's window when the operator sets none (ADR-0161 D20).
+const WEBHOOK_DEFAULT_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Upper bound on an accepted window (100 years). Anything longer is
 /// indistinguishable from lifetime and would overflow the PostgreSQL interval
@@ -174,6 +178,8 @@ pub struct QuotaHit {
     /// Set only by the parent-side gate that refuses an invocation before its target starts. A
     /// quota met while the target runs leaves it false, on every backend.
     pub pre_run: bool,
+    /// The refused tally is an owner's webhook account, not a principal (ADR-0161 D20); only the `detail` reads it.
+    pub webhook_account: bool,
 }
 
 // `pre_run` is a classification marker, not part of the logged form, which operators and tests pin.
@@ -188,12 +194,12 @@ impl std::fmt::Debug for QuotaHit {
 
 impl QuotaHit {
     pub(crate) fn storage() -> Self {
-        Self { dimension: "storage", retry_after_secs: None, pre_run: false }
+        Self { dimension: "storage", retry_after_secs: None, pre_run: false, webhook_account: false }
     }
 
     /// The per-owner object-count cap refused a creation. Waiting does not help.
     pub(crate) fn objects() -> Self {
-        Self { dimension: "objects", retry_after_secs: None, pre_run: false }
+        Self { dimension: "objects", retry_after_secs: None, pre_run: false, webhook_account: false }
     }
 
     /// The quota hit for a store refusal's dimension (`"storage"` or `"objects"`).
@@ -206,7 +212,7 @@ impl QuotaHit {
 
     /// The per-owner deployed-verb cap refused a creation. Waiting does not help.
     pub(crate) fn verbs() -> Self {
-        Self { dimension: "verbs", retry_after_secs: None, pre_run: false }
+        Self { dimension: "verbs", retry_after_secs: None, pre_run: false, webhook_account: false }
     }
 
     /// The problem-details `detail` line (shared by the HTTP mapping, the
@@ -222,6 +228,10 @@ impl QuotaHit {
             ("verbs", _) => "per-tenant verbs quota exhausted; the deployed-verb count does not \
                              expire with time — delete verbs to free budget"
                 .into(),
+            (d, Some(n)) if self.webhook_account => {
+                format!("the owner's webhook account {d} quota exhausted; window resets in ~{n}s")
+            }
+            (d, None) if self.webhook_account => format!("the owner's webhook account {d} quota exhausted"),
             (d, Some(n)) => format!("per-tenant {d} quota exhausted; window resets in ~{n}s"),
             (d, None) => format!("per-tenant {d} quota exhausted"),
         }
@@ -320,25 +330,24 @@ impl Quotas {
     /// Build from the environment (`RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS`,
     /// `RESTACT_QUOTA_STORAGE_BYTES`), in-process tally.
     pub fn from_env() -> Self {
-        let parse = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    /// Build from a variable lookup instead of the process environment, so a test sets the
+    /// `RESTACT_QUOTA_*` values without racing other tests. `from_env` is this over `std::env::var`.
+    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let parse = |k: &str| lookup(k).and_then(|v| v.parse::<u64>().ok());
         Self {
             max_fuel: parse("RESTACT_QUOTA_FUEL"),
             max_calls: parse("RESTACT_QUOTA_CALLS"),
             max_egress_calls: parse("RESTACT_QUOTA_EGRESS_CALLS"),
             max_egress_bytes: parse("RESTACT_QUOTA_EGRESS_BYTES"),
             max_egress_wall_ms: parse("RESTACT_QUOTA_EGRESS_WALL_MS"),
-            window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
+            window: parse_window(lookup("RESTACT_QUOTA_WINDOW_SECS")).ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
             worker_hooks: None,
         }
-    }
-
-    /// Build from a variable lookup instead of the process environment, so a test sets the
-    /// `RESTACT_QUOTA_*` values without racing other tests. `from_env` is this over `std::env::var`.
-    #[cfg_attr(not(test), allow(dead_code))] // `from_env` uses it
-    pub(crate) fn from_lookup(_lookup: &dyn Fn(&str) -> Option<String>) -> Self {
-        todo!("Quotas::from_lookup")
     }
 
     /// The same ledger reading its time from `clock`.
@@ -349,51 +358,66 @@ impl Quotas {
 
     /// [`Self::with_backend`] over a variable lookup.
     #[cfg(all(test, feature = "postgres"))]
-    pub(crate) fn with_backend_lookup(_backend: Arc<dyn QuotaStore>, _lookup: &dyn Fn(&str) -> Option<String>) -> Self {
-        todo!("Quotas::with_backend_lookup")
+    pub(crate) fn with_backend_lookup(backend: Arc<dyn QuotaStore>, lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self { backend: Some(backend), ..Self::from_lookup(lookup) }
     }
 
-    /// `Some(hit)` if `account` is at or over a cap, as [`Self::exceeded`] answers for a principal; a
-    /// webhook account is bounded by the account defaults even with no principal cap set (ADR-0161 D20).
-    #[cfg_attr(not(test), allow(dead_code))] // the invocation's quota check uses it
-    pub(crate) fn exceeded_account(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> Option<QuotaHit> {
-        todo!("Quotas::exceeded_account")
+    /// `Some(hit)` if `account` is at or over a cap, as [`Self::exceeded`] answers for a principal. A webhook
+    /// account is checked whether or not a principal cap is set, and its refusal names it (ADR-0161 D20).
+    pub(crate) fn exceeded_account(&self, account: &CostAccount) -> Option<QuotaHit> {
+        match account {
+            CostAccount::Principal(label) => self.exceeded(label),
+            CostAccount::Webhook(_) => self.exceeded_key(&account.quota_key(), true),
+        }
     }
 
-    /// Record one call's compute against `account`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn debit_account(&self, _account: &crate::http_verb::webhook::account::CostAccount, _fuel: u64) {
-        todo!("Quotas::debit_account")
+    /// Record one call's compute against `account`. A webhook account's tally is kept whether or not a
+    /// principal cap is set.
+    pub(crate) fn debit_account(&self, account: &CostAccount, fuel: u64) {
+        self.debit_key(&account.quota_key(), fuel, account.is_webhook());
     }
 
     /// [`Self::egress_exceeded`] for `account`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn egress_exceeded_account(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> Option<QuotaHit> {
-        todo!("Quotas::egress_exceeded_account")
+    pub(crate) fn egress_exceeded_account(&self, account: &CostAccount) -> Option<QuotaHit> {
+        self.egress_exceeded_key(&account.quota_key(), account.is_webhook())
     }
 
     /// [`Self::debit_egress`] for `account`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn debit_egress_account(&self, _account: &crate::http_verb::webhook::account::CostAccount, _bytes: u64, _wall_ms: u64) {
-        todo!("Quotas::debit_egress_account")
+    pub(crate) fn debit_egress_account(&self, account: &CostAccount, bytes: u64, wall_ms: u64) {
+        self.debit_egress(&account.quota_key(), bytes, wall_ms);
     }
 
     /// Test seam: the `(fuel, calls)` tally of `account` in the current window.
     #[cfg(test)]
-    pub(crate) fn account_usage(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> (u64, u64) {
-        todo!("Quotas::account_usage")
+    pub(crate) fn account_usage(&self, account: &CostAccount) -> (u64, u64) {
+        let key = account.quota_key();
+        match &self.backend {
+            Some(b) => b.usage(&key),
+            None => {
+                let cur = self.usage.lock_safe().get(&key).copied().unwrap_or_default();
+                if self.expired_for(&key, &cur) {
+                    (0, 0)
+                } else {
+                    (cur.fuel, cur.calls)
+                }
+            }
+        }
     }
 
     /// Test seam: set the in-process `(fuel, calls)` tally of `account` as if that much had been spent.
     #[cfg(test)]
-    pub(crate) fn seed_account_usage(&self, _account: &crate::http_verb::webhook::account::CostAccount, _fuel: u64, _calls: u64) {
-        todo!("Quotas::seed_account_usage")
+    pub(crate) fn seed_account_usage(&self, account: &CostAccount, fuel: u64, calls: u64) {
+        let mut u = self.usage.lock_safe();
+        let e = u.entry(account.quota_key()).or_default();
+        e.fuel = fuel;
+        e.calls = calls;
+        e.window_start = Some(Instant::now());
     }
 
     /// Test seam: the three egress tallies of `account`.
     #[cfg(test)]
-    pub(crate) fn account_egress_usage(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> (u64, u64, u64) {
-        todo!("Quotas::account_egress_usage")
+    pub(crate) fn account_egress_usage(&self, account: &CostAccount) -> (u64, u64, u64) {
+        self.egress_usage(&account.quota_key())
     }
 
     /// Test seam: the blob bytes written on this node since boot and billed to `account`.
@@ -531,6 +555,20 @@ impl Quotas {
         matches!((self.window, u.window_start), (Some(w), Some(s)) if s.elapsed() >= w)
     }
 
+    /// The accounting window of the ledger `key`: a webhook account's is the operator's, else a day
+    /// (ADR-0161 D20); a principal's is the operator's, else lifetime.
+    fn window_of(&self, key: &str) -> Option<Duration> {
+        if key.starts_with(WEBHOOK_KEY_PREFIX) {
+            Some(self.window.unwrap_or(WEBHOOK_DEFAULT_WINDOW))
+        } else {
+            self.window
+        }
+    }
+
+    fn expired_for(&self, key: &str, u: &Usage) -> bool {
+        matches!((self.window_of(key), u.window_start), (Some(w), Some(s)) if s.elapsed() >= w)
+    }
+
     /// Env-configured caps, but a cross-node ledger (ADR-0050) — the PostgreSQL
     /// backend, so the cumulative tally aggregates across nodes. Only the `postgres`
     /// feature constructs a `QuotaStore` to pass here.
@@ -571,7 +609,13 @@ impl Quotas {
     /// `Some(hit)` if `principal` is at or over a cap (fail-closed), naming the
     /// dimension that tripped and — when windowed — the seconds until rollover.
     pub fn exceeded(&self, principal: &str) -> Option<QuotaHit> {
-        if !self.enabled() {
+        self.exceeded_key(principal, false)
+    }
+
+    /// [`Self::exceeded`] over a ledger key; `webhook` marks a webhook account, which is checked even when
+    /// no principal cap enables the ledger and whose refusal names it.
+    fn exceeded_key(&self, principal: &str, webhook: bool) -> Option<QuotaHit> {
+        if !webhook && !self.enabled() {
             return None;
         }
         let (fuel, calls) = match &self.backend {
@@ -581,7 +625,7 @@ impl Quotas {
                 // An expired window reads as zero without mutating (a tripped tenant
                 // recovers on the read path — no debit ever reaches them otherwise);
                 // the next debit does the actual reset + restamp.
-                if self.expired(&cur) {
+                if self.expired_for(principal, &cur) {
                     (0, 0)
                 } else {
                     (cur.fuel, cur.calls)
@@ -597,7 +641,7 @@ impl Quotas {
         };
         // Only computed on the refused path (cold): remaining window = advisory
         // Retry-After. Lifetime caps get None — waiting genuinely won't help.
-        let retry_after_secs = self.window.and_then(|w| match &self.backend {
+        let retry_after_secs = self.window_of(principal).and_then(|w| match &self.backend {
             Some(b) => b.window_remaining_secs(principal),
             None => self
                 .usage
@@ -607,12 +651,17 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1)), // round up; never advise 0
         });
-        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false, webhook_account: webhook })
     }
 
     /// Record one invocation's compute against `principal`.
     pub fn debit(&self, principal: &str, fuel: u64) {
-        if !self.enabled() {
+        self.debit_key(principal, fuel, false);
+    }
+
+    /// [`Self::debit`] over a ledger key; `always` keeps the tally even when no cap enables the ledger.
+    fn debit_key(&self, principal: &str, fuel: u64, always: bool) {
+        if !always && !self.enabled() {
             return;
         }
         if let Some(b) = &self.backend {
@@ -621,7 +670,7 @@ impl Quotas {
         }
         let mut u = self.usage.lock_safe();
         let e = u.entry(principal.to_string()).or_default();
-        if self.expired(e) {
+        if self.expired_for(principal, e) {
             // Lazy window rollover (ADR-0057): the tally restarts, storage stays.
             e.fuel = 0;
             e.calls = 0;
@@ -642,8 +691,12 @@ impl Quotas {
     /// `None` when no egress cap is set:
     /// D6 meters unconditionally but gates only what an operator capped.
     pub fn egress_exceeded(&self, principal: &str) -> Option<QuotaHit> {
+        self.egress_exceeded_key(principal, false)
+    }
+
+    fn egress_exceeded_key(&self, principal: &str, webhook: bool) -> Option<QuotaHit> {
         let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
-        let (calls, bytes, wall) = if self.expired(&u) {
+        let (calls, bytes, wall) = if self.expired_for(principal, &u) {
             (0, 0, 0)
         } else {
             (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
@@ -657,7 +710,7 @@ impl Quotas {
         } else {
             return None;
         };
-        let retry_after_secs = self.window.and_then(|w| {
+        let retry_after_secs = self.window_of(principal).and_then(|w| {
             self.usage
                 .lock_safe()
                 .get(principal)
@@ -665,7 +718,7 @@ impl Quotas {
                 .and_then(|s| w.checked_sub(s.elapsed()))
                 .map(|d| d.as_secs().saturating_add(1))
         });
-        Some(QuotaHit { dimension, retry_after_secs, pre_run: false })
+        Some(QuotaHit { dimension, retry_after_secs, pre_run: false, webhook_account: webhook })
     }
 
     /// ADR-0094 D6: record one mediated call's MEASURED facts against
@@ -676,7 +729,7 @@ impl Quotas {
     pub fn debit_egress(&self, principal: &str, bytes: u64, wall_ms: u64) {
         let mut u = self.usage.lock_safe();
         let e = u.entry(principal.to_string()).or_default();
-        if self.expired(e) {
+        if self.expired_for(principal, e) {
             e.fuel = 0;
             e.calls = 0;
             e.egress_calls = 0;

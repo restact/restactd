@@ -738,7 +738,7 @@ fn a_forged_account_mark_or_status_in_the_reply_changes_nothing() {
     );
     let (r, w) = forged_rig(&reply);
     assert!(r.quotas.exceeded("acct-x").is_none() && r.quotas.exceeded("evil").is_none(), "control: nothing is debited yet");
-    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_cost_account("acct-x")).expect("runs");
+    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("runs");
     assert!(r.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(r.quotas.exceeded("evil").is_none(), "the forged account was never billed");
     assert_eq!(o.status, 201, "the status is http.status, not the top-level 418");

@@ -223,7 +223,7 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     assert!(quotas.exceeded("acct-x").is_none(), "control: the account is untouched so far");
 
     // A caller no earlier call debited, so a debit to the caller's own label would show.
-    let o = pe.invoke_http("ih/plainp:run", None, &who("erin"), Vec::new(), entry("POST").with_cost_account("acct-x")).expect("invoke_http");
+    let o = pe.invoke_http("ih/plainp:run", None, &who("erin"), Vec::new(), entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("invoke_http");
     assert_eq!((o.status, o.body.as_slice()), (200, &b"plain-bytes"[..]));
     assert!(quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(quotas.exceeded("erin").is_none(), "the caller's own label is not debited at all");
@@ -293,14 +293,14 @@ fn the_entrys_cost_account_is_the_one_the_quota_check_and_debit_see() {
     e.deploy("ih/q:run", &guest(false, PLAIN), opts).expect("deploys");
     assert!(e.ctx.quotas.exceeded("acct-x").is_none() && e.ctx.quotas.exceeded("alice").is_none(), "control: nothing is debited yet");
 
-    http(&e, "ih/q:run", None, "alice", entry("POST").with_cost_account("acct-x")).expect("the first call runs");
+    http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("the first call runs");
     assert!(e.ctx.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(e.ctx.quotas.exceeded("alice").is_none(), "the caller's own label was not debited");
 
-    match http(&e, "ih/q:run", None, "alice", entry("POST").with_cost_account("acct-x")) {
+    match http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))) {
         Err(InvokeError::Quota(hit)) => assert!(hit.pre_run, "refused before the verb runs"),
         other => panic!("an account at its cap must refuse the next call: {other:?}"),
     }
-    http(&e, "ih/q:run", None, "alice", entry("POST").with_cost_account("acct-y")).expect("control: another account is unaffected");
+    http(&e, "ih/q:run", None, "alice", entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-y"))).expect("control: another account is unaffected");
     e.invoke("ih/q:run", None, &who("alice"), Vec::new()).expect("control: plain invoke still bills the caller and alice has room");
 }

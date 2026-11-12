@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::http_verb::webhook::account::CostAccount;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -93,9 +94,9 @@ pub struct WireHttpEntry {
     /// The verified webhook mark. Reserved; the parent sends none until webhook verification fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
-    /// The account the entry bills instead of the caller's own. Reserved; the parent sends none until a webhook entry bills a named account.
+    /// The account the entry bills instead of the caller's own, so the worker rebuilds the same typed account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_account: Option<String>,
+    pub cost_account: Option<CostAccount>,
     /// SHA-256 of the whole resolved deployment record (see [`deployment_pin`]); absent when the
     /// route has no stored record (a native verb).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +196,7 @@ impl HttpRun {
                 method: entry.method().to_string(),
                 kind: "http".to_string(),
                 mark: None,
-                cost_account: None,
+                cost_account: entry.account().cloned(),
                 pin: pinned.map(|p| p.digest),
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
             },
@@ -1557,7 +1558,7 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
-        self.invoke_keyed(route, required, principal, input, principal.label(), None)
+        self.invoke_keyed(route, required, principal, input, &CostAccount::principal(principal.label()), None)
     }
 
     // The entry's account keys the parent-side quota; the worker runs the same tree as `invoke`.
@@ -1569,7 +1570,7 @@ impl Executor for ProcessExecutor {
         input: Vec<u8>,
         entry: crate::http_verb::frame::HttpEntry,
     ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
-        let account = entry.cost_account(principal.label()).to_string();
+        let account = entry.cost_account(principal.label());
         let mut run = HttpRun::new(&self.inner, route, &entry)?;
         let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
         // The response is what the parent checked, never what the worker's reply claims.
@@ -1586,10 +1587,9 @@ impl ProcessExecutor {
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
-        account: &str,
+        account: &CostAccount,
         http: Option<&mut HttpRun>,
     ) -> Result<Vec<u8>, InvokeError> {
-        let label = account.to_string();
         // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
         // seam — under process isolation THIS impl IS that seam (the
         // wasmtime backend's own `invoke` never runs for a process-isolated
@@ -1650,7 +1650,7 @@ impl ProcessExecutor {
         let _entered = span.as_ref().map(tracing::Span::enter);
         let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
-        if let Some(mut hit) = self.inner.quota_exceeded(&label) {
+        if let Some(mut hit) = self.inner.quota_exceeded_account(account) {
             hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             if let Some(span) = &span {
@@ -1695,7 +1695,7 @@ impl ProcessExecutor {
         // The span and the fuel metric keep reporting what the worker measured (nothing, here):
         // the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
-        self.inner.quota_debit(&label, charged_fuel);
+        self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.
