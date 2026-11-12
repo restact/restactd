@@ -469,11 +469,15 @@ pub async fn deploy_impl(
                         .map(|w| restact::output::sanitize_line(w).chars().take(HOST_WARNING_LIMIT).collect::<String>()),
                 );
             }
-            // A named scheme decides; otherwise the verb keeps the gate it has.
-            let gated = match args.verify.as_deref() {
-                Some("none") => false,
-                Some(_) => true,
-                None => host_gated,
+            // The host's recorded declaration decides; a body that carries none falls back to what
+            // was asked (a named scheme, `none`, else the gate the verb already had).
+            let gated = match body.get("http").and_then(Value::as_object) {
+                Some(h) => h.get("verify").is_some_and(|v| !v.is_null()),
+                None => match args.verify.as_deref() {
+                    Some("none") => false,
+                    Some(_) => true,
+                    None => host_gated,
+                },
             };
             let result = deploy_success_result(
                 &route,
@@ -1014,7 +1018,7 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
 fn deploy_success_result(
     route: &str,
     tool_name: &str,
-    host_body: Value,
+    mut host_body: Value,
     created: bool,
     warnings: &[String],
     host_warnings: &[restact::warning::AccessorReadBoundary],
@@ -1049,8 +1053,14 @@ fn deploy_success_result(
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
+    // The bridge shows a gate's scheme only; the reference and the account behind it stay with the owner.
+    if let Some(v) = host_body.pointer_mut("/http/verify").and_then(Value::as_object_mut) {
+        v.retain(|k, _| k == "scheme");
+    }
     let mut structured = json!({"route": route, "tool": tool_name, "created": created});
     if gated {
+        // A verb no tool serves names no tool (the exception to D9).
+        structured.as_object_mut().map(|o| o.remove("tool"));
         structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
     }
     if !warnings.is_empty() || !host_warnings.is_empty() {

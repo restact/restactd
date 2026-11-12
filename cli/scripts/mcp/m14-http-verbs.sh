@@ -423,7 +423,7 @@ HOOK_SRC='function handle(i){ return {status: 200}; }'
 # secret_ref <name> <value> <route>: a reference under the mount, written by alice and bound to the route.
 secret_ref() {
   local code
-  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE"     -d "$(jq -nc --arg v "$2" --arg r "$3" '{value:$v, verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/v1/ws/1/secrets/$1")
+  code=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d "$(jq -nc --arg v "$2" --arg r "$3" '{value:$v, verifiers: ([{route:$r, owner:"alice"}] | tojson)}')" "$BASE/v1/ws/1/secrets/$1")
   [ "$code" = 201 ] || [ "$code" = 200 ] || bad "seed secret $1 (HTTP $code)"
 }
 
@@ -514,8 +514,9 @@ run_webhook_round() {
 
   # verify=none without verb admin: refused before anything is sent
   call deploy_verb '{"object":"hv","verb":"bare","kind":"action","source":"function handle(i){ return {status: 200}; }","http":true,"verify":"none"}'
-  if { is_err || [ -n "$MCP_ERR" ]; } && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:bare/meta" | grep -q 404; then
-    ok "verify=none without RESTACT_MCP_ALLOW_VERB_ADMIN is refused and deploys nothing"
+  if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q 'RESTACT_MCP_ALLOW_VERB_ADMIN' || printf '%s' "$MCP_ERR" | grep -q 'RESTACT_MCP_ALLOW_VERB_ADMIN'; } \
+    && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:bare/meta" | grep -q 404; then
+    ok "verify=none without RESTACT_MCP_ALLOW_VERB_ADMIN is refused, naming it, and deploys nothing"
   else
     bad "verify=none without verb admin: $BODY $MCP_ERR"
   fi
@@ -528,9 +529,11 @@ run_webhook_round() {
 run_webhook_unadvertised() {
   dep hv:hook action "http=true&verify=github&verify_secret=ws/1/secrets/hook-key" "$HOOK_SRC" "$ALICE"
   [ "$RC" = 201 ] || [ "$RC" = 200 ] || bad "setup: deploy hv:hook straight to the host (RC=$RC)"
+  dep hv:open action "http=true" "$HOOK_SRC" "$ALICE"
+  [ "$RC" = 201 ] || [ "$RC" = 200 ] || bad "setup: deploy the plain HTTP verb hv:open (RC=$RC)"
   mcp_req tools/list '{}'
-  printf '%s' "$BODY" | jq -e '[.result.tools[].name] | index("hv__hook") == null' >/dev/null 2>&1 \
-    && ok "a verify-gated verb is not a tool on a host that doesn't advertise webhook-verification" \
+  printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("hv__hook") == null) and (index("hv__open") != null)' >/dev/null 2>&1 \
+    && ok "a verify-gated verb is not a tool on a host that doesn't advertise webhook-verification, and a plain HTTP verb beside it is" \
     || bad "tools/list lists hv:hook: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name | select(startswith("hv__"))]')"
   call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook2",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/hook-key"}')"
   if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q 'webhook-verification' || printf '%s' "$MCP_ERR" | grep -q 'webhook-verification'; } \
@@ -545,7 +548,6 @@ run_webhook_unadvertised() {
 sc_created_with_reachable() {
   printf '%s' "$BODY" | jq -e --arg r "$SIGNED_ONLY" '.result.structuredContent | .created == true and .reachable == $r' >/dev/null 2>&1
 }
-
 
 run_envelope_round
 run_error_round

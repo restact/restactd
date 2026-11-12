@@ -1181,7 +1181,7 @@ impl BridgeServer {
         }
         if http.is_some_and(|v| v.is_verify_gated()) {
             let why = format!(
-                "route '{}' is reachable by {} only: a verify-gated verb takes no unsigned call, and this bridge holds no key to sign one. Nothing was sent",
+                "route '{}' is reachable by {} only: a verify-gated verb takes no unsigned call, and this bridge holds no key to sign one. Nothing was sent.",
                 args.route,
                 tools::SIGNED_DELIVERIES_ONLY
             );

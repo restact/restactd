@@ -1419,7 +1419,7 @@ default open with their M2/M7 meaning:
 |---|---|
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
-| `deploy_verb` `runs_as`/`invoker`/`exec`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
+| `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
 | `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
@@ -1915,8 +1915,12 @@ discovery as the one source for "gated" and keeps no list of its own.
 - **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `invoke_verb` refuses
   it as a tool error containing "signed deliveries only", before any request to the route.
   `get_verb` and the deploy result carry `reachable: "signed deliveries only"` in `structuredContent`
-  and the text, and the deploy text gives no `invoke_verb` recipe or tool name. A code or options
-  redeploy of a gated verb reports it the same way; a deploy that names `verify: "none"` does not.
+  and the text, and the deploy text gives no `invoke_verb` recipe or tool name; its `structuredContent`
+  has no `tool` either (the exception to D9). A deploy decides from the host's answer (the `http.verify`
+  of the `201` body), and from what was asked only when the body carries no `http`. A code or options
+  redeploy of a gated verb reports it the same way; a deploy that clears the gate does not. The bridge
+  shows a gate's scheme only on every surface: `host.http.verify` in a deploy answer is cut to
+  `{scheme}`.
 - **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
   (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
   sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
