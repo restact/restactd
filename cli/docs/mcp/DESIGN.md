@@ -1920,12 +1920,17 @@ discovery as the one source for "gated" and keeps no list of its own.
 - **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
   (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
   sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
-  Naming a scheme also sends `exec=public` and `llm=deny` unless given: the host refuses a signed
-  receiver that is not public to execute or that holds `llm`, and the signature is its authentication.
+  Naming a scheme on a **create** also sends `exec=public` and `llm=deny` unless given: the host
+  refuses a signed receiver that is not public to execute or that holds `llm`. A webhook sender calls
+  anonymously (D22) and the signature check is its authentication. This is the one place a call
+  without `RESTACT_MCP_ALLOW_VERB_ADMIN` sets `execute`; a redeploy never sends either default, so an
+  existing verb is not widened (a verb that is not yet public gets the host's refusal, and a verb admin
+  answers it with an explicit `exec`).
 - **Gates.** `verify: "none"` removes the signature check, so it needs
   `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
   The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
-  owner without `runs_as`) come back as any other `400`, with the host's detail.
+  owner without `runs_as`) come back as tool errors carrying the host's detail, like any other refusal.
+  Clearing the gate never carries the descriptor's `runs_as=owner` over, so that last rule can fire.
 
 ## `subscriptions/listen` (MCP 2026-07-28)
 

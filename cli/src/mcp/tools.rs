@@ -1030,7 +1030,7 @@ fn deploy_verb_tool(
         "verify".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no invoke_verb recipe. \"none\" clears the gate (needs verb admin). Naming a scheme also sends exec=public and llm=deny, which the host requires of a signed receiver. An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
+            "description": "The signature scheme that gates an HTTP verb, e.g. \"github\": only a signed delivery reaches it, so it is no tool and has no invoke_verb recipe. \"none\" clears the gate (needs verb admin). Naming a scheme on a create also sets exec=public and llm=deny, which the host requires of a signed receiver (it is the one place a call without verb admin sets execute; the sender calls anonymously and the signature is its authentication). An options redeploy keeps the gate unless you name this. Needs the host's `webhook-verification` feature (refused, nothing sent, without it). Counts as an option on an existing verb."
         }),
     );
     properties.insert(
@@ -1112,8 +1112,8 @@ fn deploy_verb_tool(
              Webhook section: `verify` (a scheme) and `verify_secret` (the secret reference) make \
              the verb reachable only by a signed delivery, so it is no tool and the deploy gives \
              no invoke_verb recipe. `verify: \"none\"` needs verb admin, and clearing verify on a verb \
-             that runs as its owner also needs runs_as; the host refuses it with a 400 otherwise, \
-             passed through as any other 400.\n\n\
+             that runs as its owner also needs runs_as (the bridge does not restate the owner); the host refuses \
+             it otherwise, and its detail comes back as the tool error.\n\n\
              Read the MCP resource {} before writing source — it covers the full IO \
              contract, the verb-name grammar, and worked examples.",
             guide::GUIDE_URI

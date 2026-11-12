@@ -173,7 +173,7 @@ pub(crate) fn check_deploy_args(
             ));
         }
     }
-    // `verify=none` drops the signature check, so it is a verb-admin act; a scheme only narrows who can run the verb.
+    // `verify=none` drops the signature check, so it is a verb-admin act; a scheme needs none (a create sets `exec=public`, which a signed receiver requires, D33).
     if arguments.get("verify").and_then(Value::as_str) == Some("none") && !gates.allow_verb_admin {
         return Err(McpError::invalid_params(
             "deploy_verb argument 'verify' = \"none\" is disabled: RESTACT_MCP_ALLOW_VERB_ADMIN is not set",
