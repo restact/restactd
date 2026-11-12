@@ -1969,6 +1969,11 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
             );
+            // The host can't tell what a faulted batch committed, so the outcome is unknown and an edge keeps its
+            // claim (ADR-0161 D21); only a fault raised before any write is a known failure.
+            if !crate::store::is_object_index_fault(&e) && !crate::store::is_blob_gone_fault(&e) {
+                crate::request::mark_unknown_outcome();
+            }
             return Err(commit_fault("write", &e));
         }
         // The events are recorded under the sorted locks, with the set (ADR-0156).

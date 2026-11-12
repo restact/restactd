@@ -959,16 +959,29 @@ async fn webhook_pipeline(
     let scheme = crate::http_verb::webhook::schemes::Scheme::from_name(&decl.scheme).ok_or_else(|| refuse(v::unavailable("not-bound")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let parsed = Arc::new(v::parse_fields(scheme, entry.raw_headers(), now).map_err(refuse)?);
-    v::check_reference(state.secrets_mount.as_deref(), decl, route, owner, |r| {
-        state.exec.object_get(r, &crate::wasm_exec::registrant_principal(owner))
-    })
-    .map_err(refuse)?;
+    // The reference read is a store call, so it runs off the reactor (ADR-0100 D4 carries the span across).
+    let reference = {
+        let (state, decl, route, owner) = (state.clone(), decl.clone(), route.to_string(), owner.to_string());
+        run_with_permit(InflightPermit(None), move || {
+            v::check_reference(state.secrets_mount.as_deref(), &decl, &route, &owner, |r| {
+                state.exec.object_get(r, &crate::wasm_exec::registrant_principal(&owner))
+            })
+        })
+        .await
+    };
+    reference.map_err(|_| refuse(v::unavailable("secret-unavailable")))?.map_err(refuse)?;
     let tag = v::owner_tag(owner);
     let key = v::resolve_key(cache, tag, &decl.secret, scheme).await.map_err(refuse)?;
     let mac = v::check_signature(&cfg.mac, cache, tag, &decl.secret, scheme, &parsed, body, key).await.map_err(refuse)?;
     // Step 7: the identity is the verb's defining route, never the request's spelling.
     let id = v::replay_identity(defining.as_deref().unwrap_or(route), &decl.secret, &mac);
-    let token = match state.shared.webhook_claim(&id, &tag, v::retention(&parsed)) {
+    // On PostgreSQL the claim is a round trip, so it runs off the reactor too.
+    let claimed = {
+        let (shared, retention) = (state.shared.clone(), v::retention(&parsed));
+        run_with_permit(InflightPermit(None), move || shared.webhook_claim(&id, &tag, retention)).await
+    };
+    let claim = claimed.map_err(|_| refuse(v::unavailable("secret-unavailable")))?;
+    let token = match claim {
         WebhookClaim::Claimed(t) => t,
         WebhookClaim::Accepted => {
             audit("replay", None);

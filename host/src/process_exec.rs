@@ -386,6 +386,10 @@ pub struct WireResponse {
     /// The worker found its record differs from the pin: it ran nothing and committed nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub superseded: bool,
+    /// The worker's commit failed in a way that leaves what landed unknown (ADR-0161 D21). A worker that
+    /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_outcome: bool,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -928,6 +932,9 @@ impl ProcessExecutor {
                 );
             }
         };
+        if resp.unknown_outcome {
+            crate::request::mark_unknown_outcome();
+        }
         // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
         if resp.superseded && http.is_some() {
             return (Err(InvokeError::Superseded(SUPERSEDED_DETAIL.to_string())), 0, WorkerExit::Ok, None);
@@ -5011,6 +5018,7 @@ mod tests {
             ran_produces: None,
             http: None,
             superseded: false,
+            unknown_outcome: false,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");

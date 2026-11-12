@@ -18,6 +18,14 @@ use crate::*;
 /// predicate the parent uses, so parent and workers contend on ONE set of locks. Note the
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
+/// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
+/// reply can tell the parent (ADR-0161 D21).
+fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
+    let r = request::with_request(ctx.clone(), f);
+    (r, ctx.unknown_outcome())
+}
+
 fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
@@ -149,7 +157,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let (result, consumed_fuel, ran_produces, http, superseded) = delegation::with_invoke_actor(req.actor, || match &req.http_entry {
+        let ((result, consumed_fuel, ran_produces, http, superseded), unknown_outcome) = run_in_request_context(|| delegation::with_invoke_actor(req.actor, || match &req.http_entry {
             None => {
                 let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
                 (r, f, p, None, false)
@@ -175,7 +183,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     },
                 }
             }
-        });
+        }));
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
@@ -206,6 +214,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 ran_produces,
                 http,
                 superseded: false,
+                unknown_outcome,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -228,6 +237,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     ran_produces,
                     http: None,
                     superseded,
+                    unknown_outcome,
                 }
             }
         };
@@ -243,4 +253,17 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_in_request_context;
+
+    #[test]
+    fn a_mark_set_during_the_invocation_reaches_the_reply_flag() {
+        let (_, marked) = run_in_request_context(crate::request::mark_unknown_outcome);
+        assert!(marked, "a commit fault inside the worker must reach the reply");
+        let (_, marked) = run_in_request_context(|| ());
+        assert!(!marked, "an unmarked invocation reports a known outcome");
+    }
 }
