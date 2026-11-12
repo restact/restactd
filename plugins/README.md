@@ -160,6 +160,28 @@ The updater itself is covered by a network-free fixture test
 `plugins/tools/testdata/checksums-fixture.txt`), wired into
 `make plugins-check` via `tools/lint-skills.sh`.
 
+## Nightly prereleases
+
+The private repository also builds a nightly prerelease of the conformance runner and its fixtures. It runs
+weekly (Monday, 06:23 UTC) and on demand (run the release workflow with channel `nightly`), always from `main`.
+A scheduled run that finds `main` unchanged since the newest nightly builds nothing. Nothing in the public
+repository does any of this, and a nightly is not a release: it has no attestations and no images.
+
+Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
+The version in the file names is the workspace version plus the same suffix, for example
+`0.0.0-nightly.20261112`, while the binaries inside still report the plain workspace version.
+
+To use one, download the Linux x86_64 conformance runner and check it against `checksums.txt`.
+`GH_TOKEN` must be a fine-grained token with `Contents: read` on the repository:
+
+```sh
+gh release download nightly-20261112 -R stackumi/restactd \
+  -p 'restact-conformance-v*-x86_64-unknown-linux-gnu.tar.gz' -p checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+```
+
+Nightlies are deleted 90 days after their tag date, with their tags. The newest one is always kept.
+
 ## Repo development
 
 Plugins are validated in CI (`make plugins-check`) and exercised end-to-end

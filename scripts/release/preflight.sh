@@ -3,10 +3,17 @@
 #
 #   preflight.sh --tag vX.Y.Z[-pre]          a tag run: the tag must be v + the workspace version
 #   preflight.sh --dispatch-version X.Y.Z    a workflow_dispatch rehearsal: the input stands in for the tag
+#   preflight.sh --nightly --ref REF [--skip-unchanged] [--date YYYYMMDD]
+#                                            a nightly prerelease of the checked-out commit
 #
 # On success, and only then, prints two GITHUB_OUTPUT lines to stdout:
 #   version=X.Y.Z[-pre]
 #   prerelease=true|false
+# A nightly prints four: version=<workspace version>-nightly.D[.N], prerelease=true, tag=nightly-D[.N], skip=false.
+# Its tag is nightly-<date>, or nightly-<date>.N (N from 2) when a nightly for that date exists locally; only tags
+# of exactly that shape count. A nightly keeps the lockstep check and, for REF refs/heads/main (the only ref that
+# publishes), the ancestor-of-origin/main check; it skips the CHANGELOG and release-gate checks. With
+# --skip-unchanged, when the newest nightly tag already points at HEAD it prints only `skip=true` and exits 0.
 # On failure exits 1 with `preflight: <reason>` on stderr and nothing on stdout. Usage errors exit 2.
 # Checks: the version is well formed; a tag run also passes check-release-gate.sh --tag; bump-version.sh --check passes; the CHANGELOG has a non-empty
 # section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
@@ -22,13 +29,23 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 die() { printf 'preflight: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf 'usage: preflight.sh --tag vX.Y.Z[-pre]\n       preflight.sh --dispatch-version X.Y.Z[-pre]\n' >&2
+  printf 'usage: preflight.sh --tag vX.Y.Z[-pre]\n       preflight.sh --dispatch-version X.Y.Z[-pre]\n       preflight.sh --nightly --ref REF [--skip-unchanged] [--date YYYYMMDD]\n' >&2
   exit 2
 }
 
-MODE="" ARG=""
+MODE="" ARG="" REF="" SKIP_UNCHANGED="" NDATE="" DATE_SET=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --nightly)
+      [ -z "$MODE" ] || usage
+      MODE="$1"; shift ;;
+    --ref)
+      [ $# -ge 2 ] && [ -z "$REF" ] || usage
+      REF="$2"; shift 2 ;;
+    --date)
+      [ $# -ge 2 ] && [ -z "$DATE_SET" ] || usage
+      NDATE="$2"; DATE_SET=1; shift 2 ;;
+    --skip-unchanged) SKIP_UNCHANGED=1; shift ;;
     --tag|--dispatch-version)
       [ -z "$MODE" ] || usage
       [ $# -ge 2 ] || usage
@@ -37,10 +54,47 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$MODE" ] || usage
+if [ "$MODE" = --nightly ]; then
+  [ -n "$REF" ] || usage
+  if [ -z "$DATE_SET" ]; then NDATE="$(date -u +%Y%m%d)"; fi
+  [[ "$NDATE" =~ ^[0-9]{8}$ ]] || usage
+elif [ -n "$REF$SKIP_UNCHANGED$DATE_SET" ]; then
+  usage
+fi
 
 NUM='(0|[1-9][0-9]*)'
 PREID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
 VER_RE="^${NUM}\\.${NUM}\\.${NUM}(-${PREID}(\\.${PREID})*)?\$"
+
+if [ "$MODE" = --nightly ]; then
+  WS="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)"
+  [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"
+  CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
+  if [ "$REF" = refs/heads/main ]; then
+    git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"
+    git -C "$ROOT" merge-base --is-ancestor HEAD origin/main || die "the commit is not an ancestor of origin/main"
+  else
+    printf 'preflight: %s is not main: built, never published\n' "$REF" >&2
+  fi
+  # Existing nightly tags as "date N tag" lines; a bare nightly-D counts as N=1. Other tag names are ignored.
+  TAGS="$(git -C "$ROOT" tag -l 'nightly-*' | while IFS= read -r t; do
+    if [[ "$t" =~ ^nightly-([0-9]{8})(\.([1-9][0-9]*))?$ ]]; then printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]:-1}" "$t"; fi
+  done)"
+  if [ -n "$SKIP_UNCHANGED" ] && [ -n "$TAGS" ]; then
+    NEWEST="$(printf '%s\n' "$TAGS" | sort -k1,1 -k2,2n | tail -n 1 | cut -d' ' -f3)"
+    NEWEST_SHA="$(git -C "$ROOT" rev-parse --verify -q "refs/tags/$NEWEST^{commit}")" || die "cannot resolve the tag $NEWEST"
+    HEAD_SHA="$(git -C "$ROOT" rev-parse --verify -q HEAD)" || die "cannot resolve HEAD"
+    if [ "$NEWEST_SHA" = "$HEAD_SHA" ]; then
+      printf 'preflight: %s already points at HEAD: nothing to build\n' "$NEWEST" >&2
+      printf 'skip=true\n'
+      exit 0
+    fi
+  fi
+  MAXN="$(printf '%s\n' "$TAGS" | awk -v d="$NDATE" '$1 == d && $2 > m { m = $2 } END { print m + 0 }')"
+  if [ "$MAXN" -eq 0 ]; then NTAG="nightly-$NDATE"; else NTAG="nightly-$NDATE.$((MAXN + 1))"; fi
+  printf 'version=%s-nightly.%s\nprerelease=true\ntag=%s\nskip=false\n' "$WS" "${NTAG#nightly-}" "$NTAG"
+  exit 0
+fi
 
 if [ "$MODE" = --tag ]; then
   case "$ARG" in v*) VERSION="${ARG#v}" ;; *) die "the tag must start with v (got a tag without the v prefix)" ;; esac
