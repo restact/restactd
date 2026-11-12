@@ -2,6 +2,19 @@
 
 use crate::*;
 
+/// The probe listener's router (ADR-0166): `/healthz` and `/readyz` only, the same handlers and
+/// method answers as the main router, with a handler deadline since `/readyz` runs a store check.
+pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::time::Duration) -> axum::Router {
+    let probe_routes = |h: axum::routing::MethodRouter<Arc<AppState>>| {
+        h.options(|| async { options_response(PROBE_METHODS) }).fallback(|| async { not_allowed(PROBE_METHODS) })
+    };
+    axum::Router::new()
+        .route("/healthz", probe_routes(get(healthz)))
+        .route("/readyz", probe_routes(get(readyz)))
+        .with_state(state)
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
+}
+
 /// Build the application router and bind the shared state. Extracted from `main`
 /// so the in-crate HTTP tests can drive the exact same route table + dispatch
 /// via `ServiceExt::oneshot` without binding a socket. The outer hardening layers
@@ -304,7 +317,9 @@ pub(crate) fn build_router_rooted(
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
-        // #863: innermost, so the transport guards keep precedence; refused before auth.
+        // ADR-0165 D8: innermost, so the guards below refuse first without touching the budget.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::body_budget::layer))
+        // #863: innermost of the transport guards, so they keep precedence; refused before auth.
         .layer(axum::middleware::from_fn(nul_path_guard))
         // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
         // first, then the cross-origin guard, then the handlers. Neither reads the body.
@@ -333,9 +348,7 @@ pub(crate) fn build_router_rooted(
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
-        .layer(axum::extract::DefaultBodyLimit::max(
-            MAX_MODULE_BYTES + 2 * 1024 * 1024,
-        ))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 

@@ -1201,7 +1201,7 @@ sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
 [ "$pev" = 3 ] \
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
-  || bad "bounded log: replay returned $pev events (want exactly 3)"
+  || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
 # A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
 sse_events kq$$/1
@@ -2152,15 +2152,19 @@ for kind in plain anchor; do
   [ "$c" = 201 ] && ok "W: a 1024-byte $kind path is created (HTTP $c)" || bad "W: $kind create at 1024 bytes: HTTP $c (want 201)"
   # The topic is readable only while the object exists: subscribe from the first event on B, then change and delete.
   PF="$RUN_DIR/wcap.txt"; : > "$PF"
-  ( curl -gN -s -m 4 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
+  ( curl -gN -s -m 30 "${WH[@]}" -H "Accept: text/event-stream" -H "Last-Event-ID: 0" "$B/v1/$wp" > "$PF" ) & wr=$!
   sleep 0.5
   c=$(code_of -X PUT "${WH[@]}" -H "$WJ" -d '{"k":"2"}' "$B/v1/$wp")
   [ "$c" = 204 ] && ok "W: ... and changed from node B (HTTP $c)" || bad "W: $kind change at 1024 bytes on B: HTTP $c (want 204)"
+  # A stream that has not read its pre-delete events loses them once the delete reaches its node (ADR-0156 D6).
+  poll_file_has "$PF" '^event: onChange' \
+    || bad "W: $kind: B's stream showed no onChange within ${POLL_CAP}s of the change, so the delete would race it"
   c=$(code_of -X DELETE "${WH[@]}" "$A/v1/$wp")
   [ "$c" = 204 ] && ok "W: ... and deleted (HTTP $c)" || bad "W: $kind delete at 1024 bytes: HTTP $c (want 204)"
   c=$(code_of "${WH[@]}" "$B/v1/$wp")
   [ "$c" = 404 ] && ok "W: ... and gone on node B" || bad "W: $kind read after delete on B: HTTP $c (want 404)"
-  wait "$wr" 2>/dev/null
+  poll_file_has "$PF" '^event: onDelete'   # the stream stays open after a delete, so stop it once the onDelete is in
+  kill "$wr" 2>/dev/null; wait "$wr" 2>/dev/null
   for ev in onCreate onChange onDelete; do
     grep -aq "^event: $ev" "$PF" && ok "W: $kind: the $ev event is in the shared event_log" || bad "W: $kind: no $ev event for a 1024-byte topic (stream: $(head -c 200 "$PF" | tr '\n' ' '))"
   done

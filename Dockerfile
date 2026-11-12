@@ -169,6 +169,9 @@ ENV HOME=/home/nonroot \
 # The image binds 0.0.0.0 but answers only to loopback Host names until this is
 # overridden with the names clients use (ADR-0117 D2).
 ENV RESTACT_ALLOWED_HOSTS=localhost
+# The HEALTHCHECK probes this loopback listener, which a connection flood on 8080 cannot reach.
+# `-e RESTACT_PROBE_BIND=off` turns it off (the check then probes RESTACT_BIND).
+ENV RESTACT_PROBE_BIND=127.0.0.1:8081
 # Process isolation (ADR-0019) is OFF by default. Enable per-request worker
 # isolation with: docker run -e RESTACT_ISOLATION=process ...
 # (RESTACT_DATA_DIR is already set; it re-execs /usr/local/bin/restactd).

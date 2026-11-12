@@ -483,6 +483,8 @@ pub(crate) fn start_async(
     let route_s = route.to_string();
     let id2 = id.clone();
     let input = body.to_vec();
+    // ADR-0165 D4: the input stays charged to the body budget until the operation ends.
+    let charge = crate::body_budget::current_charge();
     // ADR-0100 C.8 pin 10 (supersedes the pre-C.8 "carry the kickoff span
     // forward" shape): a `tracing` registry closes a parent only after its
     // children close, so instrumenting the continuation under the KICKOFF's
@@ -494,6 +496,7 @@ pub(crate) fn start_async(
     let continuation_root = crate::telemetry::new_async_root_linked_to_kickoff();
     tokio::spawn(
         async move {
+            let _charge = charge;
             let st_inner = st.clone();
             let r = route_s.clone();
             let result = run_wasm_blocking(&st.wasm_limiter, move || {

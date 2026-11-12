@@ -92,6 +92,26 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
             args: "",
         }],
     ),
+    // Host-computed numbers and hyper's own error text; no peer address, path or caller value.
+    (
+        "TARGET_CONNECTIONS",
+        &[
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connection(s) since the last report, {open} open",
+                level: "warn",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "connection ended: {e}",
+                level: "debug",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
+        ],
+    ),
 ];
 
 const LIST_DECL: &str = "pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[";
