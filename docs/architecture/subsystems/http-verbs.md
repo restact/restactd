@@ -7,6 +7,8 @@ sources:
   - path: host/src/http_verb/frame.rs
   - path: host/src/invoke.rs
   - path: host/src/wasm_exec.rs
+  - path: host/src/process_exec.rs
+  - path: host/src/worker.rs
   - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
@@ -143,17 +145,21 @@ the debit are the ones `invoke` makes; the account only changes the quota key. `
 frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the operator's listed redirect origins, the verified mark and the cost account (the last two reserved, absent today) and the pin, the
-SHA-256 of the whole resolved `DeploymentRecord` in canonical JSON, schemas included. The worker
-takes them from there and never from its environment. Before any guest code it computes the pin over
-the record its own store resolves; on a difference it runs and commits nothing and answers
-`superseded`, which the parent serves as `503 unavailable` with `Retry-After: 1` (`InvokeError::Superseded`,
-the one error that means the verb never ran; an error return releases the edge's claim). The worker returns the response its frame assembled as `WireResponse.http`
-(status, header pairs, content type). The parent never reads the status or an account from the reply:
-it checks `http` with `check_response` against the rules of the record it pinned, serves the checked
-fields, and publishes the worker's events only when that status is below 400. A breach is audited
-`webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`, drops the events and
-marks the request's outcome unknown (`mark_unknown_outcome`), so the edge accepts the claim with the unknown marker instead of releasing it, because the worker may have committed.
+kind, the operator's listed redirect origins, the verified mark and the cost account (reserved for
+the webhook mark and for the cost account) and the pin, the SHA-256 of the whole resolved
+`DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
+from its environment. Before any guest code it computes the pin over the record its own store
+resolves; on a difference it runs and commits nothing and answers `superseded`, which the parent
+serves as `503 unavailable` with `Retry-After: 1` (`InvokeError::Superseded`, the one error that
+means the verb never ran; an error return releases the edge's claim). The worker returns the
+response its frame assembled as `WireResponse.http` (status, header pairs, content type). The parent
+never reads the status or an account from the reply: it checks `http` with `check_response` against
+the rules of the record it pinned, serves the checked fields, serves the pinned record's `produces`
+when the verb set no type, and publishes the worker's events only when that status is below 400. A
+breach is audited `webhook-audit: reason=worker-integrity`, answers `500 invalid-verb-response`,
+drops the events and marks the request's outcome unknown (`mark_unknown_outcome`), so the edge
+accepts the claim with the unknown marker instead of releasing it, because the worker may have
+committed.
 
 In process the root frame's request is the entry, for every verb kind; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The

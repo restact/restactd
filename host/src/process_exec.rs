@@ -90,10 +90,10 @@ pub struct WireHttpEntry {
     pub method: String,
     /// The kind of entry; `http` for an ordinary request.
     pub kind: String,
-    /// The verified webhook mark, for an entry that carries one. Reserved: always absent now.
+    /// The verified webhook mark, for an entry that carries one. Reserved for the webhook mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
-    /// The account the entry bills instead of the caller's own. Reserved: always absent now.
+    /// The account the entry bills instead of the caller's own. Reserved for the cost account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_account: Option<String>,
     /// SHA-256 of the whole resolved deployment record (see [`deployment_pin`]); absent when the
@@ -125,6 +125,8 @@ pub(crate) struct Pinned {
     pub digest: String,
 }
 
+// Local writer: the shared RFC 8785 one refuses integers past 2^53-1 and `DeploymentRecord.fuel` is a u64; the
+// pin's only contract is the same bytes on both sides.
 fn canonical_json(v: &serde_json::Value, out: &mut String) {
     match v {
         serde_json::Value::Object(m) => {
@@ -159,16 +161,15 @@ fn canonical_json(v: &serde_json::Value, out: &mut String) {
 /// Parent and worker each call this, so a redeploy between the two resolutions shows as two digests.
 pub(crate) fn deployment_pin(exec: &WasmtimeExecutor, route: &str) -> Result<Option<Pinned>, InvokeError> {
     let Some(def) = exec.resolve_defining_route(route) else { return Ok(None) };
-    let rec = exec
-        .store()
-        .deployment(&def)
-        .map_err(|e| InvokeError::Unavailable(format!("the verb's deployment could not be read: {e}")))?;
-    Ok(rec.map(|rec| {
-        let mut canon = String::new();
-        canonical_json(&serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null), &mut canon);
-        let digest = crate::store::sha256_hex(canon.as_bytes());
-        Pinned { rec, digest }
-    }))
+    // The caller gets the host's fixed store-fault answer; the io error text goes to the log only.
+    let rec = exec.store().deployment(&def).map_err(|e| crate::wasm_exec::store_fault_def_key(&def, "read", &e))?;
+    let Some(rec) = rec else { return Ok(None) };
+    // A record that cannot be serialized fails the pin closed: a constant digest would make both sides agree on anything.
+    let v = serde_json::to_value(&rec).map_err(|_| InvokeError::Unavailable("the verb's deployment could not be read".to_string()))?;
+    let mut canon = String::new();
+    canonical_json(&v, &mut canon);
+    let digest = crate::store::sha256_hex(canon.as_bytes());
+    Ok(Some(Pinned { rec, digest }))
 }
 
 /// What the parent holds for an HTTP entry across the worker run: the hand-over it sent, the rules of the
@@ -176,6 +177,8 @@ pub(crate) fn deployment_pin(exec: &WasmtimeExecutor, route: &str) -> Result<Opt
 pub(crate) struct HttpRun {
     pub wire: WireHttpEntry,
     rules: Option<crate::http_verb::frame::FrameRules>,
+    /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
+    pub produces: Option<String>,
     pub answer: Option<WireHttp>,
 }
 
@@ -186,6 +189,7 @@ impl HttpRun {
             let h = p.rec.http.as_ref()?;
             Some(crate::wasm_exec::record_frame_rules(VerbKind::from_str(&p.rec.kind), &p.rec.route, p.rec.produces.as_ref(), h))
         });
+        let produces = pinned.as_ref().and_then(|p| p.rec.produces.clone());
         Ok(Self {
             wire: WireHttpEntry {
                 method: entry.method().to_string(),
@@ -196,6 +200,7 @@ impl HttpRun {
                 redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
             },
             rules,
+            produces,
             answer: None,
         })
     }
@@ -922,6 +927,8 @@ impl ProcessExecutor {
         let ok_body: Option<Vec<u8>> = resp.ok.then(|| unb64(resp.output_b64.as_deref().unwrap_or_default()));
         let mut breach: Option<String> = None;
         let mut events_allowed = true;
+        // An HTTP run serves the pinned record's declared type, never the worker's word for it.
+        let http_produces = http.as_ref().map(|r| r.produces.clone());
         if let (Some(run), Some(body)) = (http, ok_body.as_ref()) {
             match run.accept(resp.http.as_ref(), body.len()) {
                 Ok(a) => {
@@ -1066,7 +1073,7 @@ impl ProcessExecutor {
         }
         // The type the response is served with is the one the worker's RAN definition declares.
         if let Some(ctx) = crate::request::current() {
-            ctx.record_ran_produces(resp.ran_produces.clone());
+            ctx.record_ran_produces(http_produces.unwrap_or_else(|| resp.ran_produces.clone()));
         }
         if let Some(detail) = breach {
             (Err(InvokeError::Refused { code: "invalid-verb-response".to_string(), detail }), consumed, WorkerExit::Ok, None)
