@@ -1614,7 +1614,7 @@ mod snapshot_stripes_955 {
     #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_in_process() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let c = Arc::new(InProcessCoordinator::new(store));
+        let c = Arc::new(InProcessCoordinator::new(store).expect("coordinator"));
         let root = root_where(&*c, |a, b| a == b);
         colliding_keys_do_not_wedge(c, root);
     }
@@ -1638,7 +1638,7 @@ mod snapshot_stripes_955 {
     #[test]
     fn snapshot_takes_stripes_in_the_order_with_locks_does() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let tap = Tap::over(Arc::new(InProcessCoordinator::new(store)));
+        let tap = Tap::over(Arc::new(InProcessCoordinator::new(store).expect("coordinator")));
         let root = root_where(&*tap, |inst, shared| shared > inst);
         let object = format!("{root}/obj");
         let stripe = |k: &str| tap.stripe_of(k);

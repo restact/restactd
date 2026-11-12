@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-binding modes (ADR-0030) — server-configurable verb↔object coupling.
 #
 # For each mode (implicit / auto-create / strict) this starts its own host over a
@@ -26,7 +27,7 @@ RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-objbind.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init object-binding; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -75,7 +76,7 @@ same() {
 }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host <mode> [extra KEY=VAL env...] — fresh data dir per start so the index
@@ -218,6 +219,28 @@ fresh_key_gate() {
   code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/hq/priv:a/code"
   code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/hq/pub:a/code"
   code "[$L] hq/priv:a is unchanged (alice reads it)" 200 -H "$AH" -X GET "$B/v1/hq/priv:a/code"
+  stop_host
+}
+
+# cascade_manage_gate <label> [extra KEY=VAL env...] — the object-DELETE cascade needs `manage` (owner-only) on
+# each bound verb, the same authority as `DELETE :verb/code` (ADR-0030, ADR-0060 D3). bob may delete the
+# object (its $policy lets him) and holds only `write` on alice's verb, so the cascade must refuse him.
+cascade_manage_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] cascade-manage gate needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH OBJ='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner","sub:bob"]}}'
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  code "[$L] alice creates cm/obj (bob may delete it)" 201 -H "$AH" -X PUT -H "$JA" -d "$OBJ" "$B/v1/cm/obj"
+  code "[$L] alice deploys cm/obj:v"                   201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=cm/obj:v&kind=action&$WALL"
+  code "[$L] alice grants bob write on cm/obj:v"       204 -H "$AH" -X PUT -H "$JA" -d '{"write":["owner","sub:bob"]}' "$B/v1/cm/obj:v/policy"
+  body "[$L] the grant landed (policy lists bob)"      'bob' -H "$AH" -X GET "$B/v1/cm/obj:v/policy"
+  code "[$L] bob's DELETE :code is refused (manage is owner-only)" 403 -H "$BH" -X DELETE "$B/v1/cm/obj:v/code"
+  code "[$L] bob's cascade DELETE of the object is refused" 403 -H "$BH" -X DELETE "$B/v1/cm/obj"
+  code "[$L] the verb is still served after the refusal" 200 -H "$AH" -X GET "$B/v1/cm/obj:v/code"
+  code "[$L] the object is still there after the refusal" 200 -H "$AH" -X GET "$B/v1/cm/obj"
+  code "[$L] alice's DELETE cascades"                  204 -H "$AH" -X DELETE "$B/v1/cm/obj"
+  code "[$L] the verb is gone after alice's cascade"   404 -H "$AH" -X GET "$B/v1/cm/obj:v/code"
   stop_host
 }
 
@@ -764,6 +787,9 @@ code "[quota] o3 object NOT minted -> 404" 404 -X GET "$B/v1/o3"
 # deploy, not just object mints.
 code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action&$WALL"
 
+say "Object-delete cascade needs manage on each bound verb"
+cascade_manage_gate "cascade-manage"
+
 say "Parity: the same matrix under process isolation (ADR-0019)"
 for mode in implicit auto-create strict; do
   say "Mode: $mode (process isolation)"
@@ -777,6 +803,7 @@ done
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
 auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
+cascade_manage_gate "cascade-manage/iso" RESTACT_ISOLATION=process
 say "Store-fault gate under process isolation"
 store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"

@@ -5,6 +5,7 @@ name: >-
   egress
 sources:
   - path: host/src/lib.rs
+  - path: host/src/boot_error.rs
   - path: host/src/server
   - path: host/src/edge_auth.rs
   - path: host/src/sse.rs
@@ -30,7 +31,10 @@ sources:
 # HTTP surface
 
 `host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
-embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`).
+embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`). Both return
+`Result<(), BootError>` (`host/src/boot_error.rs`): every refusal or failure is logged once where it
+happens and the library never exits the process, so the caller maps the error to an exit status
+(`e.into()`, 1).
 `host/src/server/router.rs` holds `build_router` (the route table), `host/src/custom_routes.rs` the
 `custom_route_handler` (adapts embedder routes and resolves the request's principal ONCE, before the
 handler runs — ADR-0094 amendment A1), and `host/src/server/dispatch.rs` `handle_v1`, the
@@ -65,7 +69,9 @@ before authentication. Handlers are split per concern over the shared `AppState`
   the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one
   `replay_start` function takes every floor as a term. Live delivery asks one function, `EventBus::live_floor_refusal`,
   from the exact and subtree SSE streams and the subscription loop: it drops an event below the topic's deletion floor
-  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered.
+  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered. A late event is then held
+  to the floor in `event_read_gate`, after the read check, and a withheld one reaches an exact stream as a floor
+  `gap` only if the subscriber can read the topic (ADR-0158 D7).
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

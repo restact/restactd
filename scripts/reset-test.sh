@@ -25,13 +25,14 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 8080 is undisturbed
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above); RESTACT_TEST_PORT, port-scoped cleanup (restact#300)
+. ./scripts/lib/run-dir.sh
 test_host_preflight
 B=127.0.0.1:$RESTACT_TEST_PORT
 curl -sf "$B/healthz" >/dev/null 2>&1 && { echo "error: a host already answers on :$RESTACT_TEST_PORT; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 JS='Content-Type: text/javascript'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-reset.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init reset; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -45,7 +46,7 @@ bodyeq() { local d="$1" w="$2"; shift 2; local o c g; o="$(curl -gs -w $'\n%{htt
 nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh data dir.

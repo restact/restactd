@@ -5084,6 +5084,129 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
+    // Writing `$policy` is the owner's alone (core draft, the `$policy` row): a caller the `write`
+    // policy admits still gets `403` on an object it may read and the absent answer (`404`) on one
+    // it may not, and nothing of the write is stored. Controls: that caller's ordinary write and the
+    // owner's `$policy` write land, so a server that refuses everything fails.
+    r.run("AUTHZ/POLICY-OWNER-ONLY", Level::Optional("object-policy"), |c| {
+        let uid = run_uid();
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let a_only = [("authorization", ah.as_str())];
+        let grab = r#""$policy":{"read":["public"],"write":["public"],"delete":["public"]}"#;
+        for (name, policy, want) in [
+            ("readable", r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#, 403u16),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#, 404u16),
+        ] {
+            let path = format!("/v1/confowner{uid}/{name}");
+            stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            stored(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?).map_err(|e| format!("control: the writer's ordinary write on the {name}: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!("{{{grab}}}").as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` alone: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!(r#"{{"k":"x",{grab}}}"#).as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` beside a member: {e}"))?;
+            let after = c.send("GET", &path, &a_only, None)?;
+            status(&after, 200)?;
+            contains(&after.body, "\"k\":\"bob\"").map_err(|e| format!("{name}: the refused write stored a member: {e}"))?;
+            if status(&c.send("GET", &path, &[("authorization", bh.as_str())], None)?, 200).is_ok() != (name == "readable") {
+                return Err(format!("{name}: the refused `$policy` write changed who may read the object"));
+            }
+            stored(&c.send("PUT", &path, &aj, Some(format!("{{{grab}}}").as_bytes()))?).map_err(|e| format!("control: the owner's `$policy` write on the {name}: {e}"))?;
+        }
+        Ok(())
+    });
+    // The read-back is gated on the same authority (feature `object-policy-read`): the owner reads it,
+    // every other caller, a writer included, gets not-found.
+    r.run("AUTHZ/POLICY-READBACK-OWNER", Level::Optional("object-policy-read"), |c| {
+        let uid = run_uid();
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        for (name, policy) in [
+            ("readable", r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+        ] {
+            let path = format!("/v1/confreadback{uid}/{name}");
+            stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{path}{q}"), &[("authorization", ah.as_str())], None)?, 200)
+                    .map_err(|e| format!("control: the owner's {name}{q}: {e}"))?;
+                status(&c.send("GET", &format!("{path}{q}"), &[("authorization", bh.as_str())], None)?, 404)
+                    .map_err(|e| format!("a writer who is not the owner, {name}{q}: {e}"))?;
+            }
+        }
+        Ok(())
+    });
+    // A caller who may write an object and may not read it has no representation and so no entity tag:
+    // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
+    // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.
+    if gate(r, "AUTHZ/NONREADER-PRECONDITION", "conditional-requests") && gate(r, "AUTHZ/NONREADER-PRECONDITION", "object-policy") {
+        r.run("AUTHZ/NONREADER-PRECONDITION", Level::Optional("conditional-requests"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let path = format!("/v1/confnrpre{uid}/box");
+            stored(&c.send("PUT", &path, &aj, Some(br#"{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            let real = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+            status(&real, 200)?;
+            let tag = real.etag.clone().ok_or("control: the owner's GET carries no ETag")?;
+            let with = |extra: (&'static str, &str), body: &'static [u8]| -> Result<Resp, String> {
+                c.send("PUT", &path, &[("authorization", bh.as_str()), ("content-type", "application/json"), extra], Some(body))
+            };
+            for want in [tag.as_str(), "\"deadbeef\"", "*"] {
+                let got = with(("if-match", want), br#"{"k":"guess"}"#)?;
+                status(&got, 412).map_err(|e| format!("If-Match {want}: {e}"))?;
+                if got.etag.is_some() {
+                    return Err(format!("the 412 to a caller who may not read carried an ETag: {:?}", got.etag));
+                }
+            }
+            contains(&c.send("GET", &path, &[("authorization", ah.as_str())], None)?.body, "\"k\":\"v\"")
+                .map_err(|e| format!("a refused If-Match wrote: {e}"))?;
+            let got = with(("if-none-match", tag.as_str()), br#"{"k":"proceeds"}"#)?;
+            stored(&got).map_err(|e| format!("a listed If-None-Match tag must not stop the write: {e}"))?;
+            if got.etag.is_some() {
+                return Err(format!("the write answer sent a caller who may not read an ETag: {:?}", got.etag));
+            }
+            status(&with(("if-none-match", "*"), br#"{"k":"x"}"#)?, 412).map_err(|e| format!("If-None-Match: * on an existing object: {e}"))?;
+            let fresh = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+            let tag = fresh.etag.clone().ok_or("control: no ETag after the write")?;
+            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag.as_str())], Some(br#"{"k":"owner"}"#))?)
+                .map_err(|e| format!("control: the owner's real tag: {e}"))?;
+            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "*")], Some(br#"{"k":"owner2"}"#))?)
+                .map_err(|e| format!("control: the owner's *: {e}"))
+        });
+    }
+    // `set-at-if` by a principal who may write a property and may not read it (objects draft, "Object
+    // Data Access"): `expected` is never compared, so the stored value, a wrong one and none all fail
+    // `precondition-failed` and the stored value stands. Controls: the owner's matching swap lands and
+    // its stale one fails; at a path that holds no object, none creates it and a second call fails.
+    if js_gate(r, has_js, "AUTHZ/CAS-NONREADER", "object-cas") {
+        r.run("AUTHZ/CAS-NONREADER", Level::Optional("object-cas"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ var o=JSON.parse(i); try { obj.setAtIf(o.path,o.k,o.v,o.exp); return "swapped"; } catch(e) { return String((e&&e.message)||e).indexOf("precondition-failed")>=0 ? "precondition-failed" : "other:"+String((e&&e.message)||e); } }"#;
+            let path = format!("/v1/confcasnr{uid}:swap");
+            let dep = c.send("POST", &format!("/v1/modules?verb=confcasnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(src.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            let call = |who: &str, target: &str, body: &str| -> Result<String, String> {
+                let input = format!(r#"{{"path":"{target}",{body}}}"#);
+                let got = c.send("POST", &path, &[("authorization", who)], Some(input.as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                Ok(got.body)
+            };
+            let boxp = format!("confcasbox{uid}");
+            stored(&c.send("PUT", &format!("/v1/{boxp}"), &aj, Some(br#"{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            for (label, body) in [("the stored value", r#""k":"k","v":"bob","exp":"x""#), ("a wrong value", r#""k":"k","v":"bob","exp":"zzz""#), ("none", r#""k":"k","v":"bob""#)] {
+                let got = call(bh.as_str(), &boxp, body)?;
+                contains(&got, "precondition-failed").map_err(|e| format!("expected = {label}: {e}"))?;
+            }
+            contains(&c.send("GET", &format!("/v1/{boxp}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            contains(&call(ah.as_str(), &boxp, r#""k":"k","v":"alice","exp":"zzz""#)?, "precondition-failed").map_err(|e| format!("control: the owner's stale expected: {e}"))?;
+            contains(&call(ah.as_str(), &boxp, r#""k":"k","v":"alice","exp":"x""#)?, "swapped").map_err(|e| format!("control: the owner's matching swap: {e}"))?;
+            let free = format!("confcasfree{uid}");
+            contains(&call(bh.as_str(), &free, r#""k":"k","v":"first""#)?, "swapped").map_err(|e| format!("control: none creates at a free path: {e}"))?;
+            contains(&call(bh.as_str(), &free, r#""k":"k","v":"second""#)?, "precondition-failed").map_err(|e| format!("a second create-if-absent: {e}"))
+        });
+    }
     // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the

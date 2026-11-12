@@ -156,6 +156,7 @@ impl VerbKind {
     // fallible `std::str::FromStr` contract, and `VerbKind` is now part of the public
     // embedding surface (re-exported from the lib crate), so the lint wakes. Keeping
     // the inherent name avoids churning every call site for a method that can't fail.
+    /// Parse a verb kind token; anything other than `"function"` is an action.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         Self::from(s)
@@ -600,7 +601,7 @@ pub fn max_verb_memory_bytes() -> usize {
 }
 
 impl Limits {
-    /// Clamp each field down to `ceiling` (M1): an uploader-requested limit may
+    /// Clamp each field down to `ceiling`: an uploader-requested limit may
     /// never exceed the server's per-verb ceiling, so a malicious upload can't
     /// self-grant unbounded fuel/memory/wall.
     pub fn clamped_to(self, ceiling: &Limits) -> Limits {

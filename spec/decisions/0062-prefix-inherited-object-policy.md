@@ -166,7 +166,7 @@ serializes byte-identically to the pre-ADR shape.
 
 `ExecCtx::policy_inheritance` (read once from env, so the isolation worker resolves identically),
 `nearest_marked_anchor` / `effective_object_policy` / `object_read_allowed` / `check_creation_gate` /
-`authorize_governed_policy_write`; every object-level gate routes through them. Coverage:
+`authorize_policy_write`; every object-level gate routes through them. Coverage:
 `scripts/policy-inheritance-test.sh` (both backends, process isolation, flag-off leg).
 
 ## Channel reach
