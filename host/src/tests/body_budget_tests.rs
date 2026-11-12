@@ -2,10 +2,15 @@
 //!
 //! Written against the seam `body_budget::{BodyBudget, Charge, parse, DEFAULT_BYTES}`. `new` takes
 //! any cap (no floor), so these cells use KiB-sized budgets; the floor lives in `parse`.
-use crate::body_budget::{self, BodyBudget};
+//!
+//! The anonymous share (ADR-0170) adds `BodyBudget::with_anonymous_share`, `charge_for`,
+//! `Charge::try_take` (which names the limit that refused), `anonymous_used` and
+//! `parse_anonymous_share`; the cells for them are at the end.
+use crate::body_budget::{self, BodyBudget, Refusal};
 use std::sync::Arc;
 
 const VAR: &str = "RESTACT_MAX_INFLIGHT_BODY_BYTES";
+const SHARE_VAR: &str = "RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS";
 
 #[test]
 fn charges_fill_to_exactly_the_cap_and_the_next_byte_is_refused() {
@@ -167,4 +172,124 @@ fn parse_echoes_a_control_character_escaped() {
 fn the_request_body_ceiling_is_the_module_cap_plus_two_mib() {
     assert_eq!(crate::MAX_REQUEST_BODY_BYTES, 12_582_912);
     assert_eq!(crate::MAX_REQUEST_BODY_BYTES, crate::MAX_MODULE_BYTES + 2 * 1024 * 1024);
+}
+
+// ---- the anonymous share (ADR-0170) ---------------------------------------------------
+
+const KIB: usize = 1024;
+
+/// The share's parse for a budget of `budget` bytes.
+fn share(raw: Option<&str>, budget: usize) -> Result<Option<usize>, String> {
+    body_budget::parse_anonymous_share(raw, Some(budget))
+}
+
+#[test]
+fn u1_the_share_defaults_to_half_the_budget_clamped_to_the_floor() {
+    for (budget, want) in [(268_435_456, 134_217_728), (30_000_000, 15_000_000), (20_971_520, 12_582_912), (12_582_912, 12_582_912)] {
+        assert_eq!(share(None, budget), Ok(Some(want)), "budget {budget}");
+    }
+}
+
+#[test]
+fn u2_the_share_is_off_for_off_or_zeros_and_otherwise_a_whole_number() {
+    for raw in ["off", "0", "000", " 0 "] {
+        assert_eq!(share(Some(raw), 268_435_456), Ok(None), "{raw:?}");
+    }
+    assert_eq!(share(Some(" 13000000 "), 268_435_456), Ok(Some(13_000_000)));
+}
+
+#[test]
+fn u3_a_malformed_or_under_floor_share_refuses_naming_the_variable() {
+    let bad = ["", " ", "-1", "+5", "1e9", "128MiB", "0x10", "OFF", "12582911", "99999999999999999999999", "12\u{1b}[31m"];
+    for raw in bad {
+        let e = share(Some(raw), 268_435_456).expect_err(raw);
+        assert!(e.contains(SHARE_VAR), "{raw:?}: {e}");
+        assert!(e.ends_with("refusing to start"), "{raw:?}: {e}");
+        assert!(!e.contains('\u{1b}'), "the raw escape byte must not reach the log: {e:?}");
+    }
+    let e = share(Some("12582911"), 268_435_456).expect_err("one byte below the floor");
+    assert!(e.contains("12582911") && e.contains("12582912"), "{e}");
+    let e = share(Some("1\n2"), 268_435_456).expect_err("newline");
+    assert!(!e.contains('\n'), "a newline would forge a log line: {e:?}");
+}
+
+fn with_share(cap: usize, share: usize) -> Arc<BodyBudget> {
+    Arc::new(BodyBudget::with_anonymous_share(cap, Some(share)))
+}
+
+#[test]
+fn u4_an_anonymous_charge_stops_at_the_share_while_a_subject_still_has_the_node() {
+    let b = with_share(64 * KIB, 24 * KIB);
+    let anon = b.charge_for(None);
+    assert!(anon.try_take(24 * KIB).is_ok(), "the share's last byte fits");
+    assert!(matches!(anon.try_take(1), Err(Refusal::Share)), "the next byte is over the share, not the node");
+    assert_eq!(b.used(), 24 * KIB, "a refused take leaves the node counter unchanged");
+    assert_eq!(b.anonymous_used(), 24 * KIB);
+    let alice = b.charge_for(Some("alice"));
+    assert!(alice.try_take(40 * KIB).is_ok(), "a charge with a subject is bounded by the node only");
+    assert_eq!(b.used(), 64 * KIB);
+    assert_eq!(b.anonymous_used(), 24 * KIB, "a subject's bytes never count against the share");
+}
+
+#[test]
+fn u5_a_node_refusal_gives_the_shares_bytes_back() {
+    let b = with_share(64 * KIB, 24 * KIB);
+    let alice = b.charge_for(Some("alice"));
+    assert!(alice.try_take(60 * KIB).is_ok());
+    let anon = b.charge_for(None);
+    assert!(matches!(anon.try_take(8 * KIB), Err(Refusal::Node)), "the share had room, the node did not");
+    assert_eq!(b.anonymous_used(), 0, "the share must not keep bytes the node refused");
+    assert_eq!(b.used(), 60 * KIB);
+    assert!(anon.try_take(4 * KIB).is_ok(), "what fits still fits afterwards");
+}
+
+#[test]
+fn u6_the_two_limits_hold_under_contention_and_both_return_to_zero() {
+    let (cap, share) = (4 * KIB, 2 * KIB);
+    let b = with_share(cap, share);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (b, stop, over) = (b.clone(), stop.clone(), over.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if b.used() > cap || b.anonymous_used() > share {
+                    over.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    let workers: Vec<_> = (0..16usize)
+        .map(|t| {
+            let b = b.clone();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for i in 0..1000 {
+                    let c = if t % 2 == 0 { b.charge_for(None) } else { b.charge_for(Some("alice")) };
+                    if c.try_take(97).is_ok() {
+                        held.push(c);
+                    }
+                    // Keep a few charges alive at once so the limits are reached, then return them.
+                    if i % 7 == 0 {
+                        held.clear();
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().expect("worker");
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    sampler.join().expect("sampler");
+    assert!(!over.load(std::sync::atomic::Ordering::SeqCst), "a limit was seen above its cap");
+    assert_eq!((b.used(), b.anonymous_used()), (0, 0), "every byte is returned");
+}
+
+#[test]
+fn u7_a_charge_with_a_subject_ignores_the_share() {
+    let b = with_share(64 * KIB, 24 * KIB);
+    let alice = b.charge_for(Some("alice"));
+    assert!(alice.try_take(60 * KIB).is_ok());
+    assert_eq!(b.anonymous_used(), 0);
 }

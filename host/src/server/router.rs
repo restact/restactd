@@ -26,10 +26,46 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
 /// PostgreSQL link is down instead of routing requests it would fail-open. The store ping
 /// is synchronous (it bridges to sqlx), so run it off the reactor.
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || store.ping()).await {
-        Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
-        Ok(Err(e)) => {
+    use futures_util::FutureExt as _;
+    // A probe that arrives while a ping runs awaits it, so a probe flood holds one blocking thread
+    // and one pool connection; the ping outlives any waiter that leaves.
+    let ping = {
+        let mut slot = state.ready_ping.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(running) if !running.done.load(std::sync::atomic::Ordering::SeqCst) => running.result.clone(),
+            _ => {
+                let store = state.store.clone();
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Set on drop, so a ping that panics still frees the slot for the next probe.
+                struct Finished(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Finished {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let flag = Finished(done.clone());
+                let fresh = async move {
+                    let ran = tokio::task::spawn_blocking(move || {
+                        let _finished = flag;
+                        store.ping()
+                    })
+                    .await;
+                    match ran {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(Some(e.to_string())),
+                        Err(_) => Err(None),
+                    }
+                }
+                .boxed()
+                .shared();
+                *slot = Some(crate::app_state::ReadyPing { done, result: fresh.clone() });
+                fresh
+            }
+        }
+    };
+    match ping.await {
+        Ok(()) => (StatusCode::OK, "ready\n").into_response(),
+        Err(Some(e)) => {
             tracing::warn!(
                 target: telemetry::facade::LOG_READYZ,
                 "{} store_unreachable err={e}",
@@ -42,7 +78,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
                 "",
             )
         }
-        Err(_) => problem(
+        Err(None) => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "readiness check failed".into(),

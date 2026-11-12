@@ -12,7 +12,9 @@ summary: >-
 **Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
 D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
 Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and
-"The cost of a check" on 2026-11-11 (a per-node byte budget). **Feature tokens:** `verb-http-handler`,
+"The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on
+2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots until its response
+head, so a full share answers it `429`. **Feature tokens:** `verb-http-handler`,
 `webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing

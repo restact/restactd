@@ -13,6 +13,15 @@ pub(crate) mod body_budget_http_tests;
 pub(crate) mod unread_body_keepalive_tests;
 #[cfg(test)]
 pub(crate) mod body_budget_tests;
+/// ADR-0170: the anonymous shares of the body budget and the in-flight permits.
+#[cfg(test)]
+pub(crate) mod body_share_classify_tests;
+#[cfg(test)]
+pub(crate) mod body_share_http_tests;
+#[cfg(test)]
+pub(crate) mod inflight_share_tests;
+#[cfg(test)]
+pub(crate) mod oidc_refresh_tests;
 #[cfg(test)]
 pub(crate) mod limit_env_tests;
 #[cfg(test)]
