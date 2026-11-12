@@ -2026,18 +2026,23 @@ mod tests {
                 let mut failed = Vec::new();
                 let mut committed = 0usize;
                 for r in 0..ROUNDS {
-                    if let Err(e) = (0..4).try_for_each(|i| store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race"))) {
-                        failed.push(format!("round {r}: register: {e}"));
-                        continue;
-                    }
-                    std::thread::sleep(Duration::from_millis(30));
+                    // The timer covers the register step too, so a stall there is captured.
                     rn.store(r as u64, Ordering::SeqCst);
                     rb.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
-                    let res = store.wipe_all();
+                    let res = (0..4)
+                        .try_for_each(|i| store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).map_err(|e| format!("register: {e}")))
+                        .and_then(|()| {
+                            std::thread::sleep(Duration::from_millis(30));
+                            store.wipe_all().map_err(|e| e.to_string())
+                        });
                     rb.store(u64::MAX, Ordering::SeqCst);
                     match res {
                         Ok(()) => committed += 1,
-                        Err(e) => failed.push(format!("round {r}: {e}")),
+                        Err(e) => {
+                            failed.push(format!("round {r}: {e}"));
+                            // A stall that persists would otherwise cost every remaining round its full ceiling.
+                            break;
+                        }
                     }
                 }
                 (failed, committed)
