@@ -673,10 +673,42 @@ def handle(input):
 
 Deploy it with `lang=text/x-python`, `kind=function` and the same parameters.
 
-### Rust and other components
+### Rust: the SDK `http` feature
 
-The SDK does not wrap `request` and `response` yet. Build against the smallest of the four `*-http-handler` worlds
-in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
+With `restact-sdk` on the `http` feature, `restact_sdk::http` wraps the calls: `request::method()`,
+`request::header(name)` (`Result<Option<String>, Error>`), `response::set_status(u16)`,
+`response::set_header(name, value)` and `response::set_content_type(value)`. The world is the smallest curated
+HTTP world that holds the rest of your features (`http` alone is `plugin-http-handler`; `http,object` is
+`plugin-object-http-handler`; anything with `compose` or `event` is the superset). `examples/http-sdk/` is
+the working crate:
+
+```rust
+use restact_sdk::{export_verb, http, Error, Payload, Verb};
+
+struct HttpSdk;
+
+impl Verb for HttpSdk {
+    fn invoke(_input: Payload) -> Result<Payload, Error> {
+        http::response::set_status(201)?;
+        http::response::set_content_type("text/plain")?;
+        Ok(format!("http=true method={}", http::request::method()).into_bytes())
+    }
+}
+export_verb!(HttpSdk);
+```
+
+```sh
+cargo build --release --target wasm32-wasip2        # in examples/http-sdk
+curl -gX POST -H 'Content-Type: application/wasm' --data-binary @target/wasm32-wasip2/release/http_sdk.wasm \
+  'localhost:8080/v1/modules?verb=demo:make&kind=action&exec=public&http=true&produces=text/plain'
+```
+
+A type passed to `set_content_type` must be the verb's `produces` type or one declared in `http_produces`. A
+component that imports the setters is refused without `http=true`.
+
+### Other components
+
+Without the SDK, build against the smallest of the four `*-http-handler` worlds in [`wit/http.wit`](../wit/http.wit) that holds the capabilities you import (`plugin-http-handler`,
 `plugin-object-http-handler`, `plugin-object-compose-event-http-handler` and the superset), with generated
 bindings as in [Authoring in Rust without the SDK](#authoring-in-rust-without-the-sdk). The calls are
 `request::method()` (a `String`), `request::header(name)` and the three setters `response::set_status(status)`,
