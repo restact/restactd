@@ -467,7 +467,7 @@ async fn a_client_sees_the_handle_return_and_a_bad_one_as_a_500() {
         assert_eq!(o.status, StatusCode::CREATED, "[{be}] {}", o.text);
         let loc = o.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).map(|(_, v)| v.as_str());
         assert_eq!(loc, Some("/x"), "[{be}] {:?}", o.headers);
-        assert!(o.text.contains("ok"), "[{be}] {}", o.text);
+        assert_eq!(o.text, "ok", "[{be}]");
     });
     let bad = "def handle(i):\n    return {'status_code': 201}\n";
     each_backend!("t13y2", HTTP_ACTION, bad, |st, route, be| {

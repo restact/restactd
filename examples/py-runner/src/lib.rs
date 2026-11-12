@@ -2681,7 +2681,7 @@ mod tests {
     }
 
     /// A key the script chose is echoed only when it is a short token: a megabyte key, or one with
-    /// a quote-breaking or control character, reads "(unprintable key)", while a plain one is verbatim.
+    /// a newline or control character, reads "(unprintable key)", while a plain one is verbatim.
     #[test]
     fn a_returned_key_is_echoed_only_when_it_is_a_short_token() {
         let e = http("def handle(i):\n    return {'k' * 1000000: 1}\n").unwrap_err();
