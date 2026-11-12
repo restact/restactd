@@ -152,42 +152,16 @@ impl WasmtimeExecutor {
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
-        let mut config = Config::new();
-        config.wasm_component_model(true);
-        config.epoch_interruption(true);
-        config.consume_fuel(true);
-        // ADR-0082: pin the accepted wasm proposal surface. Wasmtime flips
-        // proposals on by default as they stabilize upstream (46: component-
-        // model-async; 47: gc + exception-handling), which would silently widen
-        // what an UNTRUSTED upload may use. New proposals enter by decision
-        // (flip + ADR + test), never by dependency bump. `wasm_gc(false)` alone
-        // is not enough — function references are gc's prerequisite with their
-        // own default, so both are pinned.
-        config.wasm_gc(false);
-        config.wasm_function_references(false);
-        // externref is a GC type reference types alone leave on: a component using it gets a GC
-        // store at instantiation (a second pool memory slot).
-        config.gc_support(false);
-        config.wasm_exceptions(false);
-        // Wasmtime 49 turned wide-arithmetic on by default; same rule.
-        config.wasm_wide_arithmetic(false);
-        // The host's linker/bindgen are fully synchronous; an async-lifted
-        // component must be refused at validation, not fail strangely later.
-        config.wasm_component_model_async(false);
-        // Components cannot spawn threads, and a shared memory's growth is not seen
-        // by the per-store limiter, so the threads proposal (shared memories,
-        // atomics) is pinned off.
-        config.wasm_threads(false);
+        let mut config = engine_config();
         // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
         // never configured, so no per-user wasmtime configuration file can feed this engine
         // native code. `compile_cache` below seals and verifies every entry.
         // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
         // address-space isolation (OS process / microVM) is a deferred Executor
         // backend; this bounds blast radius and resource exhaustion in-process.
-        config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
-                                            // Pooling allocator: pre-reserved, bounded instance/memory pools with
-                                            // guard regions — DoS resistance + deterministic memory. Generous,
-                                            // tunable limits; falls back to on-demand if the pool can't initialize.
+        // Pooling allocator: pre-reserved, bounded instance/memory pools with
+        // guard regions — DoS resistance + deterministic memory. Generous,
+        // tunable limits; falls back to on-demand if the pool can't initialize.
         let mut pool = PoolingAllocationConfig::default();
         pool.total_component_instances(1000);
         pool.total_core_instances(1000);
@@ -249,7 +223,14 @@ impl WasmtimeExecutor {
         let ctx = ExecCtx {
             engine,
             wasi_limits,
+            max_component_functions: DEFAULT_MAX_COMPONENT_FUNCTIONS,
+            compile_mode: crate::compile_child::CompileMode::InProcess,
             compile_cache,
+            compile_sched: None,
+            compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
+            compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            seams: Arc::new(crate::compile_cache::TestSeams::default()),
             page_token_key: Arc::new(page_token_key),
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -843,6 +824,16 @@ impl WasmtimeExecutor {
         self.ctx.compile_cache.as_ref().map(|c| c.stats()).unwrap_or_default()
     }
 
+    /// The fingerprint of this executor's engine, which a compile child's artifact must carry to open here.
+    pub(crate) fn engine_fingerprint(&self) -> restact_cwasm::Fingerprint {
+        restact_cwasm::Fingerprint::of(&self.ctx.engine)
+    }
+
+    /// The switch boot flips on for its own compiles and off before it serves.
+    pub(crate) fn compile_parallel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.ctx.compile_parallel.clone()
+    }
+
     /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
     pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, zeroize::Zeroizing<String>)> {
         self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
@@ -863,9 +854,24 @@ impl WasmtimeExecutor {
         &self,
         bytes: &[u8],
     ) -> std::result::Result<(Component, Vec<String>), DeployError> {
-        let component = self
-            .compile(bytes)
-            .map_err(|e| DeployError::invalid_component("", &e))?;
+        let component = match &self.ctx.compile_mode {
+            crate::compile_child::CompileMode::InProcess => {
+                // Compile memory grows with function count, so refuse before compiling (ADR-0082).
+                count_functions_within(bytes, self.ctx.max_component_functions)
+                    .map_err(|e| DeployError::invalid_component("", &e))?;
+                self.compile(bytes).map_err(|e| DeployError::invalid_component("", &e))?
+            }
+            // The child counts and compiles, so this process parses none of the upload.
+            mode @ crate::compile_child::CompileMode::Child(_) => {
+                let mode = mode
+                    .with_count_limit(Some(self.ctx.max_component_functions))
+                    .with_parallel(
+                        self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
+                    );
+                crate::compile_cache::load_component_with(&mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+                    .map_err(deploy_error_of)?
+            }
+        };
         let imports = self.import_names(&component);
         Ok((component, imports))
     }
@@ -877,6 +883,15 @@ impl WasmtimeExecutor {
             .imports(&self.ctx.engine)
             .map(|(name, _item)| name.to_string())
             .collect()
+    }
+}
+
+/// The deploy error a failed compile maps to, by the class's status.
+pub(crate) fn deploy_error_of(f: crate::compile_child::CompileFailure) -> DeployError {
+    match f.class.deploy_status() {
+        400 => DeployError::invalid_component("", &f.detail),
+        500 => DeployError::Internal(f.detail),
+        _ => DeployError::Unavailable(f.detail),
     }
 }
 
@@ -937,9 +952,777 @@ impl BlobMemo {
     }
 }
 
+/// The engine settings shared by the serving engine and the compile child's engine, so an artifact
+/// either one makes opens in the other (the fingerprint test pins it). The allocation strategy and
+/// parallel compilation are left to each caller: neither changes the artifact.
+pub(crate) fn engine_config() -> Config {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.epoch_interruption(true);
+    config.consume_fuel(true);
+    // ADR-0082: pin the accepted wasm proposal surface. Wasmtime flips
+    // proposals on by default as they stabilize upstream (46: component-
+    // model-async; 47: gc + exception-handling), which would silently widen
+    // what an UNTRUSTED upload may use. New proposals enter by decision
+    // (flip + ADR + test), never by dependency bump. `wasm_gc(false)` alone
+    // is not enough — function references are gc's prerequisite with their
+    // own default, so both are pinned.
+    config.wasm_gc(false);
+    // Without this the engine still accepts externref tables; off, validation names "gc types".
+    config.gc_support(false);
+    config.wasm_function_references(false);
+    config.wasm_exceptions(false);
+    // Wasmtime 49 turned wide-arithmetic on by default; same rule.
+    config.wasm_wide_arithmetic(false);
+    // The host's linker/bindgen are fully synchronous; an async-lifted
+    // component must be refused at validation, not fail strangely later.
+    config.wasm_component_model_async(false);
+    // Components cannot spawn threads, and a shared memory's growth is not seen
+    // by the per-store limiter, so the threads proposal (shared memories,
+    // atomics) is pinned off.
+    config.wasm_threads(false);
+    config.max_wasm_stack(1024 * 1024); // 1 MiB guest stack ceiling (bound recursion DoS)
+    // At 16 MiB (wasmtime's default) one byte at each end of a memory buys a 16 MiB copy-on-write
+    // image in compile memory and in the artifact. At 1 MiB a sparse memory costs at most 1 MiB, and
+    // dense data still gets an image (ADR-0164). It is outside wasmtime's compatibility hash, so the
+    // cwasm fingerprint folds it in.
+    config.memory_guaranteed_dense_image_size(1 << 20);
+    config
+}
+
+/// The compile child's limits (ADR-0164), read once at boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompileLimits {
+    /// Ceiling on one compile's committed private writable memory, in MiB (`RLIMIT_DATA`).
+    pub memory_mb: u64,
+    /// CPU time one compile may use, in seconds.
+    pub cpu_seconds: u32,
+    /// Compiles at once, host-wide.
+    pub concurrency: u32,
+    /// Boot on a platform whose ceiling the probe finds unenforced (`RESTACT_COMPILE_ALLOW_UNENFORCED`).
+    pub allow_unenforced: bool,
+}
+
+impl Default for CompileLimits {
+    fn default() -> Self {
+        CompileLimits { memory_mb: 1024, cpu_seconds: 30, concurrency: 1, allow_unenforced: false }
+    }
+}
+
+impl CompileLimits {
+    /// Read the four variables through `lookup`. `Err` is the fatal boot text and names the variable.
+    pub(crate) fn parse(lookup: impl Fn(&str) -> Option<String>) -> std::result::Result<Self, String> {
+        fn int(lookup: &dyn Fn(&str) -> Option<String>, var: &str, lo: u64, hi: u64, def: u64) -> std::result::Result<u64, String> {
+            let Some(v) = lookup(var) else { return Ok(def) };
+            match v.parse::<u64>() {
+                Ok(n) if (lo..=hi).contains(&n) && v.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+                _ => Err(format!("{var}={v:?} is not an integer from {lo} to {hi}; set it in that range, or unset it for {def}")),
+            }
+        }
+        let d = Self::default();
+        let var = "RESTACT_COMPILE_ALLOW_UNENFORCED";
+        let allow_unenforced = match lookup(var) {
+            None => false,
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => true,
+                "0" | "false" | "off" | "no" => false,
+                _ => return Err(format!("{var}={v:?} is not a boolean; use 1, true, on or yes to set it, or 0, false, off or no, or unset it")),
+            },
+        };
+        Ok(CompileLimits {
+            memory_mb: int(&lookup, "RESTACT_COMPILE_MAX_MEMORY_MB", 128, 65_536, d.memory_mb)?,
+            cpu_seconds: int(&lookup, "RESTACT_COMPILE_CPU_SECONDS", 1, 600, u64::from(d.cpu_seconds))? as u32,
+            concurrency: int(&lookup, "RESTACT_COMPILE_CONCURRENCY", 1, 64, u64::from(d.concurrency))? as u32,
+            allow_unenforced,
+        })
+    }
+}
+
+/// Boot default for `RESTACT_MAX_COMPONENT_FUNCTIONS` (ADR-0082).
+pub(crate) const DEFAULT_MAX_COMPONENT_FUNCTIONS: usize = 50_000;
+const MAX_COMPONENT_FUNCTIONS_CEILING: usize = 1_000_000;
+
+/// Parse `RESTACT_MAX_COMPONENT_FUNCTIONS`: unset = 50000; else a plain decimal integer in 1..=1000000.
+pub(crate) fn parse_max_component_functions(v: Option<&std::ffi::OsStr>) -> std::result::Result<usize, String> {
+    let Some(v) = v else { return Ok(DEFAULT_MAX_COMPONENT_FUNCTIONS) };
+    let bad = |why: &str| {
+        format!("RESTACT_MAX_COMPONENT_FUNCTIONS{why}; set it to an integer from 1 to {MAX_COMPONENT_FUNCTIONS_CEILING}, or unset it for {DEFAULT_MAX_COMPONENT_FUNCTIONS}")
+    };
+    let s = v.to_str().ok_or_else(|| bad(" is not valid UTF-8"))?;
+    match s.parse::<usize>() {
+        Ok(n) if (1..=MAX_COMPONENT_FUNCTIONS_CEILING).contains(&n) && s.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+        _ => Err(bad(&format!("={s} is not an integer from 1 to {MAX_COMPONENT_FUNCTIONS_CEILING}"))),
+    }
+}
+
+/// The most component instances one upload may flatten to, the root counting one. Wasmtime inlines the
+/// component graph, so nested instantiation multiplies compile work (roughly with the square of the
+/// instance count) in a way no per-definition count sees. Real components instantiate a handful of
+/// nested components once each (ADR-0082).
+pub(crate) const MAX_COMPONENT_INSTANCES: u64 = 2048;
+
+/// What an upload will cost to compile, as `count_compiled_units` measures it.
+#[derive(Debug, PartialEq, Eq)]
+struct CompileUnits {
+    /// Units against `RESTACT_MAX_COMPONENT_FUNCTIONS`.
+    units: u64,
+    /// Component instances after flattening, the root counting one.
+    instances: u64,
+}
+
+/// Most type cost one signature is charged, so one huge type cannot make the walk itself costly.
+const MAX_SIGNATURE_COST: u32 = 1 << 20;
+/// Most graph steps all signature costings of one upload may take; past it every further signature is
+/// charged `MAX_SIGNATURE_COST`.
+const SIGNATURE_STEP_BUDGET: u64 = 20_000_000;
+
+/// The weight of one canonical lift or lower: its two functions plus an eighth of the signature's cost,
+/// which tracks the fused adapter's measured compile time (ADR-0082). Small signatures weigh 2.
+fn entry_weight(signature_cost: u32) -> u64 {
+    2 + u64::from(signature_cost) / 8
+}
+
+struct TypeNode {
+    own: u32,
+    edges: Box<[u32]>,
+    /// No opaque type (`TypeGraph::leaf`) is reachable from this node.
+    solid: bool,
+    /// Summed `own` over this node and every distinct node reachable from it, capped.
+    reach: u32,
+}
+
+/// Component-level types, costed once when declared (a type only refers to earlier ones).
+struct TypeGraph {
+    nodes: Vec<TypeNode>,
+    seen: Vec<u32>,
+    stamp: u32,
+    steps: u64,
+    /// The dearest function type declared so far, the cost of a function reached through an instance
+    /// export, and the dearest self-contained type, the cost of an opaque one.
+    max_func: u32,
+    max_solid: u32,
+}
+
+impl TypeGraph {
+    fn new() -> Self {
+        TypeGraph { nodes: Vec::new(), seen: Vec::new(), stamp: 0, steps: 0, max_func: 0, max_solid: 0 }
+    }
+
+    fn add(&mut self, own: u32, edges: Vec<u32>, func: bool) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.stamp = self.stamp.wrapping_add(1);
+        self.seen.push(0);
+        let mut total = u64::from(own);
+        let mut stack: Vec<u32> = edges.clone();
+        // Pushing an edge costs a step whether or not its target was seen, so duplicate edges cannot
+        // make one walk cost more CPU than the budget allows.
+        self.steps += edges.len() as u64;
+        while let Some(n) = stack.pop() {
+            let s = &mut self.seen[n as usize];
+            if *s == self.stamp {
+                continue;
+            }
+            *s = self.stamp;
+            self.steps += 1;
+            total += u64::from(self.nodes[n as usize].own);
+            if total >= u64::from(MAX_SIGNATURE_COST) || self.steps > SIGNATURE_STEP_BUDGET {
+                total = u64::from(MAX_SIGNATURE_COST);
+                break;
+            }
+            self.steps += self.nodes[n as usize].edges.len() as u64;
+            if self.steps > SIGNATURE_STEP_BUDGET {
+                total = u64::from(MAX_SIGNATURE_COST);
+                break;
+            }
+            stack.extend(self.nodes[n as usize].edges.iter().copied());
+        }
+        let reach = total.min(u64::from(MAX_SIGNATURE_COST)) as u32;
+        let solid = edges.iter().all(|&e| self.nodes[e as usize].solid);
+        if func {
+            self.max_func = self.max_func.max(reach);
+        }
+        if solid {
+            self.max_solid = self.max_solid.max(reach);
+        }
+        self.nodes.push(TypeNode { own, edges: edges.into_boxed_slice(), solid, reach });
+        id
+    }
+
+    /// A type the walk cannot see into (an alias or an abstract import) is as dear as the dearest
+    /// self-contained type so far.
+    fn leaf(&mut self) -> u32 {
+        let own = 1 + self.max_solid;
+        let id = self.nodes.len() as u32;
+        self.seen.push(0);
+        self.nodes.push(TypeNode { own, edges: Box::new([]), solid: false, reach: own.min(MAX_SIGNATURE_COST) });
+        id
+    }
+
+    fn cost(&self, id: Option<u32>, unresolved: u32) -> u32 {
+        id.and_then(|i| self.nodes.get(i as usize)).map_or(unresolved, |n| n.reach)
+    }
+}
+
+/// A component index-space entry for what a frame instantiates: the id of a nested definition.
+type CompSlot = usize;
+
+/// One component being parsed: the units of its own canonical entries and the weighted cost of
+/// everything it instantiates, plus its component, type and function index spaces.
+struct CompFrame {
+    units: u64,
+    instances: u64,
+    comps: Vec<CompSlot>,
+    types: Vec<u32>,
+    funcs: Vec<Option<u32>>,
+}
+
+fn count_core_funcs(g: &wasmparser::RecGroup) -> u64 {
+    g.types().filter(|t| matches!(t.composite_type.inner, wasmparser::CompositeInnerType::Func(_))).count() as u64
+}
+
+fn count_core_type(t: &wasmparser::CoreType<'_>, fixed: &mut u64) {
+    use wasmparser::{CoreType, ModuleTypeDeclaration};
+    match t {
+        CoreType::Rec(g) => *fixed = fixed.saturating_add(count_core_funcs(g)),
+        CoreType::Module(decls) => {
+            for d in decls.iter() {
+                if let ModuleTypeDeclaration::Type(g) = d {
+                    *fixed = fixed.saturating_add(count_core_funcs(g));
+                }
+            }
+        }
+    }
+}
+
+fn val_edge(v: &wasmparser::ComponentValType, ids: &[u32], edges: &mut Vec<u32>) {
+    if let wasmparser::ComponentValType::Type(i) = v {
+        if let Some(&n) = ids.get(*i as usize) {
+            edges.push(n);
+        }
+    }
+}
+
+/// Add one component type to `g` and return its node. An instance or component type is a node of its
+/// declaration count; its own declarations are walked for their core function types and function types.
+fn add_component_type(g: &mut TypeGraph, ids: &[u32], ct: &wasmparser::ComponentType<'_>, fixed: &mut u64) -> u32 {
+    use wasmparser::{ComponentDefinedType as D, ComponentType as T, ComponentTypeDeclaration as C, InstanceTypeDeclaration as I};
+    let mut edges = Vec::new();
+    match ct {
+        T::Defined(d) => {
+            let own = match d {
+                D::Primitive(_) => 1,
+                D::Record(fs) => {
+                    fs.iter().for_each(|(_, v)| val_edge(v, ids, &mut edges));
+                    1 + fs.len()
+                }
+                D::Variant(cs) => {
+                    cs.iter().filter_map(|c| c.ty.as_ref()).for_each(|v| val_edge(v, ids, &mut edges));
+                    1 + cs.len()
+                }
+                D::List(v) | D::Option(v) | D::FixedLengthList(v, _) => {
+                    val_edge(v, ids, &mut edges);
+                    2
+                }
+                D::Map(k, v) => {
+                    val_edge(k, ids, &mut edges);
+                    val_edge(v, ids, &mut edges);
+                    3
+                }
+                D::Tuple(ts) => {
+                    ts.iter().for_each(|v| val_edge(v, ids, &mut edges));
+                    1 + ts.len()
+                }
+                D::Flags(ns) | D::Enum(ns) => 1 + ns.len(),
+                D::Result { ok, err } => {
+                    ok.iter().chain(err.iter()).for_each(|v| val_edge(v, ids, &mut edges));
+                    3
+                }
+                D::Own(i) | D::Borrow(i) => {
+                    edges.extend(ids.get(*i as usize).copied());
+                    2
+                }
+                D::Future(v) | D::Stream(v) => {
+                    v.iter().for_each(|v| val_edge(v, ids, &mut edges));
+                    2
+                }
+            };
+            g.add(own.min(u32::MAX as usize) as u32, edges, false)
+        }
+        T::Func(f) => {
+            f.params.iter().for_each(|(_, v)| val_edge(v, ids, &mut edges));
+            f.result.iter().for_each(|v| val_edge(v, ids, &mut edges));
+            let own = 1 + f.params.len() + usize::from(f.result.is_some());
+            g.add(own as u32, edges, true)
+        }
+        T::Resource { .. } => g.add(1, edges, false),
+        T::Component(decls) => {
+            let mut local: Vec<u32> = Vec::new();
+            for d in decls.iter() {
+                match d {
+                    C::CoreType(t) => count_core_type(t, fixed),
+                    C::Type(t) => {
+                        let n = add_component_type(g, &local, t, fixed);
+                        local.push(n);
+                    }
+                    C::Alias(a) => decl_alias(g, &mut local, a),
+                    C::Export { ty, .. } => decl_type_ref(g, &mut local, ty),
+                    C::Import(i) => decl_type_ref(g, &mut local, &i.ty),
+                }
+            }
+            g.add(1 + decls.len() as u32, edges, false)
+        }
+        T::Instance(decls) => {
+            let mut local: Vec<u32> = Vec::new();
+            for d in decls.iter() {
+                match d {
+                    I::CoreType(t) => count_core_type(t, fixed),
+                    I::Type(t) => {
+                        let n = add_component_type(g, &local, t, fixed);
+                        local.push(n);
+                    }
+                    I::Alias(a) => decl_alias(g, &mut local, a),
+                    I::Export { ty, .. } => decl_type_ref(g, &mut local, ty),
+                }
+            }
+            g.add(1 + decls.len() as u32, edges, false)
+        }
+    }
+}
+
+/// An alias inside a type declaration adds a type only when it aliases one.
+fn decl_alias(g: &mut TypeGraph, local: &mut Vec<u32>, a: &wasmparser::ComponentAlias<'_>) {
+    use wasmparser::{ComponentAlias, ComponentExternalKind, ComponentOuterAliasKind};
+    if matches!(
+        a,
+        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Type, .. } | ComponentAlias::Outer { kind: ComponentOuterAliasKind::Type, .. }
+    ) {
+        let n = g.leaf();
+        local.push(n);
+    }
+}
+
+/// An import or export inside a type declaration adds a type only when it is a type.
+fn decl_type_ref(g: &mut TypeGraph, local: &mut Vec<u32>, ty: &wasmparser::ComponentTypeRef) {
+    if let wasmparser::ComponentTypeRef::Type(b) = ty {
+        let n = match b {
+            wasmparser::TypeBounds::Eq(i) => local.get(*i as usize).copied(),
+            _ => None,
+        };
+        let n = n.unwrap_or_else(|| g.leaf());
+        local.push(n);
+    }
+}
+
+/// Count what compiling `bytes` makes Cranelift build, or name the construct the host refuses to cost.
+/// Core modules compile once however often they are instantiated, so each module's defined functions and
+/// function types (a trampoline each, used or not; a rec group counts every member) and every core type
+/// in a component, including those inside component type declarations, count once. Component-level work
+/// counts once per flattened instantiation of the component holding it: a component's cost is its own
+/// canonical entries plus the cost of each component it instantiates. Each lift and lower weighs
+/// `entry_weight` of its function type. A component that is never instantiated still counts once. A
+/// component-typed import or an instance-export alias of a component is refused, because the cost of what
+/// it names cannot be known before compiling. Bytes that do not parse stop the count and are left for the
+/// compile to refuse.
+fn count_compiled_units(bytes: &[u8]) -> std::result::Result<CompileUnits, String> {
+    use wasmparser::{
+        CanonicalFunction, ComponentAlias, ComponentExternalKind, ComponentInstance, ComponentOuterAliasKind,
+        ComponentTypeRef, Encoding, Parser, Payload,
+    };
+    let mut fixed = 0u64;
+    let mut g = TypeGraph::new();
+    // Per finished component definition: (units, instances, instantiated anywhere).
+    let mut defs: Vec<(u64, u64, bool)> = Vec::new();
+    // The open modules (`None`) and components (`Some`), innermost last.
+    let mut stack: Vec<Option<CompFrame>> = Vec::new();
+    let mut root = (0u64, 1u64);
+    // `parse_all` descends into nested modules and components itself.
+    for payload in Parser::new(0).parse_all(bytes) {
+        let Ok(payload) = payload else { break };
+        match payload {
+            Payload::Version { encoding, .. } => stack.push(match encoding {
+                Encoding::Component => Some(CompFrame { units: 0, instances: 1, comps: Vec::new(), types: Vec::new(), funcs: Vec::new() }),
+                Encoding::Module => None,
+            }),
+            Payload::End(_) => {
+                let Some(top) = stack.pop() else { break };
+                if let Some(f) = top {
+                    match stack.last_mut() {
+                        Some(Some(parent)) => {
+                            defs.push((f.units, f.instances, false));
+                            parent.comps.push(defs.len() - 1);
+                        }
+                        _ => root = (f.units, f.instances),
+                    }
+                }
+            }
+            Payload::FunctionSection(r) => fixed = fixed.saturating_add(r.count() as u64),
+            Payload::TypeSection(r) => {
+                for t in r {
+                    let Ok(t) = t else { break };
+                    fixed = fixed.saturating_add(count_core_funcs(&t));
+                }
+            }
+            Payload::CoreTypeSection(r) => {
+                for t in r {
+                    let Ok(t) = t else { break };
+                    count_core_type(&t, &mut fixed);
+                }
+            }
+            Payload::ComponentTypeSection(r) => {
+                for t in r {
+                    let Ok(t) = t else { break };
+                    let Some(Some(f)) = stack.last_mut() else { continue };
+                    let n = add_component_type(&mut g, &f.types, &t, &mut fixed);
+                    f.types.push(n);
+                }
+            }
+            Payload::ComponentCanonicalSection(r) => {
+                let Some(Some(f)) = stack.last_mut() else { continue };
+                for c in r {
+                    let Ok(c) = c else { break };
+                    let w = match c {
+                        CanonicalFunction::Lift { type_index, .. } => {
+                            let ty = f.types.get(type_index as usize).copied();
+                            f.funcs.push(ty);
+                            entry_weight(g.cost(ty, g.max_func))
+                        }
+                        CanonicalFunction::Lower { func_index, .. } => {
+                            let ty = f.funcs.get(func_index as usize).copied().flatten();
+                            entry_weight(g.cost(ty, g.max_func))
+                        }
+                        _ => 2,
+                    };
+                    f.units = f.units.saturating_add(w);
+                }
+            }
+            Payload::ComponentImportSection(r) => {
+                let Some(Some(f)) = stack.last_mut() else { continue };
+                for i in r {
+                    let Ok(i) = i else { break };
+                    match i.ty {
+                        ComponentTypeRef::Component(_) => {
+                            return Err("component declares a component-typed import; define nested components inside the component".to_string())
+                        }
+                        ComponentTypeRef::Type(b) => {
+                            let n = match b {
+                                wasmparser::TypeBounds::Eq(t) => f.types.get(t as usize).copied(),
+                                _ => None,
+                            };
+                            f.types.push(n.unwrap_or_else(|| g.leaf()));
+                        }
+                        ComponentTypeRef::Func(t) => f.funcs.push(f.types.get(t as usize).copied()),
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ComponentExportSection(r) => {
+                let Some(Some(f)) = stack.last_mut() else { continue };
+                for e in r {
+                    let Ok(e) = e else { break };
+                    match e.kind {
+                        ComponentExternalKind::Component => {
+                            if let Some(&c) = f.comps.get(e.index as usize) {
+                                f.comps.push(c);
+                            }
+                        }
+                        ComponentExternalKind::Type => {
+                            let n = f.types.get(e.index as usize).copied().unwrap_or_else(|| g.leaf());
+                            f.types.push(n);
+                        }
+                        ComponentExternalKind::Func => {
+                            let t = f.funcs.get(e.index as usize).copied().flatten();
+                            f.funcs.push(t);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ComponentAliasSection(r) => {
+                for al in r {
+                    let Ok(al) = al else { break };
+                    match al {
+                        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Component, .. } => {
+                            return Err("component aliases a component out of an instance; define nested components inside the component".to_string())
+                        }
+                        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Type, .. } => {
+                            let n = g.leaf();
+                            if let Some(Some(f)) = stack.last_mut() {
+                                f.types.push(n);
+                            }
+                        }
+                        ComponentAlias::InstanceExport { kind: ComponentExternalKind::Func, .. } => {
+                            if let Some(Some(f)) = stack.last_mut() {
+                                f.funcs.push(None);
+                            }
+                        }
+                        ComponentAlias::Outer { kind: ComponentOuterAliasKind::Component, count, index } => {
+                            let found = stack
+                                .len()
+                                .checked_sub(1 + count as usize)
+                                .and_then(|d| stack.get(d))
+                                .and_then(|f| f.as_ref())
+                                .and_then(|f| f.comps.get(index as usize).copied());
+                            if let (Some(c), Some(Some(f))) = (found, stack.last_mut()) {
+                                f.comps.push(c);
+                            }
+                        }
+                        ComponentAlias::Outer { kind: ComponentOuterAliasKind::Type, count, index } => {
+                            let found = stack
+                                .len()
+                                .checked_sub(1 + count as usize)
+                                .and_then(|d| stack.get(d))
+                                .and_then(|f| f.as_ref())
+                                .and_then(|f| f.types.get(index as usize).copied());
+                            let n = found.unwrap_or_else(|| g.leaf());
+                            if let Some(Some(f)) = stack.last_mut() {
+                                f.types.push(n);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ComponentInstanceSection(r) => {
+                for i in r {
+                    let Ok(i) = i else { break };
+                    let ComponentInstance::Instantiate { component_index, .. } = i else { continue };
+                    let Some(Some(f)) = stack.last_mut() else { continue };
+                    let Some(&id) = f.comps.get(component_index as usize) else { continue };
+                    defs[id].2 = true;
+                    f.units = f.units.saturating_add(defs[id].0);
+                    f.instances = f.instances.saturating_add(defs[id].1);
+                }
+            }
+            _ => {}
+        }
+    }
+    // A definition nothing instantiates still counts once.
+    let orphans = defs.iter().filter(|d| !d.2).fold(0u64, |a, d| a.saturating_add(d.0));
+    Ok(CompileUnits { units: fixed.saturating_add(root.0).saturating_add(orphans), instances: root.1 })
+}
+
+/// Refuse a component whose flattened instance count passes `MAX_COMPONENT_INSTANCES` or whose
+/// compiled-unit count passes `limit`, naming the whole total.
+fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
+    check_component_count(bytes, limit).map_err(|(_, e)| e)
+}
+
+/// [`count_functions_within`] saying which kind of refusal it is: `true` for a refused construct, `false`
+/// for a count over a limit. The compile child runs it so the parent never parses upload bytes.
+pub(crate) fn check_component_count(bytes: &[u8], limit: usize) -> std::result::Result<(), (bool, String)> {
+    let c = count_compiled_units(bytes).map_err(|e| (true, e))?;
+    if c.instances > MAX_COMPONENT_INSTANCES {
+        return Err((false, format!("component instantiates {} nested component instances; the limit is {MAX_COMPONENT_INSTANCES}", c.instances)));
+    }
+    if c.units > limit as u64 {
+        return Err((false, format!("component compiles {} functions, types and trampolines; the limit is {limit} (RESTACT_MAX_COMPONENT_FUNCTIONS)", c.units)));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count(wat_src: &str) -> CompileUnits {
+        count_compiled_units(&wat::parse_str(wat_src).expect("wat")).expect("countable")
+    }
+
+    fn units(wat_src: &str) -> usize {
+        count(wat_src).units as usize
+    }
+
+    fn refusal(wat_src: &str) -> String {
+        count_compiled_units(&wat::parse_str(wat_src).expect("wat")).expect_err("refused")
+    }
+
+    /// The compiled-unit count (ADR-0082): defined functions, function types and canonical entries,
+    /// at every nesting level.
+    #[test]
+    fn counts_functions_types_and_canonical_entries() {
+        // Explicit types keep the implicit `(func)` type wat would add out of the sums.
+        let f = "(type $t (func))";
+        // 1 type + 2 defined functions
+        assert_eq!(units(&format!("(module {f} (func (type $t)) (func (type $t)))")), 3);
+        // a nested component's modules count too
+        assert_eq!(units(&format!("(component (component (core module {f} (func (type $t)) (func (type $t)))))")), 3);
+        // types only: every function type counts, a rec group member each, struct types do not
+        assert_eq!(units("(module (type (func)) (type (func (param i32))) (type (func (result i32))))"), 3);
+        assert_eq!(units("(module (rec (type (func)) (type (func (param i32))) (type (struct))))"), 2);
+        // imports are not compiled
+        assert_eq!(units("(module (type $t (func)) (import \"m\" \"f\" (func (type $t))))"), 1);
+        // a component's core type section, module-type declarations included
+        assert_eq!(units("(component (core type (func (param i32))) (core type (module (type (func)) (type (func (param i64))))))"), 3);
+        // two functions per canonical entry, nested components included
+        let lower = "(import \"f\" (func $f)) (core func (canon lower (func $f))) (core func (canon lower (func $f)))";
+        assert_eq!(units(&format!("(component {lower})")), 4);
+        assert_eq!(units(&format!("(component (component {lower}) (component {lower}))")), 8);
+    }
+
+    const LEAF: &str = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+
+    /// A chain `depth` levels deep whose every level instantiates the one below twice; the leaf has two
+    /// canonical entries (four units).
+    fn chain(depth: usize) -> String {
+        let mut w = format!("(component (component $m0 {LEAF})");
+        for k in 1..=depth {
+            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+        }
+        w + &format!(" (instance (instantiate $m{depth})))")
+    }
+
+    /// Component-level work counts once per flattened instantiation (ADR-0082).
+    #[test]
+    fn nested_instantiation_multiplies_component_units() {
+        // 8 leaves x 4 units; the root plus 2^(d+1)-1 instances below it
+        assert_eq!(count(&chain(3)), CompileUnits { units: 32, instances: 16 });
+        assert_eq!(count(&chain(4)), CompileUnits { units: 64, instances: 32 });
+        // a component reached through an outer alias is costed like any other
+        let aliased = format!("(component $root (component $l {LEAF}) (component $m (alias outer $root $l (component $lx)) (instance (instantiate $lx)) (instance (instantiate $lx))) (instance (instantiate $m)))");
+        assert_eq!(count(&aliased), CompileUnits { units: 8, instances: 4 });
+        // a definition nothing instantiates still counts once
+        assert_eq!(count(&format!("(component (component {LEAF}))")).units, 4);
+    }
+
+    /// A component that imports a component, or aliases one out of an instance, is refused: wasmtime
+    /// inlines whatever it is handed at each instantiation, so its cost cannot be known beforehand.
+    #[test]
+    fn component_typed_imports_and_instance_export_aliases_are_refused() {
+        let imported = refusal("(component (import \"c\" (component $c)) (instance (instantiate $c)))");
+        assert!(imported.contains("component-typed import"), "{imported}");
+        let nested = refusal("(component (component (import \"c\" (component $c))))");
+        assert!(nested.contains("component-typed import"), "{nested}");
+        let aliased = refusal("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))");
+        assert!(aliased.contains("aliases a component out of an instance"), "{aliased}");
+        let e = count_functions_within(&wat::parse_str("(component (import \"c\" (component)))").expect("wat"), usize::MAX).expect_err("refused");
+        assert!(e.contains("component-typed import"), "{e}");
+    }
+
+    /// A lift or lower weighs its two functions plus an eighth of its function type's cost: the type's
+    /// nodes and fields, each distinct type counted once however often it is named.
+    #[test]
+    fn signature_size_weights_lifts_and_lowers() {
+        let fields = |n: usize| (0..n).map(|i| format!("(field \"f{i}\" u32)")).collect::<String>();
+        // record 1+80 + func 1+1 = 83 -> 2 + 10
+        let one = format!("(component (type $r (record {})) (import \"f\" (func $f (param \"x\" $r))) (core func (canon lower (func $f))))", fields(80));
+        assert_eq!(units(&one), 12);
+        // the same record named twice is one node: 81 + func 1+2 = 84 -> still 2 + 10
+        let twice = format!("(component (type $r (record {})) (import \"f\" (func $f (param \"x\" $r) (param \"y\" $r))) (core func (canon lower (func $f))))", fields(80));
+        assert_eq!(units(&twice), 12);
+        // a record of records reaches every member
+        let inner = (0..40).map(|i| format!("(type $r{i} (record {}))", fields(10))).collect::<String>();
+        let outer = (0..40).map(|i| format!("(field \"g{i}\" $r{i})")).collect::<String>();
+        let nested = format!("(component {inner} (type $o (record {outer})) (import \"f\" (func $f (param \"x\" $o))) (core func (canon lower (func $f))))");
+        // 40 x 11 + 41 + func 2 = 483 -> 2 + 60
+        assert_eq!(units(&nested), 62);
+        // small signatures keep the flat two units
+        assert_eq!(units("(component (import \"f\" (func $f (param \"x\" string))) (core func (canon lower (func $f))))"), 2);
+        // the weight is charged once per flattened instantiation
+        let sized = format!("(component (component $l (type $r (record {})) (import \"f\" (func $f (param \"x\" $r))) (core func (canon lower (func $f)))) (instance (instantiate $l)) (instance (instantiate $l)))", fields(80));
+        assert_eq!(count(&sized), CompileUnits { units: 24, instances: 3 });
+    }
+
+    /// Core function types declared inside component type declarations (every import's type lives
+    /// there) are compiled like any other and count once each.
+    #[test]
+    fn core_types_in_component_type_declarations_count() {
+        assert_eq!(units("(component (import \"x\" (instance (core type (module (type (func)) (type (func (param i32))))))))"), 2);
+        assert_eq!(units("(component (type (component (core type (module (type (func)) (type (func (param i64))) (type (func (result i32))))))))"), 3);
+        assert_eq!(units("(component (type (instance (type (instance (core type (module (type (func)))))))))"), 1);
+    }
+
+    #[test]
+    fn the_instance_cap_refuses_and_names_both_numbers() {
+        let at = wat::parse_str(chain(10)).expect("wat");
+        assert_eq!(count_compiled_units(&at).expect("countable").instances, MAX_COMPONENT_INSTANCES);
+        assert!(count_functions_within(&at, usize::MAX).is_ok());
+        let over = wat::parse_str(chain(11)).expect("wat");
+        let e = count_functions_within(&over, usize::MAX).expect_err("over");
+        assert!(e.contains("instantiates 4096 nested component instances") && e.contains(&format!("the limit is {MAX_COMPONENT_INSTANCES}")), "{e}");
+        // multiplicity pushes the units over a limit the raw definitions are far under
+        let e = count_functions_within(&wat::parse_str(chain(5)).expect("wat"), 100).expect_err("units");
+        assert!(e.contains("compiles 128 functions") && e.contains("limit is 100"), "{e}");
+    }
+
+    #[test]
+    fn the_refusal_names_the_whole_total() {
+        let wasm = wat::parse_str("(component (core module (type (func)) (type (func (param i32))) (type (func (param i64)))) (core module (type (func (result i32)))))").expect("wat");
+        assert!(count_functions_within(&wasm, 4).is_ok());
+        let e = count_functions_within(&wasm, 3).expect_err("over");
+        assert!(e.contains("compiles 4 ") && e.contains("limit is 3") && e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{e}");
+    }
+
+    /// A deep chain of wide tuples with many type declarations over its top: every declaration walks the whole
+    /// chain, and each node pushes all of its (duplicate) edges. 105 levels of 10,000 edges is the type limit's
+    /// worst case for one walk.
+    fn wide_chain_with_declarations(depth: usize, width: usize, declarations: usize) -> Vec<u8> {
+        let mut w = String::from("(component\n(type $t0 (tuple u32))\n");
+        for k in 1..=depth {
+            w += &format!("(type $t{k} (tuple");
+            for _ in 0..width {
+                w += &format!(" $t{}", k - 1);
+            }
+            w += "))\n";
+        }
+        for _ in 0..declarations {
+            w += &format!("(type (list $t{depth}))\n");
+        }
+        w += ")";
+        wat::parse_str(&w).expect("wat")
+    }
+
+    /// Runs `f` on its own thread and fails the test, rather than hanging it, if it has not finished in `wait`.
+    fn within<T: Send + 'static>(wait: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> (T, std::time::Duration) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let out = f();
+            let _ = tx.send((out, start.elapsed()));
+        });
+        rx.recv_timeout(wait).unwrap_or_else(|_| panic!("did not finish within {wait:?}: the type walk is not bounded by its step budget"))
+    }
+
+    /// The calling thread's CPU time; wall time off unix, where the bounds below are loosened to match.
+    #[cfg(unix)]
+    fn thread_cpu() -> std::time::Duration {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+    #[cfg(not(unix))]
+    fn thread_cpu() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+    #[cfg(unix)]
+    const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+    #[cfg(not(unix))]
+    const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The step budget bounds the walk's CPU: pushing an edge costs a step whether or not its target was
+    /// seen. Unfixed, this 1.5 MB upload holds a thread for about 50 s before the budget runs out. The bound is
+    /// the walking thread's CPU time, which a loaded runner does not inflate; the 30 s guard only stops a hang.
+    #[test]
+    fn the_type_walk_over_wide_tuples_is_bounded_by_its_step_budget() {
+        let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
+        assert!(wasm.len() > 1_000_000 && wasm.len() < 2_000_000, "the fixture is the 1.5 MB shape: {} bytes", wasm.len());
+        let (cpu, _) = within(std::time::Duration::from_secs(30), move || {
+            let before = thread_cpu();
+            let _ = count_functions_within(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS);
+            thread_cpu().saturating_sub(before)
+        });
+        assert!(cpu < WALK_CPU_BOUND, "the counter walked for {cpu:?} of CPU");
+    }
+
+    /// The same upload is refused end to end, and quickly: the counter's walk no longer decides how long the
+    /// refusal takes. Wall time on a loaded runner, so the bound keeps a fivefold margin under the unfixed ~50 s.
+    #[test]
+    fn the_wide_tuple_chain_is_refused_at_deploy_within_the_budget() {
+        let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
+        let exec = std::sync::Arc::new(WasmtimeExecutor::new(std::sync::Arc::new(crate::store::MemStore::new())).expect("executor"));
+        let (res, took) = within(std::time::Duration::from_secs(30), move || exec.compile_code(&wasm).map(|_| ()).map_err(|e| e.to_string()));
+        assert!(res.is_err(), "the upload must be refused");
+        assert!(took < std::time::Duration::from_secs(10), "the refusal took {took:?}");
+    }
 
     /// A dropped executor frees its engine and with it the pooling allocator's ~1 TB address-space
     /// reservation (restact#828).

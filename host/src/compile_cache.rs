@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -23,12 +23,20 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
+pub mod sched;
+mod charge;
+
+pub(crate) use charge::ChargeHandle;
+
+use crate::compile_child::{ChildConfig, Class, CompileFailure, CompileMode, DriveOptions};
 use crate::sync::LockExt;
 use crate::telemetry::facade::TARGET_BOOT;
 
 const DEFAULT_MAX_BYTES: u64 = 2 << 30;
-/// An entry larger than this is refused unread (D4): 16 times the module size cap.
-const MAX_ENTRY_BYTES: u64 = 16 * crate::MAX_MODULE_BYTES as u64;
+/// An entry larger than this is refused unread, and a compile whose artifact is larger is refused:
+/// about four times the largest real entry, which bounds the compile child's read-only overshoot,
+/// the hand-off and what is kept per component (ADR-0164).
+pub(crate) const MAX_ENTRY_BYTES: u64 = 64 << 20;
 /// A foreign fingerprint directory whose newest entry is older than this is swept (D6).
 const STALE_AFTER: Duration = Duration::from_secs(30 * 86_400);
 /// A leftover temporary file older than this is swept.
@@ -56,14 +64,15 @@ impl std::fmt::Debug for CompileCacheConfig {
     }
 }
 
-/// Under `RESTACT_ISOLATION=process` an off cache costs every worker a full compile on every
-/// request, so the one boot warning says so (D2: one warning, the stronger one).
-const ISOLATION_NOTE: &str =
-    "; under RESTACT_ISOLATION=process every worker compiles every component it loads on every request, so set RESTACT_COMPILE_CACHE_DIR";
-
+/// Under `RESTACT_ISOLATION=process` every worker would compile every component on every request, outside
+/// the compile ceiling's reach, so an off cache refuses boot there (ADR-0164).
 fn off(reason: String, isolation: bool) -> Result<Option<CompileCacheConfig>, String> {
-    let note = if isolation { ISOLATION_NOTE } else { "" };
-    tracing::warn!(target: TARGET_BOOT, "warning: compile cache disabled: {reason}{note}");
+    if isolation {
+        return Err(format!(
+            "{reason}; RESTACT_ISOLATION=process needs a usable compile cache, set RESTACT_COMPILE_CACHE_DIR to a writable directory"
+        ));
+    }
+    tracing::warn!(target: TARGET_BOOT, "warning: compile cache disabled: {reason}");
     Ok(None)
 }
 
@@ -448,6 +457,18 @@ impl CompileCache {
         }
     }
 
+    /// Write `sealed` as the entry `hex` unless it is over the entry cap; a refusal is logged and counted.
+    fn store(&self, path: &Path, hex: &str, sealed: &[u8]) {
+        if sealed.len() as u64 > self.cfg.max_entry_bytes {
+            self.refuse_write(
+                path,
+                &format!("not cached: {} bytes exceeds the {}-byte entry cap", sealed.len(), self.cfg.max_entry_bytes),
+            );
+        } else if let Err(e) = write_entry(&self.cfg.root, &self.fp.prefix(), hex, sealed) {
+            self.refuse_write(path, &format!("not cached: cannot write it ({e})"));
+        }
+    }
+
     /// A sealed entry for `path` was not written: warn once per path and count it.
     fn refuse_write(&self, path: &Path, what: &str) {
         if self.warn_once(path, what) {
@@ -473,28 +494,67 @@ impl CompileCache {
 /// The one place a component is compiled (D1): `bytes` become a [`Component`], through the
 /// verified disk cache when `cache` is set.
 #[allow(clippy::disallowed_methods)] // the one place a component is compiled (ADR-0119 D1)
-fn compile(engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
+// `RLIMIT_DATA` does not count `PROT_NONE` reservations, read-only or shared mappings, or memfd images: the
+// compile child's tripwire (ADR-0164) exits on the last two, and a wasmtime upgrade that starts making them
+// at compile time must fail there.
+pub(crate) fn compile(engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
     Ok(Component::from_binary(engine, bytes)?)
 }
 
 pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
-    let Some(cache) = cache else {
-        return compile(engine, bytes);
-    };
+    load_component_with(&CompileMode::InProcess, cache, engine, bytes).map_err(|f| anyhow::anyhow!("{}", f.detail))
+}
+
+/// [`load_component`] with the compile run in this process or in a compile child (ADR-0164). A child
+/// compile's artifact is re-tagged under the cache key, opened, and written only if it opens.
+pub fn load_component_with(
+    mode: &CompileMode,
+    cache: Option<&CompileCache>,
+    engine: &Engine,
+    bytes: &[u8],
+) -> Result<Component, CompileFailure> {
     // The digest is taken here from the exact bytes being compiled, never from a caller.
     let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let Some(cache) = cache else {
+        return match mode {
+            CompileMode::InProcess => compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e)),
+            CompileMode::Child(cfg) => child_compile(cfg, None, &Fingerprint::of(engine), engine, &digest, bytes, cfg.drive_options(), None),
+        };
+    };
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let dir = cache.cfg.root.join("v1").join(cache.fp.prefix());
     let path = dir.join(format!("{hex}.cwasm"));
-    match read_entry(&path, cache.cfg.max_entry_bytes) {
-        Ok(Some(entry)) => match restact_cwasm::open(engine, &cache.cfg.key, &cache.fp, &digest, &entry) {
+    if let Some(c) = lookup_entry(cache, engine, &digest, &path) {
+        return Ok(c);
+    }
+    let cfg = match mode {
+        CompileMode::Child(cfg) => cfg,
+        CompileMode::InProcess => {
+            let component = compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e))?;
+            match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
+                Ok(sealed) => cache.store(&path, &hex, &sealed),
+                Err(e) => tracing::debug!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "compile cache: could not serialize a component: {e}"
+                ),
+            }
+            return Ok(component);
+        }
+    };
+    child_compile(cfg, Some((cache, &path, &hex)), &cache.fp, engine, &digest, bytes, cfg.drive_options(), None)
+}
+
+/// A verified entry for `digest`, counted; an unusable one is counted, logged once and treated as absent.
+fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: &Path) -> Option<Component> {
+    match read_entry(path, cache.cfg.max_entry_bytes) {
+        Ok(Some(entry)) => match restact_cwasm::open(engine, &cache.cfg.key, &cache.fp, digest, &entry) {
             Ok(c) => {
                 cache.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(c);
+                return Some(c);
             }
             Err(e) => {
                 cache.rejected.fetch_add(1, Ordering::Relaxed);
-                cache.warn_once(&path, &format!("rejected ({e}); recompiling"));
+                cache.warn_once(path, &format!("rejected ({e}); recompiling"));
             }
         },
         Ok(None) => {
@@ -502,27 +562,64 @@ pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8
         }
         Err(why) => {
             cache.rejected.fetch_add(1, Ordering::Relaxed);
-            cache.warn_once(&path, &format!("rejected ({why}); recompiling"));
+            cache.warn_once(path, &format!("rejected ({why}); recompiling"));
         }
     }
-    let component = compile(engine, bytes)?;
-    match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
-        Ok(sealed) => {
-            if sealed.len() as u64 > cache.cfg.max_entry_bytes {
-                cache.refuse_write(
-                    &path,
-                    &format!("not cached: {} bytes exceeds the {}-byte entry cap", sealed.len(), cache.cfg.max_entry_bytes),
-                );
-            } else if let Err(e) = write_entry(&cache.cfg.root, &cache.fp.prefix(), &hex, &sealed) {
-                cache.refuse_write(&path, &format!("not cached: cannot write it ({e})"));
+    None
+}
+
+/// Compile in a child sealed under a key made for this one compile, then hand off: re-tag in place under
+/// the cache key (verify first), open it, and write the entry only if it opens. With the cache off the parent opens the
+/// artifact under the per-compile key and writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn child_compile(
+    cfg: &ChildConfig,
+    cache: Option<(&CompileCache, &Path, &str)>,
+    fp: &Fingerprint,
+    engine: &Engine,
+    digest: &[u8; 32],
+    bytes: &[u8],
+    opts: DriveOptions,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Component, CompileFailure> {
+    let crash = |what: &str| {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
+        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+    };
+    // The tag verified, so an artifact this engine refuses is the upload's shape (the child's engine does not
+    // run the pooling allocator's checks), not a host fault (ADR-0164 D6).
+    let opened = |e: restact_cwasm::Error| match e {
+        restact_cwasm::Error::Artifact(detail) => {
+            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail }
+        }
+        other => crash(&other.to_string()),
+    };
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut raw[..]).map_err(|e| crash(&format!("random source: {e}")))?;
+    let per_compile = CacheKey::from_bytes(&raw[..]).map_err(|e| crash(&e.to_string()))?;
+    #[cfg(test)]
+    let seams = opts.seams.clone();
+    crate::compile_child::compile_in_child(cfg, &raw, bytes, opts, |outcome| {
+        let mut entry = outcome?;
+        // A request that is gone writes no cache entry; one that goes during the write lets it finish.
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(crash("the request ended before the hand-off"));
+        }
+        #[cfg(test)]
+        if let Some(s) = &seams {
+            s.pass(GateStage::DuringHandoff);
+        }
+        match cache {
+            Some((cache, path, hex)) => {
+                restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
+                // Opened first, so an artifact this engine refuses never reaches the disk.
+                let component = restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(opened)?;
+                cache.store(path, hex, &entry);
+                Ok(component)
             }
+            None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(opened),
         }
-        Err(e) => tracing::debug!(
-            target: crate::telemetry::facade::TARGET_WASM,
-            "compile cache: could not serialize a component: {e}"
-        ),
-    }
-    Ok(component)
+    })
 }
 
 /// `Ok(None)`: no entry. `Err`: an entry exists but cannot be used.
@@ -588,4 +685,403 @@ fn write_entry(root: &Path, fp: &str, hex: &str, sealed: &[u8]) -> std::io::Resu
         let _ = rustix::fs::unlinkat(&dir, tmp.as_str(), rustix::fs::AtFlags::empty());
     }
     result
+}
+
+// ----------------------------------------------------------------------------- the deploy compile
+
+/// What the deploy's cheap pre-checks decided, before any work is spent.
+pub(crate) enum Free {
+    /// Nothing refuses the upload yet: resolve the component from the bytes the request carries.
+    Go,
+    /// Resolve the component from stored code the plan named by its digest (a rollback or a policy write).
+    Stored(StoredDigest, StoredReader),
+    /// The write's code is source: nothing to compile here, its validation run stays in the commit.
+    Source,
+    /// The gate will answer without a prepared component (a malformed precondition, an anonymous caller).
+    Skip,
+    /// A refusal that cost nothing, answered after the authorization checks.
+    Refuse(crate::wasm_exec::DeployError),
+}
+
+/// How the deploy's compile came out. Only the cache hit and a refusal that ran work arm the charge.
+pub(crate) enum Resolved {
+    Component(Component),
+    Failed(CompileFailure),
+    Free(crate::wasm_exec::DeployError),
+    Skip,
+    /// The write's code is source: nothing was compiled.
+    Source,
+    /// The stored bytes the plan named were gone once the slot was held. Nothing ran.
+    Gone,
+    /// The scheduler turned the request away; nothing ran.
+    Turned(sched::Admission),
+}
+
+/// The sha256 of a stored blob, read from a deployment record or a history entry and never from a request:
+/// the by-digest paths open a cache entry or read a blob only for a value of this type, so no request value
+/// reaches them (ADR-0164 D4). It restates [`load_component_with`]'s invariant that the digest is taken from
+/// the bytes it names.
+#[derive(Clone, Copy)]
+pub(crate) struct StoredDigest([u8; 32]);
+
+impl StoredDigest {
+    /// The digest of a deployment record's code.
+    pub(crate) fn of_record(dv: &crate::registry::DeployedVerb) -> Option<Self> {
+        Self::parse(&dv.sha256)
+    }
+
+    /// The digest of a history entry's code.
+    pub(crate) fn of_entry(e: &crate::store::DeploymentHistoryEntry) -> Option<Self> {
+        Self::parse(&e.sha256)
+    }
+
+    fn parse(hex: &str) -> Option<Self> {
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        Some(StoredDigest(out))
+    }
+
+    pub(crate) fn hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Reads the stored blob a plan named; it runs on the driver's thread once the slot is held.
+pub(crate) type StoredReader = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
+/// Everything a deploy needs to get its component without holding a wasm permit or a lock (ADR-0164 D4):
+/// the cache, the scheduler, the negative cache and the compile child's configuration.
+#[derive(Clone)]
+pub(crate) struct DeployCompiler {
+    cfg: ChildConfig,
+    engine: Engine,
+    cache: Option<Arc<CompileCache>>,
+    sched: Arc<sched::Scheduler>,
+    negative: Arc<Mutex<sched::NegativeCache>>,
+    #[cfg(test)]
+    seams: Option<Arc<TestSeams>>,
+}
+
+impl DeployCompiler {
+    pub(crate) fn new(
+        cfg: ChildConfig,
+        engine: Engine,
+        cache: Option<Arc<CompileCache>>,
+        sched: Arc<sched::Scheduler>,
+        negative: Arc<Mutex<sched::NegativeCache>>,
+    ) -> Self {
+        DeployCompiler {
+            cfg,
+            engine,
+            cache,
+            sched,
+            negative,
+            #[cfg(test)]
+            seams: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_seams(mut self, seams: Option<Arc<TestSeams>>) -> Self {
+        self.seams = seams;
+        self
+    }
+
+    /// The negative-cache tuple: the bytes, the limits they were refused under and the engine.
+    fn tuple(&self, digest: &[u8; 32]) -> [u8; 32] {
+        let (mem, cpu, cap) = self.cfg.limits();
+        let mut h = Sha256::new();
+        h.update(digest);
+        h.update(mem.to_le_bytes());
+        h.update(cpu.to_le_bytes());
+        h.update(cap.to_le_bytes());
+        h.update(self.cfg.count_limit_or_zero().to_le_bytes());
+        match &self.cache {
+            Some(c) => h.update(c.fp.as_bytes()),
+            None => h.update(Fingerprint::of(&self.engine).as_bytes()),
+        }
+        h.finalize().into()
+    }
+
+    /// Resolve `bytes` to a component as `key`: the cheap pre-checks, the cache, the negative cache, then a
+    /// slot and a compile child. No wasm permit and no lock is held. The request's end kills the child.
+    pub(crate) async fn resolve(
+        &self,
+        key: &str,
+        bytes: axum::body::Bytes,
+        deadline: Option<std::time::Instant>,
+        charge: &ChargeHandle,
+        free: impl FnOnce() -> Free + Send + 'static,
+    ) -> Resolved {
+        self.resolve_digest(key, bytes, deadline, charge, free).await.0
+    }
+
+    /// [`Self::resolve`], also giving the sha256 of the bytes that were resolved (when it got that far).
+    pub(crate) async fn resolve_digest(
+        &self,
+        key: &str,
+        bytes: axum::body::Bytes,
+        deadline: Option<std::time::Instant>,
+        charge: &ChargeHandle,
+        free: impl FnOnce() -> Free + Send + 'static,
+    ) -> (Resolved, Option<[u8; 32]>) {
+        let hop = {
+            let this = self.clone();
+            let bytes = bytes.clone();
+            let mut charge = charge.share();
+            tokio::task::spawn_blocking(move || {
+                charge.mark_inline();
+                let mut reader = None;
+                let digest: [u8; 32] = match free() {
+                    Free::Go => Sha256::digest(&bytes[..]).into(),
+                    Free::Stored(d, r) => {
+                        reader = Some(r);
+                        d.0
+                    }
+                    Free::Source => return Err((Resolved::Source, None)),
+                    Free::Skip => return Err((Resolved::Skip, None)),
+                    Free::Refuse(e) => return Err((Resolved::Free(e), None)),
+                };
+                if let Some(cache) = &this.cache {
+                    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                    let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
+                    if let Some(c) = lookup_entry(cache, &this.engine, &digest, &path) {
+                        #[cfg(test)]
+                        if let Some(s) = &this.seams {
+                            s.pass(GateStage::HitOpen);
+                        }
+                        deploy_hit_pause();
+                        charge.arm();
+                        return Err((Resolved::Component(c), Some(digest)));
+                    }
+                }
+                Ok((digest, reader))
+            })
+            .await
+        };
+        let (digest, mut reader) = match hop {
+            Ok(Ok(found)) => found,
+            Ok(Err(done)) => return done,
+            Err(_) => return (Resolved::Failed(crash_failure()), None),
+        };
+        let tuple = self.tuple(&digest);
+        let remembered = self.negative.lock_safe().get(tuple, std::time::Instant::now());
+        if let Some(detail) = remembered {
+            charge.arm();
+            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail }), Some(digest));
+        }
+        // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
+        let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
+        let lease = match self.sched.acquire(key, deadline.map(left)).await {
+            Ok(l) => l,
+            Err(a) => return (Resolved::Turned(a), Some(digest)),
+        };
+        let deadline = deadline.map(left);
+        let cancel = sched::CancelHandle::new();
+        let flag = cancel.flag();
+        let job = {
+            let this = self.clone();
+            let mut charge = charge.share();
+            tokio::task::spawn_blocking(move || {
+                charge.mark_inline();
+                // Stored code is read only now that the slot is held, and a pooled connection the read took is
+                // back before the child spawns. Blobs are content-addressed, so these are the bytes the plan named.
+                let stored = match reader.take() {
+                    Some(read) => match read() {
+                        Some(b) if <[u8; 32]>::from(Sha256::digest(&b)) == digest => Some(b),
+                        _ => return Err(None),
+                    },
+                    None => None,
+                };
+                let bytes: &[u8] = stored.as_deref().unwrap_or(&bytes[..]);
+                let mut opts = this.cfg.drive_options();
+                if let Some(d) = deadline {
+                    opts.deadline = opts.deadline.min(d);
+                }
+                opts.cancel = flag.clone();
+                opts.lease = Some(Box::new(lease));
+                opts.on_spawn = Some(Box::new(charge.armer()));
+                #[cfg(test)]
+                {
+                    opts.seams = this.seams.clone();
+                    opts.panic_after_spawn = this.seams.as_ref().is_some_and(|s| s.panic_after_spawn());
+                }
+                let cache_entry = this.cache.as_ref().map(|c| {
+                    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                    let path = c.cfg.root.join("v1").join(c.fp.prefix()).join(format!("{hex}.cwasm"));
+                    (c.clone(), path, hex)
+                });
+                let fp_owned;
+                let fp = match &this.cache {
+                    Some(c) => &c.fp,
+                    None => {
+                        fp_owned = Fingerprint::of(&this.engine);
+                        &fp_owned
+                    }
+                };
+                deploy_handoff_pause();
+                child_compile(
+                    &this.cfg,
+                    cache_entry.as_ref().map(|(c, p, h)| (&**c, p.as_path(), h.as_str())),
+                    fp,
+                    &this.engine,
+                    &digest,
+                    bytes,
+                    opts,
+                    Some(flag),
+                )
+                .map_err(Some)
+            })
+        };
+        let outcome = match job.await {
+            Ok(r) => r,
+            Err(_) => Err(Some(crash_failure())),
+        };
+        drop(cancel);
+        match outcome {
+            Ok(c) => (Resolved::Component(c), Some(digest)),
+            Err(None) => (Resolved::Gone, Some(digest)),
+            Err(Some(f)) => {
+                if matches!(f.class, Class::Refused | Class::Memory) {
+                    self.negative.lock_safe().record_with(tuple, f.class, f.detail.clone(), std::time::Instant::now());
+                }
+                (Resolved::Failed(f), Some(digest))
+            }
+        }
+    }
+}
+
+fn crash_failure() -> CompileFailure {
+    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+}
+
+/// Debug builds only: a script-driven pause in the deploy's cache-hit hop, so a black-box suite can hold
+/// a hit open. Absent from a release build.
+#[cfg(debug_assertions)]
+fn deploy_hit_pause() {
+    let Some(dir) = std::env::var_os("RESTACT_TEST_COMPILE_HIT_PAUSE_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    let _ = std::fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn deploy_hit_pause() {}
+
+/// Debug builds only: a script-driven pause in the driver's hand-off while it holds its lease, so a black-box
+/// suite can hold the one slot. It parks only once `<dir>/arm` exists, so a setup deploy runs through; then it
+/// writes `<dir>/reached` and waits (20 ms polls, at most 60 s) for `<dir>/release`. Absent from a release build.
+#[cfg(debug_assertions)]
+fn deploy_handoff_pause() {
+    let Some(dir) = std::env::var_os("RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    if !dir.join("arm").exists() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn deploy_handoff_pause() {}
+
+// ------------------------------------------------------------------------------- test seams
+
+/// Where a deploy test parks the deploy path.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateStage {
+    AfterGrant,
+    BeforeHandoff,
+    DuringHandoff,
+    InClosure,
+    /// The deploy's cache-hit hop, once its lookup is about to open an entry.
+    HitOpen,
+}
+
+/// A parking point: counts every entry, and holds the entering thread between `hold` and `release`.
+#[cfg(test)]
+pub struct StageGate {
+    held: AtomicBool,
+    entered: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+pub type HitPause = StageGate;
+
+#[cfg(test)]
+impl StageGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(StageGate { held: AtomicBool::new(false), entered: std::sync::atomic::AtomicUsize::new(0) })
+    }
+
+    pub fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    pub fn release(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+
+    pub fn entered(&self) -> usize {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn pass(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while self.held.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The deploy tests' injection points, shared by the executor and the compile child's driver.
+#[cfg(test)]
+#[derive(Default)]
+pub struct TestSeams {
+    gates: Mutex<std::collections::HashMap<GateStage, Arc<StageGate>>>,
+    panic_after_spawn: Mutex<Option<Arc<AtomicBool>>>,
+    spawn_errno: Mutex<Option<i32>>,
+}
+
+#[cfg(test)]
+impl TestSeams {
+    pub(crate) fn set_gate(&self, stage: GateStage, gate: Arc<StageGate>) {
+        self.gates.lock_safe().insert(stage, gate);
+    }
+
+    pub(crate) fn set_panic_after_spawn(&self, flag: Arc<AtomicBool>) {
+        *self.panic_after_spawn.lock_safe() = Some(flag);
+    }
+
+    pub(crate) fn set_spawn_errno(&self, errno: i32) {
+        *self.spawn_errno.lock_safe() = Some(errno);
+    }
+
+    pub(crate) fn pass(&self, stage: GateStage) {
+        let gate = self.gates.lock_safe().get(&stage).cloned();
+        if let Some(g) = gate {
+            g.pass();
+        }
+    }
+
+    pub(crate) fn panic_after_spawn(&self) -> bool {
+        self.panic_after_spawn.lock_safe().as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn spawn_errno(&self) -> Option<i32> {
+        *self.spawn_errno.lock_safe()
+    }
 }

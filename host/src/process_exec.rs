@@ -993,6 +993,25 @@ impl Executor for ProcessExecutor {
     ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.inner.prepare_deploy(route, bytes, want_wasm, opts)
     }
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        self.inner.deploy_compiler()
+    }
+    fn precheck_deploy(&self, route: &str, opts: &DeployOptions) -> Result<(), DeployError> {
+        self.inner.precheck_deploy(route, opts)
+    }
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        component: wasmtime::component::Component,
+    ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+        self.inner.prepare_deploy_compiled(route, bytes, opts, component)
+    }
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {
+        self.inner.deploy_closure_gate()
+    }
     fn commit_deploy(
         &self,
         route: &str,
@@ -1097,6 +1116,34 @@ impl Executor for ProcessExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>> {
         self.inner.set_policy(route, policy, deployed_by, via)
+    }
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<(), DeployError>> {
+        self.inner.set_policy_hinted(route, policy, deployed_by, via, hint)
+    }
+    fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        self.inner.compile_scheduler()
+    }
+    fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        self.inner.plan_policy_digest(route)
+    }
+    fn plan_rollback_digest(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
+        self.inner.plan_rollback_digest(route, target_sha256, target_source_sha256, target_source_media_type)
+    }
+    fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        self.inner.read_stored_blob(digest)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
         self.inner.verb_props(route)

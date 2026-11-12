@@ -253,6 +253,13 @@ pub enum DeployError {
     /// `GET`, cacheable, side-effect-free by the draft's §HTTP Method
     /// Semantics). Carries the reserved code `forbidden-side-effect` (D8) → 400.
     FunctionEffectfulImport(String),
+    /// The host is busy compiling, or the verb changed between a write's planning and its commit → 503 with
+    /// `Retry-After`; nothing was written (ADR-0164 D4, D6).
+    Busy(String),
+    /// The caller already has the most compiles it may have waiting → 429 `quota` with `Retry-After`.
+    QueueFull(String),
+    /// The compile outlived the request's deadline → 504 `timeout`.
+    CompileTimeout(String),
 }
 
 /// The lead the management plane puts before an `invalid-component` detail.
@@ -333,6 +340,9 @@ impl std::fmt::Display for DeployError {
             DeployError::InvalidInput(m) => write!(f, "invalid input: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
+            DeployError::Busy(m) => write!(f, "busy: {m}"),
+            DeployError::QueueFull(m) => write!(f, "too many compiles waiting: {m}"),
+            DeployError::CompileTimeout(m) => write!(f, "compile timed out: {m}"),
         }
     }
 }

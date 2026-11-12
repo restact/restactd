@@ -60,8 +60,11 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
-pub(crate) use lifecycle::refresh_failure_detail;
+pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
 pub use lifecycle::StoreRole;
+pub(crate) use lifecycle::parse_max_component_functions;
+#[allow(unused_imports)] // CompileLimits is read by the boot path in the deploy-path change
+pub(crate) use lifecycle::{check_component_count, engine_config, CompileLimits};
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -199,8 +202,20 @@ pub(crate) struct ExecCtx {
     engine: Engine,
     /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
     wasi_limits: crate::wasi_limits::WasiLimits,
+    /// The most functions an uploaded component may define in total, checked before it is compiled.
+    max_component_functions: usize,
+    /// Whether `compile_code` compiles here or in a compile child (ADR-0164).
+    compile_mode: crate::compile_child::CompileMode,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
+    /// The deploy scheduler (ADR-0164 D4); `None` leaves a deploy's compile to the closure that prepares it.
+    compile_sched: Option<Arc<crate::compile_cache::sched::Scheduler>>,
+    /// Bytes the host refused to compile, answered again without a child.
+    compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
+    /// Boot's compiles may use the child's compile threads; a request's never do.
+    compile_parallel: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    seams: Arc<crate::compile_cache::TestSeams>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
     /// boot, a worker loads it); the constructor does no key I/O.
     page_token_key: Arc<PageTokenKey>,
@@ -5236,6 +5251,62 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
+    pub fn set_max_component_functions(&mut self, n: usize) {
+        self.ctx.max_component_functions = n;
+    }
+
+    /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
+    pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
+        self.ctx.compile_mode = mode;
+    }
+
+    /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
+    pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
+        self.ctx.compile_sched = Some(sched);
+    }
+    /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
+    pub(crate) fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
+        let sched = self.ctx.compile_sched.clone()?;
+        let c = crate::compile_cache::DeployCompiler::new(
+            cfg.clone().count_limit(Some(self.ctx.max_component_functions)),
+            self.ctx.engine.clone(),
+            self.ctx.compile_cache.clone(),
+            sched,
+            self.ctx.compile_negative.clone(),
+        );
+        #[cfg(test)]
+        let c = c.with_seams(Some(self.ctx.seams.clone()));
+        Some(c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_stage_gate(&mut self, stage: crate::compile_cache::GateStage, gate: Arc<crate::compile_cache::StageGate>) {
+        self.ctx.seams.set_gate(stage, gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_hit_pause(&mut self, pause: Arc<crate::compile_cache::HitPause>) {
+        self.ctx.seams.set_gate(crate::compile_cache::GateStage::HitOpen, pause);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_panic_after_spawn(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.ctx.seams.set_panic_after_spawn(flag);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_spawn_errno(&mut self, errno: i32) {
+        self.ctx.seams.set_spawn_errno(errno);
+    }
+
+    /// [`Self::set_quotas`] over an explicit ledger backend.
+    #[cfg(test)]
+    pub(crate) fn set_quotas_with_backend(&mut self, max_fuel: Option<u64>, backend: Arc<dyn crate::quota::QuotaStore>) {
+        self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test_with_backend(max_fuel, backend));
     }
 
     /// The consistency level the executor was set to; a test-spawned worker is handed it, since its

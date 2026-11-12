@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0119 — Verified compile cache
 
+**Amended by [ADR-0164](0164-compile-child-process-ceiling.md) (2026-11-11):** D4's per-entry cap is 64 MiB, the fingerprint includes the dense-image setting, D5's recompile runs in the compile child and never in the host process, and process isolation with the cache off refuses to start.
+
 Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant, a change accepted on
 2026-10-17. It closes the known gap ADR-0016 records about wasmtime's cache.
 

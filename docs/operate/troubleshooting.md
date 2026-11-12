@@ -102,6 +102,24 @@ fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgr
 
 Use the `restactd-full` download or the `-full` image, build with `--features postgres`, or unset the variable.
 
+### Compile ceiling boot refusals
+
+The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Two refusals:
+
+```text
+fatal: compile memory ceiling check failed (not enforced): this kernel does not apply RLIMIT_DATA to the compile child's allocations; set RESTACT_COMPILE_ALLOW_UNENFORCED=1 to boot anyway, at the cost that one compile can then use all of this host's memory
+```
+
+The kernel or container does not limit the child's memory, or the child cannot commit memory at all (`could not commit`). Fix the platform, or set `RESTACT_COMPILE_ALLOW_UNENFORCED=1` to boot with a `NOT ENFORCED` error line and the boot line saying so.
+
+```text
+fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENFORCED does not cover this check
+```
+
+The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
+
+With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
+
 ### Egress boot refusals
 
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
@@ -308,7 +326,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 
 | Status | `restact_code` | Cause |
 |---|---|---|
-| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled`; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |

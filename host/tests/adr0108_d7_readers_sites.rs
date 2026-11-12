@@ -38,7 +38,7 @@ const WINDOW: usize = 25;
 
 /// The exact, pinned inventory: (path under host/src, number of `.allows(` sites).
 const PINNED: [(&str, usize); 5] = [
-    ("management.rs", 3),
+    ("management.rs", 4),
     ("process_exec.rs", 1),
     ("registrations.rs", 1),
     ("wasm_exec.rs", 2),

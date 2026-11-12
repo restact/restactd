@@ -163,4 +163,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
   compile cache's default key and the Fs page-token key (`page-token.key`).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
-  compiled, with the sealed entry format in the `host/cwasm` crate.
+  compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
+  deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in
+  turn; 8 waiting per key and 64 host-wide), the deploy negative cache and the `RequestDeadline` extension the
+  timeout layer sets; `compile_cache/charge.rs` is the one holder-counted charge a deploy debits once, however
+  its request ends (ADR-0164). The server probes the compile child at boot (`serve.rs`, `install_compile_ceiling`).

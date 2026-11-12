@@ -46,7 +46,7 @@ const GUEST_ROUTE: &str = "guestactor:probe";
 fn builder() -> HostBuilder {
     let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
     spec.granted_data = false;
-    HostBuilder::new().register_native_verb(
+    HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_native_verb(
         NATIVE_ROUTE,
         spec,
         Arc::new(|ctx: &mut NativeCtx| Ok(ctx.actor().unwrap_or_else(|| "none".to_string()).into_bytes())),
