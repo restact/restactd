@@ -230,7 +230,17 @@ fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() 
             env.push(("RESTACT_ISOLATION", "process"));
         }
         let o = boot(data.path(), &env, &["HOME", "XDG_CACHE_HOME"], Duration::from_millis(200));
-        let Outcome::Served(stderr) = o else { panic!("[{isolation}] no cache directory must not stop the host") };
+        // Under process isolation the compile child's cache is the hand-off, so no cache directory refuses boot
+        // naming the variable (ADR-0164 D2); in-process the host serves with the cache off.
+        let stderr = match (isolation, o) {
+            ("process", Outcome::Exited(st, stderr)) => {
+                assert!(!st.success(), "[process] boot is refused:\n{stderr}");
+                stderr
+            }
+            ("process", Outcome::Served(stderr)) => panic!("[process] no cache directory must refuse boot:\n{stderr}"),
+            (_, Outcome::Served(stderr)) => stderr,
+            (_, Outcome::Exited(_, stderr)) => panic!("[{isolation}] no cache directory must not stop the host:\n{stderr}"),
+        };
         let lc = stderr.to_lowercase();
         let n = lc.matches("compile cache").count();
         assert!(n >= 1, "[{isolation}] boot warns that the compile cache is off:\n{stderr}");

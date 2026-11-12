@@ -1087,9 +1087,9 @@ fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
     p.push(u8::from(fingerprint.is_some()));
     p.extend_from_slice(fingerprint.as_ref().map_or(&[0u8; 32], |f| f.as_bytes()));
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
-    let mut out = std::io::stdout().lock();
-    out.write_all(RESPONSE_MAGIC).map_err(io)?;
-    out.write_all(&[KIND_PROBE]).map_err(io)?;
-    out.write_all(&p).map_err(io)?;
-    out.flush().map_err(io)
+    let mut reply = std::io::stdout().lock();
+    reply.write_all(RESPONSE_MAGIC).map_err(io)?;
+    reply.write_all(&[KIND_PROBE]).map_err(io)?;
+    reply.write_all(&p).map_err(io)?;
+    reply.flush().map_err(io)
 }

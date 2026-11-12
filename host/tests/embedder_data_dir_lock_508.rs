@@ -21,7 +21,7 @@ fn host_child() {
     }
     // The mapping the docs give an embedder: the library already logged the refusal, so the
     // child prints nothing more and exits 1.
-    if let Err(e) = restactd::run(HostBuilder::new()) {
+    if let Err(e) = restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))) {
         let _code: std::process::ExitCode = e.into();
         std::process::exit(1);
     }

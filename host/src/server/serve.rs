@@ -97,7 +97,7 @@ pub(crate) async fn serve(
         Ok(n) => n,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e.to_string()));
         }
     };
     // restact#1235: the WASI allocation caps and the table-element cap; a bad value refuses boot.
@@ -295,7 +295,7 @@ pub(crate) async fn serve(
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
     wexec.sweep_compile_cache();
-    let compile_parallel = install_compile_ceiling(&mut wexec)?;
+    let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
@@ -1040,7 +1040,7 @@ pub(crate) async fn serve(
 
 /// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
 /// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
-fn install_compile_ceiling(wexec: &mut WasmtimeExecutor) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
+fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::path::PathBuf>) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
     use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
@@ -1050,7 +1050,7 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor) -> Result<Arc<std::sync
             return Err(BootError::refused(e));
         }
     };
-    let exe = ChildConfig::current_exe();
+    let exe = child_exe.unwrap_or_else(ChildConfig::current_exe);
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();
     let platform = boot::Platform::current();

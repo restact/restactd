@@ -267,6 +267,8 @@ pub struct HostBuilder {
     // Subject prefixes the embedder reserves against external identity sources
     // (restact#325); validated and merged with the environment's in `serve()`.
     reserved_prefixes: Vec<String>,
+    // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
+    compile_child_exe: Option<std::path::PathBuf>,
 }
 
 impl HostBuilder {
@@ -292,6 +294,15 @@ impl HostBuilder {
     /// End the prefix with its separator (`agent:`, not `agent`).
     pub fn reserve_subject_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.reserved_prefixes.push(prefix.into());
+        self
+    }
+
+    /// The binary restactd re-executes for its compile child, by default the running binary. An embedder
+    /// whose binary cannot enter [`run`] before anything else names one that can, for example a test harness
+    /// naming the stock `restactd`. The boot probe and every compile use it, and the probe checks it exactly as
+    /// it checks the default (ADR-0164 D1).
+    pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.compile_child_exe = Some(path.into());
         self
     }
 
