@@ -1132,6 +1132,18 @@ pub(crate) enum FailPoint {
     Flock,
 }
 
+/// A per-file step of a pass that a test slows, as a slow filesystem would.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SlowStep {
+    /// Each scan `statat` of an entry.
+    Stat,
+    /// Each eviction `unlinkat`.
+    Unlink,
+    /// Each probe of an in-flight or old-format file, in the scan and in the in-flight limit's loop.
+    Probe,
+}
+
 /// What `on_locked` receives: the directory's sum and the stored total.
 #[cfg(test)]
 type LockedHook = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
@@ -1149,6 +1161,7 @@ pub(crate) struct BoundSeams {
     forced: Mutex<std::collections::HashMap<FailPoint, i32>>,
     fired: Mutex<std::collections::HashMap<FailPoint, u64>>,
     holds: Mutex<Vec<Duration>>,
+    slow: Mutex<std::collections::HashMap<SlowStep, Duration>>,
     slowest: Mutex<(Duration, Vec<(&'static str, Duration)>)>,
     pub(crate) skipped: Mutex<std::collections::BTreeMap<String, u64>>,
 }
@@ -1234,6 +1247,15 @@ impl BoundSeams {
             *self.fired.lock_safe().entry(point.clone()).or_insert(0) += 1;
         }
         e
+    }
+
+    /// Sleep `d` before every `step` of a pass, under the bound lock and after the time check.
+    pub(crate) fn slow_step(&self, step: SlowStep, d: Duration) {
+        self.slow.lock_safe().insert(step, d);
+    }
+
+    pub(crate) fn slow(&self, step: SlowStep) -> Option<Duration> {
+        self.slow.lock_safe().get(&step).copied()
     }
 
     /// How many times a forced failure at `point` was hit; a cell asserts this so a renamed call site

@@ -1262,6 +1262,10 @@ mod bound {
 
     pub(super) const PAGE: u64 = 4096;
 
+    /// The largest cap at which the per-entry floor is one block, so a cell that compares the total with a
+    /// 4 KiB-rounded sum is unaffected by it.
+    pub(super) const ROOMY: u64 = 16_384 * PAGE;
+
     pub(super) fn round_up(n: u64) -> u64 {
         n.div_ceil(PAGE) * PAGE
     }
@@ -1574,7 +1578,7 @@ mod bound {
         // (a, b, e) a missing, short or wrongly-tagged `bound`: the first write scans, deletes nothing.
         for damage in ["missing", "short", "wrong magic"] {
             let tmp = tempfile::tempdir().unwrap();
-            let cfg = cfg_cap(tmp.path(), 1 << 30);
+            let cfg = cfg_cap(tmp.path(), ROOMY);
             let first = server(&cfg, &engine);
             for i in 0..4 {
                 load(&first, &engine, &comp(i));
@@ -1634,7 +1638,7 @@ mod bound {
 
     #[test]
     fn a_pass_deletes_dead_in_flight_files_and_keeps_live_ones() {
-        let (_tmp, cfg, fpr, cur) = sweep_fixture("1073741824");
+        let (_tmp, cfg, fpr, cur) = sweep_fixture(&ROOMY.to_string());
         let inflight = cur.join("inflight");
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&inflight).unwrap();
         let hexn = |n: u8| format!("{n:02x}").repeat(32);
@@ -1721,7 +1725,7 @@ mod bound {
         let engine = engine();
         let e = measured(&engine);
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cfg = cfg_cap(tmp.path(), ROOMY);
         let first = server(&cfg, &engine);
         load(&first, &engine, &comp(0));
         let dir = fpd(&first);
@@ -1738,7 +1742,7 @@ mod bound {
         let engine = engine();
         for role in ROLES {
             let tmp = tempfile::tempdir().unwrap();
-            let cache = cache_for(role, &cfg_cap(tmp.path(), 1 << 30), &engine);
+            let cache = cache_for(role, &cfg_cap(tmp.path(), ROOMY), &engine);
             let dir = fpd(&cache);
             load(&cache, &engine, &comp(0));
             let len = std::fs::metadata(path_of(&dir, &comp(0))).unwrap().len();
@@ -1998,7 +2002,7 @@ mod bound {
     fn a_rewrite_is_accounted_once() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cfg = cfg_cap(tmp.path(), ROOMY);
         let w = comp(0);
         let first = server(&cfg, &engine);
         load(&first, &engine, &w);
@@ -2063,7 +2067,7 @@ mod bound {
     fn the_bulk_write_runs_outside_the_bound_lock() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cfg = cfg_cap(tmp.path(), ROOMY);
         let parked = Arc::new(server(&cfg, &engine));
         let gate = StageGate::new();
         gate.hold();
@@ -2113,7 +2117,7 @@ mod bound {
     fn one_writer_per_sha() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cfg = cfg_cap(tmp.path(), ROOMY);
         let parked = Arc::new(server(&cfg, &engine));
         let gate = StageGate::new();
         gate.hold();
@@ -2264,7 +2268,7 @@ mod bound {
     fn a_scan_that_cannot_stat_an_entry_fails_closed() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cfg = cfg_cap(tmp.path(), ROOMY);
         let first = server(&cfg, &engine);
         for i in 0..3 {
             load(&first, &engine, &comp(i));
@@ -2356,6 +2360,225 @@ mod bound {
         assert!(!stale.exists(), "the stale directory goes, in-flight directory and all");
         assert!(!linked.exists(), "and so does the one whose `inflight` was a link");
         assert_eq!(std::fs::read(&precious).unwrap(), b"precious", "the link's target is untouched");
+    }
+
+    // ------------------------------------------------ the per-entry floor and a worker pass's budget
+
+    /// `m`, the per-entry floor for `cap`: a block-rounded sixteen-thousandth of it.
+    fn floor_of(cap: u64) -> u64 {
+        round_up(cap.div_ceil(16_384))
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    /// `bytes` sealed for `cache`, as a compile with no cache seals it.
+    fn seal_for(cfg: &CompileCacheConfig, cache: &CompileCache, engine: &wasmtime::Engine, bytes: &[u8]) -> Vec<u8> {
+        let component = Component::from_binary(engine, bytes).unwrap();
+        restact_cwasm::seal(cfg.key(), cache.fingerprint(), &sha_raw(bytes), &component).unwrap()
+    }
+
+    #[test]
+    fn small_entries_count_at_the_floor() {
+        let engine = engine();
+        let e = measured(&engine);
+        for role in ROLES {
+            // (a) three loads count at m each, not at their rounded size.
+            let cap = 1u64 << 30;
+            let m = floor_of(cap);
+            assert!(m > e, "{role:?}: the floor is above one measured entry ({m} vs {e}), so it is visible");
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = cfg_cap(tmp.path(), cap);
+            let cache = cache_for(role, &cfg, &engine);
+            let dir = fpd(&cache);
+            for i in 0..3 {
+                load(&cache, &engine, &comp(i));
+            }
+            assert_eq!(entries_sum(&dir), 3 * e, "{role:?}: the files' rounded sum is 3e");
+            assert_eq!(stored_total(&dir), Some(3 * m), "{role:?}: (a) the total counts each at the floor");
+
+            // (b) a writer parked between the reserve and the bulk write carries the floor in its name.
+            let parked = Arc::new(cache_for(role, &cfg, &engine));
+            let gate = StageGate::new();
+            gate.hold();
+            parked.bound_seams().set_pause(gate.clone());
+            let slow = {
+                let (p, engine) = (parked.clone(), engine.clone());
+                std::thread::spawn(move || load(&p, &engine, &comp(3)))
+            };
+            wait_entered(&gate, 1, true);
+            let names = inflight_files(&dir);
+            let reserved = inflight_reserved(&dir);
+            let total = stored_total(&dir);
+            gate.release();
+            slow.join().unwrap();
+            assert_eq!(names.len(), 1, "{role:?}: one writer is in flight: {names:?}");
+            assert!(names[0].ends_with(&format!(".{m}.tmp")), "{role:?}: (b) the in-flight name carries the floor: {names:?}");
+            assert_eq!(reserved, m, "{role:?}: (b)");
+            assert_eq!(total, Some(4 * m), "{role:?}: (b) the total counts the reservation at the floor");
+            assert_eq!(stored_total(&dir), Some(4 * m), "{role:?}: and settles at four entries");
+
+            // (c) a rejected entry's rewrite replaces S = m with L = m.
+            let path = path_of(&dir, &comp(0));
+            let mut bad = std::fs::read(&path).unwrap();
+            let mid = bad.len() / 2;
+            bad[mid] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let again = cache_for(role, &cfg, &engine);
+            load(&again, &engine, &comp(0));
+            assert_eq!(again.stats().rejected, 1, "{role:?}: the planted entry was rejected and rewritten");
+            assert_eq!(stored_total(&dir), Some(4 * m), "{role:?}: (c) the rewrite left the total where it was");
+
+            // (d) at 64 MiB the floor is one block, so the same entries count at their rounded size.
+            let tmp = tempfile::tempdir().unwrap();
+            let small = cache_for(role, &cfg_cap(tmp.path(), ROOMY), &engine);
+            for i in 0..3 {
+                load(&small, &engine, &comp(i));
+            }
+            assert_eq!(stored_total(&fpd(&small)), Some(3 * e), "{role:?}: (d) at the floor of one block they count 3e");
+        }
+    }
+
+    #[test]
+    fn a_full_directory_holds_at_most_16384_entries() {
+        let engine = engine();
+        for cap in [1u64 << 30, 16u64 << 30] {
+            let m = floor_of(cap);
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = server(&cfg_cap(tmp.path(), cap), &engine);
+            let dir = make_fp_dir(&cache);
+            let base = SystemTime::now() - Duration::from_secs(100_000);
+            for i in 0..16_384u64 {
+                let p = dir.join(format!("{:064x}.cwasm", i + 1));
+                std::fs::File::create(&p).unwrap().set_modified(base + Duration::from_secs(i)).unwrap();
+            }
+            load(&cache, &engine, &comp(0));
+            assert_eq!(cache.stats().evicted, 4097, "cap {cap}: 16,384 empty entries count at m each, which is the cap");
+            assert!(
+                (0..4097u64).all(|i| !dir.join(format!("{:064x}.cwasm", i + 1)).exists()),
+                "cap {cap}: the 4,097 oldest are gone"
+            );
+            assert!(dir.join(format!("{:064x}.cwasm", 4098)).exists(), "cap {cap}: the next one stays");
+            assert!(present(&dir, &comp(0)), "cap {cap}: the new entry is present");
+            assert_eq!(cwasm_files(&dir).len(), 12_288, "cap {cap}: 12,288 entries remain");
+            assert_eq!(stored_total(&dir), Some(12_288 * m), "cap {cap}: the total is entries times m");
+        }
+    }
+
+    /// A worker cache at 1 GiB with `n` sparse 1 MiB entries (counted total exactly C), oldest by index.
+    struct Budgeted {
+        _tmp: tempfile::TempDir,
+        cache: CompileCache,
+        dir: PathBuf,
+        bytes: Vec<u8>,
+        sealed: Vec<u8>,
+    }
+
+    fn budgeted(engine: &wasmtime::Engine, entries: u64) -> Budgeted {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), 1 << 30);
+        let cache = cache_for(Role::Worker, &cfg, engine);
+        let dir = make_fp_dir(&cache);
+        let base = SystemTime::now() - Duration::from_secs(100_000);
+        for i in 0..entries {
+            let f = std::fs::File::create(dir.join(format!("{:064x}.cwasm", i + 1))).unwrap();
+            f.set_len(1 << 20).unwrap();
+            f.set_modified(base + Duration::from_secs(i)).unwrap();
+        }
+        let bytes = comp(7);
+        let sealed = seal_for(&cfg, &cache, engine, &bytes);
+        Budgeted { _tmp: tmp, cache, dir, bytes, sealed }
+    }
+
+    impl Budgeted {
+        fn store(&self) -> Duration {
+            let started = std::time::Instant::now();
+            self.cache.store(
+                &path_of(&self.dir, &self.bytes),
+                &sha_hex(&self.bytes),
+                &self.sealed,
+                &crate::compile_cache::StoreCtx::call(crate::compile_cache::Seen::Miss),
+            );
+            started.elapsed()
+        }
+    }
+
+    #[test]
+    fn a_pass_in_a_worker_stops_at_its_budget() {
+        use crate::compile_cache::SlowStep;
+        let engine = engine();
+        let c = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let skipped = |b: &Budgeted| skipped_n(&b.cache, "no time for a pass");
+
+        // (a) a deadline 1.6 s away and 10 ms unlinks: the pass stops, evicting a prefix.
+        let b = budgeted(&engine, 1024);
+        write_bound(&b.dir, c);
+        b.cache.bound_seams().slow_step(SlowStep::Unlink, Duration::from_millis(10));
+        let deadline = now_ms() + 1600;
+        b.cache.set_deadline(deadline);
+        b.store();
+        assert!(now_ms() < deadline, "(a) the store returned before the deadline");
+        let evicted = b.cache.stats().evicted;
+        assert!((1..257).contains(&evicted), "(a) the pass stopped part way: {evicted} evicted");
+        assert_eq!(stored_total(&b.dir), Some(cwasm_files(&b.dir).len() as u64 * mib), "(a) the total is the entries left");
+        assert!(!present(&b.dir, &b.bytes), "(a) the new entry was not written");
+        assert_eq!(skipped(&b), 1, "(a) the skip is counted: {:?}", b.cache.skipped_by_reason());
+
+        // (b) 1 ms stats: the scan stops at the budget and leaves `bound` alone.
+        let b = budgeted(&engine, 1024);
+        write_bound(&b.dir, c);
+        let before = std::fs::read(b.dir.join("bound")).unwrap();
+        b.cache.bound_seams().slow_step(SlowStep::Stat, Duration::from_millis(1));
+        let deadline = now_ms() + 1600;
+        b.cache.set_deadline(deadline);
+        b.store();
+        assert!(now_ms() < deadline, "(b) the store returned before the deadline");
+        assert_eq!(b.cache.stats().evicted, 0, "(b) a scan that stops evicts nothing");
+        assert_eq!(std::fs::read(b.dir.join("bound")).unwrap(), before, "(b) and writes nothing to bound");
+        assert!(!present(&b.dir, &b.bytes), "(b) the new entry was not written");
+        assert_eq!(skipped(&b), 1, "(b) the skip is counted: {:?}", b.cache.skipped_by_reason());
+
+        // (c) a deadline 10 s away does not lengthen the pass: the budget is 0.5 s.
+        let b = budgeted(&engine, 1024);
+        write_bound(&b.dir, c);
+        b.cache.bound_seams().slow_step(SlowStep::Unlink, Duration::from_millis(10));
+        b.cache.set_deadline(now_ms() + 10_000);
+        let took = b.store();
+        assert!(took < Duration::from_secs(2), "(c) the pass stopped at its budget, not its deadline: {took:?}");
+        let evicted = b.cache.stats().evicted;
+        assert!((1..=60).contains(&evicted), "(c) a stopped pass evicted a prefix that fits the budget: {evicted}");
+        assert_eq!(stored_total(&b.dir), Some(cwasm_files(&b.dir).len() as u64 * mib), "(c) the total is the entries left");
+        assert!(!present(&b.dir, &b.bytes), "(c) the new entry was not written");
+        assert_eq!(skipped(&b), 1, "(c) the skip is counted: {:?}", b.cache.skipped_by_reason());
+    }
+
+    #[test]
+    fn a_worker_scan_stops_in_its_probes() {
+        use crate::compile_cache::SlowStep;
+        let engine = engine();
+        let b = budgeted(&engine, 0);
+        let bound = b.dir.join("bound");
+        std::fs::write(&bound, [b'X'; 16]).unwrap();
+        std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inflight = b.dir.join("inflight");
+        if !inflight.exists() {
+            std::fs::DirBuilder::new().mode(0o700).create(&inflight).unwrap();
+        }
+        for i in 0..1024u64 {
+            std::fs::write(inflight.join(format!("{i:064x}.4096.tmp")), b"").unwrap();
+        }
+        let before = std::fs::read(&bound).unwrap();
+        b.cache.bound_seams().slow_step(SlowStep::Probe, Duration::from_millis(1));
+        b.cache.set_deadline(now_ms() + 10_000);
+        let took = b.store();
+        assert!(took < Duration::from_secs(2), "the scan stopped at its budget: {took:?}");
+        assert_eq!(std::fs::read(&bound).unwrap(), before, "a stopped scan writes nothing to bound");
+        let left = inflight_files(&b.dir).len();
+        assert!(left >= 504, "at most 501 probes fit in 0.5 s at 1 ms each: {left} of 1024 files remain");
+        assert!(!present(&b.dir, &b.bytes), "the new entry was not written");
+        assert_eq!(skipped_n(&b.cache, "no time for a pass"), 1, "the skip is counted: {:?}", b.cache.skipped_by_reason());
     }
 }
 
