@@ -40,6 +40,7 @@ First public release of restactd, the reference host for the REST:ACT protocol, 
 
 ### Fixed
 
+- A verb frame that returns success after its wall-clock deadline now ends `504` `timeout`, even when its time went on host calls that never reached an epoch check (#1129).
 - A verb's bound `get` no longer returns a declared `default` for a non-`inherit` or `shared` property with no stored value; it reads absent, matching `GET` and `get-at` (#1106).
 - A verb's bound `get` on an object with no stored data of its own now reads absent: no inherited value and no declared `default`, matching `GET` and `get-at`. After the verb's own `set` on that object, its later reads inherit and default as before (#539).
 - `PUT :verb/props` refuses a property `name` or `type` longer than 256 bytes and more than 256 declarations with `400 invalid-input`, before anything is stored.

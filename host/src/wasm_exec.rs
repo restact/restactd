@@ -4103,10 +4103,12 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
-    // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
-    // deadline and may return before the next epoch check. A success past the limit is a timeout.
-    // A guest error after a cut wait needs no conversion: it commits nothing anyway.
-    let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
+    // Epoch interruption only fires at a guest epoch check, so host calls (a cut or uncut clock wait,
+    // any slow import) can carry a frame past its armed wall and return Ok without reaching one. A
+    // success past the frame's own armed limit (the tree's when that is tighter) is a timeout; a
+    // frame that finished in time is never penalised for the request's outer budget.
+    // A guest error past the limit needs no conversion: it commits nothing anyway.
+    let r = if r.is_ok() && store.data().wall.expired() { Err(InvokeError::Timeout) } else { r };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins.
     let r = match (r, store.data().setter_refusal.as_ref()) {
         (Ok(_) | Err(InvokeError::Guest { .. }), Some(detail)) => {
@@ -4125,7 +4127,6 @@ fn instantiate_and_call(
 struct WallGuard {
     deadline: Option<std::time::Instant>,
     slack: std::time::Duration,
-    clamped: bool,
 }
 
 impl WallGuard {
@@ -4137,19 +4138,14 @@ impl WallGuard {
     }
 
     /// The longest a subscription may wait, from now, given the guest asked for `want`.
-    fn clamp(&mut self, want: std::time::Duration) -> std::time::Duration {
+    fn clamp(&self, want: std::time::Duration) -> std::time::Duration {
         let Some(deadline) = self.deadline else { return want };
         let cap = deadline.saturating_duration_since(std::time::Instant::now()) + self.slack;
-        if want > cap {
-            self.clamped = true;
-            cap
-        } else {
-            want
-        }
+        want.min(cap)
     }
 
-    fn expired_in_host_call(&self) -> bool {
-        self.clamped && self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
     }
 }
 
