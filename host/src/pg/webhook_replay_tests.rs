@@ -27,7 +27,9 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let Some(url) = url(what) else { return };
-    let _lockers = test_support::scope_for(nodes, 3);
+    let mut all = test_support::reserve(nodes * test_support::POOLS_WEIGHT + 4);
+    let drop_unit = all.split(1);
+    let _lockers = test_support::scope(all);
     let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
     let slash = base.rfind('/').expect("database url has a database name");
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -35,7 +37,7 @@ where
     let scratch_url = format!("{}/{name}{query}", &base[..slash]);
     let mut admin = test_support::raw_connect(&url).await.expect("admin connection");
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
-    let _drop = DropScratch { url: url.clone(), name };
+    let _drop = DropScratch { url: url.clone(), name, unit: Some(drop_unit) };
     drop(admin);
     body(scratch_url).await;
 }
@@ -45,14 +47,17 @@ where
 struct DropScratch {
     url: String,
     name: String,
+    /// Reserved with the test's other units, so the drop never waits on the gate while the test holds its share.
+    unit: Option<test_support::Budget>,
 }
 
 impl Drop for DropScratch {
     fn drop(&mut self) {
         let (url, name) = (self.url.clone(), self.name.clone());
+        let unit = self.unit.take();
         let _ = std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            let _scope = test_support::scope_for(0, 1);
+            let _scope = unit.map(test_support::scope);
             rt.block_on(async {
                 if let Ok(mut c) = test_support::raw_connect(&url).await {
                     let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut c).await;

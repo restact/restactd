@@ -620,7 +620,7 @@ fn fs_the_checkpoint_plan_lists_the_log_after_state() {
     let plan = crate::store::checkpoint_plan(root);
     let at = |n: &str| plan.iter().position(|p| p == &root.join(n));
     let log = at(LOG).unwrap_or_else(|| panic!("{LOG} is in the plan: {plan:?}"));
-    assert!(at("state").unwrap() < log, "the log is copied after state/, so no effect is in a snapshot without its identity");
+    assert!(at("state").unwrap() < log, "the log is copied after state/");
     assert!(log < at("blobs").unwrap(), "and before blobs/");
     assert!(crate::store::STORE_ARTIFACTS.contains(&LOG));
 }
