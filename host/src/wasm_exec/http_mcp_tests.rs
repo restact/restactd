@@ -313,3 +313,18 @@ async fn an_undeclared_media_type_carries_no_content_type_and_a_text_body() {
     assert_eq!(r["structuredContent"], json!({"status": 200, "body": r#"{"id":7}"#}), "{r}");
     assert!(r["_meta"]["restact/http-response"].get("contentType").is_none(), "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_303_with_a_body_carries_location_and_body_in_the_envelope() {
+    let route = format!("{}/m:seebody", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(
+        &st,
+        &route,
+        &[op_status(303), op_header("Location", "/things/7"), op_ctype("application/json"), op_body(r#"{"moved":true}"#)],
+    )
+    .await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 303, "location": "/things/7", "body": {"moved": true}}), "{r}");
+    assert_eq!(text_of(&r, 0), "the verb answered 303; Location: /things/7", "{r}");
+}

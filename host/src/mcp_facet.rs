@@ -262,6 +262,14 @@ async fn response_to_tool_result(
     }
 }
 
+fn media_essence(content_type: &str) -> String {
+    content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn is_json_essence(essence: &str) -> bool {
+    essence == "application/json" || essence.ends_with("+json")
+}
+
 /// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
 /// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
 /// as text.
@@ -274,10 +282,7 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
     }
     let text = String::from_utf8_lossy(bytes).into_owned();
     if !bytes.is_empty() {
-        let is_json = content_type.as_deref().is_some_and(|c| {
-            let essence = c.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            essence == "application/json" || essence.ends_with("+json")
-        });
+        let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
         // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
         let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
         envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.clone())));
@@ -314,10 +319,8 @@ fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, ve
     use base64::Engine as _;
     // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
     let content_type = if undeclared { None } else { content_type };
-    let essence = content_type
-        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty());
-    let is_json = undeclared || essence.as_deref().is_some_and(|e| e == "application/json" || e.ends_with("+json"));
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let is_json = undeclared || essence.as_deref().is_some_and(is_json_essence);
     let textual = match essence.as_deref() {
         None => true,
         Some(e) => {
