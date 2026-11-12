@@ -22,21 +22,21 @@ cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-LOG="${TMPDIR:-/tmp}/restact-component-limits.log"
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
 PASS=0; FAIL=0; HOST=
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-component-limits-work.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-component-limits.XXXXXX")"
+LOG="$WORK/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 CL_DATA=
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }; [ -n "$CL_DATA" ] && { rm -rf "$CL_DATA"; CL_DATA=; }; return 0; }
-cleanup() { stop_host; rm -rf "$WORK"; }
+cleanup() { local rc=$?; stop_host; if [ "$rc" -eq 0 ]; then rm -rf "$WORK"; else echo "run files kept in $WORK" >&2; fi; }
 trap cleanup EXIT
 command -v python3 >/dev/null 2>&1 || { echo "this test needs python3 to build fixtures"; exit 2; }
 for f in "$DEMO" "$JS_RUNNER" "$PY_RUNNER"; do

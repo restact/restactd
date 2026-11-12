@@ -24,6 +24,20 @@
 //! `hold()`, `release()`, `entered() -> usize`) counts every cache-hit open in the deploy's hit hop and, between
 //! `hold()` and `release()`, parks it there. A new one does not park.
 //!
+//! Further `cfg(test)` seams for the slot and ordering cells (each parks or injects on the deploy path only):
+//! - `crate::compile_cache::{StageGate, GateStage}`: `StageGate::new() -> Arc<Self>` (does not park), `hold()`,
+//!   `release()`, `entered() -> usize`; `GateStage { AfterGrant, BeforeHandoff, DuringHandoff, InClosure }`.
+//!   `AfterGrant` parks the driver after the lease is granted and before its cancel check and spawn; `BeforeHandoff`
+//!   after an ok frame is read and before the hand-off starts; `DuringHandoff` inside the hand-off (the cache write)
+//!   once it has started; `InClosure` inside the deploy's blocking closure after the charge is armed.
+//!   `WasmtimeExecutor::set_compile_stage_gate(&mut self, GateStage, Arc<StageGate>)`.
+//! - `WasmtimeExecutor::set_compile_panic_after_spawn(&mut self, Arc<AtomicBool>)`: the deploy's `DriveOptions`
+//!   panic after the spawn while the flag is set.
+//! - `WasmtimeExecutor::set_compile_spawn_errno(&mut self, i32)`: the deploy's driver reports that errno (11, EAGAIN)
+//!   as the spawn's failure instead of spawning.
+//! - `WasmtimeExecutor::compile_scheduler() -> Arc<Scheduler>` is not needed: the test builds the `Scheduler` and
+//!   installs it, and keeps its handle.
+//!
 //! The deploy path is driven through the real router with `CompileMode::Child`; the child is a wrapper script that
 //! records each spawn, so the tests see the child's life from outside.
 //!
@@ -42,7 +56,7 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::compile_cache::sched::{AdmissionKind, NegativeCache, RequestDeadline, Scheduler};
-use crate::compile_cache::{CompileCacheConfig, HitPause};
+use crate::compile_cache::{CompileCacheConfig, GateStage, HitPause, StageGate};
 use crate::compile_child::{ChildConfig, Class, CompileMode};
 use crate::quota::QuotaStore;
 use crate::store::MemStore;
@@ -331,6 +345,7 @@ fn tables(n: usize) -> Vec<u8> {
 struct Rig {
     st: Arc<AppState>,
     dir: tempfile::TempDir,
+    sched: Arc<Scheduler>,
 }
 
 struct RigOpts {
@@ -342,13 +357,34 @@ struct RigOpts {
     memory_mb: u64,
     hit_pause: Option<Arc<HitPause>>,
     backend: Option<Arc<dyn QuotaStore>>,
+    sched: Option<Arc<Scheduler>>,
+    gates: Vec<(GateStage, Arc<StageGate>)>,
+    panic_after_spawn: Option<Arc<AtomicBool>>,
+    spawn_errno: Option<i32>,
+    js: bool,
 }
 
 impl Default for RigOpts {
     fn default() -> Self {
-        RigOpts { exe: sleeper_exe, slots: 1, cpu_seconds: 30, cache: false, fuel_cap: None, memory_mb: 128, hit_pause: None, backend: None }
+        RigOpts {
+            exe: sleeper_exe,
+            slots: 1,
+            cpu_seconds: 30,
+            cache: false,
+            fuel_cap: None,
+            memory_mb: 128,
+            hit_pause: None,
+            backend: None,
+            sched: None,
+            gates: Vec::new(),
+            panic_after_spawn: None,
+            spawn_errno: None,
+            js: false,
+        }
     }
 }
+
+const JS_RUNNER: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
 fn cache_cfg(dir: &Path) -> CompileCacheConfig {
     let root = dir.join("cc");
@@ -362,7 +398,20 @@ fn exec_for(dir: &Path, o: &RigOpts, count_limit: Option<usize>) -> WasmtimeExec
     let mut exec = WasmtimeExecutor::new_with_compile_cache(store, cfg).expect("executor");
     let child = ChildConfig::new((o.exe)(dir)).memory_mb(o.memory_mb).cpu_seconds(o.cpu_seconds).deadline(Duration::from_secs(120));
     exec.set_compile_mode(CompileMode::Child(child));
-    exec.set_compile_scheduler(Scheduler::new(o.slots, o.cpu_seconds));
+    exec.set_compile_scheduler(o.sched.clone().unwrap_or_else(|| Scheduler::new(o.slots, o.cpu_seconds)));
+    for (stage, gate) in &o.gates {
+        exec.set_compile_stage_gate(*stage, gate.clone());
+    }
+    if let Some(f) = &o.panic_after_spawn {
+        exec.set_compile_panic_after_spawn(f.clone());
+    }
+    if let Some(e) = o.spawn_errno {
+        exec.set_compile_spawn_errno(e);
+    }
+    if o.js {
+        let wasm = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(JS_RUNNER)).expect("the JS runner is built");
+        exec.register_script_runtime("text/javascript", &wasm).expect("the runner registers through the child");
+    }
     if let Some(n) = count_limit {
         exec.set_max_component_functions(n);
     }
@@ -377,13 +426,15 @@ fn exec_for(dir: &Path, o: &RigOpts, count_limit: Option<usize>) -> WasmtimeExec
     exec
 }
 
-fn rig(o: RigOpts) -> Rig {
+fn rig(mut o: RigOpts) -> Rig {
     let dir = tempfile::tempdir().unwrap();
+    let sched = o.sched.clone().unwrap_or_else(|| Scheduler::new(o.slots, o.cpu_seconds));
+    o.sched = Some(sched.clone());
     let exec = exec_for(dir.path(), &o, None);
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(256));
-    Rig { st: Arc::new(st), dir }
+    Rig { st: Arc::new(st), dir, sched }
 }
 
 struct Reply {
@@ -640,6 +691,228 @@ async fn t1b_u16_the_debit_never_runs_on_a_runtime_worker() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     signal.store(true, Ordering::SeqCst);
     until("the debit ended", Duration::from_secs(3), || debited.load(Ordering::SeqCst)).await;
+}
+
+// ------------------------------------------------- the slot outlives the future (U18, the sub-cells)
+
+fn cwasm_entries(dir: &Path) -> usize {
+    fn walk(p: &Path, n: &mut usize) {
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk(&path, n);
+            } else if path.extension().is_some_and(|x| x == "cwasm") {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(&dir.join("cc"), &mut n);
+    n
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_slot_goes_to_the_next_waiter() {
+    let gate = StageGate::new();
+    gate.hold();
+    let r = rig(RigOpts { fuel_cap: Some(50_000_000), gates: vec![(GateStage::AfterGrant, gate.clone())], ..RigOpts::default() });
+    let s1 = r.st.clone();
+    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(70), Some(Duration::from_secs(30))).await.status });
+    until("the first deploy holds the slot, parked before its spawn", Duration::from_secs(5), || gate.entered() == 1).await;
+    let s2 = r.st.clone();
+    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(71), Some(Duration::from_secs(30))).await.status });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((r.sched.running(), r.sched.waiting()), (1, 1), "one slot held by the parked first deploy, the second waits");
+    first.abort();
+    let _ = first.await;
+    assert_eq!(r.sched.running(), 1, "the slot stays with the driver until it has seen the cancel");
+    gate.release();
+    until("the second deploy's child spawned", Duration::from_secs(5), || read_lines(&r.dir.path().join("COUNT")) == 1).await;
+    assert_eq!(r.sched.waiting(), 0, "the slot went to the next waiter");
+    assert!(!exceeded(&r, "alice"), "nothing ran for the first deploy, so nothing is charged");
+    second.abort();
+    let _ = second.await;
+    until("the slot is free", Duration::from_secs(2), || r.sched.running() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_returns_slot_and_charge() {
+    let gate = StageGate::new();
+    gate.hold();
+    let r = rig(RigOpts { exe: counting_exe, cache: true, fuel_cap: Some(100_000_000), gates: vec![(GateStage::BeforeHandoff, gate.clone())], ..RigOpts::default() });
+    let body = wat_unique(72);
+    let st = r.st.clone();
+    let b = body.clone();
+    let first = tokio::spawn(async move { deploy(&st, "alice", &b, Some(Duration::from_secs(60))).await.status });
+    until("the compile answered and the driver is parked before the hand-off", Duration::from_secs(20), || gate.entered() == 1).await;
+    first.abort();
+    let _ = first.await;
+    gate.release();
+    until("the slot is free", Duration::from_secs(3), || r.sched.running() == 0).await;
+    assert_eq!(cwasm_entries(r.dir.path()), 0, "a cancelled request leaves no cache entry");
+    assert!(!exceeded(&r, "alice"), "one child ran, one charge: below the two-charge cap");
+    let again = deploy(&r.st, "alice", &body, Some(Duration::from_secs(60))).await;
+    assert_eq!(again.status, StatusCode::CREATED, "{}", again.text);
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 2, "nothing was cached, so the second deploy compiled again");
+    assert!(exceeded(&r, "alice"), "the cancelled compile was charged exactly once (two charges reach the cap)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once() {
+    let gate = StageGate::new();
+    gate.hold();
+    let r = rig(RigOpts { exe: counting_exe, cache: true, fuel_cap: Some(100_000_000), gates: vec![(GateStage::DuringHandoff, gate.clone())], ..RigOpts::default() });
+    let body = wat_unique(73);
+    let st = r.st.clone();
+    let b = body.clone();
+    let first = tokio::spawn(async move { deploy(&st, "alice", &b, Some(Duration::from_secs(60))).await.status });
+    until("the driver is inside the hand-off", Duration::from_secs(20), || gate.entered() == 1).await;
+    first.abort();
+    let _ = first.await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(r.sched.running(), 1, "the slot is held until the hand-off ends");
+    gate.release();
+    until("the slot is free", Duration::from_secs(3), || r.sched.running() == 0).await;
+    assert_eq!(cwasm_entries(r.dir.path()), 1, "the hand-off finished: the entry is written");
+    assert!(!exceeded(&r, "alice"), "charged once so far");
+    let hit = deploy(&r.st, "alice", &body, Some(Duration::from_secs(60))).await;
+    assert_eq!(hit.status, StatusCode::CREATED, "{}", hit.text);
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 1, "the second deploy is a cache hit");
+    assert!(exceeded(&r, "alice"), "the dropped deploy was charged once, the hit once: two charges");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once() {
+    let (gate, flag) = (StageGate::new(), Arc::new(AtomicBool::new(true)));
+    gate.hold();
+    let r = rig(RigOpts {
+        fuel_cap: Some(100_000_000),
+        gates: vec![(GateStage::AfterGrant, gate.clone())],
+        panic_after_spawn: Some(flag),
+        ..RigOpts::default()
+    });
+    let (s1, s2) = (r.st.clone(), r.st.clone());
+    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(74), Some(Duration::from_secs(30))).await });
+    until("the first deploy holds the slot", Duration::from_secs(5), || gate.entered() == 1).await;
+    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(75), Some(Duration::from_secs(30))).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.release();
+    let first = first.await.unwrap();
+    assert!(first.status.is_server_error(), "a driver panic is a server error, not a hang: {} {}", first.status, first.text);
+    until("the second child spawned", Duration::from_secs(5), || read_lines(&r.dir.path().join("COUNT")) == 2).await;
+    assert_eq!(read_lines(&r.dir.path().join("ALIVE")), 0, "the first child was reaped before the second was granted the slot");
+    let second = second.await.unwrap();
+    assert!(second.status.is_server_error());
+    until("the slot is free", Duration::from_secs(2), || r.sched.running() == 0).await;
+    assert!(!exceeded(&r, "alice"), "the panicked compile was charged once, not twice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot() {
+    let r = rig(RigOpts { fuel_cap: Some(50_000_000), spawn_errno: Some(11), ..RigOpts::default() });
+    let reply = deploy(&r.st, "alice", &wat_unique(76), Some(Duration::from_secs(30))).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.text);
+    assert!(reply.headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(read_lines(&r.dir.path().join("COUNT")), 0, "nothing ran");
+    assert!(!exceeded(&r, "alice"), "a spawn that ran nothing is not charged");
+    assert_eq!(r.sched.running(), 0, "the slot came back");
+}
+
+// --------------------------------------------- authorization answers before admission (U16, R2)
+
+/// `alice` owns `verb`; the rig's compile runs in the real child.
+async fn owned_verb(r: &Rig, verb: &str) {
+    let reply = deploy_at(&r.st, "alice", verb, &wat_unique(80), Some(Duration::from_secs(60))).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged() {
+    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), ..RigOpts::default() });
+    owned_verb(&r, "t1b:own1:run").await;
+    let reply = deploy_at(&r.st, "bob", "t1b:own1:run", &tables(100), Some(Duration::from_secs(60))).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "the authorization answer comes first: {}", reply.text);
+    assert!(exceeded(&r, "bob"), "the compile ran, so the non-writer is charged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged() {
+    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(50_000_000), cpu_seconds: 2, ..RigOpts::default() });
+    owned_verb(&r, "t1b:own2:run").await;
+    let _held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
+    // No slot before the deadline minus the CPU limit: 503 for a writer, 403 for a non-writer.
+    let writer = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(81), Some(Duration::from_millis(1500))).await;
+    assert_eq!(writer.status, StatusCode::SERVICE_UNAVAILABLE, "the intercept fired: the slot is really unavailable: {}", writer.text);
+    let late = deploy_at(&r.st, "bob", "t1b:own2:run", &wat_unique(82), Some(Duration::from_millis(1500))).await;
+    assert_eq!(late.status, StatusCode::FORBIDDEN, "{}", late.text);
+    // A full queue: 429 for a writer's fresh verb, 403 for a non-writer's replacement.
+    let mut waiting = Vec::new();
+    for i in 0..8 {
+        let st = r.st.clone();
+        waiting.push(tokio::spawn(async move { deploy(&st, "bob", &wat_unique(90 + i), Some(Duration::from_secs(60))).await.status }));
+    }
+    until("bob's queue is full", Duration::from_secs(5), || r.sched.waiting() == 8).await;
+    let fresh = deploy(&r.st, "bob", &wat_unique(99), Some(Duration::from_secs(60))).await;
+    assert_eq!(fresh.status, StatusCode::TOO_MANY_REQUESTS, "the intercept fired: the queue is really full: {}", fresh.text);
+    let replace = deploy_at(&r.st, "bob", "t1b:own2:run", &wat_unique(98), Some(Duration::from_secs(60))).await;
+    assert_eq!(replace.status, StatusCode::FORBIDDEN, "{}", replace.text);
+    assert!(!exceeded(&r, "bob"), "no admission refusal is charged");
+    for w in waiting {
+        w.abort();
+    }
+}
+
+// ------------------------------------------------- a source upload's charge (U16, the ledger cells)
+
+fn js_rig(o: RigOpts) -> Option<Rig> {
+    if !Path::new(env!("CARGO_MANIFEST_DIR")).join(JS_RUNNER).exists() {
+        eprintln!("SKIP: js_runner.wasm not built");
+        return None;
+    }
+    Some(rig(RigOpts { exe: counting_exe, js: true, ..o }))
+}
+
+async fn deploy_js(st: &Arc<AppState>, who: &str, verb: &str) -> Reply {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"))
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
+        .body(Body::from("export default () => 1"))
+        .unwrap();
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_source_upload_that_reaches_validation_is_charged_once() {
+    let Some(r) = js_rig(RigOpts { fuel_cap: Some(100_000_000), ..RigOpts::default() }) else { return };
+    let one = deploy_js(&r.st, "alice", "t1b:js1:run").await;
+    assert_eq!(one.status, StatusCode::CREATED, "{}", one.text);
+    assert!(!exceeded(&r, "alice"), "one upload is one charge, not the closure's ledger and the compile charge both");
+    let two = deploy_js(&r.st, "alice", "t1b:js2:run").await;
+    assert_eq!(two.status, StatusCode::CREATED, "{}", two.text);
+    assert!(exceeded(&r, "alice"), "two uploads are two charges");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_the_closure_ends() {
+    let gate = StageGate::new();
+    gate.hold();
+    let Some(r) = js_rig(RigOpts { fuel_cap: Some(100_000_000), gates: vec![(GateStage::InClosure, gate.clone())], ..RigOpts::default() }) else { return };
+    let st = r.st.clone();
+    let first = tokio::spawn(async move { deploy_js(&st, "alice", "t1b:js3:run").await.status });
+    until("the validation run is in the closure", Duration::from_secs(10), || gate.entered() == 1).await;
+    first.abort();
+    let _ = first.await;
+    gate.release();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!exceeded(&r, "alice"), "one charge for the dropped upload, not two");
+    let next = deploy_js(&r.st, "alice", "t1b:js4:run").await;
+    assert_eq!(next.status, StatusCode::CREATED, "{}", next.text);
+    assert!(exceeded(&r, "alice"), "the dropped upload was charged exactly once: with the next one, two charges");
 }
 
 // ------------------------------------------------------- negative cache and the count (U10)
