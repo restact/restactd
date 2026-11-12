@@ -71,8 +71,23 @@ fn bisect_cpu(bytes: &[u8], parallel: bool) -> u32 {
     u32::MAX
 }
 
+/// The counted units, by bisecting the limit the count check accepts.
+fn counted_units(bytes: &[u8]) -> usize {
+    let (mut lo, mut hi) = (0usize, 1_000_000usize);
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if crate::wasm_exec::check_component_count(bytes, mid).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
 fn measure(name: &str, path: &Path, parallel: bool) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    println!("CAL {name} counted_units={}", counted_units(&bytes));
     let before = children_cpu_seconds();
     let t = Instant::now();
     let entry = run(&bytes, 1024, 120, parallel).unwrap_or_else(|c| panic!("{name} did not compile at 1024 MiB: {c:?}"));
