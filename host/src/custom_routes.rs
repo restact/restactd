@@ -395,7 +395,7 @@ pub(crate) fn custom_route_handler(
                 }
                 // Bound the body read; an oversized body is a clean 413, not a silently
                 // empty request fed to the handler (B3).
-                let bytes = match axum::body::to_bytes(body, MAX_MODULE_BYTES + 2 * 1024 * 1024)
+                let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
                     .await
                 {
                     Ok(b) => b,

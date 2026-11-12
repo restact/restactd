@@ -51,6 +51,7 @@ mod ancestry_guard;
 mod strict_json;
 mod app_state;
 mod auth;
+mod body_budget;
 mod boot_error;
 mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
@@ -141,6 +142,9 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+mod webhook_replay;
+mod webhook_replay_fs;
+
 #[doc(hidden)]
 pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
@@ -233,6 +237,9 @@ pub(crate) use worker::*;
 const EXT_VERSION: &str = "0.1.0";
 
 const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
+
+/// The largest request body the host buffers: the module cap plus room for the deploy envelope.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = MAX_MODULE_BYTES + 2 * 1024 * 1024;
 
 /// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
 /// so the validate/compile work + durable storage on the upload path is metered
