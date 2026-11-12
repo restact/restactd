@@ -286,6 +286,11 @@ enum ReplaceKind {
     Compiled { sha256: String, outcome: std::result::Result<Component, DeployError> },
     /// The write was planned and carries nothing: a gate refused it then, or it is source.
     NoPlan,
+    /// A rollback the plan found no component for. A component target compiles nothing at the commit.
+    Unplanned,
+    /// The stored code the plan named was gone once the slot was held. The commit re-checks the history and
+    /// the blob and compiles nothing.
+    Recheck,
 }
 
 /// The answer for a write whose carried result does not fit the verb as the commit finds it. The retry
@@ -305,7 +310,17 @@ impl PreparedReplace {
 
     /// Whether the write went through the scheduler's plan (so the commit must not compile).
     pub(crate) fn planned(&self) -> bool {
-        !matches!(self.0, ReplaceKind::Prepared { .. })
+        !matches!(self.0, ReplaceKind::Prepared { .. } | ReplaceKind::Unplanned)
+    }
+
+    /// A rollback the plan found no component for (ADR-0164 D3).
+    pub(crate) fn unplanned() -> Self {
+        PreparedReplace(ReplaceKind::Unplanned)
+    }
+
+    /// The plan's stored code was gone at the grant; the commit decides what that means.
+    pub(crate) fn recheck() -> Self {
+        PreparedReplace(ReplaceKind::Recheck)
     }
 }
 
@@ -391,7 +406,9 @@ impl WasmtimeExecutor {
                 }
                 self.prepare_wasm_with(route, bytes, opts, Some(outcome?))
             }
-            Some(PreparedReplace(ReplaceKind::NoPlan)) if want_wasm => Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string())),
+            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck)) if want_wasm => {
+                Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()))
+            }
             _ => self.prepare_deploy(route, bytes, want_wasm, opts),
         }
     }

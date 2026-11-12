@@ -1944,7 +1944,7 @@ fn commit_hint(
     // A rollback the plan found no component for names a source entry or a sha outside the history: the
     // locked half answers that itself (a source target validates there, anything else is the 409).
     if prop == "rollback" && planned.is_none() {
-        return None;
+        return Some(crate::wasm_exec::PreparedReplace::unplanned());
     }
     planned
         .or_else(|| replace_hint(state, route, prop, method, principal, delegated, headers, body))
@@ -2009,7 +2009,7 @@ pub(crate) async fn plan_property_write(
             crate::compile_cache::sched::AdmissionKind::QueueFull => DeployError::QueueFull(a.detail),
             _ => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
         })),
-        Resolved::Gone => carried(Err(DeployError::Busy(crate::wasm_exec::WRITE_RACE_DETAIL.to_string()))),
+        Resolved::Gone => Some(PreparedReplace::recheck()),
         Resolved::Skip | Resolved::Free(_) => Some(PreparedReplace::no_plan()),
         Resolved::Source => None,
     }
@@ -2029,8 +2029,8 @@ fn plan_gates(
 ) -> crate::compile_cache::Free {
     use crate::compile_cache::{Free, StoredDigest};
     // Multi-node: the exact key, when stored, is the most specific definition; otherwise every definition
-    // that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before any lock
-    // (restact#1167); a failure is the locked half's to answer.
+    // that could resolve is re-read. The refresh may wait on the reconcile mutex, so it runs before any lock;
+    // a failure is the locked half's to answer.
     if state.coordinator.spans_nodes() {
         match state.store.deployment(&crate::registry::canonical_route(route)) {
             Err(_) => return Free::Skip,
@@ -2076,8 +2076,10 @@ fn plan_gates(
     }
     let Ok(target) = parse_rollback_body(body) else { return Free::Skip };
     match state.exec.plan_rollback_digest(route, &target.sha256, target.source_sha256.as_deref(), target.source_media_type.as_deref()) {
-        Some(d) => Free::Stored(d, reader(d)),
-        None => Free::Source,
+        Ok(Some(d)) => Free::Stored(d, reader(d)),
+        Ok(None) => Free::Source,
+        // A store fault is the locked half's to answer; guessing "no entry" here would plan nothing.
+        Err(_) => Free::Skip,
     }
 }
 

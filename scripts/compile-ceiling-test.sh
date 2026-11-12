@@ -180,7 +180,10 @@ host_a() {
     else
       bad "$s answered $(st "$r"), not 201 or 400: $bd"
     fi
-    awk -v t="$t" 'BEGIN{exit !(t<15)}' && ok "$s answered within 15 s" || bad "$s took ${t}s"
+    # A CPU-bound child gets its 10 s of CPU in more wall time on a busy box (measured: 10 s of CPU in 11.6 s wall on an
+    # idle one; the host adds under 0.1 s after the child ends). The wall backstop (2 x CPU + 1 = 21 s, ADR-0164 D3)
+    # is the host's bound and answers 503, which the status check above already refuses; this one catches a stall.
+    awk -v t="$t" 'BEGIN{exit !(t<20)}' && ok "$s answered within 20 s" || bad "$s took ${t}s"
     no_child_within 2 && ok "$s: no compile child left" || bad "$s: a compile child is still running"
   done
   [ "$mem" -ge 1 ] && ok "at least one memory refusal ($mem)" || bad "no shape was refused for memory"

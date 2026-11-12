@@ -1122,6 +1122,9 @@ impl Executor for ProcessExecutor {
     fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
         self.inner.compile_scheduler()
     }
+    fn compile_parallel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.inner.compile_parallel_flag())
+    }
     fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         self.inner.plan_policy_digest(route)
     }
@@ -1131,7 +1134,7 @@ impl Executor for ProcessExecutor {
         target_sha256: &str,
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
-    ) -> Option<crate::compile_cache::StoredDigest> {
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
         self.inner.plan_rollback_digest(route, target_sha256, target_source_sha256, target_source_media_type)
     }
     fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {

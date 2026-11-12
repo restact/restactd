@@ -188,6 +188,9 @@ impl Executor for WasmtimeExecutor {
     fn compile_scheduler(&self) -> Option<Arc<crate::compile_cache::sched::Scheduler>> {
         self.ctx.compile_sched.clone()
     }
+    fn compile_parallel_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        Some(WasmtimeExecutor::compile_parallel_flag(self))
+    }
     fn plan_policy_digest(&self, route: &str) -> Option<crate::compile_cache::StoredDigest> {
         WasmtimeExecutor::plan_policy_digest(self, route)
     }
@@ -197,7 +200,7 @@ impl Executor for WasmtimeExecutor {
         target_sha256: &str,
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
-    ) -> Option<crate::compile_cache::StoredDigest> {
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
         WasmtimeExecutor::plan_rollback_digest(self, route, target_sha256, target_source_sha256, target_source_media_type)
     }
     fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {

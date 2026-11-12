@@ -772,7 +772,7 @@ pub(crate) async fn serve(
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
-    bootstrap_all(&state);
+    bootstrap_all(&state, bootstrap::CompileTurn::Boot);
     // Boot's compiles are done: from here a child compiles on one thread.
     compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 

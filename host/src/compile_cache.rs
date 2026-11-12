@@ -725,8 +725,17 @@ pub(crate) enum Resolved {
 pub(crate) struct StoredDigest([u8; 32]);
 
 impl StoredDigest {
-    /// For the readers of a deployment record or a history entry only.
-    pub(crate) fn from_record_sha(hex: &str) -> Option<Self> {
+    /// The digest of a deployment record's code.
+    pub(crate) fn of_record(dv: &crate::registry::DeployedVerb) -> Option<Self> {
+        Self::parse(&dv.sha256)
+    }
+
+    /// The digest of a history entry's code.
+    pub(crate) fn of_entry(e: &crate::store::DeploymentHistoryEntry) -> Option<Self> {
+        Self::parse(&e.sha256)
+    }
+
+    fn parse(hex: &str) -> Option<Self> {
         if hex.len() != 64 {
             return None;
         }
@@ -915,6 +924,7 @@ impl DeployCompiler {
                         &fp_owned
                     }
                 };
+                deploy_handoff_pause();
                 child_compile(
                     &this.cfg,
                     cache_entry.as_ref().map(|(c, p, h)| (&**c, p.as_path(), h.as_str())),
@@ -965,6 +975,26 @@ fn deploy_hit_pause() {
 
 #[cfg(not(debug_assertions))]
 fn deploy_hit_pause() {}
+
+/// Debug builds only: a script-driven pause in the driver's hand-off while it holds its lease, so a black-box
+/// suite can hold the one slot. It parks only once `<dir>/arm` exists, so a setup deploy runs through; then it
+/// writes `<dir>/reached` and waits (20 ms polls, at most 60 s) for `<dir>/release`. Absent from a release build.
+#[cfg(debug_assertions)]
+fn deploy_handoff_pause() {
+    let Some(dir) = std::env::var_os("RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    if !dir.join("arm").exists() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn deploy_handoff_pause() {}
 
 // ------------------------------------------------------------------------------- test seams
 
