@@ -856,7 +856,7 @@ mod tests {
 
     /// Everything a live receiver gets until `last` arrives (plus a short grace for a trailing frame):
     /// whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
-    async fn drain(rx: &mut tokio::sync::broadcast::Receiver<Event>, last: u64) -> (bool, Vec<u64>) {
+    async fn drain(rx: &mut crate::events::LiveReceiver, last: u64) -> (bool, Vec<u64>) {
         use tokio::sync::broadcast::error::RecvError;
         let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
         loop {

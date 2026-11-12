@@ -407,7 +407,7 @@ pub(crate) fn sse_subscribe(
     // A run of late events held back by the authorization floor is told as one `gap` without a count
     // (ADR-0158 D7): the subscriber may have missed events it could not have been shown.
     let mut in_late_gap = false;
-    let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
+    let live = rx.into_stream().filter_map(move |r| match r {
         Ok(ev) => {
             if live_bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, snapshot_head, pre_head)).is_some() {
                 return None;
@@ -431,13 +431,15 @@ pub(crate) fn sse_subscribe(
         // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
         // `gap` signal (instead of silently dropping it) so the client knows it
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
-        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
             telemetry::facade::record_events_dropped(n);
             let count = if snapshot_head > 0 && !past_head { u64::MAX } else { n };
             Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
                 .data(gap_data(count))))
         }
+        // `into_stream` ends at close, so this arm is not reached.
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
     // never replayed (see `event_to_sse_no_id`'s doc). Host topics (`@host/…`) have
@@ -455,7 +457,7 @@ pub(crate) fn sse_subscribe(
             let exec = state.exec.clone();
             let subscriber = principal.clone();
             Box::pin(
-                tokio_stream::wrappers::BroadcastStream::new(subtree_rx).filter_map(
+                subtree_rx.into_stream().filter_map(
                     move |r| match r {
                         Ok(ev) => {
                             if subtree_bus.live_floor_refusal(&ev, subtree_head).is_some() {
@@ -479,13 +481,14 @@ pub(crate) fn sse_subscribe(
                                 None
                             }
                         }
-                        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             telemetry::facade::record_events_dropped(n);
                             let count = if subtree_head > 0 && !subtree_past_head { u64::MAX } else { n };
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
                                 .data(gap_data(count))))
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
                     },
                 ),
             )
