@@ -1046,19 +1046,30 @@ fn value_to_bytes(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
 }
 
-/// The Python type word D16 names for a returned value that is not a dict.
+/// The Python type D16 names for a returned value that is not a dict, with its article.
 fn type_word(v: &MontyObject) -> &'static str {
     match unstable::root_node(v) {
-        MontyNode::String(_) => "str",
-        MontyNode::Bytes(_) => "bytes",
-        MontyNode::Bool(_) => "bool",
-        MontyNode::Int(_) | MontyNode::BigInt(_) => "int",
-        MontyNode::Float(_) => "float",
-        MontyNode::List(_) => "list",
-        MontyNode::Tuple(_) => "tuple",
-        MontyNode::Set(_) => "set",
-        MontyNode::FrozenSet(_) => "frozenset",
-        _ => "object",
+        MontyNode::String(_) => "a str",
+        MontyNode::Bytes(_) => "a bytes",
+        MontyNode::Bool(_) => "a bool",
+        MontyNode::Int(_) | MontyNode::BigInt(_) => "an int",
+        MontyNode::Float(_) => "a float",
+        MontyNode::List(_) => "a list",
+        MontyNode::Tuple(_) => "a tuple",
+        MontyNode::Set(_) => "a set",
+        MontyNode::FrozenSet(_) => "a frozenset",
+        _ => "an object",
+    }
+}
+
+/// A script-chosen key is echoed in a detail only when it is a short token (the host's rule for
+/// field names), so a huge or control-laden key cannot ride into the host's record of the refusal.
+fn printable_key(name: &str) -> &str {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(tchar) {
+        name
+    } else {
+        "(unprintable key)"
     }
 }
 
@@ -1076,7 +1087,7 @@ fn finish_http(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
     let root = v.as_ref();
     let Some(pairs) = root.pairs().filter(|_| matches!(unstable::root_node(&v), MontyNode::Dict(_))) else {
-        return Err(bad_return(format!("handle returned a {}; return {{status, headers, body}}", type_word(&v))));
+        return Err(bad_return(format!("handle returned {}; return {{status, headers, body}}", type_word(&v))));
     };
     let (mut status, mut headers, mut body) = (None, None, None);
     for (k, val) in &pairs {
@@ -1084,7 +1095,7 @@ fn finish_http(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
             Some("status") => status = Some(*val),
             Some("headers") => headers = Some(*val),
             Some("body") => body = Some(*val),
-            Some(other) => return Err(bad_return(format!("handle returned '{other}'; its keys are status, headers, body"))),
+            Some(other) => return Err(bad_return(format!("handle returned '{}'; its keys are status, headers, body", printable_key(other)))),
             None => return Err(bad_return("handle returned a non-string key; its keys are status, headers, body")),
         }
     }
@@ -1092,6 +1103,7 @@ fn finish_http(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
         None => None,
         Some(s) => match unstable::node(s) {
             MontyNode::Int(i) => Some(u16::try_from(*i).map_err(|_| bad_return("handle returned a status outside 0..=65535"))?),
+            MontyNode::BigInt(_) => return Err(bad_return("handle returned a status outside 0..=65535")),
             _ => return Err(bad_return("handle returned a status that is not an int")),
         },
     };
@@ -2487,7 +2499,7 @@ mod tests {
         assert_eq!(framed(FRAME_HTTP, s, "in").unwrap(), b"h:in");
     }
 
-    /// Mode `0x01` never looks for `handle`. Control: holds today.
+    /// Mode `0x01` never looks for `handle`.
     #[test]
     fn mode_1_never_calls_handle() {
         let s = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
@@ -2666,5 +2678,47 @@ mod tests {
         for g in ["request", "response"] {
             assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
         }
+    }
+
+    /// A key the script chose is echoed only when it is a short token: a megabyte key, or one with
+    /// a quote-breaking or control character, reads "(unprintable key)", while a plain one is verbatim.
+    #[test]
+    fn a_returned_key_is_echoed_only_when_it_is_a_short_token() {
+        let e = http("def handle(i):\n    return {'k' * 1000000: 1}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert!(e.message.len() < 200, "{} bytes", e.message.len());
+        assert!(e.message.contains("(unprintable key)"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'a\\'b\\n\\x01': 1}\n").unwrap_err();
+        assert!(e.message.contains("(unprintable key)") && !e.message.contains('\u{1}') && !e.message.contains('\n'), "{:?}", e.message);
+        let e = http("def handle(i):\n    return {'statusCode': 1}\n").unwrap_err();
+        assert!(e.message.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{}", e.message);
+    }
+
+    /// The type word carries its article, and an out-of-range big int status is not called a non-int.
+    #[test]
+    fn the_refusal_wording_is_grammatical() {
+        let e = http("def handle(i):\n    return 7\n").unwrap_err();
+        assert!(e.message.contains("handle returned an int; return {status, headers, body}"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 2**70}\n").unwrap_err();
+        assert!(e.message.contains("outside 0..=65535") && !e.message.contains("not an int"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 'x'}\n").unwrap_err();
+        assert!(e.message.contains("not an int"), "{}", e.message);
+    }
+
+    /// A member that is `None` is absent (D16 reads `None` as `undefined`), so an earlier setter stays.
+    #[test]
+    fn a_none_member_leaves_earlier_setter_calls_in_force() {
+        let out = http("def handle(i):\n    response.set_status(202)\n    return {'status': None, 'headers': None, 'body': 'x'}\n").unwrap();
+        assert_eq!(out, b"x");
+        assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
+    }
+
+    /// With no `handle`, `invoke` runs in mode 0x03 and a response-shaped dict is only a JSON body.
+    #[test]
+    fn an_invoke_return_in_mode_3_is_a_body_not_a_response() {
+        let out = http("def invoke(i):\n    return {'status': 201, 'note': 1}\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({"status": 201, "note": 1}));
+        assert_eq!(applied(), vec![], "no setter ran");
     }
 }

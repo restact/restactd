@@ -20,7 +20,7 @@ A verb deployed with `http=true` may define `def handle(input): ...` instead, an
 it in place of `invoke`. `handle` returns a dict whose keys are only `status` (an int), `headers`
 (a dict of str to str) and `body` (what `invoke` may return), or None, which counts as `{}`. Any
 other key, such as `status_code`, or any other return type is a 500 `invalid-verb-response`. Header
-names match case-insensitively, and `content-type` sets the content type. A member left out keeps
+names match case-insensitively, and `content-type` sets the content type. A member left out, or None, keeps
 what earlier `response` calls set; a member returned replaces it. A refusal by one of those calls
 is final, even when the script catches it. A verb not deployed with `http=true` never has `handle`
 called, so an existing function of that name keeps working.
