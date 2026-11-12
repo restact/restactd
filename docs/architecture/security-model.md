@@ -63,6 +63,8 @@ Caller-, guest- and deployer-chosen values are escaped before they reach a log l
 
 PostgreSQL connections require TLS by default. Weaker modes are refused unless you set the explicit plaintext opt-out, which is intended for loopback development. A durable data directory that cannot be opened stops the server rather than silently falling back to memory.
 
+The compile cache is bounded while the host runs, so a flood of uploads cannot fill its disk.
+
 ## Trusted computing base
 
 These components must be correct for the guarantees above to hold:

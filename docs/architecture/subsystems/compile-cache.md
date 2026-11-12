@@ -6,10 +6,12 @@ sources:
   - path: host/src/compile_child.rs
   - path: host/src/compile_cache/sched.rs
   - path: host/src/compile_cache/charge.rs
+  - path: host/src/compile_cache/bound.rs
   - path: host/cwasm/src/lib.rs
   - path: host/src/wasm_exec/lifecycle.rs
   - path: host/src/boot.rs
   - path: spec/decisions/0119-verified-compile-cache.md
+  - path: spec/decisions/0172-runtime-bound-on-the-disk-compile-cache.md
 ---
 
 # Compile cache and the compile child
@@ -42,3 +44,16 @@ the compile's blocking thread holds until the child is reaped and the hand-off d
 frees it only when nothing of its compile is left. Waiting is bounded by the request deadline minus the CPU
 limit. One holder-counted charge per deploy arms when work starts and debits once, on a blocking thread, when
 its last holder lets go. The boot also refuses `RESTACT_ISOLATION=process` with the cache off.
+
+**The bound.** Every writer, whether the server, an isolation worker or another host on the root, keeps the
+fingerprint directory under `RESTACT_COMPILE_CACHE_MAX_BYTES` through `compile_cache/bound.rs` (ADR-0172). The directory
+holds a `bound` file, which is the lock and a 16-byte running total, and an `inflight/` directory for files being
+written. A write reserves its length under the lock, writes the bytes with no lock held and settles under the lock
+again; `CompileCache::store` is the only path to it. A file counts at its length rounded up to 4 KiB and at least
+1/16,384 of the cap, so a full directory holds at most 16,384 entries and a pass has a fixed bound. When a reservation
+would pass the cap, its writer runs a pass: it rescans, deletes dead in-flight files, and deletes the least recently used
+entries (by modification time, refreshed on use) down to three quarters of the cap. The runners, which the executor
+pins at registration and for every record that names one, are never deleted. Unpinned writes in flight are held to a
+quarter of the cap. A worker's pass stops after half a second, or sooner if its deadline is near, and skips its write. The
+server takes a hold before the bootstrap so nothing is evicted while the runners register, and the boot pass then
+rescans the directory. A write that cannot be made is skipped and the call uses the component it compiled.
