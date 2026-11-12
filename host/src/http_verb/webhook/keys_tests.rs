@@ -378,6 +378,41 @@ async fn a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call()
     assert_eq!(be.resolves(), 1, "no call");
 }
 
+async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad: impl Fn(&TestBackend)) {
+    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
+    let old = cache.lookup(A, "r").await.expect("resolved");
+    clk.advance(ms(5_001));
+    make_bad(&be);
+    let first = cache.refresh(A, "r", old.resolved_at).await;
+    assert!(matches!(first, RefreshOutcome::Mismatch), "got {first:?}");
+    assert_eq!(first.audit_reason(), Some("mismatch"));
+    assert_eq!(be.resolves(), 2, "the failed attempt reached the backend once");
+    clk.advance(ms(4_999));
+    let flood = cache.refresh(A, "r", old.resolved_at).await;
+    assert!(matches!(flood, RefreshOutcome::Mismatch), "got {flood:?}");
+    assert_eq!(be.resolves(), 2, "a refresh inside 5 s of the failed attempt makes no call");
+    assert_eq!(bytes(&cache.lookup(A, "r").await.expect("still cached")), b"old-key-0123456789ab", "the cached key serves out its 30 s");
+    assert_eq!(be.resolves(), 2);
+    clk.advance(2 * MS);
+    be.heal("r");
+    be.set("r", b"rotated-key-0123456789");
+    match cache.refresh(A, "r", old.resolved_at).await {
+        RefreshOutcome::Refreshed(k) => assert_eq!(bytes(&k), b"rotated-key-0123456789"),
+        other => panic!("a refresh past the window resolves again, got {other:?}"),
+    }
+    assert_eq!(be.resolves(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window() {
+    failed_refresh_is_a_mismatch_and_spends_the_five_second_window(|be| be.fail("r")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window() {
+    failed_refresh_is_a_mismatch_and_spends_the_five_second_window(|be| be.remove("r")).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call() {
     let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
