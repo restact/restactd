@@ -362,6 +362,8 @@ struct RigOpts {
     panic_after_spawn: Option<Arc<AtomicBool>>,
     spawn_errno: Option<i32>,
     js: bool,
+    store: Option<Arc<dyn crate::store::Store>>,
+    operator: bool,
 }
 
 impl Default for RigOpts {
@@ -381,6 +383,8 @@ impl Default for RigOpts {
             panic_after_spawn: None,
             spawn_errno: None,
             js: false,
+            store: None,
+            operator: false,
         }
     }
 }
@@ -394,7 +398,7 @@ fn cache_cfg(dir: &Path) -> CompileCacheConfig {
 }
 
 fn exec_for(dir: &Path, o: &RigOpts, count_limit: Option<usize>) -> WasmtimeExecutor {
-    let store = Arc::new(MemStore::new());
+    let store: Arc<dyn crate::store::Store> = o.store.clone().unwrap_or_else(|| Arc::new(MemStore::new()));
     let cfg = o.cache.then(|| cache_cfg(dir));
     let mut exec = WasmtimeExecutor::new_with_compile_cache(store, cfg).expect("executor");
     let child = ChildConfig::new((o.exe)(dir)).memory_mb(o.memory_mb).cpu_seconds(o.cpu_seconds).deadline(Duration::from_secs(120));
@@ -435,6 +439,9 @@ fn rig(mut o: RigOpts) -> Rig {
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(256));
+    if o.operator {
+        st.reset_policy = Some(vec![crate::policy::Subject::Sub("ops".to_string())]);
+    }
     Rig { st: Arc::new(st), dir, sched }
 }
 
@@ -1004,4 +1011,501 @@ fn t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache
     let root = dir.path().join("cc").to_string_lossy().into_owned();
     let on = CompileCacheConfig::resolve(lookup(&[("RESTACT_ISOLATION", "process"), ("RESTACT_COMPILE_CACHE_DIR", root.as_str())]));
     assert!(on.expect("not fatal").is_some());
+}
+
+// ======================================================================= verb-property writes (U17, U20)
+//
+// Code replace, rollback and a policy write on a Wasm verb resolve their compile the way a deploy does
+// (ADR-0164 D4): a plan hop with no permit and no lock, the compile through the scheduler under the
+// caller's key and the request deadline, then the permit and the locked commit. Every cell below drives the
+// real router. They need no API beyond the seams above; each fails today because the write compiles
+// inside its permit (or under its locks) and never through the scheduler.
+
+/// The real child behind a spawn counter that counts each spawn; with `<dir>/SLOW` present it runs until killed.
+/// The child checks its parent pid, so the wrapper must `exec` it.
+fn probe_exe(dir: &Path) -> PathBuf {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
+    let exe = dir.join("probe.sh");
+    let d = dir.display();
+    script(
+        &exe,
+        &format!(
+            "#!/bin/sh\necho s >> {d}/COUNT\nif [ -e {d}/SLOW ]; then echo $$ >> {d}/PIDS; exec sleep 30; fi\nexec {r}\n",
+            r = real.display()
+        ),
+    );
+    exe
+}
+
+fn spawns(r: &Rig) -> usize {
+    read_lines(&r.dir.path().join("COUNT"))
+}
+
+fn vname() -> String {
+    format!("t1c{}:run", uniq("v").replace('-', ""))
+}
+
+async fn call(st: &Arc<AppState>, who: &str, method: &str, uri: &str, ct: &str, body: Vec<u8>, deadline: Option<Duration>) -> Reply {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
+        .body(Body::from(body))
+        .unwrap();
+    if let Some(d) = deadline {
+        req.extensions_mut().insert(RequestDeadline(Instant::now() + d));
+    }
+    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("response");
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
+}
+
+const POLICY_BODY: &str = r#"{"write":["owner"]}"#;
+
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    Code,
+    Rollback,
+    Policy,
+}
+
+impl Write {
+    const ALL: [Write; 3] = [Write::Code, Write::Rollback, Write::Policy];
+}
+
+/// `alice` owns `verb` with `a` as an earlier version and `b` live, so a rollback to `a` is possible.
+async fn verb_with_history(r: &Rig, verb: &str, a: usize, b: usize) {
+    let first = deploy_at(&r.st, "alice", verb, &wat_unique(a), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let second = call(&r.st, "alice", "PUT", &format!("/v1/{verb}/code"), "application/wasm", wat_unique(b), Some(Duration::from_secs(60))).await;
+    assert!(second.status.is_success(), "setup replace: {} {}", second.status, second.text);
+}
+
+/// The write itself: code replace uploads `wat_unique(fresh)`, a rollback names version `a`, a policy write sends a body.
+async fn write(st: &Arc<AppState>, who: &str, w: Write, verb: &str, a: usize, fresh: usize, deadline: Option<Duration>) -> Reply {
+    match w {
+        Write::Code => call(st, who, "PUT", &format!("/v1/{verb}/code"), "application/wasm", wat_unique(fresh), deadline).await,
+        Write::Rollback => {
+            let sha = crate::store::sha256_hex(&wat_unique(a));
+            call(st, who, "POST", &format!("/v1/{verb}/rollback"), "application/json", format!(r#"{{"sha256":"{sha}"}}"#).into_bytes(), deadline).await
+        }
+        Write::Policy => call(st, who, "PUT", &format!("/v1/{verb}/policy"), "application/json", POLICY_BODY.as_bytes().to_vec(), deadline).await,
+    }
+}
+
+/// Whether the verb's critical section is free right now (the key a write takes under its locks).
+async fn verb_key_free(st: &Arc<AppState>, verb: &str) -> bool {
+    let (st, verb) = (st.clone(), verb.to_string());
+    let probe = tokio::task::spawn_blocking(move || crate::management::verb_section(&*st.coordinator, None, &[], &verb, || ()).is_ok());
+    matches!(tokio::time::timeout(Duration::from_secs(1), probe).await, Ok(Ok(true)))
+}
+
+fn fault_rig(o: RigOpts) -> (Rig, Arc<crate::tests::fault_store_tests::FaultStore>) {
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    (rig(RigOpts { store: Some(fs.clone()), ..o }), fs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_property_write_waits_for_its_slot_holding_no_permit_no_lock_and_no_child_and_reads_no_blob() {
+    for w in Write::ALL {
+        let (r, fs) = fault_rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+        let verb = vname();
+        verb_with_history(&r, &verb, 200, 201).await;
+        let (base, blobs) = (spawns(&r), fs.blob_reads());
+        let held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
+        let (st, v) = (r.st.clone(), verb.clone());
+        let pending = tokio::spawn(async move { write(&st, "alice", w, &v, 200, 202, Some(Duration::from_secs(60))).await });
+        until(&format!("{w:?}: the write waits in the scheduler (it compiles outside its permit)"), Duration::from_secs(4), || r.sched.waiting() == 1).await;
+        assert_eq!(spawns(&r), base, "{w:?}: no child while the slot is held by another");
+        assert_eq!(r.st.wasm_limiter.available_permits(), 256, "{w:?}: a waiting write holds no wasm permit");
+        assert!(verb_key_free(&r.st, &verb).await, "{w:?}: a waiting write holds neither the verb key nor the anchor's lock");
+        assert_eq!(fs.blob_reads(), blobs, "{w:?}: the stored blob is read only once the slot is granted");
+        drop(held);
+        let reply = pending.await.unwrap();
+        assert!(reply.status.is_success(), "{w:?}: {} {}", reply.status, reply.text);
+        assert_eq!(spawns(&r), base + 1, "{w:?}: exactly one compile ran for the write");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_no_property_write_compiles_under_the_verb_key() {
+    // Another writer holds the verb key. A write whose compile ran under the lock could not start its child; one
+    // that plans first compiles beside the holder and waits for the key only to commit.
+    for w in Write::ALL {
+        let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+        let verb = vname();
+        verb_with_history(&r, &verb, 210, 211).await;
+        let base = spawns(&r);
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        let (st, v) = (r.st.clone(), verb.clone());
+        let holder = std::thread::spawn(move || {
+            crate::management::verb_section(&*st.coordinator, None, &[], &v, || {
+                in_tx.send(()).unwrap();
+                let _ = hold_rx.recv_timeout(Duration::from_secs(60));
+            })
+            .unwrap();
+        });
+        in_rx.recv_timeout(Duration::from_secs(5)).expect("the holder took the verb key");
+        let (st, v) = (r.st.clone(), verb.clone());
+        let pending = tokio::spawn(async move { write(&st, "alice", w, &v, 210, 212, Some(Duration::from_secs(60))).await });
+        until(&format!("{w:?}: the child spawned while another writer held the verb key"), Duration::from_secs(20), || spawns(&r) == base + 1).await;
+        hold_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let reply = pending.await.unwrap();
+        assert!(reply.status.is_success(), "{w:?}: {} {}", reply.status, reply.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: true, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(220), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let (base, blobs) = (spawns(&r), fs.blob_reads());
+    let _held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
+    let reply = write(&r.st, "alice", Write::Policy, &verb, 0, 0, Some(Duration::from_secs(5))).await;
+    assert!(reply.status.is_success(), "a cache hit needs no slot, so a held slot does not stop it: {} {}", reply.status, reply.text);
+    assert_eq!(r.sched.waiting(), 0, "the write never queued");
+    assert_eq!(spawns(&r), base, "no child");
+    assert_eq!(fs.blob_reads(), blobs, "the plan names the bytes by digest and the cache hit opens them: no blob read");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_registration_change_between_the_phases_reuses_the_carried_component() {
+    // The test holds every wasm permit, so the write has compiled (plan phase) and waits for its permit.
+    let r = rig(RigOpts { exe: probe_exe, cache: true, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(230), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let base = spawns(&r);
+    let all = r.st.wasm_limiter.clone().acquire_many_owned(256).await.unwrap();
+    let (st, v) = (r.st.clone(), verb.clone());
+    let pending = tokio::spawn(async move { write(&st, "alice", Write::Code, &v, 0, 231, Some(Duration::from_secs(60))).await });
+    until("the write compiled before it has a permit", Duration::from_secs(20), || spawns(&r) == base + 1).await;
+    until("its compile ended", Duration::from_secs(20), || r.sched.running() == 0).await;
+    // The registration changes (same code, new policy) while the write has no permit and no lock.
+    let mut new_policy = r.st.exec.verb_policy(&verb).expect("deployed");
+    new_policy.read = vec![crate::policy::Subject::Public];
+    r.st.exec.set_policy(&verb, new_policy, None, None).expect("verb exists").expect("the cached stored code is not recompiled");
+    drop(all);
+    let reply = pending.await.unwrap();
+    assert!(reply.status.is_success(), "the carried component is reused for the same bytes: {} {}", reply.status, reply.text);
+    assert_eq!(spawns(&r), base + 1, "no second compile: the commit reused the carried component");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_compiles_nothing_more() {
+    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let verb = vname();
+    verb_with_history(&r, &verb, 240, 241).await;
+    let sha_a = crate::store::sha256_hex(&wat_unique(240));
+    let base = spawns(&r);
+    let all = r.st.wasm_limiter.clone().acquire_many_owned(256).await.unwrap();
+    let (st, v) = (r.st.clone(), verb.clone());
+    let pending = tokio::spawn(async move { write(&st, "alice", Write::Rollback, &v, 240, 0, Some(Duration::from_secs(60))).await });
+    until("the rollback compiled before it has a permit", Duration::from_secs(20), || spawns(&r) == base + 1).await;
+    until("its compile ended", Duration::from_secs(20), || r.sched.running() == 0).await;
+    // Version A becomes the live code behind its back, so it is no longer an entry of the history.
+    r.st.exec.rollback(&verb, &sha_a, None, None, None, None, None).expect("verb exists").expect("the direct rollback");
+    let compiled = spawns(&r);
+    drop(all);
+    let reply = pending.await.unwrap();
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.text);
+    assert!(reply.text.contains("the verb changed while this write was being prepared; retry"), "the fixed detail: {}", reply.text);
+    assert!(reply.headers.contains_key(header::RETRY_AFTER), "a race 503 carries Retry-After");
+    assert_eq!(spawns(&r), compiled, "the commit spawns no child under its locks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_503() {
+    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(250), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let all = r.st.wasm_limiter.clone().acquire_many_owned(256).await.unwrap();
+    let base = spawns(&r);
+    let (st, v) = (r.st.clone(), verb.clone());
+    let pending = tokio::spawn(async move { write(&st, "alice", Write::Policy, &v, 0, 0, Some(Duration::from_secs(60))).await });
+    until("the policy write compiled before it has a permit", Duration::from_secs(20), || spawns(&r) == base + 1).await;
+    until("its compile ended", Duration::from_secs(20), || r.sched.running() == 0).await;
+    r.st.exec.replace_code(&verb, &wat_unique(251), None, None, None).expect("verb exists").expect("the direct replace");
+    let compiled = spawns(&r);
+    drop(all);
+    let reply = pending.await.unwrap();
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.text);
+    assert!(reply.text.contains("the verb changed while this write was being prepared; retry"), "the fixed detail: {}", reply.text);
+    assert_eq!(spawns(&r), compiled, "no compile under the locks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_rollback_whose_blob_is_gone_when_it_holds_the_slot_is_the_race_503_and_free() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, fuel_cap: Some(3 * 50_000_000 + 50_000_000), ..RigOpts::default() });
+    let verb = vname();
+    verb_with_history(&r, &verb, 260, 261).await; // alice: two charges
+    let sha_a = crate::store::sha256_hex(&wat_unique(260));
+    let held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
+    let (st, v) = (r.st.clone(), verb.clone());
+    let pending = tokio::spawn(async move { write(&st, "alice", Write::Rollback, &v, 260, 0, Some(Duration::from_secs(60))).await });
+    until("the rollback waits in the scheduler", Duration::from_secs(4), || r.sched.waiting() == 1).await;
+    fs.hide_blob(&sha_a);
+    drop(held);
+    let reply = pending.await.unwrap();
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "the blob is gone once the slot is granted: {}", reply.text);
+    assert!(reply.text.contains("the verb changed while this write was being prepared; retry"), "{}", reply.text);
+    // The cap was sized so that the two setup charges leave room for exactly two more: a free refusal adds none.
+    assert!(!exceeded(&r, "alice"), "no compile ran, so the refusal is not charged");
+    fs.heal();
+    for i in 0..2 {
+        let more = deploy_at(&r.st, "alice", &vname(), &wat_unique(262 + i), Some(Duration::from_secs(60))).await;
+        assert_eq!(more.status, StatusCode::CREATED, "{}", more.text);
+    }
+    assert!(exceeded(&r, "alice"), "the cap is reached by the setup and these two deploys alone, so the refused rollback cost nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once() {
+    let r = rig(RigOpts { exe: probe_exe, fuel_cap: Some(2 * 50_000_000 + 50_000_000), ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(270), Some(Duration::from_secs(60))).await; // alice: one charge
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    // Bob may not write it: refused by the gates, no compile, no charge (control: it queues nothing).
+    let base = spawns(&r);
+    let refused = write(&r.st, "bob", Write::Code, &verb, 0, 271, Some(Duration::from_secs(30))).await;
+    assert!(refused.status.is_client_error(), "{} {}", refused.status, refused.text);
+    assert_eq!((spawns(&r), r.sched.waiting()), (base, 0), "a gate refusal spawns and queues nothing");
+    // Alice's own write is refused after its compile (memory): one charge. The slot is held until the write
+    // is seen waiting in the scheduler, so a write that bypasses it fails here.
+    let held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
+    let (st, v) = (r.st.clone(), verb.clone());
+    let heavy = tokio::spawn(async move { call(&st, "alice", "PUT", &format!("/v1/{v}/code"), "application/wasm", tables(100), Some(Duration::from_secs(60))).await });
+    until("the write waits in the scheduler", Duration::from_secs(4), || r.sched.waiting() == 1).await;
+    drop(held);
+    let reply = heavy.await.unwrap();
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
+    assert!(reply.text.contains("RESTACT_COMPILE_MAX_MEMORY_MB"), "names the limit: {}", reply.text);
+    assert!(!exceeded(&r, "alice") && !exceeded(&r, "bob"), "two charges of three so far: the refused write was charged once");
+    let more = deploy_at(&r.st, "alice", &vname(), &wat_unique(272), Some(Duration::from_secs(60))).await;
+    assert_eq!(more.status, StatusCode::CREATED, "{}", more.text);
+    assert!(exceeded(&r, "alice"), "setup, the refused write and this deploy are three charges, so the refused write was charged exactly once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_dropped_code_replace_leaves_no_child_within_100ms() {
+    let r = rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(280), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    std::fs::write(r.dir.path().join("SLOW"), b"").unwrap();
+    let st = r.st.clone();
+    let v = verb.clone();
+    let put = tokio::spawn(async move { write(&st, "alice", Write::Code, &v, 0, 281, Some(Duration::from_secs(30))).await.status });
+    until("the write's child spawned", Duration::from_secs(10), || !pids(r.dir.path()).is_empty()).await;
+    let pid = pids(r.dir.path())[0];
+    let dropped = Instant::now();
+    put.abort();
+    let _ = put.await;
+    until("the child gone", Duration::from_millis(400), || gone(pid)).await;
+    assert!(dropped.elapsed() < Duration::from_millis(160), "gone within 100 ms of the drop: {:?}", dropped.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409() {
+    // Negative: the target sha is the caller's. It selects a history entry and nothing else, so another verb's
+    // cached or stored code is not reachable through it (no oracle, no compile at the caller's expense).
+    let pause = HitPause::new();
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: true, fuel_cap: Some(3 * 50_000_000), hit_pause: Some(pause.clone()), ..RigOpts::default() });
+    let (mine, other) = (vname(), vname());
+    verb_with_history(&r, &mine, 290, 291).await; // alice: two charges
+    let bobs = deploy_at(&r.st, "bob", &other, &wat_unique(292), Some(Duration::from_secs(60))).await;
+    assert_eq!(bobs.status, StatusCode::CREATED, "{}", bobs.text);
+    let (base, blobs, hits) = (spawns(&r), fs.blob_reads(), pause.entered());
+    let foreign = crate::store::sha256_hex(&wat_unique(292));
+    let reply = call(&r.st, "alice", "POST", &format!("/v1/{mine}/rollback"), "application/json", format!(r#"{{"sha256":"{foreign}"}}"#).into_bytes(), Some(Duration::from_secs(30))).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "today's conflict, with no signal about the other verb's code: {}", reply.text);
+    assert_eq!(spawns(&r), base, "spawns nothing");
+    assert_eq!(fs.blob_reads(), blobs, "reads no blob");
+    assert_eq!(pause.entered(), hits, "opens no cache entry, though the foreign sha is cached");
+    assert_eq!(r.sched.waiting(), 0);
+    assert!(!exceeded(&r, "alice"), "not charged: two setup charges of a cap of three");
+    let sentinel = deploy_at(&r.st, "alice", &vname(), &wat_unique(293), Some(Duration::from_secs(60))).await;
+    assert_eq!(sentinel.status, StatusCode::CREATED, "{}", sentinel.text);
+    assert!(exceeded(&r, "alice"), "the sentinel deploy is the third charge: the refused rollback cost nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker() {
+    let pause = HitPause::new();
+    let r = rig(RigOpts { exe: probe_exe, cache: true, hit_pause: Some(pause.clone()), ..RigOpts::default() });
+    let mut verbs = Vec::new();
+    for _ in 0..4 {
+        let v = vname();
+        let d = deploy_at(&r.st, "alice", &v, &wat_unique(300), Some(Duration::from_secs(60))).await;
+        assert_eq!(d.status, StatusCode::CREATED, "{}", d.text);
+        verbs.push(v);
+    }
+    pause.hold();
+    let before = pause.entered();
+    let mut writes = Vec::new();
+    for v in verbs {
+        let st = r.st.clone();
+        writes.push(tokio::spawn(async move { write(&st, "alice", Write::Policy, &v, 0, 0, Some(Duration::from_secs(60))).await.status }));
+    }
+    until("all four policy writes' cache hits are parked in the plan hop", Duration::from_secs(10), || pause.entered() >= before + 4).await;
+    let start = Instant::now();
+    tokio::spawn(async {}).await.unwrap();
+    assert!(start.elapsed() < Duration::from_millis(100), "a ping on the same runtime finishes while the hits are parked: {:?}", start.elapsed());
+    pause.release();
+    for w in writes {
+        assert!(w.await.unwrap().is_success());
+    }
+}
+
+// ============================================================================ the operator reset (U19)
+//
+// The reset takes one priority lease after its quiesce and before its wipe, waits at most one wall backstop
+// for it (`2 x CPU limit + 1 s`), answers 503 having changed nothing when it gets none, and holds the lease
+// across the whole reseed so no deploy takes the slot between two built-ins (ADR-0164 D4, ADR-0047).
+
+fn reset_rig(o: RigOpts) -> (Rig, Arc<crate::tests::fault_store_tests::FaultStore>) {
+    fault_rig(RigOpts { operator: true, ..o })
+}
+
+async fn reset(st: &Arc<AppState>) -> Reply {
+    call(st, "ops", "POST", "/admin/reset", "application/json", Vec::new(), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_the_lease_is_granted_after_the_quiesce_and_before_the_wipe() {
+    let (r, fs) = reset_rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let (running, permits) = (Arc::new(AtomicUsize::new(99)), Arc::new(AtomicUsize::new(99)));
+    {
+        let (s, l, run, perm) = (r.sched.clone(), r.st.wasm_limiter.clone(), running.clone(), permits.clone());
+        fs.before_next_wipe(Box::new(move || {
+            run.store(s.running(), Ordering::SeqCst);
+            perm.store(l.available_permits(), Ordering::SeqCst);
+        }));
+    }
+    let reply = reset(&r.st).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(running.load(Ordering::SeqCst), 1, "a compile lease is already held when the first wipe call is made");
+    assert_eq!(permits.load(Ordering::SeqCst), 0, "the quiesce permits are held across the wipe");
+    assert_eq!(r.sched.running(), 0, "the lease is released when the reseed returns");
+    assert_eq!(r.st.wasm_limiter.available_permits(), 256, "and so are the permits");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deploy_queued_earlier() {
+    let (r, fs) = reset_rig(RigOpts { exe: probe_exe, ..RigOpts::default() });
+    let dir = r.dir.path().to_path_buf();
+    let (wiped, spawns_at_wipe) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(99)));
+    {
+        let (w, n, d) = (wiped.clone(), spawns_at_wipe.clone(), dir.clone());
+        fs.before_next_wipe(Box::new(move || {
+            w.store(true, Ordering::SeqCst);
+            n.store(read_lines(&d.join("COUNT")), Ordering::SeqCst);
+        }));
+    }
+    let held = r.sched.acquire("sub:erin", None).await.expect("a free slot");
+    let (st, cverb) = (r.st.clone(), vname());
+    let cv = cverb.clone();
+    let carol = tokio::spawn(async move { deploy_at(&st, "carol", &cv, &wat_unique(310), Some(Duration::from_secs(120))).await });
+    until("carol's deploy queued first", Duration::from_secs(5), || r.sched.waiting() == 1).await;
+    let st = r.st.clone();
+    let ops = tokio::spawn(async move { reset(&st).await });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!wiped.load(Ordering::SeqCst), "the reset has not wiped while another compile holds the slot");
+    assert!(!ops.is_finished(), "the reset waits for that compile");
+    assert_eq!(r.st.wasm_limiter.available_permits(), 0, "the quiesce permits are held from before the lease wait");
+    drop(held);
+    let reply = ops.await.unwrap();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(spawns_at_wipe.load(Ordering::SeqCst), 0, "the reset was served before carol, who queued earlier: no child had spawned at the wipe");
+    let deployed = carol.await.unwrap();
+    assert_eq!(deployed.status, StatusCode::CREATED, "carol's deploy runs after the reseed: {}", deployed.text);
+    assert!(r.st.exec.verb_info(&cverb).is_some(), "and its verb survives the wipe it came after");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing() {
+    // A 1 s CPU limit makes the backstop 3 s.
+    let (r, fs) = reset_rig(RigOpts { exe: probe_exe, cpu_seconds: 1, ..RigOpts::default() });
+    let (verb, obj, blob) = (vname(), format!("t1cobj{}", uniq("o").replace('-', "")), format!("t1cblob{}", uniq("b").replace('-', "")));
+    let d = deploy_at(&r.st, "alice", &verb, &wat_unique(320), Some(Duration::from_secs(60))).await;
+    assert_eq!(d.status, StatusCode::CREATED, "{}", d.text);
+    let put = call(&r.st, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"v"}"#.to_vec(), None).await;
+    assert!(put.status.is_success(), "{} {}", put.status, put.text);
+    let bytes = b"\x00\x01not json\xff".to_vec();
+    let put = call(&r.st, "alice", "PUT", &format!("/v1/{blob}"), "application/octet-stream", bytes.clone(), None).await;
+    assert!(put.status.is_success(), "{} {}", put.status, put.text);
+    let wiped = Arc::new(AtomicBool::new(false));
+    {
+        let w = wiped.clone();
+        fs.before_next_wipe(Box::new(move || w.store(true, Ordering::SeqCst)));
+    }
+    let base = spawns(&r);
+    let held = r.sched.acquire("sub:erin", None).await.expect("a free slot");
+    let start = Instant::now();
+    let reply = reset(&r.st).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "no slot within the backstop: {}", reply.text);
+    assert!(start.elapsed() >= Duration::from_millis(2500), "it waited about one backstop first: {:?}", start.elapsed());
+    assert!(reply.text.contains("the host is busy compiling; the reset changed nothing; run it again"), "D6's detail: {}", reply.text);
+    assert!(reply.headers.contains_key(header::RETRY_AFTER), "carries Retry-After");
+    assert!(!wiped.load(Ordering::SeqCst), "no wipe call was made");
+    assert_eq!(spawns(&r), base, "nothing was spawned");
+    assert!(r.st.exec.verb_info(&verb).is_some(), "the verb is still there");
+    let got = call(&r.st, "alice", "GET", &format!("/v1/{obj}"), "application/json", Vec::new(), None).await;
+    assert!(got.status.is_success() && got.text.contains("\"v\""), "the object is still there: {} {}", got.status, got.text);
+    let got = call(&r.st, "alice", "GET", &format!("/v1/{blob}"), "application/json", Vec::new(), None).await;
+    assert!(got.status.is_success() && got.text.as_bytes() != b"" , "the blob is still there: {}", got.status);
+    assert_eq!(r.st.wasm_limiter.available_permits(), 256, "the quiesce permits were released");
+    drop(held);
+    let again = reset(&r.st).await;
+    assert_eq!(again.status, StatusCode::OK, "the admin lock was released too (not 409), and a free slot lets the reset run: {}", again.text);
+    assert!(wiped.load(Ordering::SeqCst), "now it wipes");
+}
+
+static RUNNER_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let (js, py) = (root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), root.join("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"));
+    if !js.exists() || !py.exists() {
+        eprintln!("SKIP: the runners are not built");
+        return;
+    }
+    let _env = RUNNER_ENV.lock().await;
+    std::env::set_var("RESTACT_JS_RUNNER_WASM", &js);
+    std::env::set_var("RESTACT_PY_RUNNER_WASM", &py);
+    std::env::remove_var("RESTACT_EXAMPLES");
+    // Neither runner is registered: both are cold, so the reseed compiles both through the child. The CPU limit
+    // is generous (a debug build compiles a runner slowly), and a site that asked the scheduler for its own turn
+    // would wait behind the reset's lease and fail busy.
+    let (r, _fs) = reset_rig(RigOpts { exe: probe_exe, cpu_seconds: 120, memory_mb: 1024, ..RigOpts::default() });
+    let st = r.st.clone();
+    let ops = tokio::spawn(async move {
+        let reply = reset(&st).await;
+        (reply, std::time::SystemTime::now())
+    });
+    until("the reseed's first compile spawned", Duration::from_secs(60), || spawns(&r) >= 1).await;
+    let (st, cverb) = (r.st.clone(), vname());
+    let carol = tokio::spawn(async move {
+        let reply = deploy_at(&st, "carol", &cverb, &wat_unique(330), Some(Duration::from_secs(600))).await;
+        (reply, std::time::SystemTime::now())
+    });
+    let (reply, done) = tokio::time::timeout(Duration::from_secs(300), ops).await.expect("the reset ends").unwrap();
+    let (deployed, carol_done) = carol.await.unwrap();
+    std::env::remove_var("RESTACT_JS_RUNNER_WASM");
+    std::env::remove_var("RESTACT_PY_RUNNER_WASM");
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(deployed.status, StatusCode::CREATED, "{}", deployed.text);
+    let langs = r.st.exec.script_languages();
+    assert!(langs.iter().any(|l| l == "text/javascript") && langs.iter().any(|l| l == "text/x-python"), "both tiers are registered again: {langs:?}");
+    assert!(spawns(&r) >= 3, "both runners and carol's deploy compiled in the child: {}", spawns(&r));
+    // A deploy that got a turn between two built-ins would finish before the reset does.
+    assert!(carol_done >= done, "carol's deploy took the slot only after the reseed released it");
 }

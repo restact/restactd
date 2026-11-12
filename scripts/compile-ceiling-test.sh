@@ -14,6 +14,11 @@
 #   deadline    a 504 at the request deadline leaves no child
 #   queue       per-principal queues, the open host's shared queue, a refused deploy answered from memory, the charge,
 #               contention being free, abandoned requests, and cache hits that never stall the host
+#   property    code replace and rollback of a Wasm verb wait for a compile slot like a deploy (the write is still pending
+#               while another principal's compile holds it, and only one child runs), a policy write on a cached verb
+#               takes no slot, and an abandoned write leaves no child
+#   reset       POST /admin/reset takes a priority slot before it wipes: it answers only after the running compile
+#               ends, never runs a compile beside it, wipes nothing while it waits, and brings the runners back
 #   charge      the charge and contention rows again on PostgreSQL, where the debit is a database write. Only
 #               RESTACT_DATABASE_URL names the database, and only this leg passes it to a host; scripts/postgres-test.sh
 #               runs the leg alone (RESTACT_COMPILE_CEILING_PG_ONLY=1) on a binary built with `--features postgres`
@@ -26,6 +31,9 @@ set -u
 # Only the PostgreSQL leg may reach the database: every other host runs on its own store.
 PG_URL="${RESTACT_DATABASE_URL:-}"; unset RESTACT_DATABASE_URL
 PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
+# RESTACT_COMPILE_CEILING_ROWS="property reset" runs only the named per-backend rows (default: all of them).
+ROWS="${RESTACT_COMPILE_CEILING_ROWS:-}"
+want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; esac; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -37,6 +45,7 @@ LOG="$RUN_DIR/host.log"
 BIN="$ROOT/target/debug/restactd"
 GEN="$ROOT/scripts/fixtures/compile_ceiling_shapes.py"
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+ALT=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 SECRET="test-secret-$$-padding-to-32-bytes"
@@ -53,7 +62,7 @@ stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/
 cleanup() { local rc=$?; stop_host; [ "$rc" -ne 0 ] && [ -f "$LOG" ] && { echo "last host log lines:" >&2; tail -20 "$LOG" >&2; }; run_dir_finish 0; }
 trap cleanup EXIT
 for t in python3 curl openssl; do command -v $t >/dev/null 2>&1 || { echo "this test needs $t"; exit 2; }; done
-for f in "$DEMO" "$JS_RUNNER"; do
+for f in "$DEMO" "$ALT" "$JS_RUNNER"; do
   [ -n "$PG_ONLY" ] && break
   [ -f "$f" ] || { echo "this test needs $f; run scripts/build-examples.sh and scripts/build-js-runner.sh"; exit 2; }
 done
@@ -261,6 +270,102 @@ hit_row() {
   [ "$good" -eq "$n" ] && ok "every parked hit answered 201 once released" || bad "only $good of $n parked hits answered 201"
 }
 
+# req <method> <uri> <subject> <ctype> <file|-> [max-time]: one request with a bearer; prints "<status> <seconds>", body to $RUN_DIR/r.body.
+req() {
+  local m="$1" u="$2" who="$3" ct="$4" f="$5" mt="${6:-60}" data=()
+  [ "$f" != - ] && data=(--data-binary "@$f")
+  curl -gs -o "$RUN_DIR/r.body" -w '%{http_code} %{time_total}' --max-time "$mt" -X "$m" -H "Authorization: Bearer $(mint "$who")" -H "Content-Type: $ct" "${data[@]}" "$B$u"
+}
+# hold_slot <seed> <subject>: another principal's slow compile takes the one slot; sets SLOWPID to its curl.
+hold_slot() {
+  ( dep "$(shape live_16k_64k "$1")" "hold$1:run" "$2" 60 >/dev/null 2>&1 ) &
+  SLOWPID=$!
+  local t=0; while [ "$(children)" -lt 1 ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
+  [ "$(children)" -ge 1 ]
+}
+release_slot() { pkill -P "$SLOWPID" curl 2>/dev/null; wait "$SLOWPID" 2>/dev/null; no_child_within 15 || bad "a compile child outlived its request"; }
+is2xx() { case "$1" in 2??) return 0;; *) return 1;; esac; }
+# pending_for <seconds> <pid>: still running after that long
+pending_for() { sleep "$1"; kill -0 "$2" 2>/dev/null; }
+
+# ------------------------------------------------------------------------------------- property writes
+property_rows() {
+  say "property${ISO:+ (isolation)}: code replace, rollback and a policy write compile like a deploy"
+  AUTH=1; local r wp
+  start_host pw RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=60000 || { bad "property host did not boot"; return; }
+  r=$(dep "$DEMO" pw:run alice); [ "$(st "$r")" = 201 ] || { bad "setup deploy: $r $(body pw:run)"; return; }
+  r=$(req PUT /v1/pw:run/code alice application/wasm "$ALT"); case "${r%% *}" in 2??) ;; *) bad "setup replace: $r $(cat "$RUN_DIR/r.body")"; return;; esac
+  local old; old=$(sha256sum "$ALT" | cut -d' ' -f1)
+
+  # A cache hit is never queued, so the entries the setup wrote go first: each write below is a miss.
+  find "$CACHE" -name '*.cwasm' -delete
+  # Code replace behind another principal's compile: it queues for the slot instead of compiling in the host.
+  hold_slot 201 xavier && ok "xavier's slow compile holds the slot" || { bad "no compile child appeared"; return; }
+  ( req PUT /v1/pw:run/code alice application/wasm "$DEMO" 50 >"$RUN_DIR/pw.code" ) & wp=$!
+  pending_for 3 "$wp" && ok "code replace is still waiting 3 s in, behind the held slot" || bad "code replace finished while another principal's compile held the slot: $(cat "$RUN_DIR/pw.code")"
+  [ "$(children)" -le 1 ] && ok "only xavier's child is running: the write started none of its own" || bad "$(children) compile children while one holds the slot"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$B/healthz")" = 200 ] && ok "the host answers while the write waits" || bad "/healthz did not answer while the write waited"
+  release_slot
+  wait "$wp" 2>/dev/null
+  is2xx "$(st "$(cat "$RUN_DIR/pw.code")")" && ok "once the slot frees the code replace succeeds" || bad "code replace after the slot freed: $(cat "$RUN_DIR/pw.code")"
+
+  # Rollback to the earlier version (the alternate verb), which the live demo replaced.
+  find "$CACHE" -name '*.cwasm' -delete
+  hold_slot 202 xavier && ok "the slot is held again" || { bad "no compile child appeared"; return; }
+  ( curl -gs -o "$RUN_DIR/r.body" -w '%{http_code} %{time_total}' --max-time 50 -X POST -H "Authorization: Bearer $(mint alice)" -H 'Content-Type: application/json' \
+      --data "{\"sha256\":\"$old\"}" "$B/v1/pw:run/rollback" >"$RUN_DIR/pw.rb" ) & wp=$!
+  pending_for 3 "$wp" && ok "rollback is still waiting 3 s in, behind the held slot" || bad "rollback finished while another principal's compile held the slot: $(cat "$RUN_DIR/pw.rb")"
+  release_slot
+  wait "$wp" 2>/dev/null
+  is2xx "$(st "$(cat "$RUN_DIR/pw.rb")")" && ok "once the slot frees the rollback succeeds" || bad "rollback after the slot freed: $(cat "$RUN_DIR/pw.rb")"
+
+  # A policy write on a verb whose code is cached needs no slot.
+  hold_slot 203 xavier && ok "the slot is held for the policy write" || { bad "no compile child appeared"; return; }
+  printf '%s' '{"write":["owner"]}' >"$RUN_DIR/pol.json"
+  r=$(req PUT /v1/pw:run/policy alice application/json "$RUN_DIR/pol.json" 5)
+  is2xx "${r%% *}" && ok "a policy write on cached code succeeds beside a held slot" || bad "policy write beside a held slot: $r $(cat "$RUN_DIR/r.body")"
+  release_slot
+
+  # Another principal may not replace the code: refused before any compile, no child.
+  r=$(req PUT /v1/pw:run/code mallory application/wasm "$ALT" 10)
+  case "${r%% *}" in 401|403|404) ok "mallory's code replace is refused (${r%% *})"; no_child_within 1 && ok "and it started no compile child" || bad "a refused write started a child";; *) bad "mallory's code replace answered $r";; esac
+
+  # Abandoned writes: each client gives up after a second.
+  sample_children "$RUN_DIR/peakw"
+  local i
+  for i in $(seq 1 6); do req PUT /v1/pw:run/code alice application/wasm "$(shape live_16k_64k $((210+i)))" 1 >/dev/null 2>&1; done
+  sleep 1
+  local left; left=$(children); stop_sampler "$RUN_DIR/peakw"
+  [ "$(cat "$RUN_DIR/peakw" 2>/dev/null || echo 0)" -ge 1 ] && ok "the abandoned writes compiled in the child" || bad "no compile child ever ran for a code replace: it compiles in the host"
+  [ "$(cat "$RUN_DIR/peakw" 2>/dev/null || echo 99)" -le 1 ] && ok "6 abandoned code replaces never ran more than 1 compile child" || bad "peak compile children: $(cat "$RUN_DIR/peakw")"
+  [ "$left" -eq 0 ] && ok "no compile child 1 s after the last abandoned write" || bad "$left compile children outlived the abandoned writes"
+  no_core "abandoned writes"
+}
+
+# ----------------------------------------------------------------------------------------- the reset
+reset_rows() {
+  say "reset${ISO:+ (isolation)}: the reset takes a priority slot before it wipes"
+  AUTH=1; local r rp
+  start_host rs RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_MAX_MEMORY_MB=384 RESTACT_COMPILE_CPU_SECONDS=10 RESTACT_REQUEST_TIMEOUT_MS=60000 || { bad "reset host did not boot"; return; }
+  r=$(dep "$DEMO" rs:run alice); [ "$(st "$r")" = 201 ] || { bad "setup deploy: $r"; return; }
+  hold_slot 221 xavier && ok "xavier's slow compile holds the slot" || { bad "no compile child appeared"; return; }
+  sample_children "$RUN_DIR/peakr"
+  ( req POST /admin/reset ops application/json - 55 >"$RUN_DIR/rs.out" ) & rp=$!
+  pending_for 3 "$rp" && ok "the reset is still waiting 3 s in, behind the running compile" || bad "the reset answered while a compile held the slot: $(cat "$RUN_DIR/rs.out")"
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(mint alice)" "$B/v1/rs:run")" != 404 ] && ok "nothing was wiped while the reset waits: the verb is still there" || bad "the verb was wiped before the reset had its slot"
+  release_slot
+  wait "$rp" 2>/dev/null
+  stop_sampler "$RUN_DIR/peakr"
+  [ "$(st "$(cat "$RUN_DIR/rs.out")")" = 200 ] && ok "the reset succeeds once it has had its turn" || bad "reset after the slot freed: $(cat "$RUN_DIR/rs.out")"
+  [ "$(cat "$RUN_DIR/peakr" 2>/dev/null || echo 99)" -le 1 ] && ok "no compile ran beside the running one: the reseed ran under the lease" || bad "peak compile children during the reset: $(cat "$RUN_DIR/peakr")"
+  [ "$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(mint alice)" "$B/v1/rs:run")" = 404 ] && ok "after the reset the deployed verb is gone" || bad "the deployed verb survived the reset"
+  curl -s "$B/.well-known/restact" | grep -q 'text/javascript' && ok "the JS runner is registered again after the reseed" || bad "the JS runner did not come back after the reset"
+  r=$(curl -gs -o /dev/null -w '%{http_code}' -H 'Content-Type: text/javascript' -H "Authorization: Bearer $(mint alice)" --data-binary 'function invoke(i){return "x"}' "$B/v1/modules?verb=rs2:run&kind=action&lang=text/javascript")
+  [ "$r" = 201 ] && ok "a JS verb deploys after the reset" || bad "a JS verb did not deploy after the reset: $r"
+  no_child_within 5 && ok "no compile child left" || bad "a compile child outlived the reset"
+  no_core "reset"
+}
+
 # ------------------------------------------------------------------------------ the charge and R2
 charge_rows() {
   say "charge${ISO:+ (isolation)}${PGLEG:+ (PostgreSQL)}: refusals are charged, contention is free"
@@ -364,16 +469,17 @@ isolation_row() {
 
 if [ -z "$PG_ONLY" ]; then
   for ISO in "" process; do
-    host_a; hit_row
-    host_b
-    deadline_row
-    queue_rows
-    charge_rows
-    core_rows
+    want host_a && { host_a; hit_row; }
+    want host_b && host_b
+    want deadline && deadline_row
+    want queue && queue_rows
+    want property && property_rows
+    want reset && reset_rows
+    want charge && charge_rows
+    want core && core_rows
   done
   ISO=
-  probe_rows
-  isolation_row
+  [ -z "$ROWS" ] && { probe_rows; isolation_row; }
 fi
 if [ -n "$PG_URL" ]; then
   PGLEG=1; PSUF="pg$$"; ISO=; charge_rows; PGLEG=; PSUF=
