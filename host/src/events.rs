@@ -321,8 +321,8 @@ pub fn check_event_data_len(data: &str) -> Result<(), String> {
 
 /// What an empty topic entry costs: the struct, its map slot, its name held three times and the queue bookkeeping. Measured at about 1 KB of RSS per topic (100k one-event topics).
 const TOPIC_BASE_BYTES: usize = 1024;
-/// One slot of a broadcast channel: a weak reference plus the channel's per-slot lock and counters. It is
-/// sized as an `Event` so the figure stays an upper bound if a slot ever holds one (ADR-0169).
+/// One slot of a broadcast channel: the slot itself, and the shared allocation its weak reference keeps alive
+/// (the `Event` struct and the `Arc`'s counts) until every receiver has read it or it is overwritten (ADR-0169).
 const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 72;
 
 /// What the shared allocation, the window entry and the strings' allocation headers cost beyond the ring's
@@ -330,10 +330,10 @@ const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 72;
 const LIVE_ALLOC_BYTES: usize = 256;
 
 /// What the live window charges an event (ADR-0169): the ring's measure, the allocation, and for an
-/// `onDelete` sixteen times its encoded read set (an atom encodes to at least 12 bytes and holds at most
+/// event that carries a read set sixteen times its encoding (an atom encodes to at least 12 bytes and holds at most
 /// about 160 bytes of heap, and the memoized encoding adds its own length).
 pub(crate) fn live_measure(ev: &Event) -> usize {
-    let set = ev.pre_delete_read.as_ref().filter(|_| ev.name == "onDelete").map_or(0, |p| 16 * p.encode().len());
+    let set = ev.pre_delete_read.as_ref().map_or(0, |p| 16 * p.encode().len().max(8));
     event_bytes(ev) + LIVE_ALLOC_BYTES + set
 }
 
@@ -488,6 +488,10 @@ impl Rings {
             if let Some((_, m)) = self.window.pop_front() {
                 self.window_bytes -= m;
             }
+        }
+        // A flood of small events grows the queue; give the capacity back once the window holds few.
+        if self.window.capacity() > 4 * self.window.len() + 1024 {
+            self.window.shrink_to_fit();
         }
         arc
     }
@@ -1231,8 +1235,8 @@ impl EventBus {
         self.tap.subscribe()
     }
 
-    /// The live window's size: the larger of the two byte budgets, so one invocation's whole burst fits
-    /// (ADR-0169).
+    /// The live window's size: the larger of the two byte budgets, so at least the per-topic budget, which is
+    /// also the most one invocation may publish (ADR-0169).
     fn live_window_max(&self) -> usize {
         self.ring_max_bytes.max(self.total_max_bytes)
     }
@@ -1254,19 +1258,12 @@ impl EventBus {
         {
             let max = self.live_window_max();
             let mut rings = self.topics.lock_safe();
-            let wanted: Vec<String> = rings
-                .map
-                .iter()
-                .filter(|(_, t)| [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten().any(|tx| tx.receiver_count() > 0))
-                .map(|(n, _)| n.clone())
-                .collect();
-            for topic in wanted {
-                let held = rings.hold(gap(&topic), max);
-                if let Some(t) = rings.map.get(&topic) {
-                    for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
-                        if tx.receiver_count() > 0 {
-                            let _ = tx.send(std::sync::Arc::downgrade(&held));
-                        }
+            // A trim gap's topic is never read by a stream, so one window entry serves every channel.
+            let held = rings.hold(gap(""), max);
+            for t in rings.map.values() {
+                for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
+                    if tx.receiver_count() > 0 {
+                        let _ = tx.send(std::sync::Arc::downgrade(&held));
                     }
                 }
             }

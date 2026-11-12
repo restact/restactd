@@ -83,10 +83,8 @@ fn missed(f: &Frame) -> u64 {
 /// What both streams must show of `t`'s own events: the gap(s) first, then a contiguous run ending at the
 /// newest, as many as the window kept. Returns that count.
 fn check_tail(fs: &[Frame], gap_count: usize, last: u64) -> usize {
-    let first_ev = fs.iter().position(|f| f.name != "gap").unwrap_or(fs.len());
     let gaps: Vec<&Frame> = fs.iter().filter(|f| f.name == "gap").collect();
     assert_eq!(gaps.len(), gap_count, "gap frames: {:?}", fs.iter().map(|f| (&f.name, f.id)).collect::<Vec<_>>());
-    assert!(fs[..first_ev].iter().all(|f| f.name == "gap"), "the gaps precede the events");
     let ids: Vec<u64> = fs.iter().filter(|f| f.name == "say").filter_map(|f| f.id).collect();
     assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "the retained events are contiguous: {ids:?}");
     assert_eq!(ids.last().copied(), Some(last), "the newest event arrives");
@@ -120,9 +118,13 @@ async fn r11_a_reader_the_window_left_behind_gets_gap_frames() {
     let g = ex.iter().find(|f| f.name == "gap").expect("a gap");
     assert_eq!(g.id, None, "a gap carries no id");
     assert_eq!(missed(g), own, "the exact stream's gap counts what the window let go of t");
+    assert_eq!(ex.iter().position(|f| f.name == "gap"), Some(0), "the exact stream's gap comes before every event");
 
     let sc = frames(&read_through(&mut scoped, last).await);
     check_tail(&sc, 2, last);
+    let own_gap = sc.iter().position(|f| f.name == "gap" && missed(f) == own).expect("the exact channel's gap");
+    let first_say = sc.iter().position(|f| f.name == "say").expect("t's events");
+    assert!(own_gap < first_say, "the exact channel's gap comes before t's events on the scoped stream");
     let mut counts: Vec<u64> = sc.iter().filter(|f| f.name == "gap").map(missed).collect();
     counts.sort_unstable();
     let mut want = vec![own, PUBLISHED];

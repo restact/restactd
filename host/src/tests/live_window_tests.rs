@@ -239,3 +239,29 @@ async fn u12_an_evicted_signal_and_an_evicted_delete_are_counted_in_one_lag() {
     assert_eq!(drain(|| exact.try_recv()), vec![Got::Lag(2)], "the signal and the event are one lag of two");
     assert_eq!(drain(|| subtree.try_recv()), vec![Got::Lag(1)], "the delete is one lag of one");
 }
+
+/// U10c. tokio's own overwrite count and the expired references coalesce into one lag.
+/// Kills: a receiver that returns tokio's count as its own `Lagged` and the expired run as a second one, or
+/// drops its owed count when tokio reports one.
+#[tokio::test]
+async fn u10c_tokios_lag_and_expired_references_are_one_lag() {
+    let bus = bus();
+    let mut rx = bus.subscribe("a", 0).1;
+    let small = "x".repeat(KIB);
+    let mut last = 0;
+    for _ in 0..300 {
+        last = bus.publish("a", "say", &small).seq;
+    }
+    let got = drain(|| rx.try_recv());
+    let Some(Got::Lag(n)) = got.first() else { panic!("the first thing a lagging reader gets is a Lagged: {got:?}") };
+    let tail: Vec<u64> = got[1..]
+        .iter()
+        .map(|g| match g {
+            Got::Ev(s) => *s,
+            Got::Lag(_) => panic!("exactly one Lagged, coalesced: {got:?}"),
+        })
+        .collect();
+    assert!(*n > 44, "the lag includes tokio's 44 overwritten slots and the expired references: {n}");
+    assert_eq!(*n as usize + tail.len(), 300);
+    assert!(tail.windows(2).all(|w| w[1] == w[0] + 1) && tail.last().copied() == Some(last), "{tail:?}");
+}
