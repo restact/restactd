@@ -351,6 +351,10 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
     "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
     "OPT/LIM-03" Core "Resource Limits";
     "OPT/OBJBIND-01" Objects "Object Binding";

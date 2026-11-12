@@ -11,9 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|webhook) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook or all)"; exit 2 ;; esac
 done
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
@@ -238,7 +238,7 @@ core_minimal() {
 export RESTACT_SCHEDULE_MIN_INTERVAL_SECS="${RESTACT_SCHEDULE_MIN_INTERVAL_SECS:-2}"
 
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
-# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind, default all) picks the legs so scripts/ci/lanes.sh
+# RESTACT_CONFORMANCE_LEGS (comma list of inproc|iso|objbind|webhook, default all) picks the legs so scripts/ci/lanes.sh
 # can run them in different lanes (restact#872). Each leg is self-contained (own tokens, data dir, host).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 if leg inproc; then
@@ -276,6 +276,38 @@ if [ -n "$ALICE" ] && leg objbind; then
     env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   rm -rf "$DATA"
   unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE
+fi
+
+# Webhook verification (HTTP Verbs extension). The other legs boot no secrets mount, so the webhook checks cannot run
+# there. This leg boots one, on each backend, runs only those checks and the discovery check that lists the schemes,
+# and REQUIRES the token: a host that does not advertise `webhook-verification` fails the leg instead of skipping,
+# and so does a check that skips for want of the mount. Needs the tokens (openssl) and the http-probe fixture.
+webhook_leg() {
+  local label="$1" iso="$2" out sec data
+  say "Webhook verification ($label)"
+  data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-wh.XXXXXX")"
+  mkdir -p "$data/sec" "$data/store"; chmod 700 "$data/sec"; printf '{}' > "$data/sec/secrets.json"; chmod 600 "$data/sec/secrets.json"
+  sec="$data/sec/secrets.json"
+  start_host "webhook $label" \
+    env RESTACT_MCP=1 RESTACT_VERB_HTTP_HANDLERS=on RESTACT_WEBHOOK_VERIFICATION=on RESTACT_OBJECT_BINDING=implicit \
+    RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DATA_DIR="$data/store" ${iso:+RESTACT_ISOLATION=process} \
+    RESTACT_SECRETS_URL="file:$sec" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-whout.XXXXXX")"
+  RESTACT_CONFORMANCE_ONLY='OPT/WEBHOOK,OPT/HTTPV-DISCOVERY-SERVICE' RESTACT_CONFORMANCE_NO_SETUP=1 \
+    RESTACT_CONFORMANCE_WEBHOOK_SECRET_PATH=ws/1/secrets RESTACT_CONFORMANCE_WEBHOOK_OWNER=alice \
+    CONF_REQUIRE=webhook-verification conf >"$out" 2>&1 || echo "FAIL ($label webhook): the webhook checks failed"
+  sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+  grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
+  if [ "$(grep -cE '^ +PASS OPT/WEBHOOK-' "$out")" -ne 4 ]; then echo "FAIL ($label webhook): all four OPT/WEBHOOK-* checks must PASS (a SKIP here means the leg proves nothing)"; RC=1; fi
+  grep -E '^(fatal|error)' "$out" || true
+  rm -f "$out"
+  stop_host
+  rm -rf "$data"
+}
+if [ -n "$ALICE" ] && leg webhook; then
+  webhook_leg "in-process executor" ""
+  webhook_leg "process-isolation worker" 1
 fi
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"
