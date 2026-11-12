@@ -838,10 +838,13 @@ async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charge
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged() {
-    // One charge is 50M and the owner's own deploy took it, so the cap leaves the owner room for one more
-    // request but not for a second wrong charge.
-    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(60_000_000), cpu_seconds: 2, ..RigOpts::default() });
+    // Each of alice and bob pays one legitimate setup charge, and the cap is exactly two: one wrong charge to
+    // either of them trips it.
+    let r = rig(RigOpts { exe: counting_exe, fuel_cap: Some(2 * 50_000_000), cpu_seconds: 2, ..RigOpts::default() });
     owned_verb(&r, "t1b:own2:run").await;
+    let own = deploy_at(&r.st, "bob", "t1b:bobs:run", &wat_unique(79), Some(Duration::from_secs(60))).await;
+    assert_eq!(own.status, StatusCode::CREATED, "{}", own.text);
+    assert!(!exceeded(&r, "alice") && !exceeded(&r, "bob"), "one setup charge each is under the cap");
     let _held = r.sched.acquire("sub:carol", None).await.expect("a free slot");
     // No slot before the deadline minus the CPU limit: 503 for a writer, 403 for a non-writer.
     let writer = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(81), Some(Duration::from_millis(1500))).await;
@@ -863,6 +866,13 @@ async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_
     for w in waiting {
         w.abort();
     }
+    // Nothing was charged to alice either: her next deploy runs, and the one after it meets her cap.
+    drop(_held);
+    until("the queue is empty", Duration::from_secs(5), || r.sched.waiting() == 0).await;
+    let next = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(83), Some(Duration::from_secs(60))).await;
+    assert_eq!(next.status, StatusCode::CREATED, "alice was not charged for the refusals: {}", next.text);
+    let over = deploy_at(&r.st, "alice", "t1b:own2:run", &wat_unique(84), Some(Duration::from_secs(60))).await;
+    assert_eq!(over.status, StatusCode::TOO_MANY_REQUESTS, "{}", over.text);
 }
 
 // ------------------------------------------------- a source upload's charge (U16, the ledger cells)
