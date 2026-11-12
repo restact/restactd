@@ -254,7 +254,7 @@ fn deploy_js_query(base: &str, bearer: &str, route: &str, kind: &str, what: &str
 
 /// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
 /// auth-configured host). Returns the status.
-// restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+// restact#342: not a timing test; the 2 s default 504s on a loaded runner.
 pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
     deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000")], src)
 }
@@ -528,11 +528,14 @@ impl WorkerRun {
 pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str, input: &str) -> WorkerRun {
     use std::io::Write as _;
     let runner = super::c7a_host::require_js_runner().expect("run_worker needs the js-runner");
+    super::c7a_host::seed_stripe_key(data);
     let mut cmd = super::c7a_host::base_command(data, super::c7a_host::free_port());
     cmd.env_remove("TRACEPARENT")
         .env("RESTACT_WORKER", "1")
         .env("RESTACT_QUOTA_OBJECTS", "off")
+        .env("RESTACT_QUOTA_STORAGE_BYTES", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
+        .envs(super::c7a_host::WASI_CAP_ENV)
         .env("RESTACT_JS_RUNNER_WASM", &runner)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

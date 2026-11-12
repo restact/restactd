@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone C — durable-store persistence test (ADR-0016).
 #
 # Verifies an uploaded verb and its content-addressed module survive a host
@@ -17,7 +18,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-persist.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-persist.log"
+run_dir_init persistence
+LOG="$RUN_DIR/host.log"
 PASS=0
 FAIL=0
 HOST=
@@ -25,7 +27,7 @@ HOST=
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() {
@@ -37,11 +39,11 @@ start_host() {
 stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Building host + demo"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
-( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
+build_guest component demo || { echo "demo build failed"; exit 2; }
 
 say "First host — upload persist:echo (data dir = $DATA)"
 start_host || { echo "host did not start; see $LOG"; exit 2; }
@@ -58,6 +60,15 @@ PAGE1=$(curl -gs "$B/v1?pageSize=1")
 TOK=$(printf '%s' "$PAGE1" | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
 P1=$(printf '%s' "$PAGE1" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
 [ -n "$TOK" ] && ok "first page carries a nextPageToken" || bad "first page has no nextPageToken: $PAGE1"
+# ADR-0148 cell 18 (restact#252): object ETags are keyed by the persisted host key, so a JSON and a
+# binary object keep their tags across the restart below, and those tags are not plain hashes.
+etag_of() { curl -gs -o /dev/null -D - "$B/v1/$1" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'; }
+curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/etag/json"
+curl -gs -o /dev/null -X PUT -H 'Content-Type: image/png' --data-binary 'persist-bytes' "$B/v1/etag/bin"
+EJ0="$(etag_of etag/json)"; EB0="$(etag_of etag/bin)"
+[ -n "$EJ0" ] && [ -n "$EB0" ] && ok "JSON and binary objects carry ETags" || bad "missing ETag (json='$EJ0' bin='$EB0')"
+[ "$EJ0" != "\"$(printf '%s' '{"k":"v"}' | sha256sum | cut -d' ' -f1)\"" ] && ok "ADR-0148: the JSON tag is not sha256 of the readable map" || bad "ADR-0148: the JSON tag is sha256 of the readable map"
+[ "$EB0" != "\"$(printf '%s' 'persist-bytes' | sha256sum | cut -d' ' -f1)\"" ] && ok "ADR-0148: the binary tag is not the content hash" || bad "ADR-0148: the binary tag is the content hash"
 stop_host
 
 say "Page-token key file (ADR-0071 A4)"
@@ -83,6 +94,10 @@ PAGE2=$(curl -gs -w '\n%{http_code}' "$B/v1?pageSize=1&pageToken=$TOK")
 c2="${PAGE2##*$'\n'}"
 [ "$c2" = 200 ] && ok "a pre-restart listing token is accepted after the restart" || bad "pre-restart token refused after restart (HTTP $c2): $PAGE2"
 case "$PAGE2" in *"\"path\":\"$P1\""*) bad "the resumed page repeats $P1";; *'"path"'*) ok "and returns the next page, not the first";; *) bad "resumed page has no object: $PAGE2";; esac
+[ "$(etag_of etag/json)" = "$EJ0" ] && ok "the JSON object's tag survives the restart" || bad "JSON tag changed across the restart ($EJ0 -> $(etag_of etag/json))"
+[ "$(etag_of etag/bin)" = "$EB0" ] && ok "the binary object's tag survives the restart" || bad "binary tag changed across the restart ($EB0 -> $(etag_of etag/bin))"
+c3=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H "If-Match: $EJ0" --data '{"k":"v2"}' "$B/v1/etag/json")
+[ "$c3" = 204 ] && ok "a pre-restart If-Match is honoured after the restart" || bad "pre-restart If-Match refused after restart (HTTP $c3)"
 stop_host
 
 say "Backward-compat: a pre-PERF-C2 manifest (no \"imports\") recovers by compiling"

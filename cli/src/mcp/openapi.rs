@@ -548,7 +548,12 @@ async fn fetch_and_parse_as(
     bearer: Option<&str>,
     timeout: std::time::Duration,
 ) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = restact::host::http_client_for(Some(url), timeout)?;
+    // A request carrying the bearer follows no redirect.
+    let client = if bearer.is_some() {
+        restact::host::http_client_no_redirect(Some(url), timeout)?
+    } else {
+        restact::host::http_client_for(Some(url), timeout)?
+    };
     let mut request = client.get(url);
     if let Some(token) = bearer {
         request = request.bearer_auth(token);
@@ -1313,6 +1318,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, "https://spec.example.com/spec.yaml");
+    }
+
+    #[test]
+    fn join_under_a_prefixed_base_keeps_the_prefix_the_server_wrote_once() {
+        let resolved =
+            join_against_discovery_url("http://host.example:8080/restact", "/restact/openapi.json").unwrap();
+        assert_eq!(resolved, "http://host.example:8080/restact/openapi.json");
     }
 
     // --- M3: resolution chain (env > discovery-advertised > conventional probe > none) -

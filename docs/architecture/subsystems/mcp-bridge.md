@@ -10,6 +10,7 @@ sources:
   - path: cli/src/route.rs
   - path: cli/src/mcp/route.rs
   - path: cli/src/mcp/resources.rs
+  - path: cli/src/mcp/strict_json.rs
   - path: cli/src/mcp/forge.rs
   - path: cli/CLAUDE.md
   - path: cli/docs/mcp/SPEC-GAPS.md
@@ -36,6 +37,11 @@ object data plane (`resources.rs`); `deploy_verb`/`delete_verb` ← `PUT`/`DELET
 /v1/<obj>:<verb>/code` (`forge.rs`). Every tool that puts a route or object path into a URL goes
 through the one safe route builder: the rules in `cli/src/route.rs`, the MCP error wrappers in
 `cli/src/mcp/route.rs`.
+
+A successful host body reaches the caller byte-exact up to the cap (`RESTACT_MCP_MAX_BLOB_BYTES` on the inline object and verb paths, 25 MiB elsewhere), shaped by its media type (ADR-0153): one classifier,
+`tools::classify_body`, decides JSON, text or binary for every verb tool, `get_object` and `resources/read`.
+It parses JSON with `strict_json.rs`, which refuses a repeated member name, so a tool's text block and its
+`structuredContent` never disagree.
 
 Rules live in `cli/CLAUDE.md`: the draft wins over host behavior, unadvertised
 features are absent, config is the `RESTACT_MCP_*` environment with the selected context as the default target, and a gap in the standard is recorded in

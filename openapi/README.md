@@ -4,7 +4,7 @@ The `x-restact-*` OpenAPI 3.1 extension for describing REST:ACT ACT verbs. It le
 OpenAPI document carry the machine-readable verb declarations REST:ACT needs — kind
 (function/action), binding, capability + resource envelope, declared call graph, consistency
 requirement, and async support — aligned field-for-field with the `rest-act:plugin@0.1.0`
-WIT contract and with [`draft-byrd-restact-protocol-00`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md).
+WIT contract and with [`draft-byrd-restact-protocol-00`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md) and its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft.
 
 ## Artifacts
 
@@ -35,8 +35,8 @@ python3 openapi/scripts/validate.py        # requires pyyaml + jsonschema
   `rest-act:plugin/object` interface in `capabilities.interfaces` and targets a `plugin-object*` world.
 - **`components.x-restact-verbs`** — a map of reusable verb definitions referenced from operations.
 
-The extension also defines reusable response schemas: `asyncAccepted` (the `202` body —
-`callId`, `statusUrl`, `estimatedDurationSeconds`), `asyncOperation` (the AIP-151 pollable resource),
+The extension also defines reusable response schemas: `asyncAccepted` (the `202` body, the operation
+resource in its first state: `name`, `done`), `asyncOperation` (the AIP-151 pollable resource),
 and `problem` (RFC 9457 + `restact_code` / `restact_verb`).
 
 ## Constraints the schema enforces
@@ -50,7 +50,7 @@ teeth-tests run during development):
   empty `callGraph`;
 - an **application** verb name is AIP-136 camelCase and never a reserved data-method name; an
   **accessor** name is one of `get`/`list`/`create`/`update`/`set`/`delete` (and `get`/`list` must
-  be functions — draft §Active Properties); a **lifecycle-hook** name begins with `on`.
+  be functions — Objects draft §Active Properties); a **lifecycle-hook** name begins with `on`.
 
 Names in `capabilities.interfaces`, `properties`, and `sourceMediaType` draw on the IANA-style
 registries in [`registries/`](https://github.com/stackumi/restact/tree/main/registries/).

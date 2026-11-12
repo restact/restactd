@@ -229,7 +229,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }
@@ -819,7 +819,7 @@ fn read_src(rel: &str) -> String {
 /// nonexistent file can't be read at all). Once the implementer creates the
 /// file, the rest of this test starts exercising the actual pin: exactly one
 /// `"RESTACT_WORKER"` literal inside it, and the four PRE-EXISTING reads
-/// (`lib.rs` x2, `wasm_exec.rs` x1, `egress.rs` x1 — today's counts, verified
+/// (`lib.rs` x1, `boot.rs` x1, `wasm_exec.rs` x1, `egress.rs` x1 — today's counts, verified
 /// live in this worktree; the ADR's own line numbers have drifted since it
 /// was written, so this pins occurrence COUNTS per file, not line numbers)
 /// unchanged.
@@ -840,14 +840,17 @@ fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
     );
 
     // The four pre-existing reads, unchanged (counts verified live in this
-    // worktree before this file was written: lib.rs=2, wasm_exec.rs=1,
+    // worktree before this file was written: lib.rs=1, boot.rs=1, wasm_exec.rs=1,
     // egress.rs=1 — NOT counting process_exec.rs's unrelated
     // `cmd.env("RESTACT_WORKER", "1")` WRITE, which the brief's D1 citation
     // does not include in "reads").
+    // `run` (lib.rs) and `env_wants_cross_process_locks` (boot.rs) each read it once.
     let lib_count = read_src("src/lib.rs").matches("\"RESTACT_WORKER\"").count();
+    let boot_count = read_src("src/boot.rs").matches("\"RESTACT_WORKER\"").count();
     let wasm_exec_count = read_src("src/wasm_exec.rs").matches("\"RESTACT_WORKER\"").count();
     let egress_count = read_src("src/egress.rs").matches("\"RESTACT_WORKER\"").count();
-    assert_eq!(lib_count, 2, "lib.rs's pre-existing RESTACT_WORKER reads must stay at 2");
+    assert_eq!(lib_count, 1, "lib.rs's `run` keeps one RESTACT_WORKER read");
+    assert_eq!(boot_count, 1, "boot.rs's `env_wants_cross_process_locks` carries the other RESTACT_WORKER read");
     assert_eq!(
         wasm_exec_count, 1,
         "wasm_exec.rs's pre-existing RESTACT_WORKER read must stay at 1"

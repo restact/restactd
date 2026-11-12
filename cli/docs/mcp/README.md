@@ -76,13 +76,13 @@ otherwise:
 | Tool | What it does | Needs |
 |---|---|---|
 | `invoke_verb` | Calls any verb by its route, including one deployed after the client listed its tools. | |
-| `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`. | |
+| `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
-| `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
+| `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's descriptor, policy and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
-| `get_policy` | An object's policy. Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
+| `get_policy` | An object's policy; its response has no ETag. To edit a policy without a race: `get_object` and keep `_meta.etag`, `get_policy`, then `put_object` the new `$policy` with `if_match` set to that tag, and on a `412` start again (ADR-0148). Always listed; the bridge refuses it, sending nothing, when the server does not advertise `object-policy-read`. | |
 | `get_provenance` | Who created and last changed an object, and when. | `object-provenance` |
 | `put_blob`, `get_blob` | Upload a file as an object's binary value, or save one to a file. | `RESTACT_MCP_FILE_ROOT`, and `binary-values`; `put_blob` and `get_blob`'s `overwrite` also need `RESTACT_MCP_ALLOW_DATA_WRITES` |
 | `create_schedule`, `create_subscription`, `delete_registration` | Run a verb on a schedule or on an event, and remove either. | `RESTACT_MCP_ALLOW_REGISTRATIONS` (off by default), and `schedules` or `verb-subscriptions` |
@@ -118,7 +118,7 @@ Unset keeps the default; an empty value is an error.
 
 ### Server
 
-- `RESTACT_MCP_HOST_URL`: the server to bridge. When neither this nor `RESTACT_MCP_HOSTS` is set,
+- `RESTACT_MCP_HOST_URL`: the server to bridge; a base URL, which may carry a path prefix. When neither this nor `RESTACT_MCP_HOSTS` is set,
   the URL comes from the selected `restact` context (`--context`, `--url`), and so does the token
   unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. With
   no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.
@@ -201,8 +201,10 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
   refused.
   Unset leaves both tools out. Point it at a dedicated directory, not `$HOME`: `put_blob` reads any
   regular file under it and `get_blob` can replace one.
-- `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves. Default
-  26214400 (25 MiB).
+- `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends or `get_blob` saves, and the
+  largest success body `get_object`, `resources/read` and `invoke_verb` (or a verb's own tool)
+  return inline. A longer body is refused with an error that names this variable (an object read also
+  points at `get_blob`), and the read stops at the cap. Default 26214400 (25 MiB).
 - `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest verb source `get_verb` returns. Default 262144. A
   larger source is an error, never truncated.
 - `RESTACT_MCP_REQUEST_TIMEOUT_SECS`: the timeout for each request to the server. Default 30.
@@ -234,6 +236,16 @@ slim container image needs the `ca-certificates` package. On Linux, `SSL_CERT_FI
 verification. An `http://` server that redirects to `https://` is refused, so configure the https
 URL.
 
+### Redirects
+
+A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
+the token or a request body elsewhere. `invoke_verb` and a verb's own tool report a `302` or
+`303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
+`HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
+A `301`, `307` or `308` is a tool error naming the status and `Location`. Only requests that
+carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
+With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
+
 ## Troubleshooting
 
 The bridge writes its log and warnings to stderr, each line starting with `restact mcp:` (the
@@ -262,7 +274,8 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
   non-problem body as an `HTTP <status>` problem line. This covers every tool, including
   `deploy_verb`, `invoke_verb` and discovered-verb tools. Only a failure with no HTTP answer at all
-  (connection refused, DNS, TLS), or a discovery document that does not parse, is a protocol error.
+  (connection refused, DNS, TLS), or a discovery document that does not parse or is larger than
+  8 MiB, is a protocol error.
 
 ## Development
 
@@ -273,7 +286,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m12-listen.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m13-prefix.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 

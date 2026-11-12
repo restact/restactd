@@ -23,10 +23,11 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 8080 is undisturbed
 . ./scripts/lib/test-host.sh   # cwd is the repo root (cd above); RESTACT_TEST_PORT knob + port-scoped cleanup (restact#300)
+. ./scripts/lib/run-dir.sh
 unset RESTACT_EXAMPLES   # test-host.sh turns example content on; this suite's hosts boot without it, as before
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-checkpoint.log"
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init checkpoint; LOG="$RUN_DIR/host.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -36,7 +37,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 # start_host [extra KEY=VAL env...] — fresh data dir.
@@ -90,7 +91,7 @@ ckpt_matrix() {
     --data-binary '{"v":"before"}' "$B/v1/ck/probe"
 
   # SSE listener on the host topic (background), then checkpoint.
-  local sse="${TMPDIR:-/tmp}/ckpt-sse.$label.txt"
+  local sse="$RUN_DIR/ckpt-sse.$label.txt"
   curl -gsN -m 8 -H 'Accept: text/event-stream' -H "Authorization: Bearer $WIZ" \
     "$B/v1/@host/checkpoint" >"$sse" 2>/dev/null &
   local SSE_PID=$!
@@ -119,6 +120,8 @@ start_host || exit 1
 nbody "discovery omits admin-checkpoint when unconfigured" 'admin-checkpoint' "$B/.well-known/restact"
 code "POST /admin/checkpoint is 404 when unconfigured" 404 -X POST "$B/admin/checkpoint"
 code "OPTIONS /admin/checkpoint is 404 when unconfigured" 404 -X OPTIONS "$B/admin/checkpoint"
+code "GET /admin/checkpoint is 404 when unconfigured (route not revealed)" 404 "$B/admin/checkpoint"
+code "PUT /admin/checkpoint is 404 when unconfigured (route not revealed)" 404 -X PUT "$B/admin/checkpoint"
 
 say "(2)+(3) auth gating + lifecycle events (in-process backend)"
 start_host RESTACT_ADMIN_CHECKPOINT=role:wizard RESTACT_JWT_SECRET="$SECRET" || exit 1

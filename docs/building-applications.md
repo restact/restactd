@@ -38,7 +38,6 @@ The host is a Rust library, `restactd`, as well as the stock `restactd` binary. 
 # Cargo.toml of your platform crate
 [dependencies]
 restactd = { path = "../restactd/host" }   # or a git dep; the crate is not on crates.io
-anyhow = "1"
 ```
 
 ```rust
@@ -46,7 +45,7 @@ anyhow = "1"
 use std::sync::Arc;
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let builder = HostBuilder::new()
         .register_native_verb(
             "feed:candidates",
@@ -56,7 +55,11 @@ fn main() -> anyhow::Result<()> {
                 Ok(b"[]".to_vec())
             }),
         );
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; mapping the error keeps the exit status and prints nothing more.
+        Err(e) => e.into(),
+    }
 }
 ```
 
@@ -67,7 +70,11 @@ parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoin
 `audit ancestry` and `token mint` subcommands run to completion without starting a server, and with
 no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
 `run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
-`anyhow::Result<()>`.
+`Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
+setting, an unusable store, an interlock) or a runtime failure (a bind that fails) is logged once
+and comes back as the error, whose `exit_code()` is 1. Call `run` once per process: telemetry and the
+isolation label are process-global, so a second call after a failure keeps the first call's. Map the error with `fn main() -> ExitCode`, as above. Returning the `Result` from `main`
+would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
 Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
@@ -104,7 +111,7 @@ worker inherits them); registering based on a random seed or wall-clock is not.
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
 accessor-dispatched, run-as-caller, policy-checked, and quota'd exactly like any verb. It's just
 backed by a Rust function instead of a wasm component, and is protocol-invisible (a client cannot
-tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota.
+tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota. A native root's `limits.wall_clock_ms` bounds the verbs it composes, not its own host work.
 
 ```rust
 use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
@@ -133,13 +140,13 @@ identical capability cores so native and wasm behavior match:
 | `NativeCtx` method | What it does |
 |---|---|
 | `input()` | the request payload bytes |
-| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input` |
+| `get` / `set` / `get_at` / `set_at` | object-data capability (ACL- & scope-aware, run-as-caller); a path, property name or value holding U+0000 is `invalid-input`, and so is a `set_at` path over 1024 bytes (`get_at` returns `Ok(None)` there; `get` and `set` take no path); `get` and `get_at` return `Ok(None)` for absent or unreadable and fail `unavailable` on a store fault |
 | `get_value` / `set_value` / `get_value_at` / `set_value_at` | the same, with JSON values instead of strings |
 | `remove(name)` / `remove_at(path, name)` | remove a property, under the same authority as `set` |
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)); `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
-| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 object-too-large` |
+| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
 | `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
 | `principal()` / `invoker()` / `actor()` | the full principal; the frame's originator, set only when the spec sets `invoker_grant`; the delegation actor id, or none when no delegation applies |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
@@ -184,13 +191,27 @@ builder = builder.register_route(
 
 The handler is a synchronous `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the
 blocking pool (so it may `block_on` outbound I/O without starving the reactor); an `Err(RouteError)`
-maps to an `application/problem+json` response, so `?` works for failures.
-[`RouteContext`](../host/src/lib.rs) gives it the method, path, raw query, headers (lowercased;
-`rc.header("user-agent")`), body bytes, and a `RouteExecutor` (`rc.exec`), a narrowed
+maps to an `application/problem+json` response with the status you chose and the code `route-error`, so `?` works for failures. A body over the host's size limit never reaches the handler: it is answered `413` `payload-too-large`.
+[`RouteContext`](../host/src/custom_routes.rs) gives it the method, path, raw query, headers (lowercased;
+`rc.header("user-agent")`), body bytes, the host-verified caller (`rc.caller()`), and a
+`RouteExecutor` (`rc.exec`), a narrowed
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. `object_put_blob` refuses a content type that is not exactly one media type with
+construction. `invoke`, `object_put` and `object_put_blob` can run guest code (a verb, or a lifecycle
+hook), so each takes the request's in-flight slot and a global permit first. A request over its
+per-principal cap gets `quota` at once (answer `429` with `Retry-After: 1`); a saturated host gets
+`unavailable` after waiting up to 5 s (answer `503` with `Retry-After: 1`). The slot is billed to
+the request's own caller, not to the `&Principal` the call runs as. The quotas follow the
+`&Principal` the call runs as, under the data plane's rules and with no exemption for a route acting
+for the host. `invoke` and a JSON `object_put` count against its `RESTACT_QUOTA_CALLS`, and a JSON
+put is refused once the principal is over its fuel cap. `object_put_blob`'s stored bytes are
+held against the row owner's `RESTACT_QUOTA_STORAGE_BYTES` residency cap. To charge the request's caller, pass
+`rc.caller()`, the principal the host verified. A write that fires a lifecycle hook charges the
+hook to the hook's owner, as on the data plane. Only the in-flight-slot `quota` is retried after a
+second. A lifetime calls or fuel cap (the default when `RESTACT_QUOTA_WINDOW_SECS` is unset) and a
+storage cap do not expire, so send no `Retry-After` for them; a windowed cap resets in the number of
+seconds its `quota` message names, so send that. `object_put_blob` refuses a content type that is not exactly one media type with
 `invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
@@ -198,7 +219,7 @@ reaches the handler, and a request with no credential runs as anonymous. The hos
 gets `401`), so a route cannot accept its own bearer scheme; other schemes (`Signature`, `Basic`)
 reach the handler. Federation routes then verify their own HTTP signatures and choose the principal;
 a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/v1` would
-shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/lib.rs)
+shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/custom_routes.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory
@@ -250,14 +271,15 @@ queryable. The same primitive backs `GET /v1` object listing
 
 ### Binary / media values
 
-A property's value can be binary (an avatar, a header image, post media), stored as a
+An object can hold a binary value beside its properties (an avatar, a header image, post media), stored as a
 content-addressed blob with a tiny `$blob` reference in the attribute map, not base64 in JSON
 (features `binary-values` + `object-binary`):
 
 - Data plane: `PUT /v1/users/alice/avatar` with `Content-Type: image/png` stores the bytes; a
-  `GET` serves them back with that content type + a content-hash `ETag`. The object's representation
+  `GET` serves them back with that content type + an opaque `ETag` (not the content hash). The object's representation
   is the bytes. Internally the dedup'd blob store holds them and the object keeps a tiny
   `$blob` reference, so the per-object size cap bounds the reference, not the media.
+- A binary write fires the same hooks and events as a JSON write: `onCreate` for a new object, `onChange` otherwise, with the payload unchanged. This holds for the data plane and for `object_put_blob`.
 - Verbs: a native verb reads bytes with `ctx.get_bytes(path)`; an uploaded wasm verb with the
   additive `object.get-bytes` / `get-bytes-at` methods (SDK: `object::get_bytes()`).
 - A store fault while reading a binary value answers `503`, and a `$blob` reference whose bytes are
@@ -266,8 +288,9 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 
 Because a verb's output is already binary, the canonical pattern is a read-time transform: an
 `avatar:get` accessor that reads the stored image, transforms it by caller/time/locale, and returns
-the new bytes, with no second stored copy and no write capability needed. (Verb-persisted binary,
-`set-bytes`, and streaming are not available.)
+the new bytes, with no second stored copy and no write capability needed. (An uploaded wasm verb can also persist binary with `set-bytes` / `set-bytes-at`, see
+[Acting on object data](authoring-verbs.md#acting-on-object-data); a native verb has no binary write,
+and a custom route stores one with `rc.exec.object_put_blob`. Streaming is not available.)
 
 ### Representation negotiation
 
@@ -314,7 +337,7 @@ profile renders) is untrusted, user-uploaded verbs that run as the user and comp
 primitives.
 
 ```rust
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let b = HostBuilder::new()
         // ── platform primitives (native, composable, run-as-caller) ──────────────
         // Candidate posts for a timeline: an indexed query over the people the caller
@@ -326,7 +349,10 @@ fn main() -> anyhow::Result<()> {
         .register_route("GET",  "/.well-known/webfinger", Arc::new(webfinger))
         .register_route("GET",  "/users/{id}",            Arc::new(actor_document)) // Accept-negotiated
         .register_route("POST", "/users/{id}/inbox",      Arc::new(inbox));         // verifies HTTP sigs
-    restactd::run(b)
+    match restactd::run(b) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => e.into(),
+    }
 }
 ```
 
@@ -372,6 +398,11 @@ binary-blob cap (`RESTACT_MAX_BLOB_BYTES`). Run `RESTACT_DEMO_NATIVE=1` against 
 see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a demo custom route
 (`/.well-known/demo-webfinger`) before writing your own. These are the same registrations
 [`scripts/native-test.sh`](../scripts/native-test.sh) exercises on both backends.
+
+A feature that is not finished in a release is refused at boot when its switch is on, and the refusal
+keys on `debug_assertions`: a build without it is a release build. If your own release profile turns
+`debug-assertions` on, that build counts as a debug build and the refusal does not apply, so you
+decide for yourself which unfinished switches stay off.
 
 ## See also
 

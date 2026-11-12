@@ -10,7 +10,7 @@ exists, so every feature and bugfix starts from a failing test.
 
 ## Scope
 
-- Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules and `*_tests.rs`) and
+- Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules, and the `*_tests.rs` files under `host/src/tests/`) and
   integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_*` for the bridge.
 - Black-box suites: `scripts/spike-smoke.sh` (the fast security spine), the per-feature
   `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`.
@@ -38,6 +38,9 @@ make tests pass.
   `RESTACT_TEST_PORT` (default 8080; on pathfinder the k3d load balancer owns `:8080`, so run with
   9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
   helper's port-scoped `test_host_kill_port`.
+  Keep every per-run file (host log, captures) in `$RUN_DIR` from `scripts/lib/run-dir.sh`
+  (`run_dir_init <suite>`, then `run_dir_finish "$rc"` in the EXIT cleanup), never a fixed `/tmp` path;
+  `make check-suite-run-dirs` enforces it.
 - **Never implement production code**, even trivially. If making a test pass requires a one-line
   production change, note it in your report for the implementer instead — this is the structural
   TDD boundary the orchestrator relies on.

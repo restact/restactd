@@ -54,7 +54,8 @@ for c in $CRATES; do
   if grep -qE '(^|/)CLAUDE\.md$' "$l"; then err "$c" "package lists a CLAUDE.md"; fi
   if [ "$c" = restact ]; then
     if grep -E '(^|/)(tests|fixtures)/' "$l" | grep -vqE '^tests/fixtures/'; then err "$c" "package lists a tests/ or fixtures path other than tests/fixtures/"; fi
-  elif grep -qE '(^|/)(tests|fixtures)/' "$l"; then err "$c" "package lists a tests/ or fixtures path"; fi
+  # src/tests/*.rs are the lib's unit-test sources; any other tests/ or fixtures path is refused.
+  elif grep -vE '^src/tests/[^/]+\.rs$' "$l" | grep -qE '(^|/)(tests|fixtures)/'; then err "$c" "package lists a tests/ or fixtures path"; fi
   if [ "$c" = restactd ]; then
     grep -qxF wit/world.wit "$l" || err "$c" "package does not list wit/world.wit (bindgen! reads it)"
     grep -qxF src/pg/migrations/0001_init.sql "$l" || err "$c" "package does not list the sqlx migrations (src/pg/migrations/)"

@@ -87,7 +87,7 @@ An action may declare calls to both kinds. This is what keeps `GET` safe: a func
 
 ## One budget for the whole tree
 
-Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. Wall-clock time and memory are different: each verb instance has its own time limit and memory cap, and `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
+Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
 
 This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls it four times:
 

@@ -16,7 +16,7 @@ restactd resolves the caller in a fixed order and uses the first source that ide
 3. An HS256 bearer token signed with a shared secret, if `RESTACT_JWT_SECRET` is configured.
 4. Anonymous.
 
-A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous.
+A bearer token or identity header that fails verification is refused before any handler runs, on `/v1` and on custom routes alike: `401`, or `403` for a delegated token on a custom route. It is never served as anonymous. A token whose `aud` names `restact-delegated` is refused `401` ("delegated tokens are not accepted by this server") on every credential carrier when delegation is not live, and an OIDC token naming that audience is refused `401` always, because delegated tokens are HS256-only on this host.
 
 | Mode | Use it for |
 |---|---|
@@ -228,7 +228,7 @@ Tokens pass through the same checks as HS256 ones. A token with a damaged signat
 
 A sub-token lets you give someone, or a browser page, read access to one part of the object tree without handing over your own credential. It is signed with the HS256 secret, so it exists only on a host that has `RESTACT_JWT_SECRET` set; an OIDC-only or trusted-header host has none. Discovery lists the feature as `path-scoped-tokens`, and `RESTACT_SUB_TOKENS=off` removes the route.
 
-Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `503`.
+Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `501` `unsupported-feature`.
 
 The prefix has to be an object that exists, so create it first if it does not:
 
@@ -253,7 +253,7 @@ curl -s -X POST http://localhost:8080/v1/tokens/sub \
 | `prefix` | Required, a non-empty object path. The token covers that object and everything below it, matched on whole path segments: `notes/shared` covers `notes/shared/a` but not `notes/shared-old`. |
 | `ttl_seconds` | Optional. Defaults to 300 and is clamped to between 1 and 900. |
 
-You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and the no-secret `503` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
+You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`; a store fault while reading it answers `503`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and `503` and the no-secret `501` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
 
 The token does one thing: a `GET` or `HEAD` of the stored value of an object under the prefix. It cannot invoke a verb, read `?meta=` or a verb's management pages, subscribe to events, list collections, write, deploy, or reach any route an embedding application adds. Outside the prefix the answer is `403`.
 
@@ -323,7 +323,7 @@ With oauth2-proxy or a similar proxy, the proxy owns the login and the session c
 
 - restactd must be reachable only through the proxy, and the proxy must remove the client's copy of every header restactd trusts: the identity header and any roles, groups or scopes header you configure, including one the proxy never sets. restactd checks no signature on them, and when a header appears twice it reads the first copy, so a proxy that adds its own value after the client's is not enough.
 - Serve the app from the proxy's own origin. restactd's CORS responses never allow credentials, so a page on another origin cannot use the proxy's cookie to call restactd and read the answer.
-- A page on another site can still make the browser send a request that carries the cookie, a form post for instance. restactd refuses a browser request from another origin when its method is not `GET`, `HEAD` or `OPTIONS`, and refuses any such request to `/mcp`, unless the origin is listed in `RESTACT_CORS_ALLOW_ORIGIN`. A listed origin passes that check on every request, form posts included, so with the app on the proxy's origin leave the variable unset.
+- A page on another site can still make the browser send a request that carries the cookie, a form post for instance. restactd refuses a browser request from another origin when its method is not `GET`, `HEAD` or `OPTIONS`, and, while the MCP facet is mounted, any such request to `/mcp`, unless the origin is listed in `RESTACT_CORS_ALLOW_ORIGIN`. A listed origin passes that check on every request, form posts included, so with the app on the proxy's origin leave the variable unset.
 
 A lone `*` in `RESTACT_CORS_ALLOW_ORIGIN` does less here. It still refuses a cross-origin request that a browser sends without a preflight check, such as a form post, but it lets through, from any origin, a request that needed a preflight and a `GET` to `/mcp`. For those it relies on the browser, which neither sends cookies with a preflighted request nor shows the page the answer to a request that carried them, unless the response allows credentials. restactd's responses never do, but a proxy that adds CORS headers of its own can. Leave the variable unset behind a cookie-session proxy.
 

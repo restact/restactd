@@ -51,6 +51,13 @@ current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
 matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
 semantics.
 
+For a `get` or `list` accessor, the `201` of `POST /v1/modules` and the `204` of
+`PUT …/policy` can carry `Restact-Warning: accessor-read-boundary;verb=<get|list>;target=<object|instance>`
+when `execute` is narrower than the object read it fronts. An accessor's policy
+does not guard the object's other read paths; set the object's `$policy`.
+`restact` prints a `warning:` line and the bridge adds a `Warning:` block. Ignore
+unknown members.
+
 ## `…/meta` — read-only descriptor
 
 `GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
@@ -62,7 +69,7 @@ clamp?"). The owner is in `…/policy`, not `…/meta`.
 
 `GET …/props` reads the verb's data-property profile; `PUT …/props` declares
 properties (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`); `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
+`acl`) → `204` (feature `data-properties`); each `name` and `type` at most 256 bytes, at most 256 declarations, `scope`, if present, `instance`/`shared`, each `acl.read`/`acl.write` at most 64 matchers of at most 512 bytes, `default` at most 64 KiB (measured as a stored value), else `400 invalid-input`; an unknown member is also `400` (declaration: `name`, `scope`, `final`, `type`, `default`, `inherit`, `acl`; `acl`: `read`, `write`; wrapper: `dataProperties`), so a typo is never silently dropped; `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 ## Idempotent redeploys

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 (pulled forward) — process-isolation backend test (ADR-0019).
 #
 # Runs the host with RESTACT_ISOLATION=process: every invocation executes in a
@@ -19,27 +20,28 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 SUM=examples/summarize/target/wasm32-wasip1/release/summarize.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-iso.XXXXXX")"
-LOG="${TMPDIR:-/tmp}/restact-iso.log"
+run_dir_init isolation
+LOG="$RUN_DIR/host.log"
 PASS=0; FAIL=0; HOST=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
+cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d (got: $g)";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 for g in demo word-count summarize; do
-  ( cd "examples/$g" && cargo component build --release >/dev/null 2>&1 ) || { echo "$g build failed"; exit 2; }
+  build_guest component "$g" || { echo "$g build failed"; exit 2; }
 done
-( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
+build_guest sdk obj-probe-sdk || { echo "obj-probe-sdk build failed"; exit 2; }
 
 say "Start host with process isolation (data dir $DATA)"
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
@@ -53,6 +55,15 @@ code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/
 body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/v1/docs:summarize"
+
+say "Hook names (#1092): the kind rule holds under process isolation"
+code "onFoo as a function -> 400"        400 -X POST --data-binary @"$WC"   "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+body "onFoo function refusal says action" "action" -X POST --data-binary @"$WC" "$B/v1/modules?verb=hk1092:onFoo&kind=function&$WALL"
+code "onFoo as an action -> 201"         201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk1092:onFoo&kind=action&$WALL"
+code "online as a function -> 201"       201 -X POST --data-binary @"$WC"   "$B/v1/modules?verb=hk1092:online&kind=function&$WALL"
+body "online runs in the worker"         "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/hk1092:online"
+# ?input= reaches a function in the worker (query-input is a core token).
+body "?input= feeds a function in the worker" "3" -X GET "$B/v1/hk1092:online?input=alpha%20beta%20gamma"
 
 say "restact-sdk object + event worlds run in the worker (obj-probe-sdk)"
 OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm

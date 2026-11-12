@@ -5,6 +5,8 @@ sources:
   - path: host/src/executors.rs
   - path: host/src/process_exec.rs
   - path: host/src/lib.rs
+  - path: host/src/worker.rs
+  - path: host/src/boot.rs
   - path: host/src/store.rs
   - path: host/src/coordinator.rs
   - path: host/src/pg/mod.rs
@@ -12,6 +14,7 @@ sources:
   - path: host/src/pg/coordinator.rs
   - path: spec/decisions/0019-process-isolation-backend.md
   - path: spec/decisions/0050-postgres-active-active-backend.md
+  - path: spec/decisions/0151-blob-reference-counting-and-reclamation.md
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
@@ -26,20 +29,69 @@ execution. Two implementations exist, and **every observable behavior must hold 
 - **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
   The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
-  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
+  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
-  stdout. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
+  until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
-  so native verbs resolve the same everywhere.
+  so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
+  it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
+  the log's answer). The deletion is decided again at the append, under the rings' lock in-process and under the
+  log's ledger lock in the append's transaction on PostgreSQL, because the worker's events carry no seq and cannot be
+  ordered against the delete (ADR-0156).
+  It likewise drops those on a topic whose authorization floor is at or above `S0` or cannot be read, where `S0` is a
+  sequence value the parent reserves at dispatch (the bus counter in-process, `nextval` on PostgreSQL; 0 if the
+  reservation fails), with one seq-0 `gap` to the topic's live exact subscribers on this node that can read it. The
+  run's own `pending` commit counts, so an isolated verb that changes a `prop:`-read property loses its events on
+  that object and on the objects whose floor it governs (ADR-0158 D7, D10).
+  On PostgreSQL a subscription claim decides the topic's deletion under the claim's own lock, after taking the log
+  tables the reset's `TRUNCATE` takes first, and the node whose claim advanced the cursor logs a pre-delete skip.
+  A stream opened when the log head cannot be read is refused `503`.
 
 Storage is the `Store` trait in `host/src/store.rs` (property values are typed `serde_json::Value`s, ADR-0136): `MemStore` (ephemeral), `FsStore`
-(`RESTACT_DATA_DIR`: content-addressed blobs, `deployments.json`, per-object `state/`, the
+(`RESTACT_DATA_DIR`: `blobs/` (content-addressed, reference-counted since ADR-0151), `deployments.json`, per-object `state/`, the
 `objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
-fixed striped array (`coordinator.rs`); Postgres keeps a striped array of its own for its
+fixed striped array (`coordinator.rs`) whose key-to-stripe hash is keyed (`locks/stripe.key` under
+`RESTACT_ISOLATION=process`, else a random per-process seed); Postgres keeps a striped array of its own for its
 per-node snapshot-read locks (`pg/coordinator.rs`; its cross-node write locks are advisory
-locks). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+locks; `Coordinator::spans_nodes` is true only there, and those advisory locks also serialize
+verb-management writes, `management::verb_section`, restact#204). Snapshot reads take their stripes once each, in ascending order, through `lock_set_for`.
+
+Inside a management section the PostgreSQL executor re-reads its held key with `Executor::refresh_held`
+(no reconcile mutex, no floor), and resolves wildcard definitions before the section with
+`Executor::refresh_definitions` (internal traits, not part of the embedding API). The
+definition refresh lists candidate routes through `Store::deployment_routes(prefix, verb)`, a default
+method that PostgreSQL overrides with an index-only range scan (restact#1177, #1167; ADR-0108 D11).
 
 The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).
+
+## Blob reference counting and reclamation (ADR-0151)
+
+Binary object values are deleted when nothing references them. The `Store` trait carries the pieces:
+`put_data_blob(sha, bytes, pin)` (the data-blob write that pins before it stores; `put_blob` stays the
+code path and marks the blob as code), `release_blob_pins(scope, tree)`, `recount_blob_refs()` (a repair
+and test method with no production caller) and `reclaim_unreferenced_blobs()` (the Fs boot pass; a no-op
+on Mem and PostgreSQL). A pin is `(scope, tree)`: the process scope, or in an isolation worker the
+`WireRequest.blob_scope` the parent chose. `run_tree` releases its tree on drop if the tree pinned
+anything, and the parent releases the worker's whole scope after it reaps the worker on every exit
+class, because a killed worker cannot report what it wrote.
+
+- **Fs:** counts live in `blob-refs/<sha>.json` and the per-scope pin index in `blob-pins/s<scope>/<sha>`,
+  both derived, written under the index flock and rebuilt at boot. A live checkpoint creates
+  `locks/blob-reclaim.hold`, which every reclaim path obeys until the copy ends.
+- **PostgreSQL:** the tables `blob_refs` and `blob_pins` (migration 0014) are kept by triggers on
+  `object_attrs` and `deployments`, so an older node's writes are counted too. The write path takes an
+  advisory path lock, then the rows, the owner counts and the `blob_refs` rows, in that order.
+- **Mem:** a `blob_meta` map under its mutex.
+
+Every `Store` wrapper must forward the four methods; the trait has no defaults for them.
+
+**Storage residency cap (ADR-0152).** `RESTACT_QUOTA_STORAGE_BYTES` caps the bytes each owner holds, kept
+beside the object count: `{owner:{n,bytes}}` in the Fs `object-counts.json` (an old-format or missing
+file is rebuilt under the lock) and a `bytes` column on the PostgreSQL `object_counts` (migration 0018).
+Under process isolation the parent resolves the value once and passes it to every worker; a worker
+without it refuses to start. A verb's in-flight bytes are tracked per tree on the tree's `CallStack`
+inside the worker, so the check at the call refuses with guest code `quota` before the commit.

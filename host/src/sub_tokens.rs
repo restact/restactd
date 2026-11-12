@@ -41,7 +41,7 @@
 //!   `GET /v1` collection listing, `/operations*`, `/admin/*`,
 //!   `/v1/schedules*`, `/v1/subscriptions*`) — refused outright for a
 //!   sub-scoped principal, as before.
-//! - `lib.rs`'s `custom_route_handler` wrapper (every embedder-registered
+//! - `custom_routes.rs`'s `custom_route_handler` wrapper (every embedder-registered
 //!   route, e.g. a downstream `/chat` proxy) refuses a request that verifies
 //!   as a sub-token BEFORE the embedder's own handler ever runs — a v1
 //!   sub-token has no authority on any surface an embedder controls, and an
@@ -271,8 +271,8 @@ pub(crate) async fn mint_sub_token(
             // Fail closed: a store that cannot answer is not a licence to mint.
             Ok(Err(_)) | Err(_) => {
                 return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "host-error",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
                     "grant store unavailable".into(),
                     ROUTE,
                 )
@@ -331,8 +331,8 @@ pub(crate) async fn mint_sub_token(
         // drifting.
         None => {
             return problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported-feature",
                 "no HS256 issuer configured; sub-tokens cannot be minted".into(),
                 ROUTE,
             )
@@ -340,12 +340,12 @@ pub(crate) async fn mint_sub_token(
     };
     // D2's load-bearing attenuation check: can the CALLER itself read `prefix`,
     // against LIVE policy (the same read gate the data plane uses:
-    // `Executor::object_get`, which returns `None` for absent-OR-denied,
-    // indistinguishable — the same fail-closed shape `GET /v1/<path>` itself
-    // exhibits). Synchronous FsStore I/O, so run it off the reactor — carrying
+    // `Executor::object_directly_readable_checked`: `false` for absent-OR-denied,
+    // indistinguishable, like `GET /v1/<path>`; `Err` for a store fault, which is a 503, not a
+    // refusal of authority). Synchronous FsStore I/O, so run it off the reactor — carrying
     // the span and dispatch across that hop (the same carry `list_objects_handler`
     // and `meta_op`'s blocking hop use), or the `restact.policy` span
-    // `object_read_allowed` mints resolves the ambient dispatcher on the
+    // `object_read_allowed_checked` mints resolves the ambient dispatcher on the
     // blocking pool's own thread and is silently dropped from this request's
     // tree instead of nesting under `restact.auth`.
     let st = state.clone();
@@ -355,11 +355,17 @@ pub(crate) async fn mint_sub_token(
     let readable = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
             let _entered = carry_span.enter();
-            st.exec.object_get(&prefix2, &p2).is_some()
+            st.exec.object_directly_readable_checked(&prefix2, &p2)
         })
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or(Ok(false));
+    let readable = match readable {
+        Ok(r) => r,
+        Err(_) => {
+            return crate::data_plane::store_fault_problem(ROUTE);
+        }
+    };
     if !readable {
         return problem(
             StatusCode::FORBIDDEN,
@@ -405,8 +411,14 @@ pub(crate) async fn mint_sub_token(
     )
 }
 
+const MINT_METHODS: &[&str] = &["POST", "OPTIONS"];
+
 pub(crate) async fn options_mint_sub_token() -> Response {
-    options_response(&["POST", "OPTIONS"])
+    options_response(MINT_METHODS)
+}
+
+pub(crate) async fn mint_not_allowed() -> Response {
+    crate::http_util::not_allowed(MINT_METHODS)
 }
 
 // ---- D2: per-principal mint rate limit --------------------------------------

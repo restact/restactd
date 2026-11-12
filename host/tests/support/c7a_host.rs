@@ -121,6 +121,32 @@ pub const STRIPPED_ENV: &[&str] = &[
     "RESTACT_WORKER",
 ];
 
+/// A worker only LOADS the lock-stripe seed the server creates at boot; stand in for that boot.
+pub fn seed_stripe_key(data: &std::path::Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = data.join("locks");
+    std::fs::create_dir_all(&dir).expect("locks dir");
+    let path = dir.join("stripe.key");
+    if path.exists() {
+        return;
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).expect("stripe.key");
+    f.write_all(&[0x5a; 32]).expect("write stripe.key");
+}
+
+#[allow(dead_code)]
+/// The six WASI and table caps a parent always hands a worker (the defaults); a worker spawned
+/// without them refuses to start.
+pub const WASI_CAP_ENV: [(&str, &str); 6] = [
+    ("RESTACT_WASI_MAX_RANDOM_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_HANDLES", "10000"),
+    ("RESTACT_WASI_MAX_POLL_LIST", "10000"),
+    ("RESTACT_WASI_MAX_STREAM_WRITE_BYTES", "65536"),
+    ("RESTACT_WASI_MAX_BLOCKING_WRITE_BYTES", "4096"),
+    ("RESTACT_WASM_MAX_TABLE_ELEMENTS", "100000"),
+];
+
 pub fn base_command(data: &std::path::Path, port: u16) -> Command {
     let bin = env!("CARGO_BIN_EXE_restactd");
     let mut cmd = Command::new(bin);
@@ -290,7 +316,7 @@ impl HostProc {
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
-            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
             .query("wall_ms", "30000");
         status_of(req.send(src))
     }

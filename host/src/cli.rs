@@ -16,6 +16,7 @@ mod restore;
 mod token;
 
 /// The build line printed by `--version` and as the first stdout line of a serving host.
+#[doc(hidden)]
 pub const VERSION_LINE: &str = concat!("restactd ", env!("RESTACTD_BUILD_INFO"));
 
 /// restactd serves the REST:ACT API.
@@ -80,7 +81,7 @@ enum Cmd {
     /// Replace a stopped host's store with a snapshot
     ///
     /// The snapshot is verified before anything is replaced. The previous artifacts are moved to
-    /// pre-restore-<time> in the data directory, whose path is printed alone on stdout; restoring
+    /// pre-restore-TIME in the data directory, whose path is printed alone on stdout; restoring
     /// from that path undoes the restore. Exit 6 while a server or another command holds the
     /// directory.
     Restore {
@@ -179,7 +180,7 @@ enum TokenCmd {
         /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
         #[arg(long, value_name = "D", allow_hyphen_values = true)]
         ttl: Option<String>,
-        /// Print {"token": ..., "expiresAt": <unix seconds>} instead of the bare token
+        /// Print {"token": ..., "expiresAt": UNIX_SECONDS} instead of the bare token
         #[arg(long)]
         json: bool,
     },
@@ -290,9 +291,13 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 /// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
 /// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
+#[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
-        Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
+        Ok(Cli { command: None, .. }) => Ok(match crate::run_default() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => e.into(),
+        }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))

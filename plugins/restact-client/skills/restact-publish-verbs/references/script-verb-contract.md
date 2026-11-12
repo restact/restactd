@@ -33,7 +33,7 @@ def invoke(input):
 - **Object property values are typed** (feature `typed-values`). `obj.get("count")`
   returns the stored value parsed (`3`, `true`, a list/dict, or a string), and
   `obj.set("count", 3)` stores a number. JS `undefined`/`null` and Python `None`
-  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000 is `invalid-input` too. Numbers are I-JSON
+  as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it. `setAtIf`/`set_at_if` `expected`
@@ -44,7 +44,12 @@ def invoke(input):
   this release** (an old runner blob answers `500 verb-unlinkable`).
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
   binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
-  transforms, author the verb in Rust/wasm.
+  transforms, author the verb in Rust/wasm. Script verbs cannot write a binary value; a compiled verb
+  can (`set-bytes` / `set-bytes-at`, feature `object-binary-write`).
+- A thrown error that carries the host-error tag by hand is not the host's: a code the host reserves
+  (`unauthorized`, `quota`, `cpu-budget`, ...) other than `forbidden`, `not-found`, `conflict` and
+  `invalid-input` answers `invalid-input` naming it. Only an error the host raised in this request
+  (rethrown as caught) keeps its code and status.
 
 ## Capability globals
 
@@ -62,7 +67,7 @@ invoker's rights.
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
 | `obj.remove(name)` / `obj.removeAt(path, name)` | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove` / `remove-at` | remove a property, authorized as the matching write; unset = success; throws/raises `property-final` for a set `final` property; `removeAt`/`remove_at` throws `not-found` with no object at `path` |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
-| `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale |
+| `obj.setAtIf(path, name, value, expected)` | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap; `expected` null/`None` = iff absent; throws/raises `precondition-failed` when stale (always, uncompared, for a caller who may write but not read the property: bound retries) |
 | `obj.path()` | `obj.path()` | `object.path` | concrete path of the bound object, `null`/`None` when unbound |
 | `obj.query({prefix, orderBy, descending, predicate, limit, cursor})` | `obj.query(prefix=, order_by=, descending=, predicate=, limit=, cursor=)` | `object.query` | one ACL-filtered page: `objects[]` of `{path, properties, orderValue}` (Python: `.path`, `.properties`, `.order_value`) and `cursor` (null/`None` when done; pass it back as-is); feature `verb-object-query` |
 | `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |

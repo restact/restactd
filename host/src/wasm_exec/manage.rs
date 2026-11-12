@@ -30,7 +30,6 @@ impl WasmtimeExecutor {
             policy: dv.policy.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
-            is_native: dv.native.is_some(),
         })
     }
 
@@ -56,6 +55,16 @@ impl WasmtimeExecutor {
     pub fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         let (op, v) = split_route(route);
         self.ctx.registry.info(op, v)
+    }
+
+    /// Set the feature tokens this server advertises (see `ExecCtx::advertised`).
+    pub fn set_advertised_features(&self, features: Arc<std::collections::BTreeSet<String>>) {
+        *self.ctx.advertised.lock_safe() = Some(features);
+    }
+
+    /// The advertised set last given to [`Self::set_advertised_features`].
+    pub fn advertised_features(&self) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        self.ctx.advertised.lock_safe().clone()
     }
 
     /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
@@ -84,11 +93,13 @@ impl WasmtimeExecutor {
             grant_llm: dv.granted_llm,
             produces: dv.produces.clone(),
             description: dv.description.clone(),
+            requires: dv.requires.clone(),
             schemas: dv.schemas.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
             paused: false,
             deployed_by,
+            http: dv.http.clone(),
             stamp,
         }
     }
@@ -234,11 +245,13 @@ impl WasmtimeExecutor {
                         grant_llm: dv.granted_llm,
                         produces: dv.produces.clone(),
                         description: dv.description.clone(),
+                        requires: dv.requires.clone(),
                         schemas: dv.schemas.clone(),
                         runs_as_owner: dv.runs_as_owner,
                         invoker_grant: dv.invoker_grant,
                         paused: dv.paused,
                         deployed_by,
+                        http: dv.http.clone(),
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
                     Some(bound),
@@ -266,11 +279,13 @@ impl WasmtimeExecutor {
                     grant_llm: dv.granted_llm,
                     produces: dv.produces.clone(),
                     description: dv.description.clone(),
+                    requires: dv.requires.clone(),
                     schemas: dv.schemas.clone(),
                     runs_as_owner: dv.runs_as_owner,
                     invoker_grant: dv.invoker_grant,
                     paused: dv.paused,
                     deployed_by,
+                    http: dv.http.clone(),
                     stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                 },
             )
@@ -446,7 +461,10 @@ impl WasmtimeExecutor {
 
     /// Replace a verb's declared data properties (the `props` property), keeping
     /// its code/policy/etc. Re-persists the record and re-indexes. None if the
-    /// verb does not exist.
+    /// verb does not exist. The sibling-declaration check lives here, inside the caller's `props:`
+    /// lock: over the whole registry on a single-node coordinator; on a multi-node one over the
+    /// native verbs (identical on every node, never stored) plus the siblings the shared store holds,
+    /// since the registry may lag a peer (`registry::stored_property_conflict`).
     pub fn set_properties(
         &self,
         route: &str,
@@ -455,13 +473,30 @@ impl WasmtimeExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let canon = crate::registry::canonical_route(route);
-        let mut rec = self.store.deployment(&canon).ok().flatten()?;
+        let mut rec = match self.store.deployment(&canon) {
+            Ok(r) => r?,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the verb could not be read: {e}");
+                return Some(Err(DeployError::Unavailable("the verb could not be read from the store; retry".into())));
+            }
+        };
         // Reject a property name already declared by a DIFFERENT verb on the same
         // object — otherwise resolution (and the ACL it drives) would depend on
         // registry order (review M-sec1).
         let (op, v) = split_route(route);
         let names: Vec<String> = props.iter().map(|p| p.name.clone()).collect();
-        if let Some((name, other)) = self.ctx.registry.property_conflict(op, v, &names) {
+        let multi = self.ctx.coordinator.spans_nodes();
+        let mut conflict = self.ctx.registry.property_conflict(op, v, &names, multi);
+        if conflict.is_none() && multi {
+            match crate::registry::stored_property_conflict(&*self.store, route, &names) {
+                Ok(c) => conflict = c,
+                Err(e) => {
+                    tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "props write: the stored declarations could not be read: {e}");
+                    return Some(Err(DeployError::Unavailable("the verb declarations could not be read from the store; retry".into())));
+                }
+            }
+        }
+        if let Some((name, other)) = conflict {
             return Some(Err(DeployError::Conflict(format!(
                 "property '{name}' is already declared by verb '{other}' on this object"
             ))));
@@ -478,6 +513,7 @@ impl WasmtimeExecutor {
             rec.runs_as_owner || is_lifecycle_hook(verb_name),
             &crate::store::StampCtx { via, rollback_of: None },
         );
+        crate::http_verb::stamp_record(&mut rec);
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
@@ -509,16 +545,17 @@ impl WasmtimeExecutor {
             RecordMove::NotSelected => None,
             RecordMove::Refused(e) => Some(Err(e)),
             // The write was attempted: reload this node's registry from the store and tell peers,
-            // so the registry and the store agree and a retry moves the verb. (`reload_route` is
-            // best-effort: it keeps the old entry if the store read fails.)
+            // so the registry and the store agree and a retry moves the verb. The caller holds the
+            // cluster lock, so this is the held-key refresh: `reload_route` would wait on the
+            // reconcile mutex under it (restact#1177). Best-effort: a failed read keeps the old entry.
             RecordMove::Uncertain(e) => {
-                self.reload_route(route);
+                self.refresh_held_best_effort(route);
                 self.ctx.coordinator.notify_registry_change(route);
                 Some(Err(e))
             }
             RecordMove::Moved { record, blob, outcome } => {
                 if let Err(e) = self.index_record(&record, &blob) {
-                    self.reload_route(route);
+                    self.refresh_held_best_effort(route);
                     self.ctx.coordinator.notify_registry_change(route);
                     return Some(Err(e));
                 }
@@ -526,6 +563,13 @@ impl WasmtimeExecutor {
                 self.ctx.coordinator.notify_registry_change(route);
                 Some(Ok(outcome))
             }
+        }
+    }
+
+    fn refresh_held_best_effort(&self, route: &str) {
+        if let Err(e) = self.refresh_held(route) {
+            let route = crate::egress::escape_field(route);
+            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "warning: reload of '{route}' after a failed reown: {e}");
         }
     }
 
@@ -657,16 +701,6 @@ impl WasmtimeExecutor {
         self.ctx.quotas.debit(principal, fuel);
     }
 
-    /// Would storing `additional` blob bytes exceed `principal`'s storage quota?
-    pub fn quota_storage_exceeded(&self, principal: &str, additional: u64) -> Option<crate::quota::QuotaHit> {
-        self.ctx.quotas.is_storage_exceeded(principal, additional).then(crate::quota::QuotaHit::storage)
-    }
-
-    /// Record `bytes` of stored blob against `principal`'s storage quota (ADR-0053).
-    pub fn quota_debit_storage(&self, principal: &str, bytes: u64) {
-        self.ctx.quotas.debit_storage(principal, bytes);
-    }
-
     /// ADR-0094 D6: is `principal` at or over an egress cap, counting the call
     /// about to run?
     pub fn quota_egress_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {
@@ -700,11 +734,12 @@ mod remove_tests {
     /// use) — valid enough to deploy, needs no build step, and avoids the
     /// unbuilt `demo.wasm`/`word_count.wasm` fixtures entirely.
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -716,6 +751,7 @@ mod remove_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -799,11 +835,12 @@ mod ownership_fixed_tests {
     use std::collections::HashSet;
 
     fn tiny_component() -> Vec<u8> {
-        crate::link_at_deploy_tests::verb_component("")
+        crate::tests::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> DeployOptions {
         DeployOptions {
+            http: None,
             kind: VerbKind::Action,
             limits: Limits::default(),
             allowed_calls: HashSet::new(),
@@ -815,6 +852,7 @@ mod ownership_fixed_tests {
             grant_llm: false,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,

@@ -32,7 +32,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `compose-patterns` | The call graph accepts `*:<verbName>` edges, which name a verb on any object. | **default** | [Compose verbs](../guides/composition.md) |
 | `verb-not-deployed` | A route that resolves to no verb answers `404` with the code `verb-not-deployed`, and a verb that ran never passes that code on to its caller. | **default** | [HTTP API](../http-api.md) |
 | `runs-as-owner` | A verb deployed with `runs_as=owner` runs with its owner's authority; the execute policy still checks the real caller. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
-| `query-input` | A function reads its input from `?input=` as well as the request body. | **default** | [HTTP API](../http-api.md) |
+| `query-input` | A function reads its input from `?input=` as well as the request body. A core rule rather than an optional feature: every function path takes `?input=`, and the token is advertised on every host. | **always** | [HTTP API](../http-api.md) |
 | `async-operations` | An action `POST` with `Prefer: respond-async` returns `202` and `Location: /operations/{id}`, an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
 | `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
 | `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
@@ -55,6 +55,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `typed-values` | A property value is any JSON value, not only a string: the data plane stores and returns numbers, booleans, arrays and objects as sent, and a verb reads and writes them typed. A host without the token refuses non-string members, refuses typed writes with `invalid-input` and returns only text. | **default** | [Store and query object data](../guides/object-data.md) |
 | `put-null-removes` | A `null` member in a `PUT` body removes that property, under the authority that sets it. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-binary-write` | A compiled verb can write a stored binary value with `set-bytes` and `set-bytes-at`, authorized as a binary `PUT` by its caller. | **default** | [Store and query object data](../guides/object-data.md) |
 | `binary-values` | A non-JSON `PUT` stores the body as a binary value, and `GET` returns the bytes with the stored content type. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binding` | A coupled binding mode is in effect: deploying a verb relates to its object's existence and `DELETE` cascades to every verb anchored at the object. `objectBinding` reports the mode and is always present. | **only under** `auto-create` or `strict`; the mode comes from `RESTACT_OBJECT_BINDING` (`strict` when authentication is on, otherwise `implicit`) | [Configuration](../configuration.md) |
 | `object-provenance` | `GET /v1/<object>?meta=provenance` reports who created and last updated the object. | **default** | [HTTP API](../http-api.md) |
@@ -67,7 +68,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | Token | What it enables | When it is on | Guide |
 |---|---|---|---|
 | `object-policy` | An object carries a `$policy` record governing read, write and delete. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
-| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy to callers with write access to the object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy only to whoever may set it: the object's owner, or the governing anchor's owner under inheritance. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `property-inheritance` | A declared property can inherit its value from an ancestor path. | **default** | [Store and query object data](../guides/object-data.md) |
 | `prop-matchers` | Object `$policy` records and property ACLs accept `prop:<name>`, which admits the subject named by the object's own property. A verb policy refuses `prop:` with `400`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `readers-matchers` | Verb policies accept `readers:<path>`, which admits whoever can read that object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
@@ -90,7 +91,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
-| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
+| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. The headers are sent only while this token is advertised, never beyond it. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets

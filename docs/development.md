@@ -82,6 +82,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
+| `make host-doc` | `cargo doc` for the restactd library with `postgres`, `otel` and `openbao`: a missing doc comment on a public item or a broken doc link fails, as in CI's lint-test job |
 | `make smoke` / `make conformance` | the headline black-box suites |
 | `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
@@ -124,7 +125,7 @@ running instance first.
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
-| `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408. |
+| `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
@@ -159,7 +160,7 @@ percentage would conflate code that is verifiable in two different ways:
 | `make coverage-functional` | Functional line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary and its worker subprocesses. |
 
 The optional PostgreSQL backend (`host/src/pg/*.rs`) and the cross-node
-wiring in `lib.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
+wiring in `boot.rs`, `server/` and `worker.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
 are not unit-testable in-process, because they need a real database or a separate worker process. A
 real-database "unit" test would exercise Postgres, not the type under test. So the PostgreSQL backend is
 excluded from the unit number (`make coverage` builds default features, so `pg/*.rs` isn't compiled)
@@ -273,11 +274,12 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 | repository variable `RESTACT_CI_LANES` | CI's value for `RESTACT_LANES` (unset means 1). |
 | `RESTACT_LANES_ONLY=a,b`, `RESTACT_LANES_DRY_RUN=1` | run only those labels; print the plan (lane, port, `TMPDIR`, command) and exit. |
 | `RESTACT_GATE_MCP`, `RESTACT_GATE_PLUGINS_E2E` | `false` skips a gated entry; both run unless `false`, so `make suites` runs them, and CI passes the classifier's `mcp` and `plugins_e2e` results. |
+| `RESTACT_GUESTS_PREBUILT=1` | exported by `lanes.sh` to every suite: they skip their example (`cargo component build` and SDK) and runner builds and exit 2 if a `.wasm` is missing, so no lane rewrites a file another lane reads. Unset (a standalone run), suites build their own guests. |
 | `RESTACT_LANES_TIMEOUT` | per-suite timeout in seconds (default 1200, sized for a cold debug build in warmup). |
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, a failure adds an error annotation with its last `FAIL`
-lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408
+lines, the step summary lists wall time and CPU-throttling per suite, and a `FAIL` line mentioning 408 or 504
 adds a warning (a likely sign that the host was starved of CPU). The lane logs
 (`*.log`, `*.rc`, `*.secs`; no data directories) are uploaded as the `suite-lanes` artifact for 7 days when the step fails, is cancelled or times out. Serial mode streams live. Local runs use ports 9171-9174, 9181-9184, 9191-9194 and 9201-9204, and the cleanup after each suite SIGTERMs a restactd listening on them, so do not hand-run a suite on those ports meanwhile. `RESTACT_LANES_PORTS="warmup=N A=N B=N C=N"` moves the blocks (the runner self-test uses 39171 and up). A suite that turns flaky only
 under lanes is moved to another lane or given a looser wall-clock margin, never retried.
@@ -295,6 +297,15 @@ into these docs, and `check-image-pins` (in the static job) requires every copy 
 pin, tag and digest. A Dependabot image PR therefore goes red until you run `make sync-image-pins`
 on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
 A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
+
+The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` line) and the
+`playwright` version in `docs-site/pnpm-lock.yaml` move together, in one PR: after `make sync-image-pins`,
+`check-playwright-image-test` stays red until the lockfile locks the same version (and an npm playwright
+bump needs the tracker's `FROM` line moved to it first, then the sync).
+
+No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
+(`check-no-apt-test`). The Dockerfile builds still run `apt-get` inside `docker build`, so an image build can still
+depend on a Debian mirror.
 
 ## Conventions & constraints
 
@@ -322,7 +333,7 @@ A new image pinned outside a Dockerfile or compose file needs a `FROM` line in t
 
 | You want to… | Start in… |
 |---|---|
-| Add or change a route | `host/src/lib.rs` (the axum router + `handle_v1` dispatch). |
+| Add or change a route | `host/src/server/router.rs` (the axum router) and `host/src/server/dispatch.rs` (`handle_v1` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
 | Add an executor backend | implement the `Executor` trait in `host/src/executors.rs`. |
@@ -350,5 +361,5 @@ A new image pinned outside a Dockerfile or compose file needs a `FROM` line in t
 ## Where things live
 
 - Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+- The normative wire format: the core [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md), its four extension drafts (Objects, Events, Delegation, Connectors) and the Presentation draft, listed in the [specification repository's README](https://github.com/stackumi/restact#specification-documents)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

@@ -61,11 +61,19 @@ impl crate::policy::ReadersResolver for RequestReaders<'_> {
 }
 
 /// The deployed verbs `principal` may see (ADR-0139 D1): the one filter behind discovery,
-/// `/openapi.json` and the `/mcp` facet's `list_verbs`.
+/// `/openapi.json` and the `/mcp` facet's `list_verbs`. A verb that requires a token this server
+/// does not advertise is left out, the same predicate that answers it `501` (ADR-0161 D3).
 pub(crate) fn visible_descriptors(state: &AppState, principal: &Principal) -> Vec<crate::registry::VerbInfo> {
     let exec_readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     let readers = RequestReaders::new(&exec_readers);
-    state.exec.descriptors().into_iter().filter(|vi| vi.policy.visible_to(principal, &readers)).collect()
+    let advertised = state.exec.advertised_features();
+    state
+        .exec
+        .descriptors()
+        .into_iter()
+        .filter(|vi| vi.requires.iter().all(|t| advertised.as_ref().is_some_and(|a| a.contains(t.as_str()))))
+        .filter(|vi| vi.policy.visible_to(principal, &readers))
+        .collect()
 }
 
 /// The request header names a response's content depends on (ADR-0139 D5): the bearer header, the
@@ -99,6 +107,28 @@ pub(crate) fn with_identity_headers(state: &AppState, mut resp: Response, authen
         h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-cache"));
     }
     resp
+}
+
+/// Is `targeted-invalidation` (ADR-0083) advertised? The ONE predicate behind both the discovery
+/// token and the `Restact-Read-Set`(`-Coarse`) headers (#1092), so they cannot diverge: eventing
+/// on (subtree delivery rides the event bus) and no process isolation (a worker's reads never
+/// reach the parent, so the read-set would always be empty).
+pub(crate) fn targeted_invalidation_advertised(state: &AppState) -> bool {
+    state.events_enabled && !state.process_isolation
+}
+
+/// The feature tokens `service.features` carries.
+pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSet<String> {
+    service_config_json(state)["features"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Give the executor the set discovery advertises now, so its invocation refusal and the
+/// document cannot disagree. Called after boot and after a reset.
+pub(crate) fn refresh_advertised_features(state: &AppState) {
+    state.exec.set_advertised_features(std::sync::Arc::new(advertised_features(state)));
 }
 
 /// The `service` object of the discovery document — the machine-readable
@@ -182,6 +212,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
+        // The `object.set-bytes`/`set-bytes-at` verb capability (#227): an uploaded verb may WRITE a
+        // binary object value, authorized as a binary `PUT` by the runs-as-caller. A separate token
+        // for the same reason; advertised at every consistency level, since the write joins the
+        // atomic write set.
+        "object-binary-write",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
         // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
@@ -302,7 +337,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // "one token" text; this host now implements both.
         // Withheld under process isolation: the worker's reads never reach the
         // parent, so the read-set would always be empty.
-        if !state.process_isolation {
+        if targeted_invalidation_advertised(state) {
             features.push("targeted-invalidation");
         }
     }
@@ -310,6 +345,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // target action. Its own kill switch.
     if state.regs.schedules_enabled {
         features.push("schedules");
+    }
+    // Firing outcomes on a registration (ADR-0146 D7): with schedules, subscriptions, or both.
+    if state.regs.schedules_enabled || state.events_enabled {
+        features.push("registration-outcomes");
     }
     // Operator clean-reset (ADR-0047): `POST /admin/reset`, advertised only when
     // `RESTACT_ADMIN_RESET` configures it (the route 404s otherwise).
@@ -436,6 +475,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // nothing and boots unchanged; the allowlist without the mount never boots.
     if state.egress.is_some() {
         features.push("mediated-egress");
+    }
+    // HTTP-shaped verbs (ADR-0161 D1): advertised exactly when the switch is on, from the field
+    // every gate reads, so a stored HTTP verb is refused and hidden when it is off.
+    if state.http_verbs.is_some() {
+        features.push(crate::http_verb::TOKEN_HANDLERS);
     }
     // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
     // independent of `mediated-egress` — a host that links `llm` but
@@ -668,9 +712,11 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // verbs default to `application` (role omitted).
     if crate::wasm_exec::accessor_required_kind(&vi.name).is_some() {
         desc["role"] = serde_json::Value::String("accessor".into());
-    } else if crate::wasm_exec::is_lifecycle_hook(&vi.name) {
+    } else if crate::wasm_exec::is_hook_name(&vi.name) && vi.kind == crate::wasm_exec::VerbKind::Action {
         // A reserved lifecycle-hook verb (ADR-0035): the host invokes it on the
-        // matching data-plane mutation of the bound object.
+        // matching data-plane mutation of the bound object. Only an ACTION: a hook-named
+        // function (reloaded from the store or registered natively, which skip the deploy-time
+        // kind check) stays an application verb, as the schema's lifecycle-hook branch needs `action`.
         desc["role"] = serde_json::Value::String("lifecycle-hook".into());
     } else if vi.produces.as_deref() == Some(PRESENTATION_MEDIA_TYPE) {
         // A presentation (view) verb (ADR-0056): a non-reserved-name function
@@ -690,6 +736,10 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // a route discovery already discloses, not a secret.
     if let Some(description) = &vi.description {
         desc["description"] = serde_json::Value::String(description.clone());
+    }
+    // Feature tokens the verb requires: public like `description`, omitted when none.
+    if !vi.requires.is_empty() {
+        desc["requiresFeatures"] = serde_json::json!(vi.requires);
     }
     // Declared schemas (ADR-0137): public documentation like `description`, so
     // emitted in BOTH the full and the redacted form, never gated on `redact`.
@@ -728,14 +778,14 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod tests {
-    use crate::http_tests::fresh_state;
+    use crate::tests::http_tests::fresh_state;
 
     /// A state with an HS256 secret configured — the ONLY condition under which
     /// `path-scoped-tokens` (and with it `subTokenTtl`) is advertised.
     fn jwt_state() -> std::sync::Arc<crate::app_state::AppState> {
         let store = std::sync::Arc::new(crate::store::MemStore::new());
         let exec = crate::wasm_exec::WasmtimeExecutor::new(store).expect("build executor");
-        crate::http_tests::mk_state(
+        crate::tests::http_tests::mk_state(
             std::sync::Arc::new(exec),
             Some(b"discovery-schema-test-secret".to_vec()),
             Default::default(),
@@ -780,7 +830,7 @@ mod tests {
             ("HS256 secret (path-scoped-tokens)", jwt_state()),
             (
                 "mediated egress configured",
-                crate::http_tests::fresh_state_egress_configured(),
+                crate::tests::http_tests::fresh_state_egress_configured(),
             ),
         ];
         let mut undeclared: Vec<String> = Vec::new();
@@ -824,6 +874,7 @@ mod tests {
         );
 
         let vi = crate::registry::VerbInfo {
+            http: None,
             route: "t8:probe".to_string(),
             name: "probe".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
@@ -849,6 +900,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            requires: Vec::new(),
             schemas: crate::registry::VerbSchemas {
                 input: Some(std::sync::Arc::new(serde_json::json!({"type": "object"}))),
                 output: Some(std::sync::Arc::new(serde_json::json!({"type": "string"}))),
@@ -904,7 +956,7 @@ mod tests {
             .method("POST")
             .uri("/v1/modules?verb=t9:probe&input_schema=%7B%22type%22%3A%22object%22%7D&output_schema=%7B%22type%22%3A%22string%22%7D")
             .header(header::CONTENT_TYPE, "application/wasm")
-            .body(Body::from(crate::link_at_deploy_tests::verb_component("")))
+            .body(Body::from(crate::tests::link_at_deploy_tests::verb_component("")))
             .unwrap();
         let resp = crate::build_router(state.clone(), Vec::new()).oneshot(req).await.unwrap();
         let status = resp.status();
@@ -948,7 +1000,7 @@ mod tests {
             crate::egress::EgressBoot::On { config, .. } => config,
             other => panic!("expected the feature to configure, got {other:?}"),
         };
-        let state = crate::http_tests::with_egress(fresh_state(), cfg);
+        let state = crate::tests::http_tests::with_egress(fresh_state(), cfg);
         assert!(
             features(&state).contains(&"mediated-egress".to_string()),
             "a configured host must advertise the token"
@@ -957,6 +1009,7 @@ mod tests {
 
     fn llm_deploy_opts() -> crate::wasm_exec::DeployOptions {
         crate::wasm_exec::DeployOptions {
+            http: None,
             kind: crate::wasm_exec::VerbKind::Action,
             limits: crate::wasm_exec::Limits::default(),
             allowed_calls: Default::default(),
@@ -968,6 +1021,7 @@ mod tests {
             grant_llm: true,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             runs_as_owner: false,
             invoker_grant: false,
@@ -998,7 +1052,7 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = crate::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
+        let wasm = crate::tests::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
 
         // Unconfigured: no token, AND a component declaring `llm` is refused
         // at upload (D8's last sentence) — the same predicate that withholds
@@ -1030,9 +1084,9 @@ mod tests {
 
         // Configured (BOTH halves — AppState.egress discovery reads, and the
         // underlying executor's ExecCtx.egress the upload gate reads;
-        // production wires the same Arc into both, `lib.rs`'s `serve()`):
+        // production wires the same Arc into both, `server/serve.rs`'s `serve()`):
         // the token appears with NO verb deployed yet.
-        let configured = crate::http_tests::fresh_state_egress_configured();
+        let configured = crate::tests::http_tests::fresh_state_egress_configured();
         assert!(
             features(&configured).contains(&"llm-connector".to_string()),
             "a configured host must advertise the token even with no llm-granted verb deployed"
@@ -1058,6 +1112,7 @@ mod tests {
     /// record).
     fn source_verb_info(granted_llm: bool) -> crate::registry::VerbInfo {
         crate::registry::VerbInfo {
+            http: None,
             route: "ws:summarize".to_string(),
             name: "summarize".to_string(),
             kind: crate::wasm_exec::VerbKind::Action,
@@ -1072,6 +1127,7 @@ mod tests {
             granted_llm,
             produces: None,
             description: None,
+            requires: Vec::new(),
             schemas: Default::default(),
             data_properties: vec![],
             runs_as_owner: false,
@@ -1101,7 +1157,7 @@ mod tests {
         let llm = "rest-act:plugin/llm".to_string();
         for (host, state) in [
             ("no egress", fresh_state()),
-            ("egress configured", crate::http_tests::fresh_state_egress_configured()),
+            ("egress configured", crate::tests::http_tests::fresh_state_egress_configured()),
         ] {
             for (rendering, granted_d, ungranted_d) in [
                 (

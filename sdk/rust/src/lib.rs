@@ -353,6 +353,19 @@ pub mod object {
     pub fn get_bytes_at(path: &str) -> Option<(String, Vec<u8>)> {
         raw::get_bytes_at(path)
     }
+    /// Store `data` as the binary representation of the bound object `this`, with media type
+    /// `content_type`. Authorized as a binary `PUT` by the principal the verb runs as, and subject to
+    /// `$policy`, the host's blob size cap and the storage quota (ADR-0160). A component that calls it
+    /// links only on a host with the `object-binary-write` feature, and a `function` verb gets
+    /// `forbidden-side-effect`.
+    pub fn set_bytes(content_type: &str, data: &[u8]) -> Result<(), Error> {
+        raw::set_bytes(content_type, data)
+    }
+    /// Store a binary representation on ANOTHER object by path, with the same authority, cap and
+    /// quota rules as `set_bytes` and the cross-object write-policy intersection of `set_at`.
+    pub fn set_bytes_at(path: &str, content_type: &str, data: &[u8]) -> Result<(), Error> {
+        raw::set_bytes_at(path, content_type, data)
+    }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues
     /// it. A cursor is OPAQUE: it is a host-sealed token carried in `order_value`, with `path`
