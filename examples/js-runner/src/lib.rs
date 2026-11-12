@@ -1149,8 +1149,8 @@ mod tests {
         }
     }
 
-    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
-    /// `handle`, so the mode is accepted and behaves as a run.
+    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A script with no `handle`
+    /// runs `invoke(input)` in mode 0x03 exactly as in 0x01.
     #[test]
     fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
         use super::{Component, Guest};
@@ -1931,7 +1931,7 @@ mod tick_cap_tests {
 /// process's own.
 #[cfg(test)]
 mod tick_env_tests {
-    use super::{Component, Guest, FRAME_RUN, FRAME_VALIDATE};
+    use super::{Component, Guest, FRAME_HTTP, FRAME_RUN, FRAME_VALIDATE};
     use std::io::Read;
     use std::time::{Duration, Instant};
 
@@ -1953,7 +1953,11 @@ mod tick_env_tests {
     #[ignore]
     fn env_child() {
         let Ok(script) = std::env::var("TICK_SCRIPT") else { return };
-        let mode = if std::env::var("TICK_MODE").as_deref() == Ok("validate") { FRAME_VALIDATE } else { FRAME_RUN };
+        let mode = match std::env::var("TICK_MODE").as_deref() {
+            Ok("validate") => FRAME_VALIDATE,
+            Ok("http") => FRAME_HTTP,
+            _ => FRAME_RUN,
+        };
         let line = match Component::invoke(frame(mode, script.as_bytes())) {
             Ok(b) => format!("ok\t{}", String::from_utf8_lossy(&b)),
             Err(e) => format!("err\t{}\t{}", e.code, e.message),
@@ -1998,6 +2002,15 @@ mod tick_env_tests {
 
     fn run_in_child(ticks: Option<&str>, script: &str) -> String {
         frame_in_child(ticks, "run", script)
+    }
+
+    /// An HTTP verb's `handle` runs under the embedder's cap too (ADR-0161 D16).
+    #[test]
+    fn a_lowered_cap_cuts_a_spinning_handle_in_http_mode() {
+        assert_eq!(
+            frame_in_child(Some("20"), "http", "function handle(i){ while(true){} }"),
+            "err\tcpu-budget\tscript CPU budget exhausted"
+        );
     }
 
     #[test]
