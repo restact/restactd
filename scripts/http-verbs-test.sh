@@ -8,6 +8,11 @@
 #   (2) with the ceiling unset, a deploy declaring request_headers=x-remote-user (the trusted identity
 #       header) answers 400 with the shared "not in this server's request-header allowlist" detail;
 #   (3) controls: a header on the ceiling deploys (201), so the 400 is the ceiling's.
+#   (4) request header access (ADR-0161 D12, D13): a declared field is read, an undeclared one is invalid-input
+#       naming request_headers, a composed child, a lifecycle hook and an accessor see none, a repeated field or a
+#       byte outside visible ASCII is 400, a stored name the ceiling dropped is 501, and the switch alone carries
+#       the default ceiling. A stored record naming `cookie` or the OIDC token header cannot be produced by a deploy,
+#       so those two cells run in-crate (wasm_exec/http_request_tests.rs).
 # The verbs are JavaScript, which deploys without the request/response imports deploy refuses until the
 # handler token is advertised; the probe cells (status, Location, 4xx discard, event drop) run in-crate
 # on both backends (wasm_exec/http_isolation_tests.rs).
@@ -47,6 +52,90 @@ deploy() { # deploy <verb> <extra query> -> body, newline, status
     "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&http=true&exec=public&wall_ms=30000$2"
 }
 
+deploy_src() { # deploy_src <verb> <kind> <extra query> <source> -> body, newline, status
+  curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary "$4" \
+    "$B/v1/modules?verb=$1&kind=$2&lang=text/javascript&http=true&exec=public&wall_ms=30000$3"
+}
+
+# call <method> <path> [curl args...] -> body, newline, status
+call() { local m="$1" u="$2"; shift 2; curl -gs -w '\n%{http_code}' -X "$m" -H 'X-Remote-User: alice' -H 'Content-Type: application/json' "$@" "$B$u"; }
+status_of() { printf '%s' "${1##*$'\n'}"; }
+
+expect() { # expect <label> <want status> <want substring or ''> <not-substring or ''> <response>
+  local s; s="$(status_of "$5")"
+  [ "$s" = "$2" ] && ok "$1 ($s)" || bad "$1: wanted $2, got '$5'"
+  [ -z "$3" ] || { case "$5" in *"$3"*) ok "$1: carries '$3'";; *) bad "$1: wanted *$3* in '$5'";; esac; }
+  [ -z "$4" ] || { case "$5" in *"$4"*) bad "$1: must not carry '$4': '$5'";; *) ok "$1: does not carry '$4'";; esac; }
+}
+
+request_matrix() { # request_matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] request header access"
+  fresh_data
+  start_host RESTACT_VERB_HTTP_REQUEST_HEADERS=x-custom "$@" || return 1
+  local r hdl
+  hdl='function handle(i){ return {body: "ev=" + request.header("x-github-event")}; }'
+  r="$(deploy_src hdr:read action '&request_headers=x-github-event' "$hdl")"; expect "[$p] deploy a verb declaring x-github-event" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:read -H 'x-github-event:  push ' -d '{}')"; expect "[$p] a declared x-github-event is read, trimmed" 200 'ev=push' '' "$r"
+  r="$(call POST /v1/hdr:read -d '{}')"; expect "[$p] a declared field the request lacks is none" 200 'ev=null' '' "$r"
+
+  r="$(deploy_src hdr:undeclared action '&request_headers=x-github-event' 'function handle(i){ request.header("accept"); return {body: "unreached"}; }')"
+  expect "[$p] deploy the undeclared-name verb" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:undeclared -H 'Accept: text/x-secret-accept' -d '{}')"
+  expect "[$p] an undeclared accept is invalid-input naming request_headers" 422 'request_headers' 'x-secret-accept' "$r"
+  case "$r" in *unreached*) bad "[$p] the verb ran past the refused call";; *) ok "[$p] the verb did not run past the refused call";; esac
+
+  r="$(call POST /v1/hdr:read -H 'x-github-event: push' -H 'x-github-event: ping' -d '{}')"
+  expect "[$p] x-github-event sent twice is 400" 400 '' 'ev=' "$r"
+  r="$(call POST /v1/hdr:read -H $'x-github-event: pu\x80sh' -d '{}')"
+  expect "[$p] a value with byte 0x80 is 400" 400 '' 'ev=' "$r"
+  r="$(call POST /v1/hdr:read -H $'x-other: a\x80b' -H 'x-github-event: push' -d '{}')"
+  expect "[$p] control: the same byte in an undeclared field is ignored" 200 'ev=push' '' "$r"
+
+  # A composed child reads none, the root reads the value.
+  r="$(deploy_src hdr:child function '&request_headers=x-github-event' 'function handle(i){ return {body: String(request.header("x-github-event"))}; } function invoke(i){ return String(request.header("x-github-event")); }')"
+  expect "[$p] deploy the child" 201 '' '' "$r"
+  r="$(deploy_src hdr:parent action '&request_headers=x-github-event&calls=hdr:child' 'function handle(i){ return {body: "p=" + request.header("x-github-event") + ";c=" + compose("hdr:child", "")}; }')"
+  expect "[$p] deploy the parent" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:parent -H 'x-github-event: push' -d '{}')"
+  expect "[$p] the root frame reads the value" 200 'p=push' '' "$r"
+  case "${r#*;c=}" in *null*) ok "[$p] the composed child reads none";; *) bad "[$p] the composed child must read none: '$r'";; esac
+  case "${r#*;c=}" in *push*) bad "[$p] the composed child saw the request's value: '$r'";; *) ok "[$p] the child never saw the value";; esac
+
+  # A lifecycle hook that a write in the HTTP verb fires reads none.
+  r="$(deploy_src 'hk/%7Bid%7D:onCreate' action '&request_headers=x-github-event&object=allow' 'function invoke(i){ var v; try { v = String(request.header("x-github-event")); } catch (e) { v = "ERR"; } obj.setAt("hooklog", "seen", v); return "ok"; }')"
+  expect "[$p] deploy the hook" 201 '' '' "$r"
+  r="$(deploy_src hdr:writer action '&request_headers=x-github-event&object=allow' 'function handle(i){ obj.setAt("hk/w1", "k", "v"); return {body: "self=" + request.header("x-github-event")}; }')"
+  expect "[$p] deploy the writer" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:writer -H 'x-github-event: push' -d '{}')"
+  expect "[$p] the writer reads the value" 200 'self=push' '' "$r"
+  r="$(call GET /v1/hooklog)"
+  expect "[$p] the hook ran (the intercept fired) and read none" 200 'null' 'push' "$r"
+
+  # An HTTP accessor is not a route entry: a PUT carrying the field reaches it with no request fields.
+  r="$(deploy_src 'acc/%7Bid%7D:update' action '&request_headers=x-github-event' 'function handle(i){ return {body: "acc=" + request.header("x-github-event")}; }')"
+  expect "[$p] deploy the HTTP accessor" 201 '' '' "$r"
+  r="$(call PUT /v1/acc/1 -H 'x-github-event: push' -d '{"k":"v"}')"
+  expect "[$p] an accessor reads none on a PUT carrying the field (red until T9's accessor entry lands)" 200 'acc=null' 'push' "$r"
+
+  # A stored name the ceiling no longer holds: restart without x-custom.
+  r="$(deploy_src hdr:custom action '&request_headers=x-custom' 'function handle(i){ return {body: "c=" + request.header("x-custom")}; }')"
+  expect "[$p] deploy a verb declaring x-custom (the ceiling holds it)" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:custom -H 'x-custom: v1' -d '{}')"; expect "[$p] control: x-custom is read while the ceiling holds it" 200 'c=v1' '' "$r"
+  start_host "$@" || return 1
+  r="$(call POST /v1/hdr:custom -H 'x-custom: v-secret' -d '{}')"
+  expect "[$p] after a restart without x-custom in the ceiling the verb is 501 naming it" 501 'x-custom' 'v-secret' "$r"
+  case "$r" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[$p] the 501 names the variable";; *) bad "[$p] the 501 must name RESTACT_VERB_HTTP_REQUEST_HEADERS: '$r'";; esac
+  if grep -E 'warning:' "$LOG" | grep 'x-custom' | grep -q 'hdr:custom'; then ok "[$p] the boot warning names the verb and x-custom"; else bad "[$p] no boot 'warning:' line naming hdr:custom and x-custom in $LOG"; fi
+
+  # The switch alone carries the default ceiling: no ceiling variable is set.
+  r="$(deploy_src hdr:stripe action '&request_headers=stripe-signature' 'function handle(i){ return {body: "s=" + request.header("stripe-signature")}; }')"
+  expect "[$p] deploy a verb declaring stripe-signature" 201 '' '' "$r"
+  r="$(call POST /v1/hdr:stripe -H 'stripe-signature: t=1,v1=abc' -d '{}')"
+  expect "[$p] with only the switch on a declared stripe-signature is read" 200 's=t=1,v1=abc' '' "$r"
+  stop_host
+}
+
 matrix() { # matrix <label> [KEY=VAL...]
   local p="$1"; shift
   say "[$p] the identity header may not be on the ceiling"
@@ -81,6 +170,8 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
 matrix in-proc
 matrix iso RESTACT_ISOLATION=process
+request_matrix in-proc
+request_matrix iso RESTACT_ISOLATION=process
 
 echo; echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
