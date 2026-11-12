@@ -150,6 +150,59 @@ pub fn with_query(path: &str, pairs: &[(String, String)]) -> String {
     format!("{path}?{}", q.join("&"))
 }
 
+/// The longest request target hyper accepts; a longer one gets a bare 414 or, from the HTTP
+/// client, no request at all.
+pub const MAX_REQUEST_TARGET: usize = 65_534;
+
+/// A request target over [`MAX_REQUEST_TARGET`], with the query field that contributes most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetTooLong {
+    pub len: usize,
+    pub field: Option<(String, usize)>,
+    pub with_origin: bool,
+}
+
+impl std::fmt::Display for TargetTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the request is {} bytes{}, over the {MAX_REQUEST_TARGET}-byte limit on a request target",
+            self.len,
+            if self.with_origin { " including the host address" } else { "" },
+        )?;
+        if let Some((name, len)) = &self.field {
+            write!(f, "; the largest field is {name} ({len} bytes encoded)")?;
+        }
+        write!(f, ". Nothing was sent.")
+    }
+}
+
+impl std::error::Error for TargetTooLong {}
+
+/// Refuses `path_and_query` (already percent-encoded) when it is over [`MAX_REQUEST_TARGET`].
+pub fn check_request_target(path_and_query: &str) -> Result<(), TargetTooLong> {
+    check_target(0, path_and_query)
+}
+
+/// [`check_request_target`] for a request to `origin` (`http://host:port`): the HTTP client counts
+/// the origin in the same limit, so a target that fits the server can still be unsendable.
+pub fn check_request_url(origin: &str, path_and_query: &str) -> Result<(), TargetTooLong> {
+    check_target(origin.len(), path_and_query)
+}
+
+fn check_target(origin_len: usize, target: &str) -> Result<(), TargetTooLong> {
+    let len = origin_len + target.len();
+    if len <= MAX_REQUEST_TARGET {
+        return Ok(());
+    }
+    let field = target.split_once('?').and_then(|(_, q)| {
+        q.split('&')
+            .max_by_key(|p| p.len())
+            .map(|p| (p.split('=').next().unwrap_or(p).to_string(), p.len()))
+    });
+    Err(TargetTooLong { len, field, with_origin: origin_len > 0 })
+}
+
 /// `data` as standard base64 (RFC 4648, `=` padded). It is the encoder behind `bodyBase64`.
 pub fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

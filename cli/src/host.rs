@@ -1156,6 +1156,18 @@ impl HostCall<'_> {
             .await
     }
 
+    /// The refusal for a deploy whose `POST /v1/modules` target would exceed the request-target
+    /// limit, checked on the same encoding the request carries.
+    pub fn check_module_target(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<(), crate::cmdargs::TargetTooLong> {
+        crate::cmdargs::check_request_url(
+            self.host.base_url(),
+            &crate::cmdargs::with_query("/v1/modules", params),
+        )
+    }
+
     pub async fn post_module_params(
         &self,
         params: &[(String, String)],
