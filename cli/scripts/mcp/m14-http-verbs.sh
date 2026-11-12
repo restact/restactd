@@ -110,8 +110,11 @@ run_envelope_round() {
   fi
   printf '%s' "$TOOLS" | jq -e '.result.tools[] | select(.name=="hv__see") | .outputSchema.properties.body.properties.id.type == "string"' >/dev/null 2>&1 \
     && ok "the verb's declared output schema is the schema of body" || bad "hv__see's body schema is not the declared output schema"
-  printf '%s' "$TOOLS" | jq -e '.result.tools[] | select(.name=="hv__plain") | has("outputSchema") | not' >/dev/null 2>&1 \
-    && ok "a plain verb's tool declares no envelope" || bad "hv__plain should declare no outputSchema"
+  # a plain verb keeps whatever output schema it had (the OpenAPI route's), never the envelope
+  printf '%s' "$TOOLS" | jq -e '.result.tools[] | select(.name=="hv__plain") | (.outputSchema // {})
+      | (.properties.status == null) and ((.required // []) | index("status") | not)' >/dev/null 2>&1 \
+    && ok "a plain verb's tool declares no envelope" \
+    || bad "hv__plain's outputSchema is the envelope: $(printf '%s' "$TOOLS" | jq -c '.result.tools[] | select(.name=="hv__plain") | .outputSchema')"
 
   # the #1157 cell: a real granted 303 validates against the schema the tool declared
   call hv__see
