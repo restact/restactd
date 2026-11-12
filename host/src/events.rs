@@ -119,6 +119,10 @@ pub struct Event {
     /// a floor gap, as distinct from a trim gap (`late` is `None`). Never serialized.
     #[serde(skip, default)]
     pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
+    /// On a catch-up `gap` only: the newest seq the shared log had already trimmed. A stream that was owed
+    /// nothing at or below it (see [`live_head_for`]) drops the gap. Never serialized.
+    #[serde(skip, default)]
+    pub trimmed_to: u64,
 }
 
 struct Topic {
@@ -693,9 +697,10 @@ pub struct LiveSubscription {
 
 /// The head a live event is measured against. A replay never carries a topic's last `onDelete` (it sits at
 /// the deletion floor it starts after), so one that committed after the receiver existed is the stream's to
-/// deliver even when the replay snapshot, taken later, already covers its seq (ADR-0156 D6).
+/// deliver even when the replay snapshot, taken later, already covers its seq (ADR-0156 D6). A catch-up `gap`
+/// stands in for such a row too, so it is measured against the same earlier head.
 pub fn live_head_for(ev: &Event, snapshot_head: u64, pre_head: u64) -> u64 {
-    if ev.name == "onDelete" {
+    if ev.name == "onDelete" || ev.seq == 0 {
         pre_head.min(snapshot_head)
     } else {
         snapshot_head
@@ -1005,6 +1010,7 @@ impl EventBus {
                 data: data.to_string(),
                 pre_delete_read,
                 late: None,
+                trimmed_to: 0,
             }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -1020,11 +1026,12 @@ impl EventBus {
                 data: data.to_string(),
                 pre_delete_read,
                 late: None,
+                trimmed_to: 0,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None, trimmed_to: 0 };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1124,10 +1131,12 @@ impl EventBus {
     /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
     /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
     /// carries no SSE id). PostgreSQL-only (the only caller is the LISTEN loop).
+    /// `trimmed_to` is the newest seq the log had trimmed (`0` for none), so a stream that was owed nothing
+    /// at or below it drops the frame ([`Self::live_floor_refusal`]).
     #[cfg(feature = "postgres")]
-    pub fn signal_gap(&self, missed: u64) {
+    pub fn signal_gap(&self, missed: u64, trimmed_to: u64) {
         let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
-        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() };
+        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), trimmed_to, ..Default::default() };
         {
             let rings = self.topics.lock_safe();
             for (topic, t) in rings.map.iter() {
@@ -1232,11 +1241,13 @@ impl EventBus {
     /// delivery path asks it, so a later floor lands in one place. `snapshot_head` is the newest seq the
     /// subscriber's own replay already covered (`0` for none). A stream still unread at a delete loses its
     /// earlier events: the read gate judges them against the current object, which a re-creator may own. A
-    /// seq-0 event (the bus's own `gap`) is never refused. The floor is exclusive: the `onDelete` at it is
-    /// delivered.
+    /// seq-0 event (the bus's own `gap`) is refused only when every row it reports trimmed sits at or below
+    /// `snapshot_head`. The floor is exclusive: the `onDelete` at it is delivered.
     pub fn live_floor_refusal(&self, ev: &Event, snapshot_head: u64) -> Option<&'static str> {
         if ev.seq == 0 {
-            return None;
+            // A catch-up gap whose trimmed rows all sit at or below the head this stream was measured against
+            // reports nothing the stream lacks.
+            return (ev.trimmed_to > 0 && ev.trimmed_to <= snapshot_head).then_some("already-covered");
         }
         if ev.seq <= snapshot_head {
             return Some("already-delivered");
@@ -1310,7 +1321,7 @@ impl EventBus {
                 }
             };
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None, trimmed_to: 0 };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 
@@ -2600,6 +2611,26 @@ mod tests {
         let del = bus.publish_delete("fl/t", "onDelete", "{}", read_set(vec![]));
         assert_eq!(bus.live_floor_refusal(&before, 0), Some("pre-delete"));
         assert!(bus.live_floor_refusal(&del, 0).is_none(), "the onDelete at the floor is delivered");
+    }
+
+    /// A catch-up gap is dropped only when every row it reports trimmed sits at or below the head the stream
+    /// was measured against; one reaching past it, or one with no trim point, is delivered.
+    /// Kills: dropping every catch-up gap; `<` for `<=`; measuring a gap against the replay's head, which an
+    /// `onDelete` committed after the receiver existed is not covered by.
+    #[test]
+    fn a_catch_up_gap_is_refused_only_below_the_head_the_stream_is_measured_against() {
+        let bus = EventBus::new();
+        let gap = |t: u64| Event { seq: 0, topic: "gp/t".into(), name: "gap".into(), trimmed_to: t, ..Default::default() };
+        let refuse = |t: u64, head: u64, pre: u64| {
+            let g = gap(t);
+            bus.live_floor_refusal(&g, live_head_for(&g, head, pre))
+        };
+        assert_eq!(refuse(10, 10, 10), Some("already-covered"), "trimmed up to the head: nothing owed is lost");
+        assert_eq!(refuse(9, 10, 10), Some("already-covered"));
+        assert!(refuse(11, 10, 10).is_none(), "trimmed past the head: delivered");
+        assert!(refuse(0, 10, 10).is_none(), "no trim point: delivered");
+        assert!(refuse(8, 10, 7).is_none(), "trimmed past the head read before the receiver existed: delivered");
+        assert_eq!(refuse(7, 10, 7), Some("already-covered"));
     }
 
     // ---- ADR-0158 D7/D10: a worker's dispatch value is reserved, so a hole in the sequence is harmless ----

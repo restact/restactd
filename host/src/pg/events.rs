@@ -291,7 +291,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
         Ok(rows) => {
             let trimmed_to = rows.first().map(|r| r.0).unwrap_or(0);
             if *last_seen > 0 && trimmed_to > *last_seen {
-                bus.signal_gap((trimmed_to - *last_seen) as u64);
+                bus.signal_gap((trimmed_to - *last_seen) as u64, trimmed_to as u64);
             }
             *last_seen = (*last_seen).max(trimmed_to);
             for (_, seq, topic, name, data, read) in rows {
@@ -310,7 +310,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                     // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
                     // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
                     let late = Some(Arc::new(std::sync::OnceLock::new()));
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late });
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late, trimmed_to: 0 });
                     *last_seen = seq;
                 }
             }
@@ -1054,6 +1054,38 @@ mod tests {
                     }
                 }
             }
+        })
+        .await;
+    }
+
+    /// A stream that opens on a node whose drain has not caught up with the log gets each retained event
+    /// once, from its replay, and no `gap` for the rows the log trimmed before the stream's snapshot: the
+    /// drain's catch-up reaches the stream's receiver afterwards, and every frame in it is already covered.
+    /// Kills: no snapshot-head filter on live delivery; a drain gap that ignores what the replay covered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_late_drain_adds_nothing_to_a_stream_whose_replay_covers_the_log() {
+        with_scratch_db_nodes(2, bounds(1 << 30, 3), |pg, url| async move {
+            let other = node(&url, bounds(1 << 30, 3));
+            let bus = EventBus::new();
+            bus.set_transport(pg.event_transport.clone());
+            let pool = pg.event_transport.backend.pool();
+            // This node is caught up to a seed event, then the peer publishes past the cap.
+            let seed = other.event_transport.publish("pgev/seed", "e", "{}", None);
+            let mut last_seen = seed as i64;
+            let topic = "pgev/late";
+            for i in 0..6 {
+                other.event_transport.publish(topic, &format!("e{i}"), "{}", None);
+            }
+            let mut sub = bus.subscribe_live(topic, 0).expect("head");
+            assert_eq!(sub.replay.len(), 3, "the replay is the retained rows");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let mut shown = Vec::new();
+            while let Ok(ev) = sub.rx.try_recv() {
+                if bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, sub.head, sub.pre_head)).is_none() {
+                    shown.push((ev.seq, ev.name));
+                }
+            }
+            assert!(shown.is_empty(), "the drain repeated or gapped what the replay covered: {shown:?}");
         })
         .await;
     }
@@ -2651,6 +2683,66 @@ mod tests {
             return;
         }
         assert_eq!(ondelete_frames_after_a_delete(true).await, 1, "the stream must receive the racing onDelete exactly once");
+    }
+
+    /// A delete that commits between a stream's first head read and its replay, and that the log then trims
+    /// while the node's drain lags, is in neither the replay nor the live rows: the stream must at least get the
+    /// catch-up gap.
+    /// Kills: dropping every catch-up gap; measuring a gap against the replay's head rather than the earlier one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_trimmed_racing_ondelete_leaves_the_stream_a_gap() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
+            bus.set_transport(wrapper.clone());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            assert_eq!(http(&st, "PUT", "/v1/pgrace/y", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            // The delete and three rows on another topic commit inside the stream's open: the log trims through the delete.
+            let commit = |t: &PgEventTransport| {
+                let set = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
+                t.publish("pgrace/y", "onDelete", "{}", Some(&set));
+                for i in 0..3 {
+                    t.publish("pgrace/other", &format!("e{i}"), "{}", None);
+                }
+            };
+            *wrapper.armed.lock().unwrap() = Some(Box::new(commit) as Box<dyn FnOnce(&PgEventTransport) + Send>);
+            let resp = crate::grants::test_router(&st)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/pgrace/y")
+                        .header(axum::http::header::ACCEPT, "text/event-stream")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            assert!(wrapper.armed.lock().unwrap().is_none(), "setup: the commit ran inside the stream's open");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let mut stream = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            while !text.contains("event: gap") {
+                match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
+        })
+        .await;
     }
 
     /// Control: a delete committed after the stream is open arrives once.

@@ -118,6 +118,9 @@ that was running when the boundary was recorded.
     below it predates the stream. A
     `Lagged` count received before the stream has passed the head can include pre-head rows, so it sends
     the count-less `gap`. This also removes today's PostgreSQL replay/live duplicates.
+    A seq-0 catch-up `gap` carries the log's `trimmed_to` and is dropped when that is at or below the head
+    read before the receiver existed (the earlier head an `onDelete` is measured against), since every row it
+    reports lost was then already delivered, cut or counted.
   - *Deletion floor at delivery, every store.* SSE exact, SSE subtree and the subscription loop drop an
     event whose non-zero seq is below `deletion_floor(topic)`. In-process this covers what the snapshot
     head cannot: an out-of-order fan-out, and a subscription-loop backlog that spans a delete, a re-create
@@ -252,8 +255,8 @@ then `make plugins-sync` and the lock re-blessed. **Subscriptions** (the verb ch
 1. A topic dropped from memory under the global ring budget forgets `deleted_at`. Its gap count then falls
    back to the bus-wide drop watermark, a seq distance shared by every topic, not a count of this topic's
    events. The same holds on PostgreSQL once a mark folds into `marks_floor`.
-2. PostgreSQL bus-signalled gaps (node catch-up) carry a bus-wide distance and can reach a stream that
-   opened after the node fell behind. This predates ADR-0143.
+2. PostgreSQL bus-signalled gaps (node catch-up) carry a bus-wide distance and still reach a stream when the
+   log trimmed past the head it was measured against (D6). This predates ADR-0143.
 3. A failed PostgreSQL replay read leaves the stream with only the local floor and a count-less `gap`.
 4. Delivery-time read gates evaluate the current object, so a reader revoked and then re-granted can still
    see the earlier incarnation (stackumi/restact#78).
