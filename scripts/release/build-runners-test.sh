@@ -71,6 +71,21 @@ mutant "js runner build is --locked" locked_both '/js-runner/ s/ --locked//'
 mutant "py runner build is --locked" locked_both '/py-runner/ s/ --locked//'
 chk "scripts/build-py-runner.sh builds --locked" grep -qE '^[[:space:]]*cargo component build .*--locked' "$R/scripts/build-py-runner.sh"
 
+# The C compile of QuickJS must not embed the build root: a file-prefix map on the C flags, appended to
+# (never replacing) the caller's CFLAGS in the dev script; the Dockerfile has no caller flags to keep.
+JS="$R/scripts/build-js-runner.sh"
+# shellcheck disable=SC2329
+maps_root() { grep -E 'CFLAGS' "$1" | grep -qE -- '-f(file|debug)-prefix-map='; }
+# shellcheck disable=SC2329
+appends_cflags() { grep -E 'CFLAGS_wasm32_wasip2=|TARGET_CFLAGS=' "$1" | grep -qE '\$\{?(CFLAGS_wasm32_wasip2|TARGET_CFLAGS)(:-[^}]*)?\}?'; }
+chk "build-js-runner.sh passes a file-prefix map to the C compile" maps_root "$JS"
+chk "build-js-runner.sh appends to the caller's C flags instead of replacing them" appends_cflags "$JS"
+chk "build.Dockerfile runners stage passes a file-prefix map to the C compile" maps_root "$DF"
+chk "build.Dockerfile runners stage maps its build root /src" sh -c "grep -E 'CFLAGS' '$DF' | grep -qE -- '-f(file|debug)-prefix-map=/src'"
+# A flag that overrides the caller's value must be caught by the append check.
+printf 'export CFLAGS_wasm32_wasip2="-ffile-prefix-map=/x=."\n' > "$tmp/override.sh"
+if appends_cflags "$tmp/override.sh"; then bad "append check accepts a flag that overrides the caller's CFLAGS"; else ok "append check: override mutant caught"; fi
+
 chk "release/build.Dockerfile exists" test -f "$DF"
 chk "build.Dockerfile has a runners stage" grep -qiE '^FROM .* AS runners[[:space:]]*$' "$DF"
 chk "runners stage verifies the WASI SDK checksum (sha256sum -c / shasum -c)" grep -qE 'sha256sum -c|shasum -a 256 -c' "$DF"
