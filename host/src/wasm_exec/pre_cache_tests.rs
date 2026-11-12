@@ -744,18 +744,31 @@ fn a_pin_over_an_existing_sha_hands_back_what_it_lets_go() {
 }
 
 #[test]
-fn a_hit_shares_the_interned_key_and_copies_none() {
+fn entries_of_one_key_share_one_interned_key_across_hits() {
     let mut c = auth_cache();
     let long = p(&"s".repeat(300 * 1024));
     ins(&mut c, "a", 100, &long);
     ins(&mut c, "b", 100, &long);
-    let before = c.key_refs("a").unwrap();
-    assert_eq!(before, c.key_refs("b").unwrap(), "entries of one key share one allocation");
+    // Two entries, the key state and the key index: one allocation, four owners.
+    assert_eq!(c.key_refs("a"), Some(4));
+    assert_eq!(c.key_refs("b"), Some(4));
     for _ in 0..10 {
         assert!(c.get("a").is_some());
         assert!(matches!(c.classify("b", &p("other")), Classified::Hit(_)));
     }
-    assert_eq!(c.key_refs("a").unwrap(), before);
+    assert_eq!(c.key_refs("a"), Some(4));
+}
+
+#[test]
+fn an_insert_that_evicts_many_hashes_the_inserting_key_a_fixed_number_of_times() {
+    let mut c = open_cache();
+    let long = p(&"s".repeat(300 * 1024));
+    fill(&mut c, "s", 10, 100, &Key::Anonymous);
+    let before = super::pre_cache::HASHES.with(|h| h.get());
+    let r = ins(&mut c, "big", 1000, &long);
+    let used = super::pre_cache::HASHES.with(|h| h.get()) - before;
+    assert_eq!(r.evicted.len(), 10);
+    assert!(used <= 3, "eviction hashed a key {used} times for 10 victims");
 }
 
 #[test]

@@ -18,7 +18,7 @@ pub(crate) const WEAK_CAP: usize = 1_024;
 pub(crate) const GHOST_CAP: usize = 65_536;
 
 /// Whose account an entry is charged to.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     /// An authenticated subject (`Principal::label()`).
     Principal(String),
@@ -26,6 +26,23 @@ pub(crate) enum Key {
     Anonymous,
     /// Host-initiated work (the bootstrap's verbs); not a subject.
     Host,
+}
+
+// Hand-written so a test can count how often a subject is hashed.
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        #[cfg(test)]
+        HASHES.with(|c| c.set(c.get() + 1));
+        std::mem::discriminant(self).hash(state);
+        if let Key::Principal(s) = self {
+            s.hash(state);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What a load of one sha is, before it is served.
@@ -212,8 +229,11 @@ impl<V> PreCache<V> {
             out.kept = false;
             return out;
         }
+        // Resolved once: a subject has no length cap, so no per-victim hashing. Ids are never reused.
+        let id = self.key_ids.get(key).copied();
+        let share = self.share(key);
         while self.retained + charge > self.bound {
-            let Some(victim) = self.pick(key) else { break };
+            let Some(victim) = self.pick(id, share) else { break };
             if let Some(e) = self.remove_entry(&victim) {
                 tracing::debug!(sha = %victim, charge = e.charge, key = key_class(&e.key), "loaded-component cache eviction");
                 self.let_go(&victim, e.value, e.charge, &mut out.released);
@@ -221,7 +241,7 @@ impl<V> PreCache<V> {
             }
         }
         self.ghosts.remove(sha);
-        self.add_entry(sha, out.value.clone(), charge, key);
+        self.add_entry(sha, out.value.clone(), charge, key, id);
         out
     }
 
@@ -329,10 +349,10 @@ impl<V> PreCache<V> {
 
     /// The next victim for an insert by `key`: its own oldest while it holds at least its share,
     /// else the oldest of a key over its share, else the oldest of all.
-    fn pick(&self, key: &Key) -> Option<Arc<str>> {
-        let own = self.key_ids.get(key).and_then(|id| self.keys.get(id));
+    fn pick(&self, id: Option<u64>, share: u64) -> Option<Arc<str>> {
+        let own = id.and_then(|id| self.keys.get(&id));
         if let Some(ks) = own {
-            if ks.bytes >= self.share(key) {
+            if ks.bytes >= share {
                 if let Some((_, sha)) = ks.lru.iter().next() {
                     return Some(sha.clone());
                 }
@@ -346,11 +366,12 @@ impl<V> PreCache<V> {
         self.global.iter().next().map(|(_, s)| s.clone())
     }
 
-    fn add_entry(&mut self, sha: &str, value: Arc<V>, charge: u64, key: &Key) {
+    fn add_entry(&mut self, sha: &str, value: Arc<V>, charge: u64, key: &Key, known: Option<u64>) {
         self.clock += 1;
         let stamp = self.clock;
-        let id = match self.key_ids.get(key) {
-            Some(id) => *id,
+        // `known` is stale when the evictions freed this key's last entry.
+        let id = match known.filter(|i| self.keys.contains_key(i)) {
+            Some(id) => id,
             None => {
                 self.next_key_id += 1;
                 let (id, k) = (self.next_key_id, Arc::new(key.clone()));
@@ -446,7 +467,7 @@ impl<V> PreCache<V> {
 
 #[cfg(test)]
 impl<V> PreCache<V> {
-    /// How many owners the entry's interned key has, so a test can see that a hit copies none.
+    /// How many owners the entry's interned key has (its entries, its state and the index).
     pub fn key_refs(&self, sha: &str) -> Option<usize> {
         self.entries.get(sha).map(|e| Arc::strong_count(&e.key))
     }
