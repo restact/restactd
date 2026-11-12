@@ -298,6 +298,8 @@ pub(crate) struct AppState {
     pub(crate) secrets_backend: Option<std::sync::Arc<dyn crate::secrets::SecretsBackend>>,
     /// restact#1026: the per-principal in-flight wasm cap.
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
+    /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
+    pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
 }
 
 impl AppState {
