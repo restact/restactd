@@ -18,7 +18,7 @@ pub(crate) const QUEUE_DEPTH: usize = 8;
 pub(crate) const HOST_WAITING: usize = 64;
 /// How long a memory refusal is remembered.
 const MEMORY_TTL: Duration = Duration::from_secs(600);
-/// The negative cache stops growing here; a full one forgets its oldest memory entries first.
+/// The negative cache stops growing here; a full one drops its expired entries, then one arbitrary entry.
 const NEGATIVE_CAP: usize = 8192;
 
 pub(crate) const BUSY_DETAIL: &str = "the host is busy compiling; retry later";

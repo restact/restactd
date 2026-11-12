@@ -214,7 +214,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
         r_cli_store = restactd.host.cli -> restactd.host.store "uses"
         r_cli_wasm_exec = restactd.host.cli -> restactd.host.wasm_exec "uses" "" "Minor"
-        r_compile_cache_compile_child = restactd.host.compile_cache -> restactd.host.compile_child "uses" "" "Minor"
+        r_compile_cache_compile_child = restactd.host.compile_cache -> restactd.host.compile_child "uses"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
@@ -495,6 +495,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.app_state
             include restactd.host.budget
             include restactd.host.cli
+            include restactd.host.compile_cache
+            include restactd.host.compile_child
             include restactd.host.datadir_lock
             include restactd.host.egress
             include restactd.host.executors

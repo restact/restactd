@@ -244,7 +244,8 @@ pub(crate) async fn serve(
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
-    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
+    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization), except under
+    // RESTACT_ISOLATION=process, where it refuses boot too (ADR-0164).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
         Ok(c) => c,
         Err(e) => {

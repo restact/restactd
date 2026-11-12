@@ -1360,8 +1360,8 @@ async fn upload_module_inner(
                     }
                 }
             };
-            let left = request_deadline.map(|d| d.0.saturating_duration_since(std::time::Instant::now()));
-            Some(dc.resolve(principal.label(), body.clone(), left, &charge, free).await)
+            let by = request_deadline.map(|d| d.0);
+            Some(dc.resolve(principal.label(), body.clone(), by, &charge, free).await)
         }
         _ => None,
     };

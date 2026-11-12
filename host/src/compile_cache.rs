@@ -69,7 +69,7 @@ impl std::fmt::Debug for CompileCacheConfig {
 fn off(reason: String, isolation: bool) -> Result<Option<CompileCacheConfig>, String> {
     if isolation {
         return Err(format!(
-            "compile cache: {reason}; RESTACT_ISOLATION=process needs a usable compile cache, set RESTACT_COMPILE_CACHE_DIR to a writable directory"
+            "{reason}; RESTACT_ISOLATION=process needs a usable compile cache, set RESTACT_COMPILE_CACHE_DIR to a writable directory"
         ));
     }
     tracing::warn!(target: TARGET_BOOT, "warning: compile cache disabled: {reason}");
@@ -586,14 +586,13 @@ fn child_compile(
         tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
         CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
     };
-    // An artifact the engine's pooling allocator cannot hold is the upload's shape, not a host fault.
-    let opened = |e: restact_cwasm::Error| {
-        let text = e.to_string();
-        if text.contains("pooling allocator") {
-            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail: text }
-        } else {
-            crash(&text)
+    // The tag verified, so an artifact this engine refuses is the upload's shape (the child's engine does not
+    // run the pooling allocator's checks), not a host fault (ADR-0164 D6).
+    let opened = |e: restact_cwasm::Error| match e {
+        restact_cwasm::Error::Artifact(detail) => {
+            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail }
         }
+        other => crash(&other.to_string()),
     };
     let mut raw = zeroize::Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut raw[..]).map_err(|e| crash(&format!("random source: {e}")))?;
@@ -613,8 +612,10 @@ fn child_compile(
         match cache {
             Some((cache, path, hex)) => {
                 restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| crash(&e.to_string()))?;
+                // Opened first, so an artifact this engine refuses never reaches the disk.
+                let component = restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(opened)?;
                 cache.store(path, hex, &entry);
-                restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry).map_err(opened)
+                Ok(component)
             }
             None => restact_cwasm::open(engine, &per_compile, fp, digest, &entry).map_err(opened),
         }
@@ -768,7 +769,7 @@ impl DeployCompiler {
         &self,
         key: &str,
         bytes: axum::body::Bytes,
-        deadline: Option<Duration>,
+        deadline: Option<std::time::Instant>,
         charge: &ChargeHandle,
         free: impl FnOnce() -> Free + Send + 'static,
     ) -> Resolved {
@@ -812,10 +813,13 @@ impl DeployCompiler {
             charge.arm();
             return Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail });
         }
-        let lease = match self.sched.acquire(key, deadline).await {
+        // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
+        let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
+        let lease = match self.sched.acquire(key, deadline.map(left)).await {
             Ok(l) => l,
             Err(a) => return Resolved::Turned(a),
         };
+        let deadline = deadline.map(left);
         let cancel = sched::CancelHandle::new();
         let flag = cancel.flag();
         let job = {

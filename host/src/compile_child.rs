@@ -932,7 +932,7 @@ fn vm_data_kib() -> u64 {
 }
 
 /// Set the limits the order in D1 requires and return the probe's baseline and `oom_score_adj` read-back.
-/// `oom_score_adj` is written before dumpable drops to 0: after that the kernel makes `/proc/self` root-owned.
+/// `oom_score_adj` is written before dumpable drops to 0: after that the kernel makes the files under `/proc/self` (`environ` among them) root-owned.
 #[allow(unused_assignments)] // the Linux-only reads below set the placeholders
 fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
     use rustix::process::{setrlimit, Resource, Rlimit};
