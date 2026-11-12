@@ -348,9 +348,12 @@ pub(crate) fn record(limiter: &AuditLimiter, route: &str, scheme: &str, outcome:
         return;
     }
     let route = crate::egress::escape_field(route);
+    // A delivery with no draft reason (an unknown outcome, a verb's own failure) names its outcome instead,
+    // so the line never carries a reason outside the draft's closed set.
+    let what = if reason == "none" { format!("outcome={outcome}") } else { format!("reason={reason}") };
     match scope {
-        Some(scope) => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: reason={reason} scheme={scheme} route={route} scope={scope}"),
-        None => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: reason={reason} scheme={scheme} route={route}"),
+        Some(scope) => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route} scope={scope}"),
+        None => tracing::warn!(target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT, "webhook-audit: {what} scheme={scheme} route={route}"),
     }
 }
 

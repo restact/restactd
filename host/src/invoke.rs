@@ -671,6 +671,7 @@ async fn run_http_verb(
         None => state.principal_inflight.try_acquire(state, &principal, route).map_err(Box::new)?,
     };
     let (st, route2, input) = (state.clone(), route.to_string(), body.to_vec());
+    let scheme = webhook.as_ref().map(|w| w.scheme.clone()).unwrap_or_default();
     // Set when the start re-stamp finds the identity no longer ours; the closure then does not run the verb.
     let lost: Arc<std::sync::Mutex<Option<crate::webhook_replay::WebhookStart>>> = Arc::new(std::sync::Mutex::new(None));
     let lost2 = lost.clone();
@@ -716,7 +717,11 @@ async fn run_http_verb(
                     record("refused", "quota");
                     w.guard.release();
                 }
-                _ => w.guard.release(),
+                // The verb's own failure or a status of 400 or more: no draft reason fits, so the outcome stands alone.
+                _ => {
+                    record("released", "none");
+                    w.guard.release();
+                }
             }
         }
         if let Some(claim) = claim.as_mut() {
@@ -740,9 +745,20 @@ async fn run_http_verb(
     #[cfg(test)]
     crate::tests::http_tests::after_run_seam(route);
     let lost = lost.lock_safe().take();
+    let lost_record = |reason: &str| {
+        if let Some(cfg) = state.http_verbs.as_ref().and_then(|c| c.webhooks.as_ref()) {
+            crate::http_verb::webhook::verify::record(&cfg.audit, route, &scheme, "refused", reason, None);
+        }
+    };
     match lost {
-        Some(crate::webhook_replay::WebhookStart::Accepted) => return Err(Box::new(accepted_replay_response())),
-        Some(_) => return Err(Box::new(in_flight_response(route))),
+        Some(crate::webhook_replay::WebhookStart::Accepted) => {
+            lost_record("replay");
+            return Err(Box::new(accepted_replay_response()));
+        }
+        Some(_) => {
+            lost_record("in-flight");
+            return Err(Box::new(in_flight_response(route)));
+        }
         None => {}
     }
     Ok((result, reqctx, requesting_principal))
@@ -869,7 +885,7 @@ struct WebhookRun {
 }
 
 /// The `verify` declaration and owner of the verb `route` resolves to, when the host verifies deliveries.
-fn verify_gate(state: &AppState, route: &str) -> Option<(crate::http_verb::VerifyDecl, String)> {
+pub(crate) fn verify_gate(state: &AppState, route: &str) -> Option<(crate::http_verb::VerifyDecl, String)> {
     state.http_verbs.as_ref()?.webhooks.as_ref()?;
     let info = state.exec.verb_info(route)?;
     let decl = info.http?.verify?;

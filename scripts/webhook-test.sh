@@ -20,8 +20,8 @@
 #   rotation      a key rotated through the mount verifies at once, and the old key no longer does
 #   boot          the switch over an in-memory store refuses to start
 #
-# Until the host wires the switch through to the executor's advertised features, a verify-gated verb answers
-# 501 (unsupported-feature) on every request, so every cell that needs a delivery to run is red.
+# A verify-gated verb answers 501 (unsupported-feature) unless the host advertises the webhook-verification
+# token, so the suite runs against a debug build with RESTACT_WEBHOOK_VERIFICATION on.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

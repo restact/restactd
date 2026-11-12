@@ -202,6 +202,7 @@ impl Rig {
         st.secrets_backend = Some(wrapped);
         st.webhook_keys = Some(cache);
         st.mcp_enabled = o.mcp;
+        st.delegation_enabled = true;
         st.http_verbs = config_from_values(&EnvValues { handlers: Some("1"), webhook: Some("1"), secrets_mount: true, ..Default::default() }).expect("the switches parse");
         assert!(st.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()), "setup: webhook verification is offered");
         let st = Arc::new(st);
@@ -311,9 +312,10 @@ const RUN: &str = r#"function handle(i){ var n = Number(obj.get("n") || "0") + 1
 const RUN_422: &str = r#"function handle(i){ return {status: 422, body: "no"}; }"#;
 const WHO: &str = r#"function handle(i){ var a = null; try { a = typeof caller.actor === "function" ? (caller.actor() || null) : null; } catch (e) {} return {status: 200, body: JSON.stringify({anon: caller.isAnonymous(), sub: caller.subject() || null, actor: a, scopes: caller.scopes()})}; }"#;
 
-/// A verb that spins until its own bound object holds `release` = `1` (the cell writes it through the data plane),
-/// then commits like `RUN`. The spin is bounded by the verb's wall limit; the cell releases it.
-const SLOW: &str = r#"function handle(i){ for (;;) { if (String(obj.get("release")) === "1") break; } var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }"#;
+/// A verb that spins until its own object holds `release` = `1` (the cell writes it through the data plane),
+/// then commits like `RUN`. The latch is read live with `getAt`: a bound `get` is served from the invocation's
+/// snapshot and would never see the release.
+const SLOW: &str = r#"function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }"#;
 
 type Case<'a> = (&'a str, &'a Gated, Vec<(String, String)>, &'a str);
 
@@ -406,8 +408,6 @@ fn assert_signature_invalid(r: &R, reason: &str, ctx: &str) {
 // ---- a valid delivery and its replay --------------------------------------------------------------------
 
 /// Plan: "a valid github delivery runs once; the same delivery again gives 200, empty, with the replay header".
-/// Red: today a verify-gated verb runs on every request, so the second delivery runs the verb again (`n` is 2,
-/// the body is not empty and no replay header is sent).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_valid_delivery_runs_once_and_its_redelivery_is_an_empty_200_replay() {
     for be in BOTH {
@@ -436,7 +436,6 @@ async fn a_valid_delivery_runs_once_and_its_redelivery_is_an_empty_200_replay() 
 
 /// Plan: "a percent-encoded spelling of the route is answered as a replay". The encoded spelling must reach the
 /// verb (a bad signature there is the 403, not a 404), and a good one is the replay.
-/// Red: today nothing checks the signature, so the bad one runs and the good one runs again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_percent_encoded_spelling_of_the_route_is_the_same_identity() {
     for be in BOTH {
@@ -461,7 +460,6 @@ async fn a_percent_encoded_spelling_of_the_route_is_the_same_identity() {
 
 /// Plan: each `403` reason. Step 6: a MAC that does not match is `403 signature-invalid` with "does not match",
 /// no `WWW-Authenticate`, no claim and no run.
-/// Red: today the verb runs and answers 200.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mismatching_signature_is_403_and_takes_no_claim_and_runs_nothing() {
     for be in BOTH {
@@ -479,7 +477,6 @@ async fn a_mismatching_signature_is_403_and_takes_no_claim_and_runs_nothing() {
 
 /// Plan: each step-4 reason is `403 signature-invalid` in the draft's order (missing, then malformed, then the
 /// window), and "a delivery with a stale timestamp, or with no signature field, never calls the backend".
-/// Red: today every one of these runs the verb and answers 200.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_step_4_reason_is_a_403_and_never_reaches_the_backend() {
     for be in BOTH {
@@ -519,7 +516,6 @@ async fn each_step_4_reason_is_a_403_and_never_reaches_the_backend() {
 
 /// Plan: "inherited-route 403". A verify-gated verb reached by inheritance from a descendant path is refused
 /// `403 forbidden` with the draft's detail before the key is touched, even with a valid signature.
-/// Red: today the inherited verb runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden() {
     for be in BOTH {
@@ -543,7 +539,6 @@ async fn a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden() {
 /// Plan: "the 503 for each step-5 condition, with byte-identical bodies and the same Retry-After: 1", and the
 /// carried cell: step 5's store checks run before any key lookup, so a revoked `verifiers` listing gives the 503
 /// with no backend call. Each condition is a fresh route and reference.
-/// Red: today every one of these runs the verb and answers 200.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup() {
     for be in BOTH {
@@ -595,8 +590,6 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
 // ---- the claim's fate -----------------------------------------------------------------------------------
 
 /// Plan: "a 422 from the verb releases the claim, so a redelivery runs".
-/// Red: today nothing claims, so this passes the first half; the redelivery of a released claim is
-/// asserted through the guard's fill, which is 0 only once a claim exists and is released.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs() {
     for be in BOTH {
@@ -618,12 +611,11 @@ async fn a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs() {
 /// after the commit the resend gives 200 with Restact-Webhook-Replay: 1; exactly one write persists".
 /// The first delivery is a task the cell aborts once the verb is running (a wasm permit is held), which is what a
 /// client disconnect does to the request future. The verb waits on a latch the cell releases.
-/// Red: today nothing claims, so the concurrent delivery runs the verb too (200 rather than 409).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
     for be in BOTH {
         let Some(rig) = Rig::open(Opts::new(be)) else { return };
-        let g = gated(&rig.st, "alice", "github", SLOW, "&runs_as=owner").await;
+        let g = gated(&rig.st, "alice", "github", SLOW, "&runs_as=owner&fuel=100000000000").await;
         let latch = g.object.clone();
         let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "0"})), &[]).await;
         assert!(r.status.is_success(), "[{be:?}] setup: {}", r.text);
@@ -649,11 +641,22 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
 
         let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "1"})), &[]).await;
         assert!(r.status.is_success(), "[{be:?}] {}", r.text);
-        until("the commit to be accepted", || async {
+        // The first answer that is not the in-flight 409 must already be the replay: had the disconnected run
+        // not been accepted on its own commit, a resend would run the verb instead.
+        let settled = Mutex::new(None);
+        until("the disconnected run to finish", || async {
             let r = deliver(&rig.st, &g.route, &body, &github(KEY, &body)).await;
-            r.status == StatusCode::OK && r.header("restact-webhook-replay") == Some("1")
+            let done = r.status != StatusCode::CONFLICT;
+            if done {
+                *settled.lock().unwrap() = Some(r);
+            }
+            done
         })
         .await;
+        let settled = settled.into_inner().unwrap().expect("an answer");
+        assert_eq!(settled.status, StatusCode::OK, "[{be:?}] {}", settled.text);
+        assert_eq!(settled.header("restact-webhook-replay"), Some("1"), "[{be:?}] the run's own commit was accepted: {}", settled.text);
+        assert!(settled.text.is_empty(), "[{be:?}] a replay has no body: {}", settled.text);
         assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "[{be:?}] exactly one write persists");
         assert_eq!(rig.held("alice"), 1, "[{be:?}] the identity is accepted");
     }
@@ -662,7 +665,6 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
 /// Plan: "a worker killed between its commit and its response leaves the identity accepted". A stand-in worker
 /// runs the real one (which commits), discards its answer and outlives the kill deadline. D21: an unknown
 /// outcome is accepted, so the resend is the replay and the verb never runs a second time.
-/// Red: today no claim exists, so the resend spawns a second worker and runs the verb again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_killed_after_its_commit_leaves_the_delivery_accepted() {
     let Some(real) = crate::tests::delegation_stamp_tests::host_binary() else { return };
@@ -674,11 +676,19 @@ async fn a_worker_killed_after_its_commit_leaves_the_delivery_accepted() {
         p
     });
     let o = Opts { worker: Some((make, 3_000)), ..Opts::new(Be::Proc) };
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
     let Some(rig) = Rig::open(o) else { return };
     let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
     let body = br#"{"d":1}"#;
     let first = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
     assert!(!first.status.is_success(), "the lost run answers an error: {} {}", first.status, first.text);
+    let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
+    let want = format!("webhook-audit: outcome=unknown scheme=github route={}", g.route);
+    assert!(lines.contains(&want), "the unknown outcome is audited as {want:?}: {lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("reason=none")), "no reason outside the draft's set: {lines:?}");
     assert_eq!(rig.spawns(), 1, "one worker was spawned");
     let again = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
     assert_eq!(again.status, StatusCode::OK, "the identity was accepted: {}", again.text);
@@ -691,7 +701,6 @@ async fn a_worker_killed_after_its_commit_leaves_the_delivery_accepted() {
 
 /// Plan: "owner A's guard-full 503 leaves owner B's route accepting", and "each guard-full detail". A replay of an
 /// accepted delivery still gets its 200 while the guard is full.
-/// Red: today nothing claims, so a full guard refuses nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_owner_guard_refuses_that_owner_only_and_names_its_scope() {
     for be in BOTH {
@@ -713,7 +722,6 @@ async fn a_full_owner_guard_refuses_that_owner_only_and_names_its_scope() {
 }
 
 /// The host-wide cap names its own variable.
-/// Red: as above.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_host_guard_names_the_host_variable() {
     for be in BOTH {
@@ -734,7 +742,6 @@ async fn a_full_host_guard_names_the_host_variable() {
 /// Plan: "a verified delivery's fuel lands on the webhook account". The owner's webhook account is seeded as spent
 /// (calls, then fuel): a delivery is refused `429` naming that account, while the owner's own call to a plain verb
 /// is admitted, so the cost is not the owner's and not the anonymous caller's.
-/// Red: today a delivery is billed to the caller (`anonymous`), so a spent webhook account refuses nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_is_refused_when_the_owners_webhook_account_is_spent() {
     for (be, quotas, seed, label) in [(Be::InProc, (None, Some(1000)), (0, 1000), "calls"), (Be::Proc, (None, Some(1000)), (0, 1000), "calls"), (Be::InProc, (Some(1_000_000_000), None), (1_000_000_000, 0), "fuel")] {
@@ -757,7 +764,6 @@ async fn a_delivery_is_refused_when_the_owners_webhook_account_is_spent() {
 
 /// A delivery that runs spends the owner's webhook account and nothing of the anonymous caller's or the owner's own
 /// (calls in both backends, fuel in process: a worker's fuel is its own).
-/// Red: today the spend lands on the `anonymous` principal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_that_runs_spends_the_webhook_account_only() {
     for be in BOTH {
@@ -779,7 +785,6 @@ async fn a_delivery_that_runs_spends_the_webhook_account_only() {
 
 /// D19: a verified delivery runs as anonymous even when it carries a credential, and the credential's scope, any
 /// delegation actor and an `Idempotency-Key` are dropped; the credential is still authenticated and serves step 3.
-/// Red: today the verb runs as the credential's subject, with its scope.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope() {
     for be in BOTH {
@@ -795,6 +800,16 @@ async fn a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope() {
         assert_eq!(seen["scopes"], json!([]), "[{be:?}] the credential's scope is dropped: {seen}");
         assert_ne!(seen["sub"], "bob", "[{be:?}] the credential's subject does not run the verb: {seen}");
 
+        // A delegated credential (alice acting through bob) carries an actor and a grant; the verified run sees neither.
+        let (_grant, dtok) = crate::tests::delegation_advert_tests::deleg(&rig.st, &token("alice"), "bob", json!({"read_only": false})).await;
+        let body2 = br#"{"d":2}"#;
+        let r = send(&rig.st, "POST", &path_of(&g.route), Some(&dtok), "application/json", body2.to_vec(), &github(KEY, body2)).await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] a delegated credential: {}", r.text);
+        let seen: Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("[{be:?}] the verb's own answer ({e}): {}", r.text));
+        assert_eq!(seen["anon"], true, "[{be:?}] {seen}");
+        assert_eq!(seen["actor"], Value::Null, "[{be:?}] the delegation actor is dropped: {seen}");
+        assert_ne!(seen["sub"], "alice", "[{be:?}] the delegating subject does not run the verb: {seen}");
+
         // The credential is still authenticated: a bad one is 401 before any step.
         let bad = send(&rig.st, "POST", &path_of(&g.route), Some("not.a.token"), "application/json", body.to_vec(), &github(KEY, body)).await;
         assert_eq!(bad.status, StatusCode::UNAUTHORIZED, "[{be:?}] {}", bad.text);
@@ -804,8 +819,6 @@ async fn a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope() {
 /// Plan: "a delivery carrying Idempotency-Key writes no idempotency entry and is not served one; an unsigned
 /// request with the same key gets the 403, never a stored response". The caller is credentialed (an anonymous
 /// caller's key is ignored on any action), so the drop at the swap is what is under test.
-/// Red: today the verified-looking call claims and stores the key, and the unsigned request is served that
-/// stored 200.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_with_an_idempotency_key_stores_none_and_an_unsigned_request_is_refused() {
     for be in BOTH {
@@ -841,7 +854,6 @@ async fn idempotency_cell(rig: &Rig, label: &str) {
 /// Draft, "Audit": a refusal writes a `webhook-audit:` line on the target `restact.webhook.audit` with the route,
 /// the scheme and exactly one reason, never the signature, the key or the content; a guard-full line adds its scope.
 /// The runtime is single-threaded so the capture sees the handler's lines.
-/// Red: today no line is written.
 #[tokio::test(flavor = "current_thread")]
 async fn a_refusal_writes_an_audit_line_with_the_reason_and_never_the_signature() {
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -884,7 +896,6 @@ async fn a_refusal_writes_an_audit_line_with_the_reason_and_never_the_signature(
 
 /// A verify-gated verb reached by a named compose and by a `*:` pattern is refused `403` in the callee's frame:
 /// the caller sees an error, the verb does not run and no claim is taken. The control composes a plain verb.
-/// Red: today the composed verb runs unverified.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
     for be in BOTH {
@@ -901,7 +912,7 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
             if label == "control" {
                 assert!(r.text.contains("ran:"), "[{be:?}] control: a plain verb composes: {}", r.text);
             } else {
-                assert!(r.text.contains("refused:"), "[{be:?}/{label}] the compose was refused: {}", r.text);
+                assert!(r.text.contains("refused:") && r.text.contains(OWN_ROUTE), "[{be:?}/{label}] the compose was refused with the entry gate's detail: {}", r.text);
             }
         }
         assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] the verify-gated verb never ran");
@@ -910,8 +921,7 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
 }
 
 /// The MCP facet answers a verify-gated verb `403 signature-invalid`, reason `missing-header`, and takes no claim
-/// and makes no backend call (carried from the T10 review).
-/// Red: today the facet runs the verb.
+/// and makes no backend call.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mcp_facet_gets_signature_invalid_missing_header_and_takes_no_claim() {
     for be in BOTH {
@@ -934,7 +944,6 @@ async fn the_mcp_facet_gets_signature_invalid_missing_header_and_takes_no_claim(
 /// The other entries a verify-gated record can be reached through are refused (an accessor cannot be verify-gated: verify needs an action) with the verb never running:
 /// a schedule firing and a subscription delivery. The deploy refuses `verify` on an accessor, a hook name or a
 /// non-action, so the record is a plain verb a registration targets and the route is then redeployed gated. Each has a control proving the entry fires and its effect is observable.
-/// Red: today each of these runs the verify-gated verb unverified.
 #[tokio::test(flavor = "multi_thread")]
 async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
     for be in BOTH {
@@ -959,6 +968,7 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         st.regs.firings_idle().await;
         assert_eq!(count(st, "alice", &sched_obj).await, 1, "[{be:?}] the verify-gated verb did not run from the schedule");
         let s = send(st, "GET", &format!("/v1/schedules/{sid}"), Some(&alice), "application/json", Vec::new(), &[]).await;
+        // A registration records only the code of its last error, so the gate's detail is pinned by the compose cell.
         assert!(s.text.contains("forbidden"), "[{be:?}] the firing recorded the 403: {}", s.text);
 
         let sub_route = format!("{}:recv", uniq("t21u"));
@@ -990,11 +1000,48 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
     }
 }
 
+/// The audit line escapes the route, so a space or a control character cannot split it into fields or start a
+/// second line, and the unknown outcome and a verb's own failure name their outcome rather than a reason.
+#[tokio::test(flavor = "current_thread")]
+async fn the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fits() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    let limiter = crate::http_verb::webhook::verify::default_audit_limiter();
+    let record = crate::http_verb::webhook::verify::record;
+    record(&limiter, "a b\nc\\d", "github", "refused", "mismatch", None);
+    record(&limiter, "r", "github", "unknown", "none", None);
+    record(&limiter, "r", "github", "released", "none", None);
+    let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0], "webhook-audit: reason=mismatch scheme=github route=a\\x20b\\x0ac\\x5cd", "{}", lines[0]);
+    assert!(!lines[0].contains(' ') || lines[0].matches(' ').count() == 3, "the escaped route adds no field: {}", lines[0]);
+    assert_eq!(lines[1], "webhook-audit: outcome=unknown scheme=github route=r");
+    assert_eq!(lines[2], "webhook-audit: outcome=released scheme=github route=r");
+}
+
+/// A server MUST ignore `Idempotency-Key` on a verify-gated route (draft, "Idempotency-Key"), so a signed delivery
+/// whose key is repeated, which is a `400` on any other action, runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_delivery_with_a_repeated_idempotency_key_runs() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+        let body = br#"{"d":1}"#;
+        let mut hdrs = github(KEY, body);
+        hdrs.push(("idempotency-key".into(), "k1".into()));
+        hdrs.push(("idempotency-key".into(), "k2".into()));
+        let r = send(&rig.st, "POST", &path_of(&g.route), None, "application/json", body.to_vec(), &hdrs).await;
+        assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
+        assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
+    }
+}
+
 // ---- PostgreSQL ---------------------------------------------------------------------------------------------
 
 /// One valid delivery, its replay, and the idempotency drop over PostgreSQL (the claim and the key live in the
 /// database's guard and cache). In-process only: a worker would need the database URL.
-/// Red: as the Fs cells.
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 async fn on_postgres_a_valid_delivery_runs_once_and_a_key_stores_nothing() {

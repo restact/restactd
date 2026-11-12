@@ -4624,7 +4624,7 @@ fn invoke_core_resolved(
     // whose entry carries the mark the parent sets after verifying. A composed child, a schedule, a
     // subscription and any other entry reach here with no entry, so none can borrow a verification.
     if dv.http.as_ref().is_some_and(|h| h.verify.is_some()) && !(is_root && entry.is_some_and(|e| e.verified())) {
-        return Err(InvokeError::Forbidden(crate::http_verb::webhook::verify::SIGNED_ONLY.to_string()));
+        return Err(InvokeError::Forbidden(crate::http_verb::webhook::verify::OWN_ROUTE_ONLY.to_string()));
     }
 
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes

@@ -178,8 +178,8 @@ the debit are the ones `invoke` makes; the account changes the key they use, and
 bucket's and the egress ledger's too. `frame.rs` holds the frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the operator's listed redirect origins, the verified webhook mark (reserved: the parent sends
-none until webhook verification fills it), the cost account (a typed `CostAccount`, which keys the
+kind, the operator's listed redirect origins, the verified webhook mark (`"verified"`, sent only for a root
+delivery that passed steps 1 to 8; the worker takes it from `WireRequest` alone), the cost account (a typed `CostAccount`, which keys the
 quota ledger, the guest-log bucket, the egress ledger and the in-flight slot) and the pin, the SHA-256 of the whole resolved
 `DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
 from its environment. Before any guest code it computes the pin over the record its own store
@@ -288,6 +288,29 @@ unknown outcome. Anything else, including a legacy envelope on an HTTP route, an
 and is never served. An error return, a status of `400` or more or a refusal releases the claim. A
 worker lost without a decodable reply marks the request context (`mark_unknown_outcome`), and the claim is accepted with the unknown
 marker: a resend answers `409 conflict` and the verb does not run again.
+
+## The webhook delivery
+
+- **Pipeline.** `invoke.rs` `verify_gate` finds the verify-gated record of a `POST`, and `webhook_pipeline` runs
+  steps 1 to 8 of the draft in order (size, own route, credential, headers, key, MAC, replay claim, webhook
+  account); step 9 is the run. Its `Err` is the answer, so a refused delivery never reaches the executor.
+  `invoke_http_action` then swaps the principal for the anonymous sender and drops the actor and any
+  `Idempotency-Key` (`dispatch.rs` skips parsing one on such a route), and sets the mark.
+- **Entry gate.** `invoke_core` refuses a verify-gated verb with `403 forbidden` ("accepts only signed deliveries
+  at its own route") unless it is the root of an `invoke_http` call whose entry carries the mark. A composed
+  child, a schedule, a subscription and a hook reach it with no mark, and the mark is never read from a
+  request, an environment or a reply.
+- **MAC gate.** `verify.rs` `MacGate` bounds step 6 to `max(2, cores / 2)` blocking-pool permits, and one owner
+  holds at most half. The permit moves into the blocking task and is dropped before any key refresh, so a refresh
+  never holds one.
+- **The claim's fate.** The replay claim (`webhook_replay.rs` `ReplayGuard`) lives in the run's blocking closure,
+  after `webhook_start` re-stamps it. A status under 400 or an unknown outcome accepts it; a refusal, an error,
+  a status of 400 or more, a quota refusal and the pin refusal release it. A request dropped before the closure
+  starts releases it, and once it started only the outcome decides, so a disconnect changes nothing.
+- **Audit and counters.** `verify::record` counts every outcome in `restact.webhook.deliveries` (`scheme`,
+  `outcome`, `reason`) and writes a `webhook-audit:` line on `restact.webhook.audit`, naming a reason from the
+  draft's set, or the outcome alone (`unknown`, `released`) when none fits. Steps 1 to 4 lines are limited
+  per reason, and the lines past the window are counted in `restact.webhook.audit.dropped`.
 
 ## Webhook schemes and the MAC
 

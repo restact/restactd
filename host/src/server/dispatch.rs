@@ -677,7 +677,10 @@ async fn handle_v1_inner(
                     return precondition_refused(&format!("/v1/{route}"), &route);
                 }
                 // The cap is a validity check on the header, so it holds in async mode too.
+                // A verify-gated route ignores the header (draft, "Idempotency-Key"), so a malformed one is no refusal.
+                let ignore_key = invoke::verify_gate(&state, &route).is_some();
                 let idem = match invoke::idempotency_key(&headers, &route) {
+                    _ if ignore_key => None,
                     Ok(k) => k,
                     Err(resp) => {
                         log_invocation_access("POST", &route, principal.label(), resp.status());
