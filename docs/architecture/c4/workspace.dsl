@@ -364,6 +364,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
+        r_server_response_budget = restactd.host.server -> restactd.host.response_budget "uses" "" "Minor"
         r_server_telemetry = restactd.host.server -> restactd.host.telemetry "uses"
         r_shared_state_app_state = restactd.host.shared_state -> restactd.host.app_state "uses" "" "Minor"
         r_shared_state_sync = restactd.host.shared_state -> restactd.host.sync "uses" "" "Minor"
