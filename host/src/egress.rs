@@ -5132,20 +5132,6 @@ mod tests {
             Self::build("localhost:0".to_string(), Reply::Whole(reply), serves)
         }
 
-        /// A listener on a SPECIFIC loopback address (127.0.0.1 vs 127.0.0.2),
-        /// for the DNS-pinning proof.
-        fn start_on(bind_ip: &str, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:0"), Reply::Whole(reply), serves)
-        }
-
-        /// A listener on a specific address AND port — so two loopback
-        /// addresses can serve the SAME port, which is what makes "the host
-        /// connected to the pinned address, not the other one" observable
-        /// (a connector declares one port).
-        fn start_on_port(bind_ip: &str, port: u16, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
-        }
-
         /// An origin that echoes the request it received back as its own
         /// response body — D7's laundering attempt.
         fn start_echo(serves: usize) -> Self {
@@ -5166,11 +5152,32 @@ mod tests {
             )
         }
 
+        /// A listener the caller already bound, so the port is held from the moment it was chosen.
+        fn start_bound(listener: std::net::TcpListener, reply: Vec<u8>, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::from_listener(listener, serve),
+                Reply::Whole(reply),
+                serves,
+            )
+        }
+
         fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::start(&bind_spec, serve),
+                reply,
+                serves,
+            )
+        }
+
+        fn serve(
+            launch: impl FnOnce(Box<dyn FnOnce(crate::tests::test_support::Incoming) + Send>) -> crate::tests::test_support::LoopbackServer,
+            reply: Reply,
+            serves: usize,
+        ) -> Self {
             use std::io::{Read, Write};
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let server = crate::tests::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
+            let server = launch(Box::new(move |incoming| {
                 let mut served = 0usize;
                 while served < serves {
                     // `None` once `Drop` has begun: its wake-up connect is never served.
@@ -5229,7 +5236,7 @@ mod tests {
                     }
                     let _ = sock.flush();
                 }
-            });
+            }));
             Self { server, seen }
         }
 
@@ -5596,9 +5603,9 @@ mod tests {
         // connected. `127.0.0.2` is offered first, so it is what gets pinned;
         // `127.0.0.1` is the address a rebinding attacker would swap in at
         // connect time.
-        let pinned = Listener::start_on("127.0.0.2", ok_reply(r#"{"who":"pinned"}"#), 1);
-        let rebind_target =
-            Listener::start_on_port("127.0.0.1", pinned.port, ok_reply(r#"{"who":"rebound"}"#), 1);
+        let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
+        let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
+        let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
         let (st, cfg) = loopback_call(pinned.port);
         set_resolver_override(vec![
             format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),
