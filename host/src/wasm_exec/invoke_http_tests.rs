@@ -89,11 +89,11 @@ pub(crate) fn guest(http: bool, body: &str) -> Vec<u8> {
 }
 
 /// Returns the constant `plain-bytes`.
-const PLAIN: &str = "(i32.store (i32.const 64) (i32.const 176)) (i32.store (i32.const 68) (i32.const 11))";
+pub(crate) const PLAIN: &str = "(i32.store (i32.const 64) (i32.const 176)) (i32.store (i32.const 68) (i32.const 11))";
 /// Returns the request method it sees.
 const ECHO_METHOD: &str = "(call $method (i32.const 64))";
 /// Echoes the method, then writes `x` on `hk/obj`, which fires that object's `onChange` hook.
-const ECHO_THEN_WRITE: &str = "(call $method (i32.const 64))
+pub(crate) const ECHO_THEN_WRITE: &str = "(call $method (i32.const 64))
       (call $setat (i32.const 148) (i32.const 6) (i32.const 160) (i32.const 1) (i32.const 0) (i32.const 164) (i32.const 1) (i32.const 96))";
 /// The hook: records the method it sees as `m` on `hk/probe`.
 pub(crate) const HOOK_RECORDS_METHOD: &str = "(call $method (i32.const 64))
@@ -101,6 +101,11 @@ pub(crate) const HOOK_RECORDS_METHOD: &str = "(call $method (i32.const 64))
 
 /// Register `bytes` as the verb `object:verb`, owned by alice, with the data capability.
 fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8]) {
+    install_as(exec, object, verb, kind, bytes, "alice")
+}
+
+/// [`install`] with `owner` as the verb's owner (a lifecycle hook's registrant).
+pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, bytes: &[u8], owner: &str) {
     let component = crate::compile_cache::load_component(None, &exec.ctx.engine, bytes).expect("fixture compiles");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the fixture uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
@@ -118,7 +123,7 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
                 "rest-act:plugin/object@0.1.0".to_string(),
             ],
             allowed_calls: Default::default(),
-            policy: Policy::owner_only("alice"),
+            policy: Policy::owner_only(owner),
             granted_compose: false,
             granted_data: true,
             granted_event: false,
@@ -140,7 +145,7 @@ fn install(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, by
     );
 }
 
-fn seed(exec: &WasmtimeExecutor, path: &str) {
+pub(crate) fn seed(exec: &WasmtimeExecutor, path: &str) {
     exec.object_put(path, &who("alice"), crate::store::Attrs::new(), None).unwrap_or_else(|e| panic!("seed {path}: {e:?}"));
 }
 

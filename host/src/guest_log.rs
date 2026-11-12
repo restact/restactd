@@ -265,6 +265,12 @@ impl GuestLogLimiter {
         }
     }
 
+    /// Test seam: the keys that hold a per-tenant bucket.
+    #[cfg(test)]
+    pub(crate) fn bucket_keys(&self) -> Vec<String> {
+        todo!("GuestLogLimiter::bucket_keys")
+    }
+
     /// Fix round 2, R10/I2': if this key's CURRENTLY OPEN window has
     /// already expired — whether or not it was ever flushed — that window's
     /// count is rolled into `remainder` (accumulated, not overwritten) and

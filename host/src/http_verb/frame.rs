@@ -33,6 +33,12 @@ impl HttpEntry {
         self
     }
 
+    /// Bill `account` instead of the caller's own label.
+    #[cfg_attr(not(test), allow(dead_code))] // the edge builds the account
+    pub(crate) fn with_account(self, _account: super::webhook::account::CostAccount) -> Self {
+        todo!("HttpEntry::with_account")
+    }
+
     pub(crate) fn method(&self) -> &str {
         &self.method
     }

@@ -130,6 +130,35 @@ pub(crate) fn cap_as_env(cap: Option<u64>) -> String {
     cap.map_or_else(|| "off".to_string(), |n| n.to_string())
 }
 
+/// The time source of the in-process tally, injectable so a window's rollover needs no sleep.
+#[cfg_attr(not(test), allow(dead_code))] // `Quotas::with_clock` takes it
+pub(crate) trait QuotaClock: Send + Sync {
+    #[allow(dead_code)] // the tally reads its time through it
+    fn now(&self) -> Instant;
+}
+
+/// A clock that moves only when told to.
+#[cfg(test)]
+pub(crate) struct ManualClock;
+
+#[cfg(test)]
+impl ManualClock {
+    pub(crate) fn new() -> Arc<Self> {
+        todo!("ManualClock::new")
+    }
+
+    pub(crate) fn advance(&self, _by: Duration) {
+        todo!("ManualClock::advance")
+    }
+}
+
+#[cfg(test)]
+impl QuotaClock for ManualClock {
+    fn now(&self) -> Instant {
+        todo!("ManualClock::now")
+    }
+}
+
 /// Which quota dimension refused the caller and — when windowed — how long
 /// until it rolls over. Threaded into the 429 (`Retry-After` + the problem
 /// `detail`) so a refused caller learns what to do: wait out the window, free
@@ -303,6 +332,74 @@ impl Quotas {
             backend: None,
             worker_hooks: None,
         }
+    }
+
+    /// Build from a variable lookup instead of the process environment, so a test sets the
+    /// `RESTACT_QUOTA_*` values without racing other tests. `from_env` is this over `std::env::var`.
+    #[cfg_attr(not(test), allow(dead_code))] // `from_env` uses it
+    pub(crate) fn from_lookup(_lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        todo!("Quotas::from_lookup")
+    }
+
+    /// The same ledger reading its time from `clock`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_clock(self, _clock: Arc<dyn QuotaClock>) -> Self {
+        todo!("Quotas::with_clock")
+    }
+
+    /// [`Self::with_backend`] over a variable lookup.
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn with_backend_lookup(_backend: Arc<dyn QuotaStore>, _lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        todo!("Quotas::with_backend_lookup")
+    }
+
+    /// `Some(hit)` if `account` is at or over a cap, as [`Self::exceeded`] answers for a principal; a
+    /// webhook account is bounded by the account defaults even with no principal cap set (ADR-0161 D20).
+    #[cfg_attr(not(test), allow(dead_code))] // the invocation's quota check uses it
+    pub(crate) fn exceeded_account(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> Option<QuotaHit> {
+        todo!("Quotas::exceeded_account")
+    }
+
+    /// Record one call's compute against `account`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn debit_account(&self, _account: &crate::http_verb::webhook::account::CostAccount, _fuel: u64) {
+        todo!("Quotas::debit_account")
+    }
+
+    /// [`Self::egress_exceeded`] for `account`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn egress_exceeded_account(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> Option<QuotaHit> {
+        todo!("Quotas::egress_exceeded_account")
+    }
+
+    /// [`Self::debit_egress`] for `account`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn debit_egress_account(&self, _account: &crate::http_verb::webhook::account::CostAccount, _bytes: u64, _wall_ms: u64) {
+        todo!("Quotas::debit_egress_account")
+    }
+
+    /// Test seam: the `(fuel, calls)` tally of `account` in the current window.
+    #[cfg(test)]
+    pub(crate) fn account_usage(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> (u64, u64) {
+        todo!("Quotas::account_usage")
+    }
+
+    /// Test seam: set the in-process `(fuel, calls)` tally of `account` as if that much had been spent.
+    #[cfg(test)]
+    pub(crate) fn seed_account_usage(&self, _account: &crate::http_verb::webhook::account::CostAccount, _fuel: u64, _calls: u64) {
+        todo!("Quotas::seed_account_usage")
+    }
+
+    /// Test seam: the three egress tallies of `account`.
+    #[cfg(test)]
+    pub(crate) fn account_egress_usage(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> (u64, u64, u64) {
+        todo!("Quotas::account_egress_usage")
+    }
+
+    /// Test seam: the blob bytes written on this node since boot and billed to `account`.
+    #[cfg(test)]
+    pub(crate) fn account_storage_bytes(&self, _account: &crate::http_verb::webhook::account::CostAccount) -> u64 {
+        todo!("Quotas::account_storage_bytes")
     }
 
     /// The ledger of a process-isolation worker: no caps, no tally, but its hooks are gated on

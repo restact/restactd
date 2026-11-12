@@ -95,6 +95,16 @@ impl PrincipalInflight {
         Ok(Some(Slot { owner: self.clone(), key }))
     }
 
+    /// A verified delivery's slot, taken under the account's key at the per-principal cap (ADR-0161 D20).
+    /// `Err(())` = the account is at its cap.
+    #[cfg_attr(not(test), allow(dead_code))] // the edge takes it
+    pub(crate) fn try_slot_account(
+        self: &Arc<Self>,
+        _account: &crate::http_verb::webhook::account::CostAccount,
+    ) -> Result<Option<Slot>, ()> {
+        todo!("PrincipalInflight::try_slot_account")
+    }
+
     #[cfg(test)]
     /// Number of keys currently holding a slot (the map must hold only live principals).
     pub(crate) fn live_keys(&self) -> usize {

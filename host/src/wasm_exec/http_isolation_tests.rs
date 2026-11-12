@@ -45,13 +45,13 @@ fn probe_bytes() -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Be {
+pub(crate) enum Be {
     InProc,
     Proc,
 }
 
 /// A wrapper that runs the built host as a worker with `level`, after waiting for `go` when held.
-fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url: Option<&str>) -> PathBuf {
+pub(super) fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let host = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
     let wait = hold
@@ -70,7 +70,7 @@ fn worker_script(dir: &Path, level: &str, hold: Option<&Hold>, pg_url: Option<&s
 
 /// The rendezvous with a worker the wrapper holds before it starts.
 #[derive(Clone)]
-struct Hold {
+pub(super) struct Hold {
     started: PathBuf,
     go: PathBuf,
 }
@@ -94,6 +94,13 @@ impl Hold {
     }
 }
 
+/// What a cell changes about the rig's executor and store.
+#[derive(Default)]
+pub(crate) struct Tune {
+    pub(crate) quotas: Option<Arc<crate::quota::Quotas>>,
+    pub(crate) storage_cap: Option<u64>,
+}
+
 #[allow(dead_code)]
 pub(crate) struct Rig {
     be: Be,
@@ -108,30 +115,36 @@ pub(crate) struct Rig {
 
 impl Rig {
     fn new(be: Be, level: &str) -> Rig {
-        Self::build(be, level, false, None, None, None)
+        Self::build(be, level, false, None, None, None, &Tune::default())
     }
 
     fn held(be: Be, level: &str) -> Rig {
-        Self::build(be, level, true, None, None, None)
+        Self::build(be, level, true, None, None, None, &Tune::default())
     }
 
     /// `stub`: a shell snippet that stands in for the worker (it ignores stdin and prints a reply).
     fn stubbed(reply: &Value) -> Rig {
-        Self::build(Be::Proc, "conditional", false, Some(reply.to_string()), Some(1), None)
+        Self::build(Be::Proc, "conditional", false, Some(reply.to_string()), Some(1), None, &Tune::default())
     }
 
     /// A held process rig over a PostgreSQL store; `url` is what the worker connects to.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))] // the PostgreSQL cell builds it
     pub(crate) fn held_on_pg(store: Arc<dyn Store>, url: &str) -> Rig {
-        Self::build(Be::Proc, "conditional", true, None, None, Some((store, url.to_string())))
+        Self::build(Be::Proc, "conditional", true, None, None, Some((store, url.to_string())), &Tune::default())
     }
 
-    fn build(be: Be, level: &str, hold: bool, stub: Option<String>, calls_cap: Option<u64>, pg: Option<(Arc<dyn Store>, String)>) -> Rig {
+    /// A rig whose executor is tuned before it starts (its quota ledger, say) over a store holding `tune`'s storage cap.
+    pub(crate) fn tuned(be: Be, level: &str, tune: &Tune) -> Rig {
+        Self::build(be, level, false, None, None, None, tune)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(be: Be, level: &str, hold: bool, stub: Option<String>, calls_cap: Option<u64>, pg: Option<(Arc<dyn Store>, String)>, tune: &Tune) -> Rig {
         let dir = tempfile::tempdir().expect("tempdir");
         let pg_url = pg.as_ref().map(|p| p.1.clone());
         let store: Arc<dyn Store> = match pg {
             Some((s, _)) => s,
-            None => Arc::new(FsStore::open(dir.path()).expect("store")),
+            None => Arc::new(FsStore::open_with_caps(dir.path(), None, tune.storage_cap).expect("store")),
         };
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let bytes = probe_bytes();
@@ -141,6 +154,9 @@ impl Rig {
         inner.set_atomic_invocation(level == "atomic-invocation");
         if calls_cap.is_some() {
             inner.set_quotas(None, calls_cap);
+        }
+        if let Some(q) = &tune.quotas {
+            inner.ctx.quotas = q.clone();
         }
         let bus = inner.event_bus();
         let quotas = inner.ctx.quotas.clone();
@@ -196,9 +212,14 @@ impl Rig {
 
     /// An `onChange` hook on `object`: `bytes` is a component importing `imports`.
     fn put_hook(&self, object: &str, bytes: &[u8], imports: &[&str]) {
+        self.put_hook_as(object, bytes, imports, "alice");
+    }
+
+    /// As [`Self::put_hook`], registered by `owner`.
+    fn put_hook_as(&self, object: &str, bytes: &[u8], imports: &[&str], owner: &str) {
         let sha = crate::store::sha256_hex(bytes);
         self.store.put_blob(&sha, bytes).expect("hook blob");
-        self.put_record(&format!("{object}:onChange"), "action", &sha, imports, None, &[], json!({}));
+        self.put_record(&format!("{object}:onChange"), "action", &sha, imports, None, &[], json!({"owner": owner}));
     }
 
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -781,3 +802,5 @@ fn listed_redirect_origins_hold_under_isolation() {
         assert_eq!(served(e).1, "invalid-verb-response", "[{be:?}] none listed");
     }
 }
+
+mod webhook_account;
