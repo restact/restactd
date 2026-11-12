@@ -306,7 +306,6 @@ fn the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib() 
 
 /// hyper copies each frame into its own buffer, and drops ours at once, unless its writes are vectored.
 #[test]
-#[ignore = "pins the HTTP/1 builder's queue strategy; lands with the send-buffer change"]
 fn the_http1_builder_pins_the_queue_strategy() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server");
     let mut files = Vec::new();

@@ -716,6 +716,7 @@ pub(crate) async fn serve(
     };
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
     let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
+    let probe_send_buffer = conn_limits.send_buffer;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -1075,7 +1076,7 @@ pub(crate) async fn serve(
         (Some(l), Some(app)) => Some(listen::serve_with_limits(
             l,
             app,
-            listen::probe_limits(),
+            listen::probe_limits(probe_send_buffer),
             Arc::new(listen::ConnStats::default()),
             listen::when_stopped(stop_tx.subscribe()),
         )),
@@ -1125,11 +1126,5 @@ async fn shutdown_signal() {
     );
 }
 
-/// The seam the accept loop's per-socket send buffer will use.
 #[cfg(test)]
-pub(crate) fn apply_send_buffer(stream: &tokio::net::TcpStream, bytes: Option<usize>) -> std::io::Result<()> {
-    match bytes {
-        Some(n) => socket2::SockRef::from(stream).set_send_buffer_size(n),
-        None => Ok(()),
-    }
-}
+pub(crate) use super::listen::apply_send_buffer;

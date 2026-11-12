@@ -117,7 +117,6 @@ async fn the_charge_returns_when_the_client_closes_mid_body() {
 
 /// The accepted socket carries the configured send buffer. The seam is the accept loop's own helper.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "the accept loop's send-buffer call lands with the send-buffer change"]
 async fn an_accepted_socket_reads_back_the_configured_send_buffer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

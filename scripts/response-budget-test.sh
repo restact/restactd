@@ -15,8 +15,7 @@
 #   B7 a malformed budget value refuses boot;
 #   B8 a live SSE subscriber that stalls while more than the live window is published gets a `gap`, counted, before
 #      the newest events, and every event is either delivered or counted (ADR-0169).
-# B1b, B2 and the send-buffer halves of B6 and B7 need the kernel send buffer to be bounded by the host:
-# RESPONSE_BUDGET_SENDBUF=1 runs them.
+# B1b, B2 and the send-buffer halves of B6 and B7 run by default; RESPONSE_BUDGET_SENDBUF=0 skips them.
 # On both executor backends (process isolation needs a data directory, so Fs only), in process on Mem and Fs (B6 and B7 once).
 set -u
 
@@ -30,7 +29,7 @@ FLOOR=12582912
 BLOB=9000000
 SMALLBLOB=2000000
 TMO_MS=6000
-SENDBUF="${RESPONSE_BUDGET_SENDBUF:-0}"
+SENDBUF="${RESPONSE_BUDGET_SENDBUF:-1}"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PASS=0; FAIL=0; HOST=; DATA=; PIDS=()
 run_dir_init response-budget

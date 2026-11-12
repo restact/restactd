@@ -315,7 +315,7 @@ fn router(h: Arc<Hooks>) -> Router {
 }
 
 fn limits(max: Option<usize>, header: Option<Duration>, send: Option<Duration>) -> ConnLimits {
-    ConnLimits { max_connections: max, header_read: header, send_stall: send, head_bytes: MAX_REQUEST_HEAD_BYTES }
+    ConnLimits { max_connections: max, header_read: header, send_stall: send, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None }
 }
 
 struct Srv {
