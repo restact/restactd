@@ -272,9 +272,11 @@ fn a_composed_frame_returning_ok_inside_every_wall_answers_ok() {
     }
 }
 
+type WriteOutcome = (&'static str, Result<Vec<u8>, InvokeError>, Option<crate::store::Attrs>);
+
 /// Deploy a frame that writes a bound property, then drips 400 ms under `wall_ms`; return, per
 /// backend, the result and the object's stored data afterwards.
-fn run_write_drip(what: &'static str, wall_ms: u64) -> Vec<(&'static str, Result<Vec<u8>, InvokeError>, Option<crate::store::Attrs>)> {
+fn run_write_drip(what: &'static str, wall_ms: u64) -> Vec<WriteOutcome> {
     let Some(bin) = crate::tests::delegation_stamp_tests::host_binary() else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
         return Vec::new();
