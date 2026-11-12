@@ -537,6 +537,10 @@ py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + 
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends
 	./scripts/body-deadline-test.sh
 
+.PHONY: connection-limit-test
+connection-limit-test: build ## Connection bounds: open-connection cap (reset at accept), header-read and send-stall deadlines, head limit, open-file raise, loopback probe listener, boot refusals; both backends
+	./scripts/connection-limit-test.sh
+
 .PHONY: body-budget-test
 body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
 	./scripts/body-budget-test.sh

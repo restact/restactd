@@ -1,5 +1,6 @@
 //! The serve loop: boot wiring, listeners, background tasks and graceful shutdown.
 
+use crate::server::listen;
 use crate::*;
 
 /// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
@@ -694,6 +695,14 @@ pub(crate) async fn serve(
     }
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
+    // before the listener binds.
+    let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
+        0 => 0,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -850,6 +859,7 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
+    let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -999,6 +1009,19 @@ pub(crate) async fn serve(
     // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
     // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // A bind failure refuses to start, like the main bind. Bound before serving so a taken port is
+    // found at boot.
+    let probe_listener = match probe_addr {
+        Some(a) => match tokio::net::TcpListener::bind(a).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let line = format!("RESTACT_PROBE_BIND {a} could not be bound: {e}; refusing to start");
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+                return Err(BootError::refused(line));
+            }
+        },
+        None => None,
+    };
     // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
     // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
     // (`restactd audit ancestry`) lists the pairs.
@@ -1024,25 +1047,41 @@ pub(crate) async fn serve(
     // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
     // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
     let stopping_lock = data_dir_lock.clone();
-    // Connect info: the delegation token endpoints rate-limit per source address
-    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    axum::serve(
+    // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
+    // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let main_loop = listen::serve_with_limits(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        app,
+        conn_limits,
+        Arc::new(listen::ConnStats::default()),
+        listen::when_stopped(stop_tx.subscribe()),
+    );
+    let probe_loop = match (probe_listener, probe_app) {
+        (Some(l), Some(app)) => Some(listen::serve_with_limits(
+            l,
+            app,
+            listen::probe_limits(),
+            Arc::new(listen::ConnStats::default()),
+            listen::when_stopped(stop_tx.subscribe()),
+        )),
+        _ => None,
+    };
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
-        .await?;
+    .await;
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
-    Ok(())
+    match ended.faulted {
+        Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
+        None => Ok(()),
+    }
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /

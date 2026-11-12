@@ -163,7 +163,7 @@ and error-code docs and the `plugins/` cheat-sheets carry the new variable and t
   64 wasm slots at 12 MiB already exceed the budget.
 - Memory outside the count: the transient copy when axum joins several frames (a body's peak is briefly
   about twice its charge), handler copies, worker and guest memory, and hyper's per-connection read
-  buffers times a connection count nothing caps.
+  buffers times a connection count (ADR-0166 caps the count and the head size).
 - A synchronous verb that outlives its request, through the outer 504 or a client disconnect, returns
   its charge when the handler future drops, yet its `spawn_blocking` closure still holds a copy of the
   input. That memory is bounded by `RESTACT_MAX_WASM_INFLIGHT` and the per-principal caps, and in number

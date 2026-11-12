@@ -63,6 +63,9 @@ curl -X GET --data-binary 'count a b c'        localhost:8080/v1/text:wc      # 
 curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # query string
 ```
 
+`?input=` is part of the request target, which is limited to 64 KiB (path and query together, as sent),
+so larger input goes in the body. See [Request line and header limits](#request-line-and-header-limits).
+
 ### Run an action
 
 ```sh
@@ -379,6 +382,11 @@ A query parameter outside this list is refused `400 invalid-input`, naming it in
 deployed. Names are case-sensitive (`Kind` is unknown) and are matched after percent-decoding. A
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
+
+All of a deploy's metadata travels in the query string, so a deploy whose schemas, `description` and
+`calls` push the request target past 64 KiB once encoded is refused `414` even when each field is within
+its own limit; shorten them. A proxy in front may allow far less: nginx accepts an 8 KiB request line by
+default and an AWS ALB 16 KiB. See [Request line and header limits](#request-line-and-header-limits).
 
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
@@ -711,9 +719,11 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
+| `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
 | `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`) |
+| `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
@@ -745,6 +755,20 @@ parse error). A disabled schedule or subscription surface still answers `501`. A
 before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
 holding it is refused too. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
+
+### Request line and header limits
+
+The request target (path and query together) may be at most 64 KiB; a longer one is answered `414` with no
+body. The request line plus all headers may be at most 128 KiB, with at most 100 header fields; a larger or
+longer head is answered `431` with no body and the connection closes. Neither limit is configurable.
+Query strings are what reach the target limit: `?input=` on a function call and the metadata of a deploy
+(see [Deploy a verb](#deploy-a-verb)). A proxy in front can answer either status with a lower limit of its
+own, so a bare `414` or `431` does not say which hop refused.
+
+A node holding `RESTACT_MAX_CONNECTIONS` open connections resets new ones before any byte is exchanged, so a
+client sees a connection error, not a status; retrying later, or on another node, is safe. Connections that
+do not send a complete request head within `RESTACT_HEADER_READ_TIMEOUT_MS` are closed without a response,
+which also closes an idle keep-alive connection. See [Configuration](configuration.md).
 
 ### Conditional requests
 

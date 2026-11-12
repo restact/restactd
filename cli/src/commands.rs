@@ -295,6 +295,18 @@ pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
 
 // ---- deploy ------------------------------------------------------------------------------
 
+/// A bare `414` to a deploy POST says the query string is the long part, not the URL.
+fn deploy_414(mut e: CliError) -> CliError {
+    let Some(raw) = e.problem.clone().filter(|_| e.status == Some(414)) else { return e };
+    let before = restact::problem::Problem::from_raw(414, raw);
+    let after = before.clone().for_deploy();
+    if after.detail != before.detail {
+        e.message = crate::client::problem_message(&after);
+        e.problem = Some(after.raw);
+    }
+    e
+}
+
 pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     let route_path = route_url_path(&a.verb).map_err(CliError::usage)?;
     let lang = language_for_path(&a.file).ok_or_else(|| {
@@ -471,6 +483,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             },
         )
         .await
+        .map_err(|e| if a.update { e } else { deploy_414(e) })
         .map_err(|e| {
             unsupported_on_absent(
                 e,

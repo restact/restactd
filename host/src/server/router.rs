@@ -2,6 +2,19 @@
 
 use crate::*;
 
+/// The probe listener's router (ADR-0166): `/healthz` and `/readyz` only, the same handlers and
+/// method answers as the main router, with a handler deadline since `/readyz` runs a store check.
+pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::time::Duration) -> axum::Router {
+    let probe_routes = |h: axum::routing::MethodRouter<Arc<AppState>>| {
+        h.options(|| async { options_response(PROBE_METHODS) }).fallback(|| async { not_allowed(PROBE_METHODS) })
+    };
+    axum::Router::new()
+        .route("/healthz", probe_routes(get(healthz)))
+        .route("/readyz", probe_routes(get(readyz)))
+        .with_state(state)
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
+}
+
 /// Build the application router and bind the shared state. Extracted from `main`
 /// so the in-crate HTTP tests can drive the exact same route table + dispatch
 /// via `ServiceExt::oneshot` without binding a socket. The outer hardening layers

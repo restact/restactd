@@ -30,6 +30,8 @@ Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. 
 
 A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: on the REST routes it is always a `413` problem document.
 
+A `414` or `431` has no body at all, and a node at its connection cap resets a new connection before it answers, so a client sees a connection error and no status. See [Request line and header limits](../http-api.md#request-line-and-header-limits).
+
 ## Status codes
 
 | Status | When | Typical `restact_code` |
@@ -43,9 +45,11 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `409` | A conflict with current state: an `Idempotency-Key` that is still in progress, a write to a `final` property that is already set, a verb deployed on an object that does not exist under strict object binding, a write that would create an object above one another principal owns, or a clash with the verb already deployed. | `conflict`, `property-final`, `object-binding`, `ancestor-claim` |
 | `412` | A precondition failed: the `ETag` in `If-Match` is stale, or `If-None-Match: *` found the resource already exists. | `precondition-failed` |
 | `413` | The input is over a size limit: a request body or module over its size cap (a module is over 10 MiB), an object or value over the per-object cap, the set of objects one invocation writes over its cap, a blob over `RESTACT_MAX_BLOB_BYTES`, or a published event over its data cap or an invocation's published total. | `payload-too-large`, `object-too-large` |
+| `414` | The request target (path and query) is over 64 KiB. The response has no body, and a proxy in front can answer it at a lower limit. A verb deploy sends its metadata in the query, so large schemas, a description or `calls` can reach it; `?input=` on a function call counts too. | none |
 | `415` | The upload names a source language the host has no runtime for, or, on a path no `:update` accessor serves, a non-empty data-plane `PUT` body carries no usable `Content-Type` (none, blank, or not a single `type/subtype`, or has a comma anywhere in it); more than one `Content-Type` line is refused whatever the body. | `unsupported-language`, `invalid-input` |
 | `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input`, `script-error` |
 | `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or a registration cap. | `cpu-budget`, `quota` |
+| `431` | The request line plus headers are over 128 KiB, or there are more than 100 header fields. The response has no body and the connection closes. A proxy in front can answer it at a lower limit. | none |
 | `500` | The host or the verb failed in a way the caller did not cause: a trap, a binary value whose stored bytes are missing or corrupt, a host-side failure that is not the store while serving the request (a failed task, no source of randomness), a script runner that fails (including while validating an upload, for a reason other than a syntax error or the parse exhausting its limits), or a stored verb that no longer links against this host (an interface it imports was removed or changed since it was deployed). The verb stays listed; redeploy it against this host or delete it. | `trap`, `internal`, `verb-unlinkable` |
 | `501` | The host does not support something the request needs, such as a feature that is switched off, or a token issuer that is not configured. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
