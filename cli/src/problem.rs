@@ -29,12 +29,15 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
-    /// `Location` of a 3xx answer (never followed), and its `Content-Type`.
+    /// `Location` of a 3xx answer (never followed).
     pub location: Option<String>,
+    /// `Content-Type` of the error or redirect answer, when it had one.
     pub content_type: Option<String>,
     /// The error answer's body bytes as received (capped by the caller), set by `from_http`. A
     /// verb's own error is not a problem document, so its body rides here for the bridge.
     pub body: Vec<u8>,
+    /// `body` was cut at the caller's cap.
+    pub body_truncated: bool,
     /// The full Problem Details JSON object — either what the host sent, or (for a
     /// non-problem+json error) the synthesized equivalent. Kept around so a caller can
     /// hand it back verbatim (a front end can return it as structured content).
@@ -112,6 +115,7 @@ impl Problem {
             location: None,
             content_type: None,
             body: Vec::new(),
+            body_truncated: false,
             raw,
         }
     }

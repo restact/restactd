@@ -1839,7 +1839,8 @@ contentType}`, one `HTTP <status>` line, a `get_object` hint for a same-origin `
 given only for a `Location` on the host's own origin under `<base path>/v1/` that `get_object`
 accepts.
 
-An HTTP verb's redirect is the envelope of D32 instead.
+An HTTP verb's redirect is the envelope of D32 instead. A plain verb's tool keeps the object
+`outputSchema` it declared or the OpenAPI document gave, which its redirect success does not match.
 
 ### D31 — results by media type (ADR-0153, #1171)
 
@@ -1871,7 +1872,7 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
 
 - **Envelope.** The tool's `outputSchema` is `{status: integer, location?: string, body?: S}` with
   `status` required; `S` is the verb's declared output schema of any root type (its `$ref`s moved under
-  `/properties/body`), or any value. `structuredContent` is always that envelope. `status` is the status
+  `/properties/body`), or any value. `structuredContent` is that envelope on every answer the verb itself gave, success or error, including a non-object body refused by the rule below. `status` is the status
   the bridge received, never read from the body. `body` is the parsed JSON, or the text of a text body;
   a binary body stays in its content block and has no `body`. A `204`, and a `201` or `202` without a
   body, are `{status: N}` and succeed.
@@ -1880,22 +1881,27 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   it. A same-origin `/v1/` `Location` adds the `get_object` hint of D30. The status, `Location` and
   content type also ride in `_meta["restact/http-response"]` for apps, never as the only carrier.
 - **Redirects.** A `302` from a function and a `303` from an action, when the verb's `redirects` grants
-  them, are successes and never followed. Any other `3xx` is a tool error as before.
+  them, are successes and never followed. Any other `3xx` is a tool error naming the status and `Location`, as D30 describes for a plain verb.
 - **Whose error it is.** An answer opens "the verb answered NNN" and is an error carrying the same
   envelope only when the entry has `httpVerb`, the status is one of 400, 403, 404, 409, 410, 415 or 422,
   and the content type is in `httpVerb.produces`. Anything else keeps the host's "HTTP NNN" problem: a
   bare 400 from the HTTP stack, a proxy's 502, a problem document. The command line decides the same
   way, from `restact::http_verb`; the bridge keeps no second copy.
 - **Declared object output.** ADR-0137 D8's rule holds for `body`: a declared object output and a body
-  that is not an object is a tool error.
+  that is not an object is a tool error. It keeps the envelope's `status` and `Location` (the verb
+  answered, and may have written) and leaves out `body`, so the result still validates.
+- **Error bodies.** The host's error body is read up to 64 KiB; a longer one is cut and the result says
+  so (`(truncated at 64 KiB)`, `_meta["restact/http-response"].truncated`).
 - **`deploy_verb`.** `http`, `request_headers`, `http_produces` and `redirects` are sent to
   `POST /v1/modules` as the host names them, and refused with a message naming `verb-http-handler`, with
   nothing sent, when the host does not advertise it. They count as options (D23). An options redeploy
   carries all four over from the descriptor's `httpVerb`; a named argument overrides its own, an empty
   list clears one, and `http: false` is the only way to drop the declaration and sends none of the
   four. `runs_as` takes `owner` or `caller`, behind `RESTACT_MCP_ALLOW_VERB_ADMIN`; `llm` stays `deny`
-  only. The host's `Restact-Warning` members and the bridge's own warnings are merged, as text blocks and
-  in `structuredContent.warnings`.
+  only. The host's `warnings` array and `Restact-Warning` members and the bridge's own warnings are
+  merged (strings only, one line each, bounded), as text blocks and in `structuredContent.warnings`.
+  A redeploy sends only the part of `httpVerb.produces` after the verb's own `produces` type, which
+  discovery lists first.
 - **Header ceiling.** A tool whose declared request-header names are not all within the host's
   `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
   that advertises no ceiling gets no annotation.

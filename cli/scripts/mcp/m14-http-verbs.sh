@@ -384,6 +384,12 @@ run_deploy_round() {
   call deploy_verb '{"object":"hr","verb":"made","kind":"action","source":"function invoke(i){ return {ok: true}; }","http":false}'
   if is_ok && meta_of hr:made | jq -e 'has("httpVerb") | not' >/dev/null 2>&1; then
     ok "http=false drops the declaration"
+    if printf '%s' "$BODY" | jq -e '(.result.structuredContent.warnings // []) | any(test("http"))' >/dev/null 2>&1 \
+       && texts | grep -qi 'http'; then
+      ok "the host's removal warning reaches the text and structuredContent.warnings"
+    else
+      bad "the host's removal warning was dropped: $BODY"
+    fi
   else
     bad "http=false did not drop it: $BODY / $(meta_of hr:made | jq -c '.httpVerb')"
   fi

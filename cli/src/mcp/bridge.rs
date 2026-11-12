@@ -1286,6 +1286,17 @@ impl BridgeServer {
         self.call_dynamic_verb_with(&entry, http, arguments, bearer).await
     }
 
+    /// `call_dynamic_verb_with` for a plain verb.
+    #[cfg(test)]
+    async fn call_dynamic_verb_impl(
+        &self,
+        entry: &CatalogEntry,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        self.call_dynamic_verb_with(entry, None, arguments, bearer).await
+    }
+
     /// Dispatch for one discovered verb's own dynamic tool — the fallthrough case in
     /// `call_discovered_verb_impl` (reached from `call_tool` once every reserved built-in name
     /// has been ruled out) has resolved `entry` from the caller's catalog. Split out from
@@ -1299,20 +1310,10 @@ impl BridgeServer {
     /// `__path` naming the concrete object path to bind to
     /// (`tools::resolve_templated_route`) — substituted into the concrete route
     /// forwarded to the host, with `__path` itself stripped before the remainder is
-    /// sent on as the verb's own JSON input body. An exact (non-templated) route's
-    /// dispatch is byte-unchanged from before this fix.
-    #[cfg(test)]
-    async fn call_dynamic_verb_impl(
-        &self,
-        entry: &CatalogEntry,
-        arguments: Option<rmcp::model::JsonObject>,
-        bearer: Option<&str>,
-    ) -> Result<CallToolResult, McpError> {
-        self.call_dynamic_verb_with(entry, None, arguments, bearer).await
-    }
-
-    /// `call_dynamic_verb_impl` for a verb whose discovery entry (`http`, when it declares
-    /// `httpVerb`) decides how its answer is rendered.
+    /// sent on as the verb's own JSON input body. An exact route is sent as listed.
+    ///
+    /// `http` is the verb's discovery entry when it declares `httpVerb` (ADR-0161): it decides
+    /// how the answer is rendered (`tools::http_verb_result`).
     async fn call_dynamic_verb_with(
         &self,
         entry: &CatalogEntry,
@@ -9628,6 +9629,23 @@ mod http_verb_result_tests {
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 200, "body": [1, 2]}));
+    }
+
+    /// The D8 rule inside the envelope: the write succeeded, so the error keeps the status and
+    /// `Location` the agent needs and carries no `body` member.
+    #[tokio::test]
+    async fn a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error() {
+        let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
+        let h = host("action", "none", &PRODUCES, declared, reply(201, "location: /v1/orders/42\r\ncontent-type: text/plain\r\n", b"created")).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true), "{:?}", texts(&r));
+        assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/orders/42"}));
+        assert_leads_with(&r, "the verb answered 201; Location: /v1/orders/42");
+        let all = texts(&r).join("\n");
+        assert!(all.contains("outputSchema") && all.contains("created"), "{all}");
+        let m = meta(&r);
+        assert_eq!(m["status"], 201, "{m}");
+        assert_eq!(m["location"], "/v1/orders/42", "{m}");
     }
 
     /// ADR-0137 D8's rule holds for `body`: a declared object output turns a non-object body into

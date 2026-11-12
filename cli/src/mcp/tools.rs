@@ -1008,7 +1008,7 @@ fn deploy_verb_tool(
         serde_json::json!({
             "type": "array",
             "items": {"type": "string"},
-            "description": "The media types an HTTP verb answers in, the first being its default, e.g. [\"application/json\", \"text/plain\"]. An error answer is the verb's own only in one of these types. Needs `http`."
+            "description": "Media types the HTTP verb may answer in besides its `produces` type, e.g. [\"application/json\"]. An error answer is the verb's own only in `produces` or one of these types. Needs `http`."
         }),
     );
     properties.insert(
@@ -1585,6 +1585,8 @@ struct HttpAnswer<'a> {
     location: Option<&'a str>,
     content_type: Option<&'a str>,
     body: &'a [u8],
+    /// The body was cut at the error-body cap.
+    truncated: bool,
 }
 
 /// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
@@ -1605,7 +1607,7 @@ pub(crate) fn http_verb_result(
             route,
             base_url,
             &uri,
-            &HttpAnswer { status, location: location.as_deref(), content_type: content_type.as_deref(), body: &bytes },
+            &HttpAnswer { status, location: location.as_deref(), content_type: content_type.as_deref(), body: &bytes, truncated: false },
             false,
         ),
         Invocation::Problem(problem) => {
@@ -1613,7 +1615,7 @@ pub(crate) fn http_verb_result(
             if let (true, Some(location)) =
                 (restact::http_verb::redirect_admitted(verb, status), problem.location.as_deref())
             {
-                let answer = HttpAnswer { status, location: Some(location), content_type: problem.content_type.as_deref(), body: &[] };
+                let answer = HttpAnswer { status, location: Some(location), content_type: problem.content_type.as_deref(), body: &[], truncated: false };
                 return http_envelope_result(verb, route, base_url, &uri, &answer, false);
             }
             if restact::http_verb::is_verbs_own_error(Some(verb), status, problem.content_type.as_deref()) {
@@ -1622,6 +1624,7 @@ pub(crate) fn http_verb_result(
                     location: None,
                     content_type: problem.content_type.as_deref(),
                     body: &problem.body,
+                    truncated: problem.body_truncated,
                 };
                 return http_envelope_result(verb, route, base_url, &uri, &answer, true);
             }
@@ -1652,6 +1655,7 @@ fn http_envelope_result(
         }
     }
     let mut blocks = vec![ContentBlock::text(lead)];
+    let mut non_object = false;
     if !a.body.is_empty() {
         // The success shape's own classification, so the body member and the content block agree.
         match classify_body(a.body, a.content_type) {
@@ -1667,9 +1671,21 @@ fn http_envelope_result(
         let declared_object = matches!(&verb.output_schema,
             Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object"));
         if !is_error && declared_object && !envelope.get("body").is_some_and(Value::is_object) {
-            return object_output_result(a.body, a.content_type, route);
+            // The verb answered, so the status and `Location` stay: the call may have written
+            // something the agent must not repeat. Only `body` is withheld, so the envelope
+            // still validates against the declared schema.
+            envelope.remove("body");
+            blocks.push(ContentBlock::text(format!(
+                "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
+                restact::output::sanitize_line(route)
+            )));
+            non_object = true;
         }
         blocks.extend(body_result(a.body, a.content_type, uri).content);
+    }
+    let is_error = is_error || non_object;
+    if a.truncated {
+        blocks.push(ContentBlock::text(format!("(truncated at {} KiB)", restact::host::PROBLEM_BODY_CAP / 1024)));
     }
     blocks.extend(hint.map(ContentBlock::text));
     let mut result = if is_error { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
@@ -1681,6 +1697,9 @@ fn http_envelope_result(
     }
     if let Some(c) = a.content_type {
         meta.insert("contentType".into(), Value::from(c));
+    }
+    if a.truncated {
+        meta.insert("truncated".into(), Value::Bool(true));
     }
     let mut outer = serde_json::Map::new();
     outer.insert(HTTP_RESPONSE_META.into(), Value::Object(meta));
@@ -5652,6 +5671,23 @@ mod tests {
             assert_eq!(s["required"], serde_json::json!(["status"]), "{s}");
             assert_eq!(s["type"], "object", "the root is the envelope, not the declared schema: {s}");
         }
+    }
+
+    /// A declared schema's own `$ref`s are relocated under `body`, and its `$schema` is dropped
+    /// (2020-12 allows it only at a resource root).
+    #[test]
+    fn a_declared_output_with_refs_is_relocated_under_body() {
+        let declared = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/x"}},
+            "$defs": {"x": {"type": "string"}}
+        });
+        let doc = http_doc(&[], None, Some(declared));
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let s = out_schema(tool_named(&catalog, "demo__go"));
+        assert_eq!(s["properties"]["body"]["properties"]["x"]["$ref"], "#/properties/body/$defs/x", "{s}");
+        assert!(s["properties"]["body"].get("$schema").is_none(), "{s}");
     }
 
     #[test]
