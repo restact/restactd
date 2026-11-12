@@ -131,6 +131,22 @@ pub struct HttpVerbDescriptor {
     #[serde(default)]
     pub produces: Vec<String>,
     pub redirects: Option<String>,
+    /// The signature scheme gating the verb (ADR-0161 D22). Present means only a signed delivery
+    /// reaches it; the secret reference is never in discovery.
+    pub verify: Option<VerifyDescriptor>,
+}
+
+/// `httpVerb.verify` in discovery: the scheme and nothing else of the gate.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VerifyDescriptor {
+    pub scheme: Option<String>,
+}
+
+impl VerbDescriptor {
+    /// True for an HTTP verb a signed delivery alone can reach.
+    pub fn is_verify_gated(&self) -> bool {
+        self.http_verb.as_ref().is_some_and(|h| h.verify.is_some())
+    }
 }
 
 // `Hash`: a route table keyed by `(String, VerbKind)` needs it, so

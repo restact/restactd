@@ -1179,6 +1179,18 @@ impl BridgeServer {
             result.content = vec![rmcp::model::ContentBlock::text(why)];
             return Ok(result);
         }
+        if http.is_some_and(|v| v.is_verify_gated()) {
+            let why = format!(
+                "route '{}' is reachable by {} only: a verify-gated verb takes no unsigned call, and this bridge holds no key to sign one. Nothing was sent",
+                args.route,
+                tools::SIGNED_DELIVERIES_ONLY
+            );
+            let mut result = CallToolResult::structured_error(
+                serde_json::json!({"title": "signed deliveries only", "detail": why}),
+            );
+            result.content = vec![rmcp::model::ContentBlock::text(why)];
+            return Ok(result);
+        }
         let kind = match found {
             RouteKind::Kind(kind) => kind,
             // Not in this caller's listing. Discovery lists a verb only to a caller who may

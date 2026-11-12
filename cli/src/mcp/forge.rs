@@ -71,6 +71,9 @@ pub struct DeployArgs {
     pub request_headers: Option<Vec<String>>,
     pub http_produces: Option<Vec<String>>,
     pub redirects: Option<String>,
+    /// ADR-0161 D22: the signature scheme and the secret reference gating the verb; `none` clears it.
+    pub verify: Option<String>,
+    pub verify_secret: Option<String>,
 }
 
 /// Keep an explicit JSON `null` as `Some(Value::Null)` (serde maps it to `None` by default).
@@ -113,6 +116,8 @@ impl Default for DeployArgs {
             request_headers: None,
             http_produces: None,
             redirects: None,
+            verify: None,
+            verify_secret: None,
         }
     }
 }
@@ -259,6 +264,15 @@ pub async fn deploy_impl(
             false,
         ));
     }
+    if (args.verify.is_some() || args.verify_secret.is_some()) && !doc.service.has_feature(WEBHOOK_VERIFICATION) {
+        return Ok((
+            refusal(format!(
+                "'verify' and 'verify_secret' need a host that advertises the \
+                 `{WEBHOOK_VERIFICATION}` feature, which this host does not. Nothing was sent."
+            )),
+            false,
+        ));
+    }
     let names_http = args.http.is_some()
         || args.request_headers.is_some()
         || args.http_produces.is_some()
@@ -357,6 +371,7 @@ pub async fn deploy_impl(
     // Whether the request is `POST /v1/modules`, whose 404/405/501 means the host does not
     // offer the reference deployment profile (ADR-0108 D13).
     let mut via_post = true;
+    let host_gated = existing.is_some_and(|e| e.verb.is_verify_gated());
     let (invocation, created, runs_as_owner, llm_granted) = if !route_exists || create_only {
         // A create. Under create-only an existing route still goes here, never to a bare
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
@@ -378,7 +393,8 @@ pub async fn deploy_impl(
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
         // `llm` (the D12 criterion is structural, not a source scan).
-        let llm = kind == "action" && args.llm.as_deref() != Some("deny");
+        let names_scheme = args.verify.as_deref().is_some_and(|v| v != "none");
+        let llm = kind == "action" && args.llm.as_deref() != Some("deny") && !names_scheme;
         (invocation, true, owner, llm)
     } else if options_redeploy {
         if !born_private {
@@ -453,6 +469,12 @@ pub async fn deploy_impl(
                         .map(|w| restact::output::sanitize_line(w).chars().take(HOST_WARNING_LIMIT).collect::<String>()),
                 );
             }
+            // A named scheme decides; otherwise the verb keeps the gate it has.
+            let gated = match args.verify.as_deref() {
+                Some("none") => false,
+                Some(_) => true,
+                None => host_gated,
+            };
             let result = deploy_success_result(
                 &route,
                 &tool_name,
@@ -460,6 +482,7 @@ pub async fn deploy_impl(
                 created,
                 &warnings,
                 &host_warnings,
+                gated,
             );
             Ok((result, true))
         }
@@ -597,12 +620,15 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.request_headers.is_some()
         || args.http_produces.is_some()
         || args.redirects.is_some()
+        || args.verify.is_some()
+        || args.verify_secret.is_some()
 }
 
 /// The longest host warning, in characters, relayed to the model.
 const HOST_WARNING_LIMIT: usize = 512;
 
 const HTTP_VERB_HANDLER: &str = "verb-http-handler";
+const WEBHOOK_VERIFICATION: &str = "webhook-verification";
 
 const INTERFACE_PREFIX: &str = "rest-act:plugin/";
 
@@ -747,10 +773,20 @@ fn module_params(
         ("object", args.object_data.clone()),
         ("event", args.event.clone()),
         ("llm", args.llm.clone()),
+        // Never carried: discovery shows the scheme only, and the host keeps a gate that is omitted.
+        ("verify", args.verify.clone()),
+        ("verify_secret", args.verify_secret.clone()),
     ] {
         if let Some(v) = value {
             p.insert(key, v);
         }
+    }
+    // The host refuses a verify-gated verb that is not public to execute (the signature is its
+    // authentication) or that holds `llm` (ADR-0161 D22), so naming a scheme sends both defaults;
+    // an explicit `exec` or `llm` still wins, and `llm` can only be withheld here.
+    if args.verify.as_deref().is_some_and(|v| v != "none") {
+        p.entry("exec").or_insert_with(|| "public".to_string());
+        p.entry("llm").or_insert_with(|| "deny".to_string());
     }
     // A schema is JSON: `null` clears the half (no parameter, nothing carried over).
     for (key, schema) in [("input_schema", &args.input_schema), ("output_schema", &args.output_schema)] {
@@ -873,6 +909,8 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
         ("request_headers", args.request_headers.is_some()),
         ("http_produces", args.http_produces.is_some()),
         ("redirects", args.redirects.is_some()),
+        ("verify", args.verify.is_some()),
+        ("verify_secret", args.verify_secret.is_some()),
     ]
     .into_iter()
     .filter_map(|(k, given)| given.then_some(k))
@@ -973,6 +1011,7 @@ fn deploy_success_result(
     created: bool,
     warnings: &[String],
     host_warnings: &[restact::warning::AccessorReadBoundary],
+    gated: bool,
 ) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
@@ -980,12 +1019,21 @@ fn deploy_success_result(
     // will never show the new tool; a downstream M4 field failure — see DESIGN.md's
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
-    let text = format!(
-        "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
-         '{tool_name}' once tools/list_changed has been picked up — or immediately \
-         via the invoke_verb tool with route '{route}' (no tools/list round-trip \
-         needed; use that if '{tool_name}' does not appear in your tool list)."
-    );
+    // A verify-gated verb is no tool and takes no unsigned call, so there is no recipe to give.
+    let text = if gated {
+        format!(
+            "Deployed '{route}' to the REST:ACT host. It is reachable by {} only: a call \
+             without a valid signature is refused at the host, so it is not an MCP tool.",
+            tools::SIGNED_DELIVERIES_ONLY
+        )
+    } else {
+        format!(
+            "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
+             '{tool_name}' once tools/list_changed has been picked up — or immediately \
+             via the invoke_verb tool with route '{route}' (no tools/list round-trip \
+             needed; use that if '{tool_name}' does not appear in your tool list)."
+        )
+    };
     let mut content = vec![ContentBlock::text(text)];
     content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
     content.extend(host_warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
@@ -995,6 +1043,9 @@ fn deploy_success_result(
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
     let mut structured = json!({"route": route, "tool": tool_name, "created": created});
+    if gated {
+        structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
+    }
     if !warnings.is_empty() || !host_warnings.is_empty() {
         let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
         structured["warnings"] = json!(warnings

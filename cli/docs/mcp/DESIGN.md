@@ -1906,6 +1906,27 @@ renders it differently from a plain verb, which keeps D8 and D31 unchanged.
   `service.httpVerbs.requestHeaders` is listed with "always 501 on this host" in its description. A host
   that advertises no ceiling gets no annotation.
 
+### D33 — Verify-gated verbs: reachable only by a signed delivery (ADR-0161 D22, Channel reach)
+
+A verb whose discovery entry carries `httpVerb.verify` (the scheme only; the secret reference never
+appears) is called by a sender that signs its requests, never by a tool call, so the bridge treats
+discovery as the one source for "gated" and keeps no list of its own.
+
+- **No tool, no recipe.** The verb is left out of `tools/list` and the catalog. `invoke_verb` refuses
+  it as a tool error containing "signed deliveries only", before any request to the route.
+  `get_verb` and the deploy result carry `reachable: "signed deliveries only"` in `structuredContent`
+  and the text, and the deploy text gives no `invoke_verb` recipe or tool name. A code or options
+  redeploy of a gated verb reports it the same way; a deploy that names `verify: "none"` does not.
+- **Parameters.** `verify` and `verify_secret` are strings, refused naming `webhook-verification`
+  (nothing sent) when the host does not advertise it, and count as options (D23). An options redeploy
+  sends neither, so the host keeps the gate; the secret reference is not in discovery to carry over.
+  Naming a scheme also sends `exec=public` and `llm=deny` unless given: the host refuses a signed
+  receiver that is not public to execute or that holds `llm`, and the signature is its authentication.
+- **Gates.** `verify: "none"` removes the signature check, so it needs
+  `RESTACT_MCP_ALLOW_VERB_ADMIN` at call time like `runs_as`; a scheme and a secret reference do not.
+  The host's own refusals (a short key, a missing secret, clearing `verify` on a verb that runs as its
+  owner without `runs_as`) come back as any other `400`, with the host's detail.
+
 ## `subscriptions/listen` (MCP 2026-07-28)
 
 A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client
