@@ -30,6 +30,7 @@ impl WasmtimeExecutor {
             policy: dv.policy.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
+            http: dv.http.clone(),
         })
     }
 
