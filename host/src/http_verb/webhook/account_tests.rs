@@ -1,6 +1,5 @@
 //! The webhook account (ADR-0161 D20): the typed account and its key, what the ledger keeps for it,
-//! and its default caps. The cells marked (a) are the account and its billing; those marked (b) are the
-//! default. Each runs against `Quotas` and `PrincipalInflight` directly; `wasm_exec::webhook_account_tests`
+//! and its default caps. Each runs against `Quotas` and `PrincipalInflight` directly; `wasm_exec::webhook_account_tests`
 //! and `wasm_exec::http_isolation_tests::webhook_account` drive the same rules through invocations.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,9 +20,9 @@ fn key(account: &CostAccount) -> String {
     account.quota_key()
 }
 
-// ---- the typed account (a) -------------------------------------------------------------------------------
+// ---- the typed account -------------------------------------------------------------------------------
 
-/// (a) A principal's key is its label; a webhook account's is U+0001, `webhook`, U+0001 and the owner.
+/// A principal's key is its label; a webhook account's is U+0001, `webhook`, U+0001 and the owner.
 #[test]
 fn a_principals_key_is_its_label_and_a_webhook_accounts_is_the_prefixed_owner() {
     assert_eq!(CostAccount::principal("alice").quota_key(), "alice");
@@ -33,7 +32,7 @@ fn a_principals_key_is_its_label_and_a_webhook_accounts_is_the_prefixed_owner() 
     assert_ne!(CostAccount::webhook("alice"), CostAccount::principal("alice"), "the same subject is two accounts");
 }
 
-/// (a) Negative: no label an identity path can produce equals a webhook key. Every identity path refuses a
+/// Negative: no label an identity path can produce equals a webhook key. Every identity path refuses a
 /// control character (`reserved_external_subject_tests` pins each path); here the keys of every owner shape
 /// differ from every label, including a label that spells the prefix without its control bytes.
 #[test]
@@ -48,9 +47,9 @@ fn no_principal_label_equals_a_webhook_key() {
     }
 }
 
-// ---- the ledger keeps the account apart (a) -------------------------------------------------------------
+// ---- the ledger keeps the account apart -------------------------------------------------------------
 
-/// (a) A webhook account's calls and fuel are its own tally: the owner's principal label, `anonymous` and
+/// A webhook account's calls and fuel are its own tally: the owner's principal label, `anonymous` and
 /// another owner's account read nothing, whether or not a principal cap is configured.
 #[test]
 fn a_debit_to_a_webhook_account_leaves_every_other_tally_unchanged() {
@@ -67,7 +66,7 @@ fn a_debit_to_a_webhook_account_leaves_every_other_tally_unchanged() {
     }
 }
 
-/// (a) A principal's own tallies are unchanged by the account's existence: a principal account is billed under
+/// A principal's own tallies are unchanged by the account's existence: a principal account is billed under
 /// its label as before, and with no principal cap it keeps none (the open posture).
 #[test]
 fn a_principal_account_is_billed_under_its_label_and_only_when_a_principal_cap_is_set() {
@@ -81,7 +80,7 @@ fn a_principal_account_is_billed_under_its_label_and_only_when_a_principal_cap_i
     assert_eq!(capped.account_usage(&CostAccount::principal("bob")), (10, 2), "the label-keyed debit and the typed one share a tally");
 }
 
-/// (a) Egress calls, bytes and wall time are billed to the account, never to the owner's label, and a cap the
+/// Egress calls, bytes and wall time are billed to the account, never to the owner's label, and a cap the
 /// operator sets applies to the account as it does to a principal. Storage and egress take no default.
 #[test]
 fn egress_is_billed_to_the_account_and_an_operators_cap_applies_to_it() {
@@ -105,7 +104,7 @@ fn egress_is_billed_to_the_account_and_an_operators_cap_applies_to_it() {
     assert!(q.egress_exceeded_account(&CostAccount::principal("alice")).is_none(), "and so does the owner's label");
 }
 
-/// (a) A refusal for the account names it, so the owner knows which tally to look at; a principal's does not.
+/// A refusal for the account names it, so the owner knows which tally to look at; a principal's does not.
 #[test]
 fn an_account_refusal_names_the_owners_webhook_account_and_a_principals_does_not() {
     let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "2")]));
@@ -119,9 +118,9 @@ fn an_account_refusal_names_the_owners_webhook_account_and_a_principals_does_not
     assert!(!hit.detail().contains("webhook account"), "a principal's refusal is unchanged: {}", hit.detail());
 }
 
-// ---- the in-flight slot (a) -------------------------------------------------------------------------------
+// ---- the in-flight slot -------------------------------------------------------------------------------
 
-/// (a) A verified delivery takes its slot under the account's key at the per-principal cap: the owner's
+/// A verified delivery takes its slot under the account's key at the per-principal cap: the owner's
 /// webhook account gets the per-principal cap (not the anonymous one), and a flood to it neither shares nor
 /// starves the owner's own slots or the anonymous bucket.
 #[test]
@@ -133,20 +132,18 @@ fn a_delivery_takes_its_slot_under_the_accounts_key_at_the_per_principal_cap() {
     assert!(b.is_some());
     assert!(pi.try_slot_account(&acct).is_err(), "the third is refused at the cap");
     assert_eq!(pi.live_keys(), 1, "one key holds the slots");
-    // The flood does not touch the owner's own label or the anonymous bucket.
-    let own = pi.try_slot_account(&CostAccount::principal("alice")).expect("admitted");
-    assert!(own.is_some(), "the owner's own slots are separate");
-    let anon = pi.try_slot_account(&CostAccount::principal("anonymous")).expect("admitted");
-    assert!(anon.is_some(), "the anonymous bucket is separate");
-    assert_eq!(pi.live_keys(), 3);
-    drop((a, b, own, anon));
+    // A principal's account takes no slot here: `try_slot` alone decides a principal's, anonymous included.
+    assert!(pi.try_slot_account(&CostAccount::principal("alice")).expect("admitted").is_none());
+    assert!(pi.try_slot_account(&CostAccount::principal("anonymous")).expect("admitted").is_none());
+    assert_eq!(pi.live_keys(), 1, "the flood touched no principal's key");
+    drop((a, b));
     assert_eq!(pi.live_keys(), 0, "a released slot leaves no key behind");
     assert!(pi.try_slot_account(&acct).expect("admitted again after release").is_some());
 }
 
-// ---- the default (b) ----------------------------------------------------------------------------------------
+// ---- the default ----------------------------------------------------------------------------------------
 
-/// (b) With no `RESTACT_QUOTA_*` set, an account is bounded at 65536 calls over 86400 seconds, with a
+/// With no `RESTACT_QUOTA_*` set, an account is bounded at 65536 calls over 86400 seconds, with a
 /// `Retry-After` that is the rest of that window; a principal's 65537th call is admitted.
 #[test]
 fn with_no_quota_variable_set_the_account_is_capped_at_65536_calls_and_a_principal_is_not() {
@@ -166,7 +163,7 @@ fn with_no_quota_variable_set_the_account_is_capped_at_65536_calls_and_a_princip
     assert!(!q.is_exceeded("alice"));
 }
 
-/// (b) The fuel default is 65536 times a default verb's 200,000,000.
+/// The fuel default is 65536 times a default verb's 200,000,000.
 #[test]
 fn with_no_quota_variable_set_the_account_is_capped_at_13107200000000_fuel() {
     let q = Quotas::from_lookup(&lookup(&[]));
@@ -182,7 +179,7 @@ fn with_no_quota_variable_set_the_account_is_capped_at_13107200000000_fuel() {
     assert!(q.exceeded_account(&CostAccount::principal("alice")).is_none(), "a principal has no fuel default");
 }
 
-/// (b) The tallies are kept with no principal quota on; a principal's are not.
+/// The tallies are kept with no principal quota on; a principal's are not.
 #[test]
 fn the_account_keeps_its_tallies_with_no_principal_quota_on() {
     let q = Quotas::from_lookup(&lookup(&[]));
@@ -192,7 +189,7 @@ fn the_account_keeps_its_tallies_with_no_principal_quota_on() {
     assert_eq!(q.account_usage(&CostAccount::principal("alice")), (0, 0));
 }
 
-/// (b) `RESTACT_QUOTA_CALLS=5` caps a principal and the account at 5, and the account's fuel stays at its default.
+/// `RESTACT_QUOTA_CALLS=5` caps a principal and the account at 5, and the account's fuel stays at its default.
 #[test]
 fn an_operators_calls_cap_applies_to_the_account_and_its_fuel_keeps_the_default() {
     let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "5")]));
@@ -211,7 +208,7 @@ fn an_operators_calls_cap_applies_to_the_account_and_its_fuel_keeps_the_default(
     assert_eq!(q.exceeded_account(&acct).map(|h| h.dimension), Some("fuel"), "and refuses at it");
 }
 
-/// (b) An operator's fuel cap applies to the account as to a principal; the calls default stays.
+/// An operator's fuel cap applies to the account as to a principal; the calls default stays.
 #[test]
 fn an_operators_fuel_cap_applies_to_the_account_and_its_calls_keep_the_default() {
     let q = Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_FUEL", "1000")]));
@@ -224,7 +221,7 @@ fn an_operators_fuel_cap_applies_to_the_account_and_its_calls_keep_the_default()
     assert_eq!(q.exceeded_account(&acct).map(|h| h.dimension), Some("calls"));
 }
 
-/// (b) `RESTACT_QUOTA_WINDOW_SECS=60` sets the account's window to 60 seconds, and an injected clock past it
+/// `RESTACT_QUOTA_WINDOW_SECS=60` sets the account's window to 60 seconds, and an injected clock past it
 /// resets the tally (the next debit restarts it, and a read sees zero without one).
 #[test]
 fn the_operators_window_is_the_accounts_window_and_a_clock_past_it_resets_the_tally() {
@@ -244,7 +241,7 @@ fn the_operators_window_is_the_accounts_window_and_a_clock_past_it_resets_the_ta
     assert!(q.exceeded_account(&acct).is_some());
 }
 
-/// (b) With no window set, a principal's cap is lifetime while the account's window is 86400 seconds.
+/// With no window set, a principal's cap is lifetime while the account's window is 86400 seconds.
 #[test]
 fn with_no_window_set_a_principals_cap_is_lifetime_and_the_accounts_window_is_a_day() {
     let clock = ManualClock::new();

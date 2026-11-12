@@ -121,7 +121,8 @@ fn the_boot_line_shows_the_operators_values_for_the_account() {
     let webhook = &line[line.find("webhook:").unwrap_or_else(|| panic!("no webhook part: {line}"))..];
     assert!(webhook.contains("calls=5"), "{line}");
     assert!(webhook.contains("window=60s"), "{line}");
-    assert!(webhook.contains("fuel=13107200000000"), "the unset fuel keeps its default: {line}");
+    assert!(!webhook.contains("calls=5 (default)") && !webhook.contains("window=60s (default)"), "an operator's value is not a default: {line}");
+    assert!(webhook.contains("fuel=13107200000000 (default)"), "the unset fuel keeps its default and says so: {line}");
     assert!(!webhook.contains("calls=65536") && !webhook.contains("window=86400s"), "{line}");
     assert!(line.contains("calls=5"), "the principal part still shows the operator's cap: {line}");
 }

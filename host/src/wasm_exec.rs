@@ -2114,13 +2114,14 @@ impl rest_act::plugin::types::Host for HostState {}
 // not `escape_for_audit` — a deployed pattern needs no control byte to
 // carry fake `n=`/`reason=` text into the drop marker built from this same
 // `route_pattern` (`guest_log.rs`'s `emit_marker`), so the route field must
-// be exactly one token, never merely newline-safe. The cap (fix round R6)
-// is measured on the WHOLE resulting line, prefix included, not just the
-// message. The escaped, capped line is then admitted or dropped by the
-// process-wide ceiling + per-tenant token bucket (`ctx.guest_log_limiter`),
-// keyed on `invoker.label()` — the tree's ROOT principal, unchanged by a
-// `runs_as_owner` switch — never on `principal`, which IS reassigned on
-// such a switch (see the field doc above). A dropped line is never printed
+// be exactly one token, never merely newline-safe. The cap is measured on
+// the WHOLE resulting line, prefix included, not just the message. The
+// escaped, capped line is then admitted or dropped by the process-wide
+// ceiling + per-tenant token bucket (`ctx.guest_log_limiter`), keyed on the
+// tree's billing account (the root invoker's label, or the owner's webhook
+// account for a delivery, ADR-0161 D20) — unchanged by a `runs_as_owner`
+// switch — never on `principal`, which IS reassigned on such a switch (see
+// the field doc above). A dropped line is never printed
 // here at all; it is only recorded, and reported later (batched, per
 // request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
@@ -6472,6 +6473,22 @@ mod llm_call_site_tests {
             .expect("an admitted frame must complete");
         assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
+    /// (a delivery's invoker is `anonymous` or the verifying principal).
+    #[test]
+    fn a_deliverys_llm_call_bills_the_trees_webhook_account() {
+        let listener = CountingListener::start();
+        let exec = executor_with(listener.port());
+        let mut state = frame(&exec, VerbKind::Action, true);
+        let account = CostAccount::webhook("owner");
+        state.call_stack = Arc::new(CallStack::new().billed_to(Some(account.clone())));
+        state.invoker = Principal::default();
+        state.complete_inner(false, one_message_req()).expect("admitted");
+        let q = exec.ctx().quotas();
+        assert_eq!(q.account_egress_usage(&account).0, 1, "the account paid the call");
+        assert_eq!(q.egress_usage("anonymous").0, 0, "the anonymous invoker paid nothing");
     }
 
     /// Billing wiring: `complete_inner` passes the frame's `invoker` (the real caller) as the

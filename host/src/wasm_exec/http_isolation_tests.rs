@@ -17,6 +17,7 @@ use super::*;
 use crate::executors::Executor;
 use crate::http_verb::frame::HttpOutcome;
 use crate::http_verb::frame_tests::entry;
+use crate::http_verb::webhook::account::CostAccount;
 use crate::http_verb::{HttpDecl, Redirects};
 use crate::store::{Attrs, FsStore, Store};
 use serde_json::{json, Value};
@@ -733,15 +734,19 @@ fn a_forged_worker_answer_is_turned_into_a_500_invalid_verb_response() {
 #[test]
 fn a_forged_account_mark_or_status_in_the_reply_changes_nothing() {
     let reply = forged(
-        json!({"status": 201, "headers": [], "content_type": null, "cost_account": "evil", "mark": "forged"}),
-        json!({"status": 418, "cost_account": "evil", "mark": "forged", "http_entry": {"cost_account": "evil", "mark": "forged"}}),
+        json!({"status": 201, "headers": [], "content_type": null, "cost_account": {"Webhook": "mallory"}, "mark": "forged"}),
+        json!({"status": 418, "cost_account": {"Principal": "mallory"}, "mark": "forged", "http_entry": {"cost_account": {"Webhook": "mallory"}, "mark": "forged"}}),
     );
     let (r, w) = forged_rig(&reply);
     assert!(r.quotas.exceeded("acct-x").is_none() && r.quotas.exceeded("evil").is_none(), "control: nothing is debited yet");
-    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_account(crate::http_verb::webhook::account::CostAccount::principal("acct-x"))).expect("runs");
+    let o = r.exec.invoke_http(&w.route, None, &who("alice"), serde_json::to_vec(&[body("x")]).unwrap(), entry("POST").with_account(CostAccount::principal("acct-x"))).expect("runs");
     assert!(r.quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
     assert!(r.quotas.exceeded("evil").is_none(), "the forged account was never billed");
     assert_eq!(o.status, 201, "the status is http.status, not the top-level 418");
+    let none = (0, 0);
+    assert_eq!(r.quotas.account_usage(&CostAccount::webhook("mallory")), none, "a typed webhook forge bills nothing");
+    assert_eq!(r.quotas.account_usage(&CostAccount::principal("mallory")), none, "a typed principal forge bills nothing");
+    assert_eq!(r.quotas.account_egress_usage(&CostAccount::webhook("mallory")), (0, 0, 0), "nor does it tally egress");
 }
 
 /// The parent publishes the worker's events only when the re-validated status is below 400.

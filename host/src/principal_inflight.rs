@@ -2,7 +2,7 @@
 //!
 //! `RESTACT_MAX_WASM_INFLIGHT` bounds the host; this bounds one caller inside it, so a single
 //! identity cannot hold every permit (a verb that parks in a WASI sleep holds its permit while
-//! burning no fuel). The key is the requesting principal's label, the one the tenant quota uses.
+//! burning no fuel). The key is the requesting principal's label, the one the tenant quota uses (a verified delivery's is the owner's webhook account, ADR-0161 D20).
 //! A slot is taken without waiting, BEFORE the global permit, and moves into the blocking
 //! closure so it lives for the wasm's real duration. Compose children and isolation workers
 //! never take one; schedule and subscription firings are exempt (their loops bound how many run at once).
@@ -98,20 +98,19 @@ impl PrincipalInflight {
         Ok(Some(Slot { owner: self.clone(), key }))
     }
 
-    /// A verified delivery's slot, taken under the account's key at the per-principal cap (ADR-0161 D20).
-    /// `Err(())` = the account is at its cap.
+    /// A verified delivery's slot, taken under the owner's webhook account key at the per-principal cap
+    /// (ADR-0161 D20). `Err(())` = the account is at its cap. A principal's account answers `Ok(None)`:
+    /// it goes through [`Self::try_slot`], which alone decides the anonymous-under-auth rule.
     #[cfg_attr(not(test), allow(dead_code))] // the webhook edge takes it
     pub(crate) fn try_slot_account(
         self: &Arc<Self>,
         account: &crate::http_verb::webhook::account::CostAccount,
     ) -> Result<Option<Slot>, ()> {
         use crate::http_verb::webhook::account::CostAccount;
-        let cap = match account {
-            CostAccount::Webhook(_) => self.cap,
-            CostAccount::Principal(label) if label == "anonymous" => self.anon_cap,
-            CostAccount::Principal(_) => self.cap,
-        };
-        self.take(cap, account.quota_key())
+        match account {
+            CostAccount::Webhook(_) => self.take(self.cap, account.quota_key()),
+            CostAccount::Principal(_) => Ok(None),
+        }
     }
 
     #[cfg(test)]

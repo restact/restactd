@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::http_verb::webhook::account::{CostAccount, WEBHOOK_KEY_PREFIX};
+use crate::http_verb::webhook::account::CostAccount;
 use crate::sync::LockExt;
 
 use crate::wasm_exec::{DEFAULT_WEBHOOK_ACCOUNT_CALLS, DEFAULT_WEBHOOK_ACCOUNT_FUEL, DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS};
@@ -398,7 +398,7 @@ impl Quotas {
 
     /// [`Self::debit_egress`] for `account`.
     pub(crate) fn debit_egress_account(&self, account: &CostAccount, bytes: u64, wall_ms: u64) {
-        self.debit_egress(&account.quota_key(), bytes, wall_ms);
+        self.debit_egress_key(&account.quota_key(), bytes, wall_ms, account.is_webhook());
     }
 
     /// Test seam: the `(fuel, calls)` tally of `account` in the current window.
@@ -406,10 +406,10 @@ impl Quotas {
     pub(crate) fn account_usage(&self, account: &CostAccount) -> (u64, u64) {
         let key = account.quota_key();
         match &self.backend {
-            Some(b) => b.usage(&key, self.window_secs_of(&key)),
+            Some(b) => b.usage(&key, self.window_secs_of(account.is_webhook())),
             None => {
                 let cur = self.usage.lock_safe().get(&key).copied().unwrap_or_default();
-                if self.expired_for(&key, &cur) {
+                if self.expired_for(account.is_webhook(), &cur) {
                     (0, 0)
                 } else {
                     (cur.fuel, cur.calls)
@@ -585,30 +585,30 @@ impl Quotas {
 
     /// The accounting window of the ledger `key`: a webhook account's is the operator's, else a day
     /// (ADR-0161 D20); a principal's is the operator's, else lifetime.
-    fn window_of(&self, key: &str) -> Option<Duration> {
-        if key.starts_with(WEBHOOK_KEY_PREFIX) {
+    fn window_of(&self, webhook: bool) -> Option<Duration> {
+        if webhook {
             Some(self.window.unwrap_or(Duration::from_secs(DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS)))
         } else {
             self.window
         }
     }
 
-    fn window_secs_of(&self, key: &str) -> Option<u64> {
-        self.window_of(key).map(|w| w.as_secs())
+    fn window_secs_of(&self, webhook: bool) -> Option<u64> {
+        self.window_of(webhook).map(|w| w.as_secs())
     }
 
     /// The `(fuel, calls)` caps of the ledger `key`: an operator's cap for either, else a webhook account's
     /// default for it (ADR-0161 D20); a principal with none is uncapped.
-    fn caps_of(&self, key: &str) -> (Option<u64>, Option<u64>) {
-        if key.starts_with(WEBHOOK_KEY_PREFIX) {
+    fn caps_of(&self, webhook: bool) -> (Option<u64>, Option<u64>) {
+        if webhook {
             (Some(self.max_fuel.unwrap_or(DEFAULT_WEBHOOK_ACCOUNT_FUEL)), Some(self.max_calls.unwrap_or(DEFAULT_WEBHOOK_ACCOUNT_CALLS)))
         } else {
             (self.max_fuel, self.max_calls)
         }
     }
 
-    fn expired_for(&self, key: &str, u: &Usage) -> bool {
-        matches!((self.window_of(key), u.window_start), (Some(w), Some(s)) if self.now().saturating_duration_since(s) >= w)
+    fn expired_for(&self, webhook: bool, u: &Usage) -> bool {
+        matches!((self.window_of(webhook), u.window_start), (Some(w), Some(s)) if self.now().saturating_duration_since(s) >= w)
     }
 
     /// Env-configured caps, but a cross-node ledger (ADR-0050) — the PostgreSQL
@@ -662,20 +662,20 @@ impl Quotas {
             return None;
         }
         let (fuel, calls) = match &self.backend {
-            Some(b) => b.usage(principal, self.window_secs_of(principal)),
+            Some(b) => b.usage(principal, self.window_secs_of(webhook)),
             None => {
                 let cur = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
                 // An expired window reads as zero without mutating (a tripped tenant
                 // recovers on the read path — no debit ever reaches them otherwise);
                 // the next debit does the actual reset + restamp.
-                if self.expired_for(principal, &cur) {
+                if self.expired_for(webhook, &cur) {
                     (0, 0)
                 } else {
                     (cur.fuel, cur.calls)
                 }
             }
         };
-        let (max_fuel, max_calls) = self.caps_of(principal);
+        let (max_fuel, max_calls) = self.caps_of(webhook);
         let dimension = if max_fuel.is_some_and(|m| fuel >= m) {
             "fuel"
         } else if max_calls.is_some_and(|m| calls >= m) {
@@ -685,7 +685,7 @@ impl Quotas {
         };
         // Only computed on the refused path (cold): remaining window = advisory
         // Retry-After. Lifetime caps get None — waiting genuinely won't help.
-        let retry_after_secs = self.window_of(principal).and_then(|w| match &self.backend {
+        let retry_after_secs = self.window_of(webhook).and_then(|w| match &self.backend {
             Some(b) => b.window_remaining_secs(principal, Some(w.as_secs())),
             None => self
                 .usage
@@ -703,18 +703,19 @@ impl Quotas {
         self.debit_key(principal, fuel, false);
     }
 
-    /// [`Self::debit`] over a ledger key; `always` keeps the tally even when no cap enables the ledger.
-    fn debit_key(&self, principal: &str, fuel: u64, always: bool) {
-        if !always && !self.enabled() {
+    /// [`Self::debit`] over a ledger key; `webhook` marks a webhook account, whose tally is kept even when
+    /// no cap enables the ledger.
+    fn debit_key(&self, principal: &str, fuel: u64, webhook: bool) {
+        if !webhook && !self.enabled() {
             return;
         }
         if let Some(b) = &self.backend {
-            b.debit(principal, fuel, self.window_secs_of(principal));
+            b.debit(principal, fuel, self.window_secs_of(webhook));
             return;
         }
         let mut u = self.usage.lock_safe();
         let e = u.entry(principal.to_string()).or_default();
-        if self.expired_for(principal, e) {
+        if self.expired_for(webhook, e) {
             // Lazy window rollover (ADR-0057): the tally restarts, storage stays.
             e.fuel = 0;
             e.calls = 0;
@@ -740,7 +741,7 @@ impl Quotas {
 
     fn egress_exceeded_key(&self, principal: &str, webhook: bool) -> Option<QuotaHit> {
         let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
-        let (calls, bytes, wall) = if self.expired_for(principal, &u) {
+        let (calls, bytes, wall) = if self.expired_for(webhook, &u) {
             (0, 0, 0)
         } else {
             (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
@@ -754,7 +755,7 @@ impl Quotas {
         } else {
             return None;
         };
-        let retry_after_secs = self.window_of(principal).and_then(|w| {
+        let retry_after_secs = self.window_of(webhook).and_then(|w| {
             self.usage
                 .lock_safe()
                 .get(principal)
@@ -771,9 +772,13 @@ impl Quotas {
     /// is not starting from a blank ledger mid-window, and so a refusal past the
     /// policy gate still costs its caller a call.
     pub fn debit_egress(&self, principal: &str, bytes: u64, wall_ms: u64) {
+        self.debit_egress_key(principal, bytes, wall_ms, false);
+    }
+
+    fn debit_egress_key(&self, principal: &str, bytes: u64, wall_ms: u64, webhook: bool) {
         let mut u = self.usage.lock_safe();
         let e = u.entry(principal.to_string()).or_default();
-        if self.expired_for(principal, e) {
+        if self.expired_for(webhook, e) {
             e.fuel = 0;
             e.calls = 0;
             e.egress_calls = 0;
