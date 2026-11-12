@@ -4112,9 +4112,28 @@ fn httpv_ceiling(disc: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A ceiling name that is a single-value field, so a repeated field line is an error (Request access).
+/// A ceiling name that is a known single-value field, so a repeated field line is an error (Request access).
+/// A field whose definition admits a list is combined by the server instead, so none is chosen by elimination.
 fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
-    ceiling.iter().find(|n| !matches!(n.as_str(), "accept" | "accept-language")).cloned()
+    const SINGLE: [&str; 5] = ["content-type", "x-hub-signature-256", "stripe-signature", "x-slack-signature", "webhook-signature"];
+    SINGLE.iter().find(|n| ceiling.iter().any(|c| c == *n)).map(|n| n.to_string())
+}
+
+/// The refusal's `detail` names the parameter `name` as a whole parameter name: `http` is not `https`,
+/// `http_produces` or the `httpv-` of a route, and the problem's other members do not count.
+fn detail_names(r: &Resp, name: &str) -> Result<(), String> {
+    let detail = serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let bytes = detail.as_bytes();
+    let found = detail.match_indices(name).any(|(i, _)| {
+        let end = i + name.len();
+        (i == 0 || !word(bytes[i - 1])) && (end >= bytes.len() || !word(bytes[end]))
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(format!("the detail must name the parameter `{name}`, got {:?}", truncate(&detail)))
+    }
 }
 
 /// The `result` of a JSON-RPC answer, whether the server replied with JSON or a one-event stream.
@@ -4167,14 +4186,12 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             let r = c.send("POST", &format!("/v1/modules?verb=httpv-absent:fn&kind=function&{q}"), &ct, Some(&wc))?;
             let name = q.split(['=', '&']).next().unwrap_or(q);
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("?{q}: {e}"))?;
-            contains(&r.body, name).map_err(|e| format!("?{q}: the detail must name the parameter: {e}"))?;
+            detail_names(&r, name).map_err(|e| format!("?{q}: {e}"))?;
         }
         // The probe imports `request` and `response`; a server that does not grant them refuses the upload.
         if fixture_opt("RESTACT_FIX_HTTP").is_some() {
             let up = httpv_upload(c, "httpv-absent:probe", "function", "")?;
-            if !(400..500).contains(&up.status) {
-                return Err(format!("a component importing request/response was not refused at upload: status {}; body={}", up.status, truncate(&up.body)));
-            }
+            vnd_problem(&up, 403, "disallowed-import").map_err(|e| format!("a component importing request/response is refused at upload: {e}"))?;
         }
         Ok(None)
     });
@@ -4185,7 +4202,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         for q in ["", "&http=false"] {
             let r = httpv_upload(c, "httpv-decl:fn", "function", q)?;
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("without http=true ({q:?}): {e}"))?;
-            contains(&r.body, "http").map_err(|e| format!("the detail must name `http` ({q:?}): {e}"))?;
+            detail_names(&r, "http").map_err(|e| format!("({q:?}): {e}"))?;
         }
         Ok(())
     });
@@ -4209,7 +4226,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let refused = |params: &str, name: &str| -> Result<(), String> {
             let r = httpv_upload(c, "httpv-dp:fn", "function", params)?;
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("{params}: {e}"))?;
-            contains(&r.body, name).map_err(|e| format!("{params}: the detail must name `{name}`: {e}"))
+            detail_names(&r, name).map_err(|e| format!("{params}: {e}"))
         };
         for (p, n) in [
             ("&request_headers=accept", "request_headers"),
@@ -4221,8 +4238,15 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("&http=true&http_produces=application/problem%2Bxml", "http_produces"),
             ("&http=true&http_produces=text/event-stream", "http_produces"),
             ("&http=true&http_produces=text/csv%01", "http_produces"),
+            ("&http=true&http_produces=a/1%2Ca/2%2Ca/3%2Ca/4%2Ca/5%2Ca/6%2Ca/7%2Ca/8%2Ca/9%2Ca/10%2Ca/11%2Ca/12%2Ca/13%2Ca/14%2Ca/15%2Ca/16%2Ca/17", "http_produces"),
         ] {
             refused(p, n)?;
+        }
+        // A refusal deploys nothing.
+        let d = c.send("GET", "/.well-known/restact", &[], None)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+        if v["verbs"].as_array().is_some_and(|a| a.iter().any(|e| e["route"].as_str() == Some("httpv-dp:fn"))) {
+            return Err("a refused deployment left httpv-dp:fn deployed".into());
         }
         // More than 16 names, none of which any ceiling could hold.
         let many: Vec<String> = (1..=17).map(|i| format!("x-httpv-name-{i}")).collect();
@@ -4232,7 +4256,8 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         for name in ["x-httpv-outside-any-ceiling", "authorization", "cookie", "proxy-authorization", "cookie2"] {
             let r = httpv_upload(c, "httpv-dp:fn", "function", &format!("&http=true&request_headers={name}"))?;
             vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("request_headers={name}: {e}"))?;
-            contains(&r.body, words).map_err(|e| format!("request_headers={name}: {e}"))?;
+            let detail = serde_json::from_str::<serde_json::Value>(&r.body).ok().and_then(|v| v["detail"].as_str().map(String::from)).unwrap_or_default();
+            contains(&detail, words).map_err(|e| format!("request_headers={name}: the detail: {e}"))?;
         }
         // An HTTP verb, function or action, may not declare a call to an action.
         httpv_deploy(c, "httpv-dp:target", "action", "")?;
@@ -4243,7 +4268,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         // An accessor name takes no redirect grant.
         let r = httpv_upload(c, "httpv-dp-acc:get", "function", "&http=true&redirects=same-origin")?;
         vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("redirects on an accessor name: {e}"))?;
-        contains(&r.body, "redirects").map_err(|e| format!("the detail must name `redirects`: {e}"))?;
+        detail_names(&r, "redirects").map_err(|e| format!("redirects on an accessor name: {e}"))?;
         // A comma separates entries, so two types in one value is a valid list, and discovery lists both after `produces`.
         httpv_deploy(c, "httpv-dp:two", "function", "&produces=text/plain&http_produces=text/csv%2Ctext/html")?;
         let d = c.send("GET", "/.well-known/restact", &[], None)?;
@@ -4627,12 +4652,16 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         httpv_status(&r, 201, "the call after a 409 under the same key")?;
         let k2 = httpv_fresh_key("ok");
         let h2 = [("idempotency-key", k2.as_str())];
-        let first = httpv_with_status(201, serde_json::json!([{"op": "body", "value": "one"}]));
+        let first = httpv_with_status(201, serde_json::json!([httpv_set_header("Content-Language", "en"), {"op": "body", "value": "one"}]));
         httpv_status(&httpv_act(c, "httpv-id:act", &first, &h2)?, 201, "the first call under a new key")?;
-        let other = httpv_with_status(202, serde_json::json!([{"op": "body", "value": "two"}]));
-        let replay = httpv_act(c, "httpv-id:act", &other, &h2)?;
-        if replay.body == "one" && replay.status != 201 {
-            return Err(format!("a replay carries status {} (the verb answered 201)", replay.status));
+        // The same payload again: a replay and a fresh run answer alike, so the answer must be the verb's own.
+        let replay = httpv_act(c, "httpv-id:act", &first, &h2)?;
+        httpv_status(&replay, 201, "the replay")?;
+        if replay.body != "one" {
+            return Err(format!("the replay's body is {:?}; the verb answered \"one\"", replay.body));
+        }
+        if !replay.header_values("content-language").iter().any(|v| v.contains("en")) {
+            return Err(format!("the replay lost the Content-Language the verb set: {:?}", replay.headers));
         }
         Ok(())
     });

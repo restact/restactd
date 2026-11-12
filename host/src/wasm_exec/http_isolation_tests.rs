@@ -13,6 +13,7 @@
 //! `HttpOutcome` from it, never from `WireResponse.status`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use super::*;
 use crate::executors::Executor;
 use crate::http_verb::frame::HttpOutcome;
@@ -24,7 +25,6 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 const LEVELS: [&str; 3] = ["eventual", "conditional", "atomic-invocation"];
 const ALL_IMPORTS: [&str; 5] = [
     "rest-act:plugin/request@0.1.0",
@@ -38,11 +38,6 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn who(s: &str) -> Principal {
     Principal { subject: Some(s.into()), ..Default::default() }
-}
-
-fn probe_bytes() -> Vec<u8> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| panic!("examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh`", p.display()))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

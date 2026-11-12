@@ -21,6 +21,7 @@
 //! feature is on, and the carrier is what is under test.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use super::*;
 use crate::http_verb::frame::HttpOutcome;
 use crate::http_verb::frame_tests::entry;
@@ -30,23 +31,10 @@ use crate::request::{with_request, RequestContext};
 use crate::store::MemStore;
 use serde_json::{json, Value};
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 const SHA: &str = "http-response-test:probe";
 
 fn who(s: &str) -> Principal {
     Principal { subject: Some(s.into()), ..Default::default() }
-}
-
-/// The probe's bytes. A missing build is a failure, never a skip: every cell here needs it.
-fn probe_bytes() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| {
-        panic!(
-            "examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh` \
-             (cargo component build --release in examples/http-probe)",
-            p.display()
-        )
-    })
 }
 
 /// An executor with the probe compiled and cached under one sha every verb below shares.

@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -11,12 +12,6 @@ use crate::policy::Policy;
 use crate::store::MemStore;
 use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
-
-fn probe_bytes() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| panic!("examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh`", p.display()))
-}
 
 fn opts(http: Option<HttpDecl>) -> DeployOptions {
     DeployOptions {

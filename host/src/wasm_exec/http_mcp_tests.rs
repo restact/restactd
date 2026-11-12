@@ -8,6 +8,7 @@
 //! in-process only, and `scripts/http-verb-edge-test.sh` owns the worker legs.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
@@ -18,18 +19,10 @@ use crate::app_state::AppState;
 use crate::http_verb::{HttpDecl, HttpVerbsConfig, Redirects};
 use crate::tests::grants_tests::{token, uniq, SECRET};
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 const SHA: &str = "http-mcp-test:probe";
 const LEAD_409: &str = "the verb answered 409; its content follows (the verb's own, not a refusal of the server)";
 /// What the MCP request itself sends, and what an HTTP verb must never read back from it.
 const MCP_ACCEPT: &str = "application/json, text/event-stream";
-
-fn probe_bytes() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| {
-        panic!("examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh`", p.display())
-    })
-}
 
 /// A host with the facet and the HTTP-verb switch on, and the probe deployed as `route` (an HTTP verb of
 /// `kind`, owned by alice, allowed to answer these content types).

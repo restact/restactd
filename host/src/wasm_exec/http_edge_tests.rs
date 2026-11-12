@@ -13,6 +13,7 @@
 //! `Idempotency-Key` legs, and the killed-worker cells, are `scripts/http-verb-edge-test.sh`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use super::http_probe::probe_bytes;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -27,16 +28,8 @@ use crate::http_verb::{HttpDecl, HttpVerbsConfig, Redirects};
 use crate::store::{Attrs, Store};
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 
-const PROBE_REL: &str = "../examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm";
 const SHA: &str = "http-edge-test:probe";
 const DEADLINE: Duration = Duration::from_secs(10);
-
-fn probe_bytes() -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PROBE_REL);
-    std::fs::read(&p).unwrap_or_else(|e| {
-        panic!("examples/http-probe is not built ({}: {e}): run `scripts/build-examples.sh`", p.display())
-    })
-}
 
 struct Edge {
     st: Arc<AppState>,
