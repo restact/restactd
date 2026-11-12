@@ -144,7 +144,7 @@ fn text_of(result: &Value, i: usize) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_201_json_answer_is_structured_content_with_its_http_response_meta() {
+async fn a_201_json_answer_is_the_envelope_with_its_location_and_http_response_meta() {
     let route = format!("{}/m:make", uniq("t10"));
     let st = host_with_probe(&route, "action");
     let r = invoke_verb(
@@ -154,7 +154,9 @@ async fn a_201_json_answer_is_structured_content_with_its_http_response_meta() {
     )
     .await;
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(r["structuredContent"], json!({"id": 7}), "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 201, "location": "/things/7", "body": {"id": 7}}), "{r}");
+    assert_eq!(text_of(&r, 0), "the verb answered 201; Location: /things/7", "{r}");
+    assert_eq!(text_of(&r, 1), r#"{"id":7}"#, "the body follows as text: {r}");
     assert_eq!(
         r["_meta"]["restact/http-response"],
         json!({"status": 201, "location": "/things/7", "contentType": "application/json"}),
@@ -162,15 +164,42 @@ async fn a_201_json_answer_is_structured_content_with_its_http_response_meta() {
     );
 }
 
+/// A plain 200 gets the envelope too, never the bare body, and no `location` member without a Location.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_409_answer_is_a_tool_error_that_says_the_verb_answered_and_has_no_structured_content() {
+async fn a_200_json_answer_is_the_envelope_not_the_bare_body() {
+    let route = format!("{}/m:ok", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_ctype("application/json"), op_body(r#"{"id":7}"#)]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 200, "body": {"id": 7}}), "{r}");
+    assert!(text_of(&r, 0).starts_with("the verb answered 200"), "{r}");
+    assert!(!text_of(&r, 0).contains("Location"), "no Location, none named: {r}");
+    assert_eq!(r["_meta"]["restact/http-response"]["status"], 200, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_answer_carries_its_body_as_a_string_in_the_envelope() {
+    let route = format!("{}/m:txt", uniq("t10"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_ctype("text/plain"), op_body("hello")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 200, "body": "hello"}), "{r}");
+    assert_eq!(text_of(&r, 1), "hello", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_409_answer_is_a_tool_error_with_the_envelope_and_the_lead_sentence() {
     let route = format!("{}/m:clash", uniq("t10"));
     let st = host_with_probe(&route, "action");
     let r = invoke_verb(&st, &route, &[op_status(409), op_ctype("application/json"), op_body(r#"{"restact_code":"conflict"}"#)]).await;
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
     assert_eq!(text_of(&r, 1), r#"{"restact_code":"conflict"}"#, "the verb's body follows as text: {r}");
-    assert!(r.get("structuredContent").is_none_or(Value::is_null), "no structured content at 400 or more: {r}");
+    assert_eq!(
+        r["structuredContent"],
+        json!({"status": 409, "body": {"restact_code": "conflict"}}),
+        "the server's envelope, the verb's body never in its place: {r}"
+    );
     assert_eq!(r["_meta"]["restact/http-response"]["status"], 409, "{r}");
     assert_eq!(r["_meta"]["restact/http-response"]["contentType"], "application/json", "{r}");
 }
@@ -183,7 +212,7 @@ async fn a_plain_text_409_leads_with_the_same_sentence() {
     assert_eq!(r["isError"], true, "{r}");
     assert_eq!(text_of(&r, 0), LEAD_409, "{r}");
     assert_eq!(text_of(&r, 1), "already there", "{r}");
-    assert!(r.get("structuredContent").is_none_or(Value::is_null), "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 409, "body": "already there"}), "{r}");
 }
 
 /// The MCP request carried `Accept`; the verb is handed none of the request's own header fields. The
