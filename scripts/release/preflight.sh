@@ -69,6 +69,7 @@ VER_RE="^${NUM}\\.${NUM}\\.${NUM}(-${PREID}(\\.${PREID})*)?\$"
 if [ "$MODE" = --nightly ]; then
   WS="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)"
   [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"
+  [[ "$WS" =~ ^${NUM}\.${NUM}\.${NUM}$ ]] || die "a nightly needs a plain X.Y.Z workspace version (got $WS)"
   CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
   if [ "$REF" = refs/heads/main ]; then
     git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"

@@ -76,7 +76,9 @@ vline="$("$bin" --version 2>&1)"
 echo "version line: $vline"
 vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
-case "$version" in *-dev) want_tok=dev ;; *-nightly.*) want_tok="${version%%-nightly.*}" ;; esac
+nightly_re='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
+case "$version" in *-dev) want_tok=dev ;; esac
+if [[ "$version" =~ $nightly_re ]]; then want_tok="${version%%-nightly.*}"; fi
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
 got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
 case "$version" in

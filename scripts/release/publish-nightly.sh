@@ -26,21 +26,23 @@ usage() {
   exit 2
 }
 
+# Never read these from the environment (the workflow exports TAG, VERSION and SHA too): only the flags set them.
+TAG="" VERSION="" SHA="" DIR="" TAG_SET="" VERSION_SET="" SHA_SET="" DIR_SET=""
 TODAY="" KEEP=90 TODAY_SET="" KEEP_SET=""
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage
   case "$1" in
-    --tag)       [ -z "${TAG+x}" ] || usage; TAG="$2" ;;
-    --version)   [ -z "${VERSION+x}" ] || usage; VERSION="$2" ;;
-    --sha)       [ -z "${SHA+x}" ] || usage; SHA="$2" ;;
-    --assets)    [ -z "${DIR+x}" ] || usage; DIR="$2" ;;
+    --tag)       [ -z "$TAG_SET" ] || usage; TAG="$2"; TAG_SET=1 ;;
+    --version)   [ -z "$VERSION_SET" ] || usage; VERSION="$2"; VERSION_SET=1 ;;
+    --sha)       [ -z "$SHA_SET" ] || usage; SHA="$2"; SHA_SET=1 ;;
+    --assets)    [ -z "$DIR_SET" ] || usage; DIR="$2"; DIR_SET=1 ;;
     --today)     [ -z "$TODAY_SET" ] || usage; TODAY="$2"; TODAY_SET=1 ;;
     --keep-days) [ -z "$KEEP_SET" ] || usage; KEEP="$2"; KEEP_SET=1 ;;
     *) usage ;;
   esac
   shift 2
 done
-[ -n "${TAG+x}" ] && [ -n "${VERSION+x}" ] && [ -n "${SHA+x}" ] && [ -n "${DIR+x}" ] || usage
+[ -n "$TAG_SET" ] && [ -n "$VERSION_SET" ] && [ -n "$SHA_SET" ] && [ -n "$DIR_SET" ] || usage
 if [ -z "$TODAY_SET" ]; then TODAY="$(date -u +%Y%m%d)"; fi
 [[ "$TODAY" =~ ^[0-9]{8}$ ]] || usage
 [[ "$KEEP" =~ ^[0-9]+$ ]] || usage
@@ -56,6 +58,9 @@ SUFFIX="${TAG#nightly-}"
 [[ "$VERSION" =~ ^${NUM}\.${NUM}\.${NUM}-nightly\.(.+)$ ]] && [ "${BASH_REMATCH[4]}" = "$SUFFIX" ] \
   || die "the version is not X.Y.Z-nightly.$SUFFIX (the tag's suffix)"
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "the sha is not 40 lowercase hex"
+
+# The prune cutoff is computed here so a window that cannot be computed fails before the first write.
+CUTOFF="$(date -u -d "$TODAY - $KEEP days" +%Y%m%d 2>/dev/null)" && [[ "$CUTOFF" =~ ^[0-9]{8}$ ]] || die "cannot compute the prune cutoff from --today $TODAY and --keep-days $KEEP"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/publish-nightly.XXXXXX")" || die "cannot create a temporary directory"
 trap 'rm -rf "$TMP"' EXIT
@@ -93,7 +98,6 @@ NOTES
   || die "cannot create the release $TAG"
 
 # Prune. Candidates: published prereleases tagged exactly nightly-D[.N]. The newest is never deleted; the age is the tag's date.
-CUTOFF="$(date -u -d "$TODAY - $KEEP days" +%Y%m%d)" || die "cannot compute the cutoff date"
 CAND="$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft --jq '.[] | select(.isPrerelease and (.isDraft | not)) | .tagName' 2>"$TMP/err")" \
   || die "cannot list the releases: $(tr '\n' ' ' < "$TMP/err")"
 KEYED="$(printf '%s\n' "$CAND" | while IFS= read -r t; do
