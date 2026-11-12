@@ -67,6 +67,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
+                    compile_child = component "compile_child" "Compile untrusted component bytes in a re-executed copy of this binary under an OS memory ceiling and a CPU…" "Rust module" "Component"
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     demo = component "demo" "Example and demo content wired at startup." "Rust module" "Component"
@@ -213,6 +214,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
         r_cli_store = restactd.host.cli -> restactd.host.store "uses"
         r_cli_wasm_exec = restactd.host.cli -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_compile_cache_compile_child = restactd.host.compile_cache -> restactd.host.compile_child "uses" "" "Minor"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
@@ -635,6 +637,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.checkpoint
             include restactd.host.cli
             include restactd.host.compile_cache
+            include restactd.host.compile_child
             include restactd.host.datadir_lock
             include restactd.host.store
             include restactd.host.wasm_exec
@@ -650,6 +653,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
+            include restactd.host.cli
+            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
@@ -660,15 +665,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
-            include restactd.host.mcp_facet
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_cli_egress
+            exclude r_cli_wasm_exec
             exclude r_egress_store
             exclude r_llm_wasm_exec
-            exclude r_mcp_facet_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport3" {
+            include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -678,12 +684,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
-            include restactd.host.secrets
             autoLayout tb
         }
         component restactd.host "HostSupport4" {
             include restactd.host.pg
             include restactd.host.process_exec
+            include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.shared_state
