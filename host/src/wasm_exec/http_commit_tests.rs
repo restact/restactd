@@ -662,7 +662,12 @@ fn an_http_frame_may_not_compose_through_a_star_pattern() {
         let fun = counting(&e, "st/fun:peek", VerbKind::Function);
         let w = world_with(&e, true, &["*:peek"]);
         let o = ok(run_http(&e, &w.route, &[compose("st/fun:peek", ""), body("|")]));
-        assert!(text(&o).contains("ERR:"), "[{level}] the pattern edge is refused: {}", text(&o));
+        let t = text(&o);
+        assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] the pattern edge is refused as a side effect: {t}");
+        assert!(
+            t.contains("an HTTP verb may call only functions in this version") && t.contains("st/fun:peek") && t.contains("'*:' pattern"),
+            "[{level}] the detail is D7's and names the callee and the pattern: {t}"
+        );
         assert_eq!(fun.load(Ordering::SeqCst), 0, "[{level}] the callee did not run");
 
         let exact = world_with(&e, true, &["st/fun:peek"]);
@@ -672,6 +677,107 @@ fn an_http_frame_may_not_compose_through_a_star_pattern() {
         let plain = world_with(&e, false, &["*:peek"]);
         let out = String::from_utf8(run_plain(&e, &plain.route, &[compose("st/fun:peek", "")]).unwrap()).unwrap();
         assert_eq!((out.as_str(), fun.load(Ordering::SeqCst)), ("ran", 2), "[{level}] control: a plain verb may use the pattern");
+    }
+}
+
+/// An HTTP frame below a plain action is still an HTTP frame: it may not compose an action, nor reach a
+/// function through a `*:` pattern, and neither callee runs. A plain action may compose the HTTP action
+/// (D7 limits an HTTP verb's callees, not its callers).
+/// Kills: a run-time refusal that applies only to the root frame.
+#[test]
+fn an_http_action_below_a_plain_action_may_not_compose_an_action_or_a_star_edge() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let act = counting(&e, "rv/act:go", VerbKind::Action);
+        let fun = counting(&e, "rv/fun:peek", VerbKind::Function);
+        seed(&e, "rv/h", None);
+        put(&e, "rv/h", "run", VerbKind::Action, Some(decl()), &["rv/act:go", "*:peek"]);
+        let w = world_with(&e, false, &["rv/h:run"]);
+        let run = |inner: Value| {
+            let ops = [compose("rv/h:run", &json!([inner]).to_string())];
+            String::from_utf8(run_plain(&e, &w.route, &ops).unwrap_or_else(|er| panic!("[{level}] the plain action composes the HTTP action: {er:?}"))).unwrap()
+        };
+        let t = run(compose("rv/act:go", ""));
+        assert!(t.contains("ERR:forbidden-side-effect:"), "[{level}] the action is refused: {t}");
+        assert!(
+            t.contains("an HTTP verb may call only functions in this version") && t.contains("rv/act:go") && t.contains("is an action"),
+            "[{level}] the detail is D7's: {t}"
+        );
+        assert_eq!(act.load(Ordering::SeqCst), 0, "[{level}] the action did not run");
+        let t = run(compose("rv/fun:peek", ""));
+        assert!(t.contains("ERR:forbidden-side-effect:") && t.contains("'*:' pattern"), "[{level}] the pattern edge is refused: {t}");
+        assert_eq!(fun.load(Ordering::SeqCst), 0, "[{level}] the function did not run");
+    }
+}
+
+/// The refusal is decided on the record the call runs: handed an action record beneath an HTTP frame, the
+/// resolved-record path refuses it with D7's detail and the action does not run; without the HTTP flag the
+/// same record runs.
+/// Kills: a decision taken on an earlier, separate read of the registry.
+#[test]
+fn the_http_compose_refusal_is_decided_on_the_resolved_record() {
+    let e = rig(false);
+    let act = counting(&e, "rv/act:go", VerbKind::Action);
+    let call = |under_http: bool| {
+        let resolved = resolve_route_def(&e.ctx.registry, "rv/act", "go").expect("deployed");
+        let p = who("alice");
+        invoke_core_resolved(
+            &e.ctx,
+            "rv/act:go",
+            Vec::new(),
+            &Arc::new(AtomicU64::new(1_000_000_000)),
+            &Arc::new(AtomicU32::new(0)),
+            &Arc::new(TreeDeadline::new(Duration::from_secs(10))),
+            &Arc::new(Mutex::new(TreeRefusals::default())),
+            &Arc::new(CallStack::new()),
+            &p,
+            &p,
+            &None,
+            CallerCtx { caps: CapSet::all(), kind: Some(VerbKind::Action), under_http },
+            resolved,
+            None,
+        )
+    };
+    match call(true) {
+        Err(InvokeError::FunctionSideEffect(d)) => assert!(
+            d.contains("an HTTP verb may call only functions in this version") && d.contains("rv/act:go") && d.contains("is an action"),
+            "D7's detail: {d}"
+        ),
+        other => panic!("an action beneath an HTTP frame must be refused: {other:?}"),
+    }
+    assert_eq!(act.load(Ordering::SeqCst), 0, "the action did not run");
+    assert_eq!(call(false).expect("control: a plain caller runs it"), b"ran".to_vec());
+    assert_eq!(act.load(Ordering::SeqCst), 1);
+}
+
+// ---- blob writes (D9) -----------------------------------------------------------------------------------
+
+fn set_bytes_at(path: &str, data: &str) -> Value {
+    json!({"op": "set-bytes-at", "path": path, "content_type": "text/plain", "data": data})
+}
+
+fn has_blob(e: &WasmtimeExecutor, path: &str) -> bool {
+    e.ctx.store.get_attrs(path).unwrap_or_default().contains_key("$blob")
+}
+
+/// An HTTP frame's `set-bytes-at` of a foreign path is buffered like `set-at`: a 409 leaves the path without
+/// the blob and fires no hook, at every level; a 201 lands it and fires the hook.
+/// Kills: a blob write that follows the consistency level instead of the frame (written at the call).
+#[test]
+fn an_http_frames_set_bytes_at_is_buffered_and_discarded_with_the_frame() {
+    for (level, atomic) in levels() {
+        let e = rig(atomic);
+        let w = world(&e);
+        let o = ok(run_http(&e, &w.route, &[set_bytes_at(&w.foreign, "hello"), status(409), body("done")]));
+        assert_eq!(text(&o), "done", "[{level}] the write was accepted at the call: {}", text(&o));
+        assert!(!has_blob(&e, &w.foreign), "[{level}] a 409 leaves the blob unwritten");
+        assert!(!fired(&e, &w.mark_foreign), "[{level}] and fires no hook");
+        assert_eq!(value_of(&e, &w.foreign).as_deref(), Some("v0"), "[{level}] the property is untouched");
+
+        let o = ok(run_http(&e, &w.route, &[set_bytes_at(&w.foreign, "hello"), status(201), body("done")]));
+        assert_eq!(text(&o), "done", "[{level}] {}", text(&o));
+        assert!(has_blob(&e, &w.foreign), "[{level}] a 201 lands the blob");
+        assert!(fired(&e, &w.mark_foreign), "[{level}] and fires the hook");
     }
 }
 

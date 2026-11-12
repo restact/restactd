@@ -12,6 +12,7 @@
 //!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
 //!   {"op":"remove","name":..}                          -> object.remove
 //!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
+//!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
 //!   {"op":"method"}                                    -> append request.method()
 //!   {"op":"header","name":..}                          -> append request.header(name), or ERR:<code>:<message>;
 //!   {"op":"trap"}                                      -> a Wasm trap
@@ -107,6 +108,12 @@ impl Guest for Component {
                 }
                 "remove-at" => {
                     if let Err(e) = object::remove_at(text(op, "path")?, text(op, "name")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-bytes-at" => {
+                    let data = text(op, "data")?.as_bytes().to_vec();
+                    if let Err(e) = object::set_bytes_at(text(op, "path")?, text(op, "content_type")?, &data) {
                         note(&mut out, &e.code, &e.message);
                     }
                 }

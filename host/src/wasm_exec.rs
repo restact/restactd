@@ -2303,11 +2303,6 @@ impl HostState {
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
         let resolved = resolve_route_def(&self.ctx.registry, vobject_path, vverb).ok();
-        if let (true, Some((dv, _, _))) = (http_frame, resolved.as_ref()) {
-            if dv.kind == VerbKind::Action {
-                return Err(ie("forbidden-side-effect", http_compose_detail(&verb, "is an action")));
-            }
-        }
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
@@ -2358,6 +2353,7 @@ impl HostState {
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
+                under_http: http_frame,
             },
         );
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
@@ -4414,6 +4410,8 @@ fn clamp_poll(linker: &mut Linker<HostState>) -> Result<()> {
 struct CallerCtx {
     caps: CapSet,
     kind: Option<VerbKind>,
+    /// The calling frame is an HTTP verb, which composes functions only (ADR-0161 D7).
+    under_http: bool,
 }
 
 /// The one resolution step (ADR-0138 D7): `NotFound` for an object part that is not addressable
@@ -4561,6 +4559,12 @@ fn invoke_core_resolved(
         return Err(InvokeError::FunctionSideEffect(format!(
             "a function may not invoke the action '{route}'"
         )));
+    }
+
+    // D7 is decided here, on the record that runs, so a callee redeployed as an action between a
+    // caller's read and this one cannot run beneath an HTTP frame.
+    if caller.under_http && dv.kind == VerbKind::Action {
+        return Err(InvokeError::FunctionSideEffect(http_compose_detail(route, "is an action")));
     }
 
     // Effective authority = caller's effective set ∩ this verb's GRANTED
@@ -4737,6 +4741,15 @@ fn invoke_core_resolved(
                 call_stack.lock_safe().pop();
                 return Err(InvokeError::BudgetExhausted);
             }
+            // An HTTP frame that can publish dates itself before it reads anything (ADR-0161 D10): the dispatch value is
+            // reserved so no event ever takes it, and the deletion mark bounds the topics deleted meanwhile.
+            // A capturing bus (an isolation worker) leaves the verdicts to the parent, which dated the run.
+            if http_frame.is_http() && effective.event && dv.kind != VerbKind::Function && ctx.events_enabled && !ctx.event_bus.is_capturing() {
+                http_frame.set_marks(crate::http_verb::frame::FrameMarks {
+                    deletion: ctx.event_bus.deletion_mark(),
+                    s0: ctx.event_bus.dispatch_mark(),
+                });
+            }
             // Load the object-data snapshot ONLY for a verb granted `object`
             // (ADR-0023). Lock both keys briefly to read a consistent
             // snapshot, then release — no lock is held across the guest run
@@ -4753,15 +4766,6 @@ fn invoke_core_resolved(
             } else {
                 None
             };
-            // An HTTP frame that can publish dates itself before it runs (ADR-0161 D10): the dispatch value is
-            // reserved so no event ever takes it, and the deletion mark bounds the topics deleted meanwhile.
-            // A capturing bus (an isolation worker) leaves the verdicts to the parent, which dated the run.
-            if http_frame.is_http() && effective.event && dv.kind != VerbKind::Function && ctx.events_enabled && !ctx.event_bus.is_capturing() {
-                http_frame.set_marks(crate::http_verb::frame::FrameMarks {
-                    deletion: ctx.event_bus.deletion_mark(),
-                    s0: ctx.event_bus.dispatch_mark(),
-                });
-            }
             let state = HostState {
                 wall: WallGuard::default(),
                 wasi: clocks::verb_wasi_ctx(&ctx.wasi_limits),
@@ -5776,6 +5780,7 @@ fn run_tree(
     let root = CallerCtx {
         caps: CapSet::all(),
         kind: None,
+        under_http: false,
     };
     let result = invoke_core_resolved(
         ctx, route, input, &pool, &llm_calls, &tree_deadline, &delegation_refusal, &call_stack, principal, principal, &actor, root, resolved, entry,
