@@ -22,7 +22,7 @@ fn a_root_frame_sees_the_entrys_method_and_no_header_fields() {
     for m in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
         let f = HttpFrame::root(&entry(m));
         assert_eq!(f.method(), m);
-        assert_eq!(f.header("content-type"), None, "{m}: header fields reach a verb only through T15's declared list");
+        assert_eq!(f.header("content-type"), None, "{m}: a verb sees header fields only through its declared list (ADR-0161 D6)");
     }
 }
 
@@ -99,8 +99,9 @@ fn a_trap_or_a_limit_wins_over_the_refusal() {
         ("memory", InvokeError::OutOfMemory),
         ("shared budget", InvokeError::BudgetExhausted),
     ] {
+        let want = format!("{r:?}");
         let e = f.settle(Err(r)).expect_err(what);
-        assert!(!matches!(e, InvokeError::Refused { ref code, .. } if code == "invalid-verb-response"), "{what} must win over the refusal: {e:?}");
+        assert_eq!(format!("{e:?}"), want, "{what} must come back unchanged, not the refusal");
     }
 }
 

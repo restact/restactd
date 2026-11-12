@@ -8,8 +8,8 @@
 use crate::request::RequestContext;
 use crate::wasm_exec::{InvokeError, VerbKind};
 
-/// What the edge hands `invoke_http`: the request's method, the header fields a verb may see
-/// (none until the declared list lands) and the account the quota check and debit use.
+/// What the edge hands `invoke_http`: the request's method and the account the quota check and
+/// debit use. The header fields a verb sees are only those it declares (ADR-0161 D6), so none here.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpEntry {
     method: String,

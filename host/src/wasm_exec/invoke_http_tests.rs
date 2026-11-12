@@ -5,8 +5,8 @@
 //! check and debit.
 //!
 //! The guests that read the request import are installed straight into the registry and the
-//! pre-instantiation cache: deploy refuses that import until the handler token is on (a later
-//! task), and the carrier is what is under test here.
+//! pre-instantiation cache: deploy refuses that import until the handler feature is on (ADR-0161 D12), and the carrier
+//! is what is under test here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -193,23 +193,41 @@ fn a_plain_verb_answers_200_and_the_bytes_invoke_returns() {
     assert_eq!(o.content_type, None);
 }
 
-/// The same on the process-isolation backend: the entry crosses the worker boundary as `invoke` does.
+/// The same on the process-isolation backend. Only the cost account reaches the parent's quota
+/// (as its key); the entry's method does not cross, so the worker's root sees its kind's method.
+/// Negative controls: a missing worker binary fails `invoke_http` exactly as `invoke` (so the call
+/// runs in the worker, not the parent), and the debit lands on the account, not the caller.
 #[test]
 fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     use crate::process_exec::ProcessExecutor;
     let dir = tempfile::tempdir().expect("tempdir");
     // The worker reads the same directory, so the parent's registry must persist to it.
     let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir.path()).expect("store"));
-    let inner = WasmtimeExecutor::new(store).expect("executor");
+    let mut inner = WasmtimeExecutor::new(store).expect("executor");
+    inner.set_quotas(None, Some(1));
+    let quotas = inner.ctx.quotas.clone();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
-    pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
+    let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
+    pe.set_exe(host_bin.clone());
     let opts = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
     Executor::deploy(&pe, "ih/plainp:run", &guest(false, PLAIN), opts).expect("deploys");
     let via_invoke = Executor::invoke(&pe, "ih/plainp:run", None, &who("alice"), Vec::new()).expect("invoke");
     assert_eq!(via_invoke, b"plain-bytes", "control");
-    let o = pe.invoke_http("ih/plainp:run", None, &who("alice"), Vec::new(), entry("POST")).expect("invoke_http");
+    assert!(quotas.exceeded("alice").is_some(), "control: plain invoke debited the caller's label");
+    assert!(quotas.exceeded("acct-x").is_none(), "control: the account is untouched so far");
+
+    let o = pe.invoke_http("ih/plainp:run", None, &who("alice"), Vec::new(), entry("POST").with_cost_account("acct-x")).expect("invoke_http");
     assert_eq!((o.status, o.body.as_slice()), (200, &b"plain-bytes"[..]));
+    assert!(quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
+
+    // A worker that cannot start: both calls must fail the same way, so neither ran in the parent.
+    // Distinct callers, because the one-call cap debits each label before the spawn.
+    pe.set_exe(std::path::PathBuf::from("/nonexistent/restactd-worker"));
+    let broken = Executor::invoke(&pe, "ih/plainp:run", None, &who("carol"), Vec::new()).expect_err("control: no worker");
+    let got = pe.invoke_http("ih/plainp:run", None, &who("dave"), Vec::new(), entry("POST")).expect_err("no worker");
+    assert_eq!(format!("{got:?}"), format!("{broken:?}"));
+    pe.set_exe(host_bin);
 }
 
 /// Same refusals as `invoke`, in the same order: it is `invoke_core` plus the entry, not a parallel path.

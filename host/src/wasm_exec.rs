@@ -1065,8 +1065,8 @@ struct HostState {
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
     /// This frame's HTTP request and sticky first refusal (ADR-0161 D8, D9). The root frame carries
-    /// the `invoke_http` entry, every other frame the synthetic request of its kind; `None` only
-    /// on a frame built outside the invoke path, which sees its kind's method.
+    /// the `invoke_http` entry, every other frame the synthetic request of its kind; `None` on a
+    /// native verb's frame, which has no guest to read it.
     http: Option<crate::http_verb::frame::HttpFrame>,
 }
 
@@ -3640,7 +3640,7 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 }
 
 /// `request` and `response` for a verb that is not an HTTP verb (ADR-0161 D6): `method()` is the
-/// kind's method, `header()` refuses every name, and a setter is refused for the rest of the frame.
+/// frame's method (the entry's at an `invoke_http` root, else its kind's), `header()` refuses every name, and a setter is refused for the rest of the frame.
 impl rest_act::plugin::request::Host for HostState {
     fn method(&mut self) -> String {
         self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
