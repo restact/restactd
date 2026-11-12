@@ -615,12 +615,19 @@ mod probe_real_child {
     /// A host run under a hard core limit of 0 (docker `--ulimit core=0`, `LimitCORE=0`) still starts the child.
     #[test]
     fn compile_child_starts_under_an_inherited_hard_core_limit_of_zero() {
-        use std::os::unix::fs::PermissionsExt;
-        let exe = child_exe();
         let tmp = tempfile::tempdir().unwrap();
         let wrapper = tmp.path().join("limited-child.sh");
-        std::fs::write(&wrapper, format!("#!/bin/sh\nulimit -c 0\nexec {} \"$@\"\n", exe.display())).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A subprocess writes the script: an in-process write leaves a descriptor that a concurrent fork
+        // in another test thread can hold, and exec then fails with ETXTBSY.
+        let made = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '#!/bin/sh\\nulimit -c 0\\nexec %s \"$@\"\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(&wrapper)
+            .arg(child_exe())
+            .status()
+            .unwrap();
+        assert!(made.success());
         let r = probe(&wrapper, ProbeMode::Loose).expect("the child answers under a hard core limit of 0");
         assert!(r.reserve_ok && r.main_thread_ok && r.second_thread_ok, "{r:?}");
         assert_eq!(r.rlimit_core, 0, "the inherited hard limit wins: {r:?}");

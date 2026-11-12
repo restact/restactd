@@ -428,7 +428,7 @@ pub(crate) fn drive_then<R>(mut cmd: Command, input: &[u8], opts: DriveOptions, 
     let mut status = None;
     loop {
         if no_thread {
-            kill = Some(KillReason::Deadline);
+            kill = Some(KillReason::WallBackstop);
             break;
         }
         match guard.0.try_wait() {
