@@ -312,8 +312,8 @@ pub(crate) fn limits_from_env(
 }
 
 /// Sets `SO_SNDBUF` on an unconnected socket and reads it back, so a platform that cannot set it fails once at
-/// boot. Returns the kernel's value and a warning when it is lower than asked (Linux doubles the request and
-/// clamps it to `net.core.wmem_max` silently).
+/// boot. Returns the kernel's value and a warning when it is below what the request should give: the request
+/// itself, or on Linux twice it (the kernel doubles it, silently capped by `net.core.wmem_max`).
 pub(crate) fn probe_send_buffer(want: usize) -> Result<(usize, Option<String>), String> {
     let fatal = |e: io::Error| format!("{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start");
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(fatal)?;
