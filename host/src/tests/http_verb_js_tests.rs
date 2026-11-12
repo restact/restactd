@@ -196,11 +196,16 @@ cell!(a_setter_in_a_non_http_verb_is_refused_naming_http_true, |st, tok, be| {
     ] {
         let route = deploy(&st, &tok, "action", "", &format!("function invoke(i){{ {script}; return 'ran'; }}"), "t12s").await;
         let o = post(&st, &tok, &route, &[]).await;
-        assert!(!o.status.is_success(), "[{be}] {call}: {}", o.text);
+        assert_refused(&o, &format!("[{be}] {call}"));
         assert!(o.text.contains("http=true"), "[{be}] {call} names the missing declaration: {}", o.text);
         assert!(o.text.contains(call), "[{be}] {call} names the call: {}", o.text);
         assert!(!o.text.contains("ran"), "[{be}] {call}: the verb must not complete: {}", o.text);
     }
+    // A plain verb that catches the refusal is still refused: the refusal is sticky there too.
+    let src = "function invoke(i){ try { response.setStatus(200); } catch (e) {} return 'ran'; }";
+    let route = deploy(&st, &tok, "action", "", src, "t12c").await;
+    let o = post(&st, &tok, &route, &[]).await;
+    assert_refused(&o, &format!("[{be}] caught in a plain verb"));
 });
 
 cell!(a_returned_key_outside_the_three_is_refused_naming_it, |st, tok, be| {

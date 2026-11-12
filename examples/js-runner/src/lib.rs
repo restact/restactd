@@ -10,18 +10,22 @@
 //! script and the request input without a new WIT import:
 //!
 //!   [0x52 0x41]       magic "RA"
-//!   [mode]            0x01 = run, 0x02 = compile-only validate (ADR-0024)
+//!   [mode]            0x01 = run, 0x02 = compile-only validate (ADR-0024),
+//!                     0x03 = run of an HTTP verb (ADR-0161 D16)
 //!   [u32 LE]          script byte length
 //!   [script bytes]
 //!   [request input bytes]
 //!
-//! The user writes `function invoke(input) { ... }`. The runner exposes the host
+//! The user writes `function invoke(input) { ... }`; in an HTTP verb (mode 0x03) a script may define
+//! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
 //! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
-//! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027) — each
+//! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
+//! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
 //! enforced by the host exactly as for a hand-written wasm verb; `caller` is
@@ -40,6 +44,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rquickjs::function::Opt;
+use rquickjs::object::Filter;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
     Runtime, TypedArray, Value,
@@ -746,7 +751,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let response_obj = Object::new(ctx.clone())?;
     response_obj.set(
         "setStatus",
-        Function::new(ctx.clone(), |ctx: Ctx, status: u16| -> rquickjs::Result<()> {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, status: Value<'js>| -> rquickjs::Result<()> {
+            // The same integer-in-range rule as a returned `status`; the host's table decides the rest.
+            let status = status.as_number().and_then(status_u16).ok_or_else(|| rquickjs::Error::new_from_js("value", "u16"))?;
             response::set_status(status).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -772,6 +779,11 @@ fn bad_return(detail: String) -> InvocationError {
     err("invalid-verb-response", detail)
 }
 
+/// A JS number as a status the host can be asked about: an integer in 0..=65535.
+fn status_u16(n: f64) -> Option<u16> {
+    (n.fract() == 0.0 && (0.0..=65535.0).contains(&n)).then_some(n as u16)
+}
+
 /// A script-chosen name is echoed in a detail only when it is a short token (the host's rule for
 /// field names), so a huge or control-laden name cannot ride into the record the host attests.
 fn printable<'a>(name: &'a str, placeholder: &'a str) -> &'a str {
@@ -795,50 +807,66 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
         Some(o) if !ret.is_array() && !ret.is_function() => o.clone(),
         _ => {
             let what = if ret.is_null() {
-                "null".to_string()
+                "null"
             } else if ret.is_array() {
-                "an array".to_string()
+                "an array"
             } else if ret.is_function() {
-                "a function".to_string()
+                "a function"
             } else if ret.is_string() {
-                "a string".to_string()
+                "a string"
             } else if ret.is_bool() {
-                "a boolean".to_string()
+                "a boolean"
             } else if ret.is_number() {
-                "a number".to_string()
+                "a number"
             } else if ret.is_symbol() {
-                "a symbol".to_string()
+                "a symbol"
             } else {
-                "a bigint".to_string()
+                "a bigint"
             };
             return Err(bad_return(format!("handle returned {what}; {SHAPE}")));
         }
     };
-    let internal = |e: rquickjs::Error| err("script-error", e.to_string());
-    for key in obj.keys::<String>() {
-        let key = key.map_err(internal)?;
-        if !matches!(key.as_str(), "status" | "headers" | "body") {
-            return Err(bad_return(format!("handle returned '{}'; its keys are status, headers, body", printable(&key, "(unprintable key)"))));
+    let script_err = |e: rquickjs::Error| err("script-error", e.to_string());
+    // Own properties only, non-enumerable ones included, so a misspelled key cannot hide and an
+    // inherited member is never applied.
+    let (mut has_status, mut has_headers, mut has_body) = (false, false, false);
+    for key in obj.own_keys::<String>(Filter::new().string()) {
+        let key = key.map_err(script_err)?;
+        match key.as_str() {
+            "status" => has_status = true,
+            "headers" => has_headers = true,
+            "body" => has_body = true,
+            _ => {
+                return Err(bad_return(format!(
+                    "handle returned '{}'; its keys are status, headers, body",
+                    printable(&key, "(unprintable key)")
+                )))
+            }
         }
     }
-    let status: Value = obj.get("status").map_err(internal)?;
-    let headers: Value = obj.get("headers").map_err(internal)?;
-    let body: Value = obj.get("body").map_err(internal)?;
-    let setter_err = |e: InvocationError| e;
+    let member = |present: bool, name: &str| -> Result<Value<'js>, InvocationError> {
+        if present {
+            obj.get(name).map_err(script_err)
+        } else {
+            Ok(Value::new_undefined(ctx.clone()))
+        }
+    };
+    let status = member(has_status, "status")?;
+    let headers = member(has_headers, "headers")?;
+    let body = member(has_body, "body")?;
     if !status.is_undefined() {
-        let n = status.as_number().filter(|n| n.fract() == 0.0 && (0.0..=65535.0).contains(n));
-        let Some(n) = n else {
+        let Some(n) = status.as_number().and_then(status_u16) else {
             return Err(bad_return("handle returned a status that is not an HTTP status code (an integer)".to_string()));
         };
-        response::set_status(n as u16).map_err(setter_err)?;
+        response::set_status(n)?;
     }
     if !headers.is_undefined() {
         let Some(h) = headers.as_object().filter(|_| !headers.is_array() && !headers.is_function()) else {
             return Err(bad_return("handle returned headers that are not an object of names to strings".to_string()));
         };
         for name in h.keys::<String>() {
-            let name = name.map_err(internal)?;
-            let value: Value = h.get(name.as_str()).map_err(internal)?;
+            let name = name.map_err(script_err)?;
+            let value: Value = h.get(name.as_str()).map_err(script_err)?;
             let Some(value) = value.as_string().map(|v| v.to_string()) else {
                 return Err(bad_return(format!("handle returned header '{}' with a value that is not a string", printable(&name, "(unprintable field name)"))));
             };
@@ -849,7 +877,7 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
             } else {
                 response::set_header(&name, &value)
             };
-            r.map_err(setter_err)?;
+            r?;
         }
     }
     value_to_bytes(ctx, body)
@@ -933,13 +961,25 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
         install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
         // Defining the entry point does not execute it; only the script's top level runs.
         ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
-        let handle: Option<Function> = if http { ctx.globals().get("handle").ok() } else { None };
+        // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
+        let handle: Option<Function> = if http {
+            match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
+                v if v.is_undefined() => None,
+                v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
+            }
+        } else {
+            None
+        };
         let entry: Function = match &handle {
             Some(h) => h.clone(),
-            None => ctx
-                .globals()
-                .get("invoke")
-                .map_err(|_| err("invalid-input", "script must define a function `invoke(input)`"))?,
+            None => {
+                let missing = if http {
+                    "script must define a function `handle(input)` or `invoke(input)`"
+                } else {
+                    "script must define a function `invoke(input)`"
+                };
+                ctx.globals().get("invoke").map_err(|_| err("invalid-input", missing))?
+            }
         };
         match entry.call::<_, Value>((input,)).catch(&ctx) {
             Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
@@ -984,8 +1024,8 @@ impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
         let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
-            // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
             FRAME_RUN => run(script, input),
+            // ADR-0161 D16: the run of an HTTP verb calls `handle` when the script defines one.
             FRAME_HTTP => run_mode(script, input, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, true),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
@@ -1479,6 +1519,43 @@ mod http_mode_tests {
             let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
             assert!(m.contains(&format!("handle returned {what}; return {{status, headers, body}}")), "{expr}: {m}");
         }
+    }
+
+    #[test]
+    fn set_status_refuses_what_a_status_cannot_be_before_the_host_is_called() {
+        let probe = |arg: &str| {
+            let src = format!("function invoke(i){{ try {{ response.setStatus({arg}); return 'applied'; }} catch (e) {{ return 'threw'; }} }}");
+            call(super::FRAME_RUN, &src).unwrap_or_else(|e| panic!("{arg}: {e:?}"))
+        };
+        for arg in ["201.5", "70000", "-1", "NaN", "'201'"] {
+            assert_eq!(probe(arg), b"threw", "{arg}");
+        }
+    }
+
+    #[test]
+    fn only_own_properties_are_the_return() {
+        // An inherited member is not applied, and an own non-enumerable stray key is still refused.
+        let ok = call(HTTP, "class R { get status() { return 201; } get body() { return 'inh'; } } function handle(i){ return new R(); }").unwrap();
+        assert_eq!(ok, b"");
+        assert_eq!(call(HTTP, "function handle(i){ return Object.create({ body: 'inh' }); }").unwrap(), b"");
+        let m = refusal("function handle(i){ const o = { body: 'x' }; Object.defineProperty(o, 'statusCode', { value: 1, enumerable: false }); return o; }");
+        assert!(m.contains("handle returned 'statusCode'"), "{m}");
+    }
+
+    #[test]
+    fn a_handle_that_is_not_a_function_is_invalid_input_in_mode_0x03_only() {
+        let e = call(HTTP, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").expect_err("not callable");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert!(e.message.contains("handle is not a function"), "{}", e.message);
+        assert_eq!(call(super::FRAME_RUN, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").unwrap(), b"invoke");
+    }
+
+    #[test]
+    fn the_missing_entry_message_names_the_entries_of_the_mode() {
+        let e = call(HTTP, "var x = 1;").expect_err("nothing to call");
+        assert!(e.message.contains("script must define a function `handle(input)` or `invoke(input)`"), "{}", e.message);
+        let e = call(super::FRAME_RUN, "var x = 1;").expect_err("nothing to call");
+        assert!(e.message.contains("script must define a function `invoke(input)`") && !e.message.contains("handle"), "{}", e.message);
     }
 
     #[test]

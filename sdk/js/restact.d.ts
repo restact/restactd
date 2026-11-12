@@ -29,11 +29,18 @@
 //   headers: an object of header names to string values. Names match without regard to case, a
 //            returned header replaces an earlier response.setHeader call for that name, and
 //            content-type is applied as response.setContentType.
-//   body:    what invoke may return: a string, an object (sent as JSON), a Uint8Array or an ArrayBuffer.
+//   body:    what invoke may return: a string, an object (sent as JSON), a Uint8Array or an ArrayBuffer;
+//            null or undefined is an empty body.
 // Returning undefined is the same as returning {}. Any other key, or a value that is not an object
 // (null and an array included), fails the call as invalid-verb-response. A response the host refuses,
 // from a setter or from a returned member, fails the call the same way. Without http=true the runner
 // never calls handle.
+//
+// For status and headers, undefined leaves the member absent, while null, a status that is not an
+// integer and a header value that is not a string fail the call as invalid-verb-response. Only own
+// properties of the returned object count. handle and invoke run synchronously: a returned Promise is
+// not awaited, so do not make them async. request and response are declared as globals below, so a
+// script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
 /** Write one line to the host log at info level. */
 declare function log(message: string): void;
