@@ -1,9 +1,17 @@
 //! The host's unit-test modules. Declared here so the crate root holds production code only.
 
 #[cfg(test)]
+pub(crate) mod body_budget_http_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_tests;
+#[cfg(test)]
+pub(crate) mod limit_env_tests;
+#[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
+#[cfg(test)]
+pub(crate) mod idem_lost_worker_tests;
 #[cfg(test)]
 pub(crate) mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
@@ -30,9 +38,14 @@ pub(crate) mod store_checkpoint_tests;
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod budget_read_fault_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) mod webhook_replay_tests;
 
 #[cfg(test)]
 pub(crate) mod require_artifact;

@@ -120,20 +120,25 @@ const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
 /// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
 /// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
-/// no value. It scans only a request that would reach rmcp's parse (`Content-Type:
-/// application/json`, an `Accept` naming both JSON and an event stream, a body within
-/// `MCP_MAX_BODY_BYTES`); anything else goes to rmcp unchanged, so it answers its own
-/// 406/415/413. A body that is not JSON at all is left to rmcp's own answer.
+/// no value. Every `POST` is scanned whatever its headers say (rmcp matches media types and
+/// `Accept` values more loosely than a header test here could, so a narrower scan would leave
+/// bodies rmcp still parses unchecked); rmcp still answers 406/415 from the headers, and a
+/// body that is not JSON is left to its own answer. A declared length over `MCP_MAX_BODY_BYTES`
+/// is a 413 here, and so is a body that outgrows it, so a read failure never reaches rmcp
+/// (which would answer it with a 500).
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::http::header;
-    let h = req.headers();
-    let text = |n| h.get(n).and_then(|v| v.to_str().ok());
-    let reaches_parse = req.method() == axum::http::Method::POST
-        && text(header::ACCEPT).is_some_and(|a| a.contains("application/json") && a.contains("text/event-stream"))
-        && text(header::CONTENT_TYPE).is_some_and(|c| c.starts_with("application/json"))
-        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_none_or(|l| l <= MCP_MAX_BODY_BYTES);
-    if !reaches_parse {
+    if req.method() != axum::http::Method::POST {
         return next.run(req).await;
+    }
+    let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|l| l.parse::<usize>().ok());
+    if declared.is_some_and(|l| l > MCP_MAX_BODY_BYTES) {
+        return crate::http_util::problem(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "payload-too-large",
+            "request body too large".into(),
+            "mcp",
+        );
     }
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
@@ -223,7 +228,8 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
 /// `audio` block for those types, otherwise an embedded blob resource at `uri`, the URL of the
 /// equivalent HTTP request. A failure whose body is a JSON object is a structured tool error;
-/// any other failure body is a text error.
+/// any other failure body is a text error. A response marked `HttpVerbResponse` takes
+/// `http_verb_result`'s envelope instead (ADR-0161 D15).
 async fn response_to_tool_result(
     resp: axum::response::Response,
     version: Option<&ProtocolVersion>,
@@ -231,6 +237,8 @@ async fn response_to_tool_result(
 ) -> CallToolResult {
     let status = resp.status();
     let undeclared = resp.extensions().get::<crate::invoke::UndeclaredMediaType>().is_some();
+    let http_verb = resp.extensions().get::<crate::invoke::HttpVerbResponse>().is_some();
+    let location = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
     let content_type = resp
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -239,6 +247,9 @@ async fn response_to_tool_result(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
+    if http_verb {
+        return http_verb_result(status, location, content_type.filter(|_| !undeclared), &bytes);
+    }
     if status.is_success() {
         return success_result(&bytes, content_type.as_deref(), undeclared, version, uri);
     }
@@ -251,14 +262,65 @@ async fn response_to_tool_result(
     }
 }
 
+fn media_essence(content_type: &str) -> String {
+    content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn is_json_essence(essence: &str) -> bool {
+    essence == "application/json" || essence.ends_with("+json")
+}
+
+/// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
+/// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
+/// as text.
+fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8]) -> CallToolResult {
+    let code = status.as_u16();
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = &location {
+        envelope.insert("location".into(), serde_json::json!(l));
+    }
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if !bytes.is_empty() {
+        let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
+        // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
+        let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
+        envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.clone())));
+    }
+    let error = code >= 400;
+    let mut lead = format!("the verb answered {code}");
+    if let Some(l) = &location {
+        lead.push_str(&format!("; Location: {l}"));
+    }
+    if error {
+        lead.push_str("; its content follows (the verb's own, not a refusal of the server)");
+    }
+    let mut content = vec![ContentBlock::text(lead)];
+    if !bytes.is_empty() {
+        content.push(ContentBlock::text(text));
+    }
+    let mut result = if error { CallToolResult::error(content) } else { CallToolResult::success(content) };
+    result.structured_content = Some(Value::Object(envelope));
+    let mut meta = serde_json::Map::new();
+    meta.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = location {
+        meta.insert("location".into(), serde_json::json!(l));
+    }
+    if let Some(c) = content_type {
+        meta.insert("contentType".into(), serde_json::json!(c));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("restact/http-response".into(), Value::Object(meta));
+    result.meta = Some(rmcp::model::MetaObject(m));
+    result
+}
+
 fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
     use base64::Engine as _;
     // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
     let content_type = if undeclared { None } else { content_type };
-    let essence = content_type
-        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty());
-    let is_json = undeclared || essence.as_deref().is_some_and(|e| e == "application/json" || e.ends_with("+json"));
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let is_json = undeclared || essence.as_deref().is_some_and(is_json_essence);
     let textual = match essence.as_deref() {
         None => true,
         Some(e) => {
@@ -649,8 +711,16 @@ impl RestactMcpServer {
         // `deleg` is always `None` here today (D7 refuses the facet under delegation
         // above); it is threaded so that relaxing that refusal (#265, the single
         // /mcp program) cannot hand a native verb the raw delegated bearer.
-        let header_vec = crate::collect_request_headers(&headers, &deleg);
-        let resp = if kind == VerbKind::Function {
+        // An HTTP verb runs through its own path and sees none of this request's header fields: the
+        // synthetic request carries only the kind's method (ADR-0161 D15).
+        let resp = if crate::invoke::is_http_route(&self.state, &route) {
+            let actor = deleg.as_ref().map(|d| d.actor.clone());
+            if kind == VerbKind::Function {
+                crate::invoke::invoke_http_function(&self.state, &route, principal, body, crate::Preconditions::default(), Vec::new(), actor).await
+            } else {
+                crate::invoke::invoke_http_action(&self.state, &route, principal, None, body, Vec::new(), actor).await
+            }
+        } else if kind == VerbKind::Function {
             invoke_op(
                 &self.state,
                 &route,
@@ -658,12 +728,12 @@ impl RestactMcpServer {
                 principal,
                 body,
                 crate::Preconditions::default(),
-                header_vec,
+                crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
@@ -2024,5 +2094,66 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "listed origin: {b}");
         let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "unlisted origin: {b}");
+    }
+
+    /// A state whose request-body budget is `cap` bytes.
+    fn with_budget(state: Arc<AppState>, cap: usize) -> Arc<AppState> {
+        let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+        st.body_budget = Some(Arc::new(crate::body_budget::BodyBudget::new(cap)));
+        Arc::new(st)
+    }
+
+    fn mcp_post(content_type: &str, accept: &[&str], body: Body, len: Option<usize>) -> Request<Body> {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, content_type)
+            .header("mcp-protocol-version", TEST_PROTOCOL_VERSION);
+        for a in accept {
+            b = b.header(header::ACCEPT, *a);
+        }
+        if let Some(n) = len {
+            b = b.header(header::CONTENT_LENGTH, n);
+        }
+        b.body(body).unwrap()
+    }
+
+    const REPEATED: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"a":1,"a":2}}}"#;
+
+    #[tokio::test]
+    async fn mcp_post_declaring_over_the_cap_is_413_without_reaching_rmcp() {
+        let state = with_mcp_enabled(fresh_state());
+        let req = mcp_post("application/json", &["application/json, text/event-stream"], Body::from(vec![b' '; 16]), Some(super::MCP_MAX_BODY_BYTES + 1));
+        let (s, v) = send(&state, req).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    }
+
+    #[tokio::test]
+    async fn mcp_repeated_member_is_refused_whatever_the_header_casing_or_accept_layout() {
+        let state = with_mcp_enabled(fresh_state());
+        for (ct, accept) in [
+            ("Application/JSON", vec!["application/json, text/event-stream"]),
+            ("application/json", vec!["Application/JSON", "Text/Event-Stream"]),
+            ("application/json", vec!["application/json", "text/event-stream"]),
+        ] {
+            let (s, v) = send(&state, mcp_post(ct, &accept, Body::from(REPEATED), None)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{ct} {accept:?}: {v}");
+            assert_eq!(v["error"]["code"], -32700, "{ct} {accept:?}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_body_refused_part_way_by_the_budget_is_503_not_500() {
+        let state = with_budget(with_mcp_enabled(fresh_state()), 64 * 1024);
+        let held = state.body_budget.clone().unwrap().charge();
+        assert!(held.try_add(60 * 1024));
+        for ct in ["application/json", "Application/JSON"] {
+            let frames: Vec<Result<axum::body::Bytes, std::io::Error>> =
+                (0..4).map(|_| Ok(axum::body::Bytes::from(vec![b' '; 8 * 1024]))).collect();
+            let body = Body::from_stream(futures_util::stream::iter(frames));
+            let (s, v) = send(&state, mcp_post(ct, &["application/json, text/event-stream"], body, None)).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ct}: {v}");
+        }
     }
 }

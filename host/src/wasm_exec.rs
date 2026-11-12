@@ -3749,7 +3749,7 @@ fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::Htt
             Redirects::SameOrigin => RedirectGrant::SameOrigin,
             Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
         },
-        listed_origins: Vec::new(),
+        listed_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
         declared_types: dv.produces.iter().chain(h.produces.iter()).cloned().collect(),
     }
 }
@@ -6877,6 +6877,12 @@ mod http_response_tests;
 
 #[cfg(test)]
 pub(crate) mod http_commit_tests;
+
+#[cfg(test)]
+mod http_edge_tests;
+
+#[cfg(test)]
+mod http_mcp_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

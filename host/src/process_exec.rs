@@ -219,6 +219,14 @@ pub fn unb64(s: &str) -> Vec<u8> {
 /// composition tree's per-hop wall-clock budgets add up. Override with
 /// `RESTACT_WORKER_TIMEOUT_MS`.
 const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
+/// `RESTACT_WORKER_TIMEOUT_MS`, or the default when unset, unparsable or zero.
+pub(crate) fn worker_timeout_ms_from_env() -> u64 {
+    std::env::var("RESTACT_WORKER_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS)
+}
 /// Poll interval while waiting for the worker to exit.
 const WORKER_POLL_MS: u64 = 5;
 
@@ -295,11 +303,7 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 
 impl ProcessExecutor {
     pub fn new(inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
-        let worker_timeout_ms = std::env::var("RESTACT_WORKER_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
+        let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
         // In-crate harnesses build a ProcessExecutor over a bare data directory, so they get a seed
@@ -649,6 +653,7 @@ impl ProcessExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
+                    crate::request::mark_unknown_outcome();
                     return (
                         Err(host_err(format!("worker wait: {e}"))),
                         0,
@@ -667,6 +672,7 @@ impl ProcessExecutor {
         let out = match reader.join() {
             Ok(b) => b,
             Err(_) => {
+                crate::request::mark_unknown_outcome();
                 return (
                     Err(host_err("worker stdout reader panicked".into())),
                     0,
@@ -679,6 +685,7 @@ impl ProcessExecutor {
         // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
         // limit (see `charged_fuel`).
         if out.len() > limit {
+            crate::request::mark_unknown_outcome();
             return (
                 Err(over_limit_err(limit)),
                 0,
@@ -690,6 +697,7 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
@@ -701,6 +709,7 @@ impl ProcessExecutor {
                     .unwrap_or(false);
                 #[cfg(not(unix))]
                 let killed_by_signal = false;
+                crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal {
                     WorkerExit::Killed
                 } else {
