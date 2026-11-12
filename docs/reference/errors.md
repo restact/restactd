@@ -99,7 +99,7 @@ The mediated outbound call and the `llm` interface add their own codes. They fal
 - A `403` means the call was refused by policy: the destination is not on the allowlist (`egress-not-allowed`), resolves to a blocked address (`egress-blocked-address`), or a connector or secret is not governed or not readable by the caller (`egress-denied`, `egress-connector-ungoverned`, `secret-denied`, `llm-model-not-allowed`).
 - A `422` means the connector or request is invalid (`egress-connector-invalid`, `connector-kind-mismatch`, `llm-provider-unsupported`, `budget-unconfigured`, `secret-not-utf8`, and `invalid-input` for a method or header the call does not admit).
 - A `413`, `429` or `502` means a bound was hit or the upstream failed (`egress-bounds-exceeded`, `llm-request-too-large`, `llm-calls-exceeded`, `budget-exhausted`, `egress-upstream-error`, `egress-redirect-refused`).
-- A `503` means the secret backend could not be read, or the call is refused for capacity: every mediated-call slot is in use, the budget ledger is contended, or the store failed reading the budget or its ledger (`secret-unresolvable`, `unavailable`). Retry later.
+- A `503` means the secret backend or the object store could not be read (the connector, the budget or its ledger), or the call is refused for capacity: every mediated-call slot is in use or the budget ledger is contended (`secret-unresolvable`, `unavailable`). Retry later.
 - A `501` means the call needs something this host does not provide: the mediated call is switched off (`unsupported-feature`), or a typed connector is called from a verb under process isolation (`typed-call-unavailable-under-isolation`).
 
 See [Outbound calls and secrets](../guides/egress.md).

@@ -475,7 +475,9 @@ fn dispatch(
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
-    let record = ctx.read_object_checked(&req.connector, principal).map_err(budget_err)?.ok_or_else(|| {
+    let record = ctx.read_object_checked(&req.connector, principal).map_err(|_| {
+        EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
+    })?.ok_or_else(|| {
         EgressError::new(
             egress::EGRESS_DENIED,
             format!(

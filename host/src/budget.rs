@@ -304,7 +304,7 @@ pub(crate) struct BudgetRef {
 /// envelope: `budget_path` is the connector's own `budget` (`None` ⇒
 /// `budget-unconfigured`); `connector_owner` is the connector object's own
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend
-/// against" codes; `budget-exhausted`/`unavailable` are never returned here.
+/// against" codes, or `unavailable` on a store fault; `budget-exhausted` is never returned here.
 pub(crate) fn resolve_budget(
     exec: &ExecCtx,
     budget_path: Option<&str>,

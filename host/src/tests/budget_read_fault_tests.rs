@@ -1,15 +1,12 @@
 //! A store READ fault on the budget plane is `unavailable` (503), never "absent".
 //!
-//! `read_object` / `read_object_tagged` fold a store error into `None`, so the ledger paths read a
-//! transient fault as a missing row or state: `update_row` / `release_row` return `Ok(())` without
-//! writing, and `reserve` answers `budget-unconfigured`. Each fault test arms the fault AFTER a
-//! healthy control proves the fixture, and asserts `FaultStore::injected()` so a later route or
-//! name change breaks it loudly instead of passing vacuously. The absent-row controls pin the
-//! behaviour that must not change.
+//! A store read fault on `state` or a ledger row refuses `unavailable`; only a genuinely absent
+//! object reads as absent. Each fault test arms the fault AFTER a healthy control proves the
+//! fixture, and asserts `FaultStore::injected()` so a later route or name change breaks it loudly
+//! instead of passing vacuously. The absent-row controls pin the tolerated absence.
 //!
-//! The budget plane always runs host-side (in-process `ExecCtx`, even under process isolation),
-//! so one backend leg covers both executors; `FaultStore` wraps any `Store`, so the PostgreSQL leg
-//! is the same fixture over `pg::store`.
+//! The plane runs only in the server process (a worker's `llm.complete` is refused first), so one
+//! executor leg covers it; `FaultStore` wraps any `Store`, so a PostgreSQL leg is the same fixture.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -252,4 +249,23 @@ fn the_folded_row_stamp_is_best_effort_under_a_row_read_fault() {
     let later = 1_000 + FOLD_AFTER + 1;
     reserve(f.exec.ctx(), &f.budget, req(), WALL, later, FOLD_AFTER).expect("a stamp fault does not fail the reserve");
     assert!(f.store.injected() >= 1, "the fault never fired");
+    f.store.heal();
+    assert!(!row_has(&f, "folded"), "the faulted stamp was skipped");
+}
+
+/// `update_row`'s own read: totals have landed when it faults, the error surfaces, and a retry
+/// completes the row.
+#[test]
+fn reconcile_under_a_row_read_fault_after_totals_land_is_unavailable_and_a_retry_completes_the_row() {
+    let f = fixture();
+    let r = reserved(&f);
+    f.store.fail_get_attrs_nth(ROW1, 2);
+    let e = reconcile(f.exec.ctx(), &f.budget, r.clone(), ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER)
+        .expect_err("update_row's read fault must not be Ok(())");
+    assert!(f.store.injected() >= 1, "the fault never fired");
+    assert_eq!(code(&e), "unavailable", "got {e:?}");
+    assert_eq!(reserved_micros(&f), "0", "totals landed before the row");
+    assert!(!row_has(&f, "reconciledAt"));
+    reconcile(f.exec.ctx(), &f.budget, r, ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER).expect("retry");
+    assert!(row_has(&f, "reconciledAt"));
 }
