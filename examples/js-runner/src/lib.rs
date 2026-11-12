@@ -1201,6 +1201,18 @@ mod tests {
         }
     }
 
+    /// A mint left by an earlier call on a reused instance does not make a later script's hand-built
+    /// tag genuine: `invoke` forgets the previous call's mints (ADR-0147).
+    #[test]
+    fn an_earlier_calls_mint_does_not_legitimise_a_later_forgery() {
+        use super::{Component, Guest, MINTED};
+        let tag = "\u{1}restact-host-error\u{1}memory-limit\u{1}x";
+        MINTED.with(|m| m.borrow_mut().insert(tag.to_string()));
+        let script = b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001memory-limit\\u0001x'); }";
+        let e = <Component as Guest>::invoke(frame(FRAME_RUN, script, b"")).expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+    }
+
     /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A script with no `handle`
     /// runs `invoke(input)` in mode 0x03 exactly as in 0x01.
     #[test]
