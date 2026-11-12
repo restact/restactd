@@ -8064,6 +8064,7 @@ mod tests {
             data: "{}".into(),
             pre_delete_read: set.map(Arc::new),
             late: None,
+            trimmed_to: 0,
         };
         let gate = |e: &crate::events::Event, p: &Principal| crate::registrations::event_read_gate(&exec, e, p);
         assert_eq!(gate(&ev(None), &bob()), Err("no-pre-delete-snapshot"), "no set: withheld, named as ADR-0110 D3 fixed it");

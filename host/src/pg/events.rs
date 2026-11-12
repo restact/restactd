@@ -291,7 +291,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
         Ok(rows) => {
             let trimmed_to = rows.first().map(|r| r.0).unwrap_or(0);
             if *last_seen > 0 && trimmed_to > *last_seen {
-                bus.signal_gap((trimmed_to - *last_seen) as u64);
+                bus.signal_gap((trimmed_to - *last_seen) as u64, trimmed_to as u64);
             }
             *last_seen = (*last_seen).max(trimmed_to);
             for (_, seq, topic, name, data, read) in rows {
@@ -310,7 +310,7 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                     // Drained rather than published here: the delivery gates hold it to the topic's floor, which the
                     // drain does not read (it runs on the PostgreSQL runtime and a store call would stall it).
                     let late = Some(Arc::new(std::sync::OnceLock::new()));
-                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late });
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, pre_delete_read, late, trimmed_to: 0 });
                     *last_seen = seq;
                 }
             }
@@ -1054,6 +1054,38 @@ mod tests {
                     }
                 }
             }
+        })
+        .await;
+    }
+
+    /// A stream that opens on a node whose drain has not caught up with the log gets each retained event
+    /// once, from its replay, and no `gap` for the rows the log trimmed before the stream's snapshot: the
+    /// drain's catch-up reaches the stream's receiver afterwards, and every frame in it is already covered.
+    /// Kills: no snapshot-head filter on live delivery; a drain gap that ignores what the replay covered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_late_drain_adds_nothing_to_a_stream_whose_replay_covers_the_log() {
+        with_scratch_db_nodes(2, bounds(1 << 30, 3), |pg, url| async move {
+            let other = node(&url, bounds(1 << 30, 3));
+            let bus = EventBus::new();
+            bus.set_transport(pg.event_transport.clone());
+            let pool = pg.event_transport.backend.pool();
+            // This node is caught up to a seed event, then the peer publishes past the cap.
+            let seed = other.event_transport.publish("pgev/seed", "e", "{}", None);
+            let mut last_seen = seed as i64;
+            let topic = "pgev/late";
+            for i in 0..6 {
+                other.event_transport.publish(topic, &format!("e{i}"), "{}", None);
+            }
+            let mut sub = bus.subscribe_live(topic, 0).expect("head");
+            assert_eq!(sub.replay.len(), 3, "the replay is the retained rows");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let mut shown = Vec::new();
+            while let Ok(ev) = sub.rx.try_recv() {
+                if bus.live_floor_refusal(&ev, crate::events::live_head_for(&ev, sub.head, sub.pre_head)).is_none() {
+                    shown.push((ev.seq, ev.name));
+                }
+            }
+            assert!(shown.is_empty(), "the drain repeated or gapped what the replay covered: {shown:?}");
         })
         .await;
     }

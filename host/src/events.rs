@@ -119,6 +119,10 @@ pub struct Event {
     /// a floor gap, as distinct from a trim gap (`late` is `None`). Never serialized.
     #[serde(skip, default)]
     pub late: Option<std::sync::Arc<std::sync::OnceLock<Option<u64>>>>,
+    /// On a catch-up `gap` only: the newest seq the shared log had already trimmed. A stream whose replay
+    /// snapshot reached it missed nothing the gap reports. Never serialized.
+    #[serde(skip, default)]
+    pub trimmed_to: u64,
 }
 
 struct Topic {
@@ -1005,6 +1009,7 @@ impl EventBus {
                 data: data.to_string(),
                 pre_delete_read,
                 late: None,
+                trimmed_to: 0,
             }, true);
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
@@ -1020,11 +1025,12 @@ impl EventBus {
                 data: data.to_string(),
                 pre_delete_read,
                 late: None,
+                trimmed_to: 0,
             }, true);
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, late: None, trimmed_to: 0 };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1124,10 +1130,12 @@ impl EventBus {
     /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
     /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
     /// carries no SSE id). PostgreSQL-only (the only caller is the LISTEN loop).
+    /// `trimmed_to` is the newest seq the log had trimmed (`0` for none), so a stream whose replay snapshot
+    /// already reached it drops the frame ([`Self::live_floor_refusal`]).
     #[cfg(feature = "postgres")]
-    pub fn signal_gap(&self, missed: u64) {
+    pub fn signal_gap(&self, missed: u64, trimmed_to: u64) {
         let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
-        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() };
+        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), trimmed_to, ..Default::default() };
         {
             let rings = self.topics.lock_safe();
             for (topic, t) in rings.map.iter() {
@@ -1232,11 +1240,12 @@ impl EventBus {
     /// delivery path asks it, so a later floor lands in one place. `snapshot_head` is the newest seq the
     /// subscriber's own replay already covered (`0` for none). A stream still unread at a delete loses its
     /// earlier events: the read gate judges them against the current object, which a re-creator may own. A
-    /// seq-0 event (the bus's own `gap`) is never refused. The floor is exclusive: the `onDelete` at it is
-    /// delivered.
+    /// seq-0 event (the bus's own `gap`) is refused only when it reports trimmed rows the snapshot already
+    /// covers. The floor is exclusive: the `onDelete` at it is delivered.
     pub fn live_floor_refusal(&self, ev: &Event, snapshot_head: u64) -> Option<&'static str> {
         if ev.seq == 0 {
-            return None;
+            // A catch-up gap for rows trimmed before this stream's snapshot reports nothing the stream lacks.
+            return (ev.trimmed_to > 0 && ev.trimmed_to <= snapshot_head).then_some("already-covered");
         }
         if ev.seq <= snapshot_head {
             return Some("already-delivered");
@@ -1310,7 +1319,7 @@ impl EventBus {
                 }
             };
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None };
+        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, late: None, trimmed_to: 0 };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 
