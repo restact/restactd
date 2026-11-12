@@ -188,6 +188,10 @@ pub struct WireResponse {
     /// response with this type, never a later lookup's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_produces: Option<String>,
+    /// The worker stopped itself at the parent's kill deadline, so what it wrote before then may have
+    /// landed. Set from the worker's own clock, never from the guest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline_stop: bool,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -649,6 +653,7 @@ impl ProcessExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
+                    crate::request::mark_unknown_outcome();
                     return (
                         Err(host_err(format!("worker wait: {e}"))),
                         0,
@@ -667,6 +672,7 @@ impl ProcessExecutor {
         let out = match reader.join() {
             Ok(b) => b,
             Err(_) => {
+                crate::request::mark_unknown_outcome();
                 return (
                     Err(host_err("worker stdout reader panicked".into())),
                     0,
@@ -679,6 +685,7 @@ impl ProcessExecutor {
         // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
         // limit (see `charged_fuel`).
         if out.len() > limit {
+            crate::request::mark_unknown_outcome();
             return (
                 Err(over_limit_err(limit)),
                 0,
@@ -690,6 +697,7 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
@@ -701,6 +709,7 @@ impl ProcessExecutor {
                     .unwrap_or(false);
                 #[cfg(not(unix))]
                 let killed_by_signal = false;
+                crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal {
                     WorkerExit::Killed
                 } else {
@@ -894,6 +903,10 @@ impl ProcessExecutor {
             // HOST-side failures — spawn/decode/timeout, all of which pass
             // `None` here explicitly, never reaching this arm — from
             // `result` directly) is never reached for this arm.
+            if resp.deadline_stop {
+                // The run ended at the deadline, so its writes may have landed (ADR-0161 D21).
+                crate::request::mark_unknown_outcome();
+            }
             let wire_outcome = Some(
                 resp.outcome
                     .and_then(WireOutcomeTag::to_invoke_outcome)
@@ -4739,6 +4752,7 @@ mod tests {
             hook_usage: Vec::new(),
             unlinkable: Vec::new(),
             ran_produces: None,
+            deadline_stop: false,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");

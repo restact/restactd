@@ -25,6 +25,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::sync::LockExt;
@@ -77,6 +78,11 @@ pub struct RequestContext {
     /// truth — a silent under-invalidation, the exact failure ADR-0083 exists to
     /// avoid). See `read_set_headers`.
     read_paths_capped: Mutex<bool>,
+    /// The operator's listed redirect origins (ADR-0161 D11), which every frame of the tree checks a
+    /// `Location` against.
+    redirect_origins: Vec<String>,
+    /// Set when a worker that may have committed was lost without a decodable reply (ADR-0161 D21).
+    unknown_outcome: AtomicBool,
 }
 
 impl RequestContext {
@@ -89,7 +95,27 @@ impl RequestContext {
             ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
+            redirect_origins: Vec::new(),
+            unknown_outcome: AtomicBool::new(false),
         }
+    }
+
+    /// The origins `redirects=listed-origins` may name.
+    pub(crate) fn with_redirect_origins(mut self, origins: Vec<String>) -> Self {
+        self.redirect_origins = origins;
+        self
+    }
+
+    pub(crate) fn redirect_origins(&self) -> &[String] {
+        &self.redirect_origins
+    }
+
+    pub(crate) fn mark_unknown_outcome(&self) {
+        self.unknown_outcome.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn unknown_outcome(&self) -> bool {
+        self.unknown_outcome.load(Ordering::SeqCst)
     }
 
     /// A request header value by name (case-insensitive), if present.
@@ -162,6 +188,14 @@ impl RequestContext {
         let mut v: Vec<String> = self.read_paths.lock_safe().iter().cloned().collect();
         v.sort();
         (v, *self.read_paths_capped.lock_safe())
+    }
+}
+
+/// Record on the current request that its worker's outcome is unknown: it may have committed before it
+/// was lost (ADR-0161 D21).
+pub(crate) fn mark_unknown_outcome() {
+    if let Some(c) = current() {
+        c.mark_unknown_outcome();
     }
 }
 
