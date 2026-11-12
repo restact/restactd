@@ -720,7 +720,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, among them: nothing was done, retry after `Retry-After`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code) or the request timeout (`restact_code: timeout`) |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
