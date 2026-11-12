@@ -183,13 +183,13 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   bound object before the verb runs.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
   data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
-  its caller could not. Each `set-at` commits when it is called.
+  its caller could not. Each `set-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
   from another object (feature `object-remove`). Each is authorized exactly as the matching
   `set`, so a verb cannot remove what its caller could not write. Removing a property that is not
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
   `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
-  `remove-at` commits when it is called (buffered under `atomic-invocation`).
+  `remove-at` commits when it is called (buffered under `atomic-invocation`, and in an HTTP verb always).
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
