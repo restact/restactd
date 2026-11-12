@@ -78,7 +78,7 @@ otherwise:
 | `invoke_verb` | Calls any verb by its route, including one deployed after the client listed its tools. | |
 | `list_objects`, `get_object` | List and read object data (`GET /v1`, `GET /v1/<path>`). `get_object` returns the `ETag` in `_meta.etag`; it also covers the object's `$owner` and `$policy`. | |
 | `put_object`, `delete_object` | Write and delete object data. Both take `if_match`. | `RESTACT_MCP_ALLOW_DATA_WRITES` (on by default) |
-| `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
+| `deploy_verb`, `delete_verb` | Create or redeploy a verb from source in a language the server accepts (JavaScript by default), and delete one. `requires` (an array of feature tokens) declares the features the verb needs: an unadvertised token answers `501`, `[]` clears the list, and an options redeploy that omits it carries the verb's current list over. A deploy whose request target would pass 65,534 bytes (the host address counts) is refused before it is sent, as a tool error that names the largest field, usually `input_schema` or `output_schema`. | `RESTACT_MCP_ALLOW_DEPLOY` (on by default) |
 | `get_verb`, `verb_history` | A verb's descriptor, policy and, with `source: true`, its source; its deploy history. | |
 | `rollback_verb` | Rolls a verb back to an earlier version. | `RESTACT_MCP_ALLOW_DEPLOY` |
 | `set_verb_policy`, `set_verb_props` | Change a verb's policy or properties. | `RESTACT_MCP_ALLOW_VERB_ADMIN` (off by default) |
@@ -286,7 +286,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m12-listen.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m13-prefix.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 

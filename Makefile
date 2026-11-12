@@ -22,7 +22,7 @@ PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -220,6 +220,16 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
+.PHONY: check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
+	./scripts/ci/check-suite-run-dirs.sh
+
+check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
+	./scripts/ci/test-suite-run-dirs.sh
+
+run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run directory; a failure, TERM and timeout keep it
+	./scripts/ci/test-run-dir.sh
+
 .PHONY: check-release-gate
 check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions, and wit/http.wit is not taggable while verb-http-handler is unfinished (self-test first)
 	./scripts/check-release-gate-selftest.sh
@@ -248,6 +258,10 @@ check-rust-snippets: ## Compile the verb-templates and the whole-crate blocks in
 .PHONY: sdk-doc
 sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds)
 	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
+
+.PHONY: host-doc
+host-doc: ## cargo doc for the restactd library with every optional feature, warnings and missing docs are errors
+	RUSTDOCFLAGS='-D warnings' cargo doc -p restactd --no-deps --features postgres,otel,openbao
 
 .PHONY: check-wit-contract
 check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need a maintainer's approval); re-bless only a declaration change a maintainer approved with scripts/check-wit-contract.sh --update
@@ -295,7 +309,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -309,7 +323,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -318,6 +332,12 @@ sync-image-pins: ## Rewrite every copy of a pinned image to the tag and digest D
 
 check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest and matches a pin Dependabot watches
 	bash scripts/ci/test-image-pins.sh
+
+check-no-apt-test: ## Self-test of the no-apt guard, then the guard on this tree: no workflow step installs from the distro mirrors at run time
+	bash scripts/ci/test-no-apt.sh
+
+check-playwright-image-test: ## Self-test of the Playwright image guard, then the guard on this tree: PLAYWRIGHT_IMAGE carries the playwright version docs-site/pnpm-lock.yaml locks, by digest
+	bash scripts/ci/test-playwright-image.sh
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
@@ -375,6 +395,9 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 # A static gate added apart from the STATIC_GATES list, so this line and a pull request that
 # extends the list do not conflict.
 STATIC_GATES += check-c4
+
+# Compiles restactd, so it is a lint-test gate, not a static one.
+ci: host-doc
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (always runs): the guards that compile no crate and need no Docker
@@ -514,6 +537,14 @@ py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + 
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends
 	./scripts/body-deadline-test.sh
 
+.PHONY: connection-limit-test
+connection-limit-test: build ## Connection bounds: open-connection cap (reset at accept), header-read and send-stall deadlines, head limit, open-file raise, loopback probe listener, boot refusals; both backends
+	./scripts/connection-limit-test.sh
+
+.PHONY: body-budget-test
+body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
+	./scripts/body-budget-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
@@ -548,7 +579,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m13-prefix.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 
@@ -661,12 +692,20 @@ help: ## Show this help
 # docs-site/scripts/sync-content.mjs; the C4 diagrams are generated from the source and the
 # module references gen-c4.mjs counts. None of these targets is part of `make ci`: they need Docker
 # and a Chromium for Playwright, which the CI image does not carry (.github/workflows/docs-site.yml
-# runs them).
+# runs them, with DOCS_SITE_IN_IMAGE=1).
 # Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
 STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+# The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
+# libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
+# version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+# Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
+# Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
+# which differs from the Node 24 mise pins; a Playwright bump can change it.
+DOCS_SITE_IN_IMAGE ?=
 C4_DIR := docs-site/build/c4
 # The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
 C4_DSL := docs/architecture/c4/workspace.dsl
@@ -683,12 +722,16 @@ export DOCS_SITE DOCS_BASE
 # is the prerequisite because --frozen-lockfile treats it as the contract.
 docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 	cd docs-site && pnpm install --frozen-lockfile
-	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip.
-	cd docs-site && pnpm exec playwright install chromium
 	touch docs-site/node_modules/.make-stamp
 
+# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip. A no-op in image mode, which
+# carries its own; otherwise it needs the installed playwright, and exits 0 offline once the browser is cached.
+.PHONY: docs-site-browser
+docs-site-browser: docs-site/node_modules/.make-stamp
+	$(if $(strip $(DOCS_SITE_IN_IMAGE)),@:,cd docs-site && pnpm exec playwright install chromium)
+
 .PHONY: docs-site-install
-docs-site-install: docs-site/node_modules/.make-stamp ## Install the docs site's dependencies (pnpm, frozen lockfile)
+docs-site-install: docs-site/node_modules/.make-stamp docs-site-browser ## Install the docs site's dependencies (pnpm, frozen lockfile) and, on the host, Chromium
 
 .PHONY: c4-gen
 c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl) from the source tree; commit the result
@@ -721,11 +764,13 @@ docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C
 	cd docs-site && pnpm run sync $(if $(filter skip,$(strip $(C4_EXPORT))),--c4-missing placeholder)
 
 .PHONY: docs-site
-docs-site: docs-site-sync ## Build the docs site into docs-site/dist, logging to docs-site/build.log
-	set -o pipefail; cd docs-site && pnpm run build 2>&1 | tee build.log
+docs-site: docs-site-sync docs-site-browser ## Build the docs site into docs-site/dist, logging to docs-site/build.log
+	@# The image runs as the caller with the workspace at the same path, so the host's node_modules resolve unchanged.
+	@# Only the variables the build reads cross into the container, by name.
+	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -e DOCS_SITE -e DOCS_BASE -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
 
 .PHONY: docs-site-dev
-docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
+docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 .PHONY: docs-site-check

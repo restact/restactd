@@ -55,7 +55,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 - Dimensions: `read`, `write`, `delete`. Default = public-read / owner-write /
   owner-delete. Writing a dimension **replaces** its list — include `owner`
   again if you still want it.
-- Gated by the object's *current* `write` policy; read back with
+- Set only by the object's owner (the anchor's owner when governed), who needs no `write` grant; read back, by the same principal only, with
   `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
   (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).

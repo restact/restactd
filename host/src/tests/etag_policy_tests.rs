@@ -318,7 +318,7 @@ async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
             quoted_sha(&crate::canonical_json::canonical_json_map(&readable_of(&server.get(&server.bob, &o).await))),
             "[{n}] the tag must be the keyed form before agreement means anything"
         );
-        let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(b.store.clone()));
+        let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(b.store.clone()).expect("coordinator"));
         let key = crate::page_token::worker_key(b.store.as_ref()).expect("the worker loads the server's key");
         let worker_exec = WasmtimeExecutor::with_backends_and_cache(
             b.store.clone(),

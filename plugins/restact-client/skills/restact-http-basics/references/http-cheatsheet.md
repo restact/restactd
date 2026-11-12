@@ -50,7 +50,7 @@ discovery descriptor.
 | List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
 | Query refinement | `GET /v1?filter=kind=note&read_mask=title,kind` | feature `object-query` |
-| Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | gated on the object's write policy |
+| Read effective policy | `GET /v1/<obj>?meta=policy[&raw=1]` | answered only to whoever may set `$policy` (its owner); else `404` |
 | SSE event stream | `GET /v1/<obj>` with `Accept: text/event-stream` | feature `event-subscriptions`; resume with `Last-Event-ID` |
 
 Rules that bite:

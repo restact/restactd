@@ -18,16 +18,16 @@ pub(crate) struct UploadParams {
     kind: Option<String>,
     /// Execute visibility: `public` (default) or `owner` (MOO subset; ADR-0017).
     exec: Option<String>,
-    /// Capability grant: `deny` withholds the compose capability even if the
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the compose capability even if the
     /// component imports it (E-3 attenuation). Default: grant what's declared.
     compose: Option<String>,
-    /// Capability grant: `deny` withholds the object-data capability even if the
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the object-data capability even if the
     /// component imports it (ADR-0023). Default: grant what's declared.
     object: Option<String>,
-    /// Capability grant: `deny` withholds the event-publish capability even if the
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the event-publish capability even if the
     /// component imports it (ADR-0030). Default: grant what's declared.
     event: Option<String>,
-    /// Capability grant: `deny` withholds the `llm` typed-connector capability
+    /// Capability grant: `allow` or `deny`; anything else is 400. `deny` withholds the `llm` typed-connector capability
     /// even if the component imports it (ADR-0095). Default: grant what's
     /// declared — but D4's deploy-time purity check runs first, so a
     /// `function` that imports `llm` is refused regardless of this param.
@@ -1073,6 +1073,13 @@ async fn upload_module_inner(
     if let Some(s) = &exec_override {
         policy.execute = vec![s.clone()];
     }
+    // Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to withhold.
+    for (name, value) in [("compose", &p.compose), ("object", &p.object), ("event", &p.event), ("llm", &p.llm)] {
+        if let Some(other) = value.as_deref().filter(|v| !matches!(*v, "allow" | "deny")) {
+            let shown: String = other.chars().flat_map(char::escape_default).take(64).collect();
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} must be 'allow' or 'deny' (got '{shown}')"), &p.verb);
+        }
+    }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
     let grant_event = p.event.as_deref() != Some("deny");
@@ -1624,7 +1631,7 @@ async fn upload_module_inner(
         Err(GateOrDeploy::Deploy(DeployError::DisallowedImport(bad))) => problem(
             StatusCode::FORBIDDEN,
             "disallowed-import",
-            format!("module imports forbidden interface '{bad}'"),
+            crate::wasm_exec::forbidden_interface_detail(&bad),
             &p.verb,
         ),
         Err(GateOrDeploy::Deploy(DeployError::Io(e))) => {
@@ -2048,6 +2055,8 @@ fn property_op_locked(
                 }
             }
             let mut resp = etag_response(StatusCode::OK, &etag, &ctype, bytes);
+            // Stored source is caller-supplied bytes served from the host origin: same hardening as verb output.
+            crate::http_util::harden_verb_output_headers(resp.headers_mut(), &ctype);
             // MIN-10: when the code is INHERITED (resolved from an ancestor, not
             // defined on this exact route), identify the defining object with
             // `Content-Location` (draft §verb-properties: GET of an inherited
@@ -2176,7 +2185,7 @@ fn property_op_locked(
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
                     StatusCode::FORBIDDEN,
                     "disallowed-import",
-                    format!("module imports forbidden interface '{b}'"),
+                    crate::wasm_exec::forbidden_interface_detail(&b),
                     route,
                 ),
                 Some(Err(DeployError::Io(e))) => {
@@ -2506,7 +2515,7 @@ fn property_op_locked(
                 Some(Err(DeployError::DisallowedImport(b))) => problem(
                     StatusCode::FORBIDDEN,
                     "disallowed-import",
-                    format!("module imports forbidden interface '{b}'"),
+                    crate::wasm_exec::forbidden_interface_detail(&b),
                     route,
                 ),
                 Some(Err(DeployError::Io(e))) => store_error_problem("roll back", &e, route),

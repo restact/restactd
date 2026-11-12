@@ -144,6 +144,10 @@ fn client_tls_config(https: bool) -> Result<rustls::ClientConfig, String> {
     Ok(cfg)
 }
 
+/// Below the host's 75 s keep-alive idle close and an AWS ALB's 60 s client idle timeout, so a
+/// pooled connection is dropped before the other side can close it under a reused request.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// Builds a client from `b`, with its own preconfigured rustls config (see [`client_tls_config`]).
 /// TLS options already set on `b` (`min_tls_version`, `tls_sni`, `add_root_certificate`, `danger_*`)
 /// are ignored: the client always uses that preconfigured config.
@@ -160,16 +164,19 @@ pub fn build_client(b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<re
         }
     };
     let tls = client_tls_config(https).map_err(fail)?;
-    b.tls_backend_preconfigured(tls).build().map_err(|e| {
-        let mut chain = e.to_string();
-        let mut src = std::error::Error::source(&e);
-        while let Some(s) = src {
-            chain.push_str(": ");
-            chain.push_str(&s.to_string());
-            src = s.source();
-        }
-        fail(chain)
-    })
+    b.pool_idle_timeout(Some(POOL_IDLE_TIMEOUT))
+        .tls_backend_preconfigured(tls)
+        .build()
+        .map_err(|e| {
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain.push_str(": ");
+                chain.push_str(&s.to_string());
+                src = s.source();
+            }
+            fail(chain)
+        })
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
@@ -667,6 +674,15 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
+    /// The `POST /v1/modules` URL with `params` as its query, built once so the length check
+    /// and the request use the same bytes.
+    fn module_url(&self, params: &[(String, String)]) -> anyhow::Result<reqwest::Url> {
+        Ok(reqwest::Url::parse_with_params(
+            &format!("{}/v1/modules", self.base_url),
+            params,
+        )?)
+    }
+
     /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
     /// carries every declaration the caller (or a redeploy's rebuilt descriptor) names.
     /// `params` must include `verb`, `kind` and `lang`.
@@ -677,11 +693,10 @@ impl HostClient {
         source: &str,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/modules", self.base_url);
+        let url = self.module_url(params)?;
         let request = self
             .client
-            .post(&url)
-            .query(params)
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
@@ -1156,6 +1171,20 @@ impl HostCall<'_> {
             .await
     }
 
+    /// The refusal for a deploy whose `POST /v1/modules` request would exceed the request-target
+    /// limit; it measures the same URL `post_module_params` sends.
+    pub fn check_module_target(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<(), crate::cmdargs::TargetTooLong> {
+        let Ok(url) = self.host.module_url(params) else {
+            return Ok(());
+        };
+        let full = url.as_str();
+        let target = &full[url.origin().ascii_serialization().len().min(full.len())..];
+        crate::cmdargs::check_request_url(&full[..full.len() - target.len()], target)
+    }
+
     pub async fn post_module_params(
         &self,
         params: &[(String, String)],
@@ -1228,6 +1257,37 @@ impl HostCall<'_> {
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
         self.host.delete_object(path, &self.ctx()).await
+    }
+
+    /// Follow the operation a 202 started: `location` (a URI reference, resolved against
+    /// `request_url`) wins, else the `name` member joined to the base as text so a path prefix
+    /// survives. `statusUrl` and `callId` never name one. The bearer goes only to the base's origin.
+    pub async fn follow_operation(
+        &self,
+        request_url: &str,
+        location: Option<&str>,
+        started: &Value,
+    ) -> anyhow::Result<Invocation> {
+        let url = match location {
+            Some(loc) => reqwest::Url::parse(request_url)?.join(loc)?,
+            None => {
+                let name = started
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| n.starts_with("operations/") && !n.contains(['?', '#', '\\']))
+                    .filter(|n| n.split('/').all(|s| s != ".." && s != "."))
+                    .ok_or_else(|| anyhow::anyhow!("the reply names no operation (no Location, no `name`)"))?;
+                let url = reqwest::Url::parse(&format!("{}/{name}", self.host.base_url))?;
+                // The parser folds `%2e%2e` and tab-split dots into dot segments; the result must still sit under the base.
+                let prefix = format!("{}/operations/", reqwest::Url::parse(&self.host.base_url)?.path().trim_end_matches('/'));
+                anyhow::ensure!(url.path().starts_with(&prefix), "operation name {name:?} leaves {prefix}");
+                url
+            }
+        };
+        let home = reqwest::Url::parse(&self.host.base_url)?;
+        let bearer = if url.origin() == home.origin() { self.bearer } else { None };
+        let ctx = CallCtx { bearer, options: &self.options, max_body: self.max_body };
+        self.host.execute(self.host.client.get(url), &ctx).await
     }
 
     /// A request to a registrations/operations path; see

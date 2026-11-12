@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-data parity: a verb's `object` capability sees the same data and enforces the same
 # rules as the data plane and as its own commit. Starts its own host (HS256 auth) and asserts,
 # on the in-process backend and again under process isolation (the capability runs in the
@@ -31,7 +32,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
-PASS=0; FAIL=0; HOST=; DATA=; BLOB=; LOG="${TMPDIR:-/tmp}/restact-object-parity.log"
+PASS=0; FAIL=0; HOST=; DATA=; BLOB=; run_dir_init object-parity; LOG="$RUN_DIR/host.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 UIJSON=application/vnd.restact.ui%2Bjson
 
@@ -44,7 +45,7 @@ exact_body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; }
+cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; [ -n "$BLOB" ] && rm -f "$BLOB"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
@@ -168,9 +169,9 @@ matrix() {
 PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 probe_build() {
   if guests_prebuilt; then require_guest "$PROBE" || exit 2; ok "obj-probe prebuilt"; return; fi
-  GUEST_BUILD_LOG="${TMPDIR:-/tmp}/restact-probe-build.log" build_guest component obj-probe \
+  GUEST_BUILD_LOG="$RUN_DIR/restact-probe-build.log" build_guest component obj-probe \
     && ok "obj-probe builds against the typed WIT" \
-    || bad "obj-probe does not build (see ${TMPDIR:-/tmp}/restact-probe-build.log)"
+    || bad "obj-probe does not build (see $RUN_DIR/restact-probe-build.log)"
 }
 
 # One JS verb drives every JS cell: input is {"op":..,"k":..,"v":..,"path":..,"exp":..}.
@@ -296,6 +297,74 @@ typed_matrix() {
   jbody "[$p] control: js obj.set of the text backslash-u0000 is accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
 }
 
+# ---- (9) set-at-if for a principal who may write a property and may not read it ---------------------
+#
+# The drop box (`read: [owner]`, `write: [public]`), a declared member whose acl admits a write and no
+# read, and a set `final` property: bob's `expected` is never compared, so the right value, a wrong one
+# and none are all 412 and the stored value never changes. Each case runs through the Rust probe and
+# the JavaScript tier (the Python tier is in py-parity-test.sh). Controls: alice may read, so her
+# matching swap lands and a stale one is 412; a runs_as=owner verb bob triggers reads as alice, so its
+# swap lands; at a path with no object `expected` none creates it and a second create fails.
+# Not run at atomic-invocation: set-at-if is refused there outright (ADR-0061).
+nr_matrix() {
+  local p="$1" A BT; case "$p" in */atomic-invocation) return;; esac
+  A="$(mint alice)"; BT="$(mint bob)"
+  local AH=(-H "Authorization: Bearer $A") BH=(-H "Authorization: Bearer $BT") J=(-H 'Content-Type: application/json')
+  local DROPP='{"read":["owner"],"write":["public"],"delete":["owner"]}' OPENP='{"read":["public"],"write":["public"],"delete":["owner"]}'
+  say "[$p] (9) set-at-if for a writer who may not read"
+  # tp/1:probe and ty/1:js come from the typed-values cells; bob runs them as himself.
+  code "[$p] vacuity: bob can run the probe" 200 "${BH[@]}" -X POST --data-binary 'gett nope' "$B/v1/tp/1:probe"
+  code "[$p] alice creates the drop box nr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/v1/nr/1"
+  code "[$p] control: bob cannot read nr/1" 404 "${BH[@]}" "$B/v1/nr/1"
+  pcas() { local d="$1" w="$2" in="$3"; code "$d" "$w" "${BH[@]}" -X POST --data-binary "$in" "$B/v1/tp/1:probe"; }
+  jcas() { local d="$1" w="$2" in="$3"; code "$d" "$w" "${BH[@]}" -X POST --data "$in" "$B/v1/ty/1:js"; }
+  pcas "[$p] probe: the stored value as expected is 412" 412 'cas nr/1 k "bob" t:x'
+  pcas "[$p] probe: a wrong value is 412" 412 'cas nr/1 k "bob" t:zzz'
+  pcas "[$p] probe: none is 412" 412 'cas nr/1 k "bob" -'
+  jcas "[$p] js: the stored value as expected is 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob","exp":"x"}'
+  jcas "[$p] js: a wrong value is 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob","exp":"zzz"}'
+  jcas "[$p] js: none is 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob"}'
+  body "[$p] the stored value never changed" '"k":"x"' "${AH[@]}" "$B/v1/nr/1"
+  # Controls on their own object, so a host that wrongly lets bob's `none` overwrite nr/1 cannot break them.
+  code "[$p] alice creates the readable-by-owner object nr/2" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/v1/nr/2"
+  code "[$p] control: alice's stale expected is 412" 412 "${AH[@]}" -X POST --data-binary 'cas nr/2 k "alice" t:zzz' "$B/v1/tp/1:probe"
+  code "[$p] control: alice's matching swap lands" 200 "${AH[@]}" -X POST --data-binary 'cas nr/2 k "alice" t:x' "$B/v1/tp/1:probe"
+  body "[$p] control: and it was stored" '"k":"alice"' "${AH[@]}" "$B/v1/nr/2"
+
+  # A set final property: 412, not property-final.
+  deploy "$A" "nrf:decl" action 'function invoke(i){ return "d"; }' '[{"name":"f","final":true,"acl":{"read":["public"],"write":["public"]}}]'
+  code "[$p] alice creates the final drop box nrf" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"f\":\"x\",\"\$policy\":$DROPP}" "$B/v1/nrf"
+  jcas "[$p] js: set final property, the stored value is 412" 412 '{"op":"cas","path":"nrf","k":"f","v":"bob","exp":"x"}'
+  jcas "[$p] js: set final property, none is 412" 412 '{"op":"cas","path":"nrf","k":"f","v":"bob"}'
+  body "[$p] the final value never changed" '"f":"x"' "${AH[@]}" "$B/v1/nrf"
+  body "[$p] control: alice, who may read, is told property-final" 'property-final' "${AH[@]}" -X POST --data '{"op":"cas","path":"nrf","k":"f","v":"alice","exp":"x"}' "$B/v1/ty/1:js"
+
+  # A declared member whose acl admits a write and no read, on an object bob may read.
+  deploy "$A" "nrm:decl" action 'function invoke(i){ return "d"; }' '[{"name":"m","acl":{"read":["owner"],"write":["public"]}}]'
+  code "[$p] alice creates nrm (readable, writable by all)" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"m\":\"x\",\"open\":\"o\",\"\$policy\":$OPENP}" "$B/v1/nrm"
+  code "[$p] control: bob reads the object" 200 "${BH[@]}" "$B/v1/nrm"
+  nbody "[$p] control: but not the member" '"m"' "${BH[@]}" "$B/v1/nrm"
+  pcas "[$p] probe: member, the stored value is 412" 412 'cas nrm m "bob" t:x'
+  pcas "[$p] probe: member, a wrong value is 412" 412 'cas nrm m "bob" t:zzz'
+  pcas "[$p] probe: member, none is 412" 412 'cas nrm m "bob" -'
+  jcas "[$p] js: member, the stored value is 412" 412 '{"op":"cas","path":"nrm","k":"m","v":"bob","exp":"x"}'
+  jcas "[$p] js: member, none is 412" 412 '{"op":"cas","path":"nrm","k":"m","v":"bob"}'
+  body "[$p] the member never changed" '"m":"x"' "${AH[@]}" "$B/v1/nrm"
+  pcas "[$p] control: a member bob may read swaps on a match" 200 'cas nrm open "bob" t:o'
+  pcas "[$p] control: and is 412 on a mismatch" 412 'cas nrm open "bob2" t:o'
+
+  # runs_as=owner: the verb reads as alice, so the compare is made and a match swaps.
+  code "[$p] alice creates the drop box nr/3" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/v1/nr/3"
+  deploy "$A" "nrr:go" action 'function invoke(i){ obj.setAtIf("nr/3","k","viaowner","x"); return "ok"; }' '[{"name":"nrrnote"}]' '&runs_as=owner'
+  body "[$p] control: bob's runs_as=owner verb compares as alice and swaps" 'ok' "${BH[@]}" -X POST "$B/v1/nrr:go"
+  body "[$p] control: and it landed" '"k":"viaowner"' "${AH[@]}" "$B/v1/nr/3"
+
+  # No object at the path: expected is evaluated as for any caller.
+  pcas "[$p] probe: none creates the object at a free path" 200 'cas nrfree k "first" -'
+  pcas "[$p] probe: a second create-if-absent is 412" 412 'cas nrfree k "second" -'
+  body "[$p] the first value stands" '"k":"first"' "${BH[@]}" "$B/v1/nrfree"
+}
+
 # ---- (6) an unresolvable governing policy fails closed on every write path ------------------------
 #
 # The stored record is rewritten with the host stopped: the data plane validates `$policy` and a verb cannot
@@ -410,12 +479,14 @@ for CONS in conditional atomic-invocation; do
   start_host RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "inproc/$CONS"
   typed_matrix "inproc/$CONS"
+  nr_matrix "inproc/$CONS"
   corrupt_matrix "inproc/$CONS"
   default_matrix "inproc/$CONS"
   say "Process isolation, consistency=$CONS"
   start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=$CONS || exit 1
   matrix "isolation/$CONS"
   typed_matrix "isolation/$CONS"
+  nr_matrix "isolation/$CONS"
   corrupt_matrix "isolation/$CONS"
   default_matrix "isolation/$CONS"
 done

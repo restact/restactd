@@ -1,4 +1,5 @@
-//! Request authentication: the identity chain and anonymous-mutation refusal.
+//! Request authentication: the identity chain, anonymous-mutation refusal, and the pre-permit budget
+//! classifier (ADR-0170).
 
 use crate::*;
 
@@ -102,6 +103,9 @@ pub(crate) async fn authenticate_in_span(
         .await
 }
 
+/// [`budget_class`] mirrors this order for the anonymous shares; a new mechanism or a new refusal
+/// here belongs there too, or the classifier is more generous than the chain (ADR-0170).
+///
 /// [`authenticate_request`]'s body, additionally returning WHICH mechanism
 /// (if any) produced the principal — `None` for anonymous (D4: "there is no
 /// `anonymous` mechanism value") — so the wrapper above can record
@@ -348,4 +352,71 @@ pub(crate) fn deny_anonymous_mutation(
         ));
     }
     None
+}
+
+/// A caller the classifier verified: the subject, and for a delegated token the actor (`act.sub`).
+#[derive(Clone, Debug)]
+pub(crate) struct Verified {
+    pub(crate) subject: String,
+    pub(crate) actor: Option<String>,
+}
+
+/// Which request-body and slot shares a request counts against (ADR-0170 D3): `Some` only when
+/// [`authenticate_request_inner`] would authenticate the same non-anonymous principal, with no
+/// `sub_scope`; everything else, errors included, is anonymous. It mirrors the chain's order and
+/// reads no store and records nothing, so a delegated token whose grant was revoked keeps its
+/// subject here until it expires, and the handler still answers `401`.
+pub(crate) async fn budget_class(state: &AppState, headers: &HeaderMap) -> Option<Verified> {
+    let token = bearer_token(headers);
+    if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
+        if token.is_some_and(auth::names_delegated_aud) {
+            return None;
+        }
+        return budget_class_subject(state, p, "trusted-header");
+    }
+    if let Some(verifier) = &state.oidc {
+        if let Some(token) = verifier.extract_bearer(headers) {
+            let verifier = verifier.clone();
+            let now = store::now_unix();
+            let for_refresh = verifier.clone();
+            let tok = token.clone();
+            match tokio::task::spawn_blocking(move || verifier.verify_cached(&token, now)).await {
+                Ok(Ok(p)) => return budget_class_subject(state, p, "oidc"),
+                Ok(Err(crate::oidc::OidcError::UnknownKid)) => {
+                    // This request stays anonymous; the next one finds the key.
+                    for_refresh.refresh_detached(&tok, now);
+                    return None;
+                }
+                Ok(Err(e)) if !e.is_benign_fallthrough() => return None,
+                Ok(Err(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    let secret = state.jwt_secret.as_deref();
+    if delegation_recognised() {
+        if let (Some(tok), Some(secret)) = (token, secret) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
+                return budget_class_delegated(dc);
+            }
+        }
+    }
+    let p = auth::authenticate(token, secret, store::now_unix()).ok()?;
+    budget_class_subject(state, p, "hs256")
+}
+
+/// An ordinary principal passes the same subject rules as the chain's `reserve_subject`.
+fn budget_class_subject(state: &AppState, p: Principal, mechanism: &'static str) -> Option<Verified> {
+    let sub = p.subject.as_deref()?;
+    if p.sub_scope.is_some() || state.subject_rules.classify(sub, mechanism, client_subjects_reserved()).is_some() {
+        return None;
+    }
+    Some(Verified { subject: sub.to_string(), actor: None })
+}
+
+/// A verified delegated token with all three claims and a subject other than `anonymous`, the
+/// shape `delegated_principal` accepts before it reads the grant.
+fn budget_class_delegated(dc: auth::DelegatedClaims) -> Option<Verified> {
+    let (Some(sub), Some(act), Some(_grant)) = (dc.sub, dc.act_sub, dc.grant) else { return None };
+    (sub != ANONYMOUS_SUBJECT).then_some(Verified { subject: sub, actor: Some(act) })
 }

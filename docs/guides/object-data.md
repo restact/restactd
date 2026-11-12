@@ -261,7 +261,7 @@ A string value sorts as a string, so zero-pad numeric strings (`"02"`, not `"2"`
 
 ### Update safely under contention
 
-`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise; pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
+`setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise (always, without comparing, for a caller who may write but not read the property); pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
 
 ### Remove a property
 

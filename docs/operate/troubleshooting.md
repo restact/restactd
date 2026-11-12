@@ -124,6 +124,10 @@ error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — th
 
 Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` exists for test harnesses only.
 
+### Refuses to start over a connection setting
+
+`RESTACT_MAX_CONNECTIONS`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off`, and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
+
 ### Export is configured but nothing arrives
 
 The first boot line tells you:
@@ -135,6 +139,18 @@ telemetry: off (otel feature not compiled)
 The binary was built without `--features otel`. See [OpenTelemetry](observability.md#opentelemetry).
 
 ## Requests
+
+### Connections reset under load
+
+Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached`. The node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
+
+### `414` on a deploy
+
+The request target (path and query) is over 64 KiB. A deploy carries its metadata in the query string, so long `input_schema`, `output_schema`, `description` or `calls` values add up even when each is within its own limit. Shorten them. Behind a proxy, the proxy's own limit may be the one hit (nginx allows an 8 KiB request line by default, an AWS ALB 16 KiB): see [Running behind a filtering proxy](production.md#running-behind-a-filtering-proxy). The same `414` on a function call means `?input=` is too long; send the input in the body.
+
+### `431` on any request
+
+The request line plus headers are over 128 KiB, or the request has more than 100 header fields. Look for a very large cookie jar or bearer token, or a proxy that adds many headers. Behind a proxy, its own limit may be the one hit.
 
 ### `403` on every request from another machine
 
@@ -284,7 +300,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
-| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list, or an interface the host does not provide (the detail names it). Remove the import. |
+| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list, or an interface the host does not provide (the detail names it, with control characters shown as spaces, invisible formatting characters removed, and a very long name cut with `…`). Remove the import. |
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
 | `413` | `payload-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer; that is the same `413` problem document. |
@@ -305,6 +321,9 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
 | `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512). |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
+| `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
+| `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |
+| `503` | `unavailable` | `the server's buffer for request bodies is full; retry later` | The node's budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, 256 MiB by default) is taken by other uploads. The request did nothing, so retry after `Retry-After: 1`. If it recurs with little traffic, a few large uploads or stalled clients are holding the budget: raise it, or look for clients that send a body slowly. |
 | `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
 
 The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:

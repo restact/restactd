@@ -40,7 +40,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Probe the running host's /healthz (or /readyz) on the RESTACT_BIND address
+    /// Probe the running host's /healthz (or /readyz) on the RESTACT_PROBE_BIND address when set, else RESTACT_BIND
     ///
     /// Silent and exit 0 on a 200; exit 1 with one line on stderr otherwise; exit 2 when
     /// RESTACT_BIND or an option is unusable. An unspecified bind address is probed on loopback; any
@@ -81,7 +81,7 @@ enum Cmd {
     /// Replace a stopped host's store with a snapshot
     ///
     /// The snapshot is verified before anything is replaced. The previous artifacts are moved to
-    /// pre-restore-<time> in the data directory, whose path is printed alone on stdout; restoring
+    /// pre-restore-TIME in the data directory, whose path is printed alone on stdout; restoring
     /// from that path undoes the restore. Exit 6 while a server or another command holds the
     /// directory.
     Restore {
@@ -180,17 +180,27 @@ enum TokenCmd {
         /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
         #[arg(long, value_name = "D", allow_hyphen_values = true)]
         ttl: Option<String>,
-        /// Print {"token": ..., "expiresAt": <unix seconds>} instead of the bare token
+        /// Print {"token": ..., "expiresAt": UNIX_SECONDS} instead of the bare token
         #[arg(long)]
         json: bool,
     },
+}
+
+/// The address to probe: `RESTACT_PROBE_BIND` when it names one, else `RESTACT_BIND`. The probe
+/// listener sits outside the connection cap, so a full main listener cannot fail the check.
+fn healthcheck_target() -> (&'static str, String) {
+    match std::env::var("RESTACT_PROBE_BIND") {
+        Ok(v) if !v.trim().is_empty() && v.trim() != "off" => ("RESTACT_PROBE_BIND", v.trim().to_string()),
+        _ => ("RESTACT_BIND", crate::bind_setting()),
+    }
 }
 
 /// Run `healthcheck`. Prints only on failure.
 fn run_healthcheck(ready: bool, timeout: Option<String>) -> std::process::ExitCode {
     let result = match timeout.as_deref().map(|t| duration::parse("--timeout", t)).transpose() {
         Ok(t) => {
-            healthcheck::run(&crate::bind_setting(), ready, t.unwrap_or(std::time::Duration::from_secs(3)))
+            let (var, bind) = healthcheck_target();
+            healthcheck::run(var, &bind, ready, t.unwrap_or(std::time::Duration::from_secs(3)))
         }
         Err(msg) => Err(healthcheck::Failure { code: 2, msg }),
     };
@@ -294,7 +304,10 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 #[doc(hidden)]
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
-        Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
+        Ok(Cli { command: None, .. }) => Ok(match crate::run_default() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => e.into(),
+        }),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
         Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))

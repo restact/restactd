@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Event replay stops at an authorization change (ADR-0158, restactd#1278).
 #
 # A reader who is revoked and re-granted must not replay what was published while they were out, and
@@ -31,17 +32,31 @@
 #       authorization change (ADR-0158 D11), by data-plane PUT and by a verb (under isolation: the worker's
 #       pending mark replaced by the parent): replay from before is cut with a gap that has no `missed`, and a
 #       restated value or an unnamed property cuts nothing.
+#  (10) under isolation, a verb's events published while the topic's `$policy` changes are dropped by the
+#       parent's republish and replaced by one gap with no `missed`; a run with no change delivers them. A
+#       subscriber the change revoked is sent no gap at all.
+#  (11) under isolation, a verb that changes a `prop:` property loses every event it published on the topic,
+#       before or after its own commit, in favour of one gap for the new reader and nothing for a subscriber
+#       who cannot read it; in-process the earlier event reached only its then reader. Also at atomic-invocation.
+#  (12) under isolation, a resume across runs that publish nothing gets no gap.
+#
+# RESTACT_DATABASE_URL set (an admin URL on a PostgreSQL server): the same suite against the PostgreSQL
+# backend, with a `--features postgres` host and a fresh database for every host start. It runs the matrix,
+# the `prop:` cases and (10), in-process and under isolation; the cases about files in the data directory
+# (tombstone sweeps, durable restarts, the offline reown) are filesystem-store cases and run only without it.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-replay-floor.log"
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init replay-floor; LOG="$RUN_DIR/host.log"
+PG_ADMIN_URL="${RESTACT_DATABASE_URL:-}"; PG_DB=; PG_N=0
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 SECRET="replay-floor-test-secret-$$-padding-to-32-bytes"
 
@@ -53,7 +68,6 @@ nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g"
 has()  { case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2* in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; esac; }
 lacks(){ case "$3" in *"$2"*) bad "$1 - '$2' must not appear in: $(printf '%s' "$3" | tr '\n' '~' | cut -c1-400)";; *) ok "$1";; esac; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
@@ -70,20 +84,51 @@ on_disk() { grep -rlF -- "$1" "$DATA" >/dev/null 2>&1; }
 # wait_gone <text>: the text leaves the data directory within 10 s (a boot sweep runs after the listener is up).
 wait_gone() { for _ in $(seq 1 100); do on_disk "$1" || return 0; sleep 0.1; done; return 1; }
 
+# The postgres:16 image's psql on the host network is the fallback for a runner with no psql on PATH.
+pg_sql() { # one SQL statement against the admin database
+  if command -v psql >/dev/null 2>&1; then
+    psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$PG_ADMIN_URL" -tAc "$1" 2>&1
+  fi
+}
+# pg_fresh_db: drop the previous start's database, create an empty one, and set PG_URL to it.
+pg_fresh_db() {
+  local base="${PG_ADMIN_URL%%\?*}" q=''
+  [ "$base" != "$PG_ADMIN_URL" ] && q="?${PG_ADMIN_URL#*\?}"
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  PG_N=$((PG_N+1)); PG_DB="rf$$_$PG_N"
+  pg_sql "CREATE DATABASE $PG_DB" >/dev/null || return 1
+  PG_URL="${base%/*}/$PG_DB$q"
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
+cleanup()   {
+  local rc=$?; stop_host; test_host_kill_port
+  [ -n "$PG_DB" ] && pg_sql "DROP DATABASE IF EXISTS $PG_DB WITH (FORCE)" >/dev/null
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  run_dir_finish "$rc"
+}
 trap cleanup EXIT
 
 # start_host [KEY=VAL...] - a fresh data dir; KEEP_DATA=1 reuses the current one (a restart).
 start_host() {
   stop_host
-  if [ "${KEEP_DATA:-}" != 1 ]; then
-    [ -n "$DATA" ] && rm -rf "$DATA"
-    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-replay-floor.XXXXXX")"
+  local store
+  if [ -n "$PG_ADMIN_URL" ]; then
+    # The PostgreSQL backend keeps its state in the database, and the downgradeable TLS modes need the loopback opt-out.
+    [ "${KEEP_DATA:-}" = 1 ] || pg_fresh_db || { bad "could not create a database"; return 1; }
+    store=(RESTACT_DATABASE_URL="$PG_URL" RESTACT_PG_ALLOW_PLAINTEXT=1)
+  else
+    if [ "${KEEP_DATA:-}" != 1 ]; then
+      [ -n "$DATA" ] && rm -rf "$DATA"
+      DATA="$(mktemp -d "$RUN_DIR/data.XXXXXX")"
+    fi
+    store=(RESTACT_DATA_DIR="$DATA")
   fi
   # ADR-0113: an authenticated host defaults to strict binding; these fixtures use absent objects, so pin implicit.
   env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ADMIN_REOWN=sub:op \
-    RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >>"$LOG" 2>&1 &
+    "${store[@]}" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >>"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -511,18 +556,204 @@ durable_toggle_cases() {
   resume "[$p] after the toggle" "$(sse "$BH" "$t" "$e1" hdr)" G3-after G2-secret
 }
 
+# (10) Under process isolation the parent republishes a worker's events after the run (ADR-0158 D8): a topic
+# whose authorization floor reached the dispatch mark while the worker ran loses them, and its subscriber gets
+# a gap. The verb publishes, then spins for the given milliseconds; the policy change lands well inside that
+# window (a worker reads the store as it was at spawn, so it cannot be released by a write).
+late_cases() {
+  local p="$1" t out f vp sp
+  say "[$p] (10) a verb's events published while the topic's policy changes are replaced by a gap"
+  code "[$p] alice deploys rfp/{id}:late" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); var s = Date.now(); while (Date.now() - s < a.s) {} return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:late&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL"
+  f="$(mktemp "$RUN_DIR/late.XXXXXX")"
+  late_body() { printf '{"t":"%s","n":"note","d":"{\\"m\\":\\"%s\\"}","s":%s}' "$1" "$2" "$3"; }
+
+  # control: no policy change during the run, so the verb's event is delivered and no gap is sent
+  t="$p/lv0"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  curl -gsN --max-time 6 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  sp=$!
+  sleep 1
+  code "[$p] the verb runs (control)" 200 -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LC-live 0)" "$B/v1/rfp/lc0:late"
+  wait "$sp" 2>/dev/null
+  out="$(cat "$f")"
+  has "[$p] with no change during the run the verb's event is delivered" LC-live "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a run with no policy change produced a gap"
+
+  # the race: the policy change commits while the worker spins
+  t="$p/lv1"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  sp=$!
+  sleep 1
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-hidden 6000)" "$B/v1/rfp/lc1:late" >"$f.code" &
+  vp=$!
+  sleep 1.5
+  code "[$p] alice changes $t's policy while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob sub:carol)" "$B/v1/$t"
+  wait "$vp" 2>/dev/null; wait "$sp" 2>/dev/null
+  [ "$(cat "$f.code")" = 200 ] && ok "[$p] the verb ran to completion across the change" || bad "[$p] the held verb call answered $(cat "$f.code")"
+  out="$(cat "$f")"
+  has "[$p] the stream was live across the change (its own onChange arrived)" onChange "$out"
+  lacks "[$p] the subscriber is not given the verb's event" LV-hidden "$out"
+  [ "$(gaps "$out")" = 1 ] && ok "[$p] ...it gets exactly one gap instead" || bad "[$p] wanted one gap frame, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  gap_has_missed "$out" && bad "[$p] the gap names no count" || ok "[$p] the gap carries no missed"
+
+  # a subscriber the change revokes is sent nothing for the dropped run, where a reader is sent the gap
+  t="$p/lv2"
+  code "[$p] $t readable by bob" 201 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner sub:bob | sed 's/^{/{"k":"v",/')" "$B/v1/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f" 2>/dev/null &
+  sp=$!
+  curl -gsN --max-time 14 -H "$AH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.owner" 2>/dev/null &
+  op=$!
+  sleep 1
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d "$(late_body "$t" LV-revoked 6000)" "$B/v1/rfp/lc2:late" >"$f.code" &
+  vp=$!
+  sleep 1.5
+  code "[$p] alice revokes bob from $t while the verb runs" 204 -H "$AH" -X PUT -H "$JA" -d "$(pol 0 owner)" "$B/v1/$t"
+  wait "$vp" 2>/dev/null; wait "$sp" 2>/dev/null; wait "$op" 2>/dev/null
+  out="$(cat "$f.owner")"
+  [ "$(gaps "$out")" = 1 ] && ok "[$p] the owner's stream gets the one gap (the run's events were dropped)" || bad "[$p] wanted one gap on the owner's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  out="$(cat "$f")"
+  lacks "[$p] the revoked subscriber is not given the verb's event" LV-revoked "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...nor a gap" || bad "[$p] a subscriber who cannot read the topic was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  rm -f "$f" "$f.code" "$f.owner"
+}
+
+# (11) A verb that changes a property a `prop:` matcher reads while it runs. Under isolation the parent cannot
+# tell what the run published before or after its own commit (the worker reads the store as of the spawn), so it
+# drops every event the run published on the topic and the new reader gets one gap. In-process the verb's
+# earlier event reached only the reader the topic had then. `mode` is inproc or iso; the verb spins between its
+# publish and its commit so an in-process stream's gate runs first.
+own_commit_cases() {
+  local p="$1" mode="$2" t out f cp bp vp e0
+  say "[$p] (11) a verb's event published before or after its own authorization commit"
+  code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  code "[$p] alice deploys $p/{id}:planset" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, "note", a.d); var s = Date.now(); while (Date.now() - s < 1500) {} obj.set("team", a.v); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:planset&kind=action&lang=text/javascript&exec=public&object=allow&fuel=100000000000&$WALL"
+  code "[$p] alice deploys $p/{id}:setpub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); obj.set("team", a.v); publish(a.t, "note", a.d); return "ok"; }' \
+    "$B/v1/modules?verb=$p/%7Bid%7D:setpub&kind=action&lang=text/javascript&exec=public&object=allow&$WALL"
+  f="$(mktemp "$RUN_DIR/own.XXXXXX")"
+
+  # before: the event is published while bob may read the topic, then the run's commit hands it to carol
+  t="$p/oc1"
+  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/v1/$t"
+  e0="$(pubid "$AH" "$t" OC0)"
+  curl -gsN --max-time 14 -H "$CH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.carol" 2>/dev/null &
+  cp=$!
+  sleep 1
+  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+  curl -gsN --max-time 14 -H "$BH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.bob" 2>/dev/null &
+  bp=$!
+  sleep 1
+  curl -gs -o /dev/null -w '%{http_code}' -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"PLAN-FOR-BOB\"}","v":"carol"}' "$B/v1/$t:planset" >"$f.code"
+  [ "$(cat "$f.code")" = 200 ] && ok "[$p] the verb ran and handed $t to carol" || bad "[$p] the verb answered $(cat "$f.code")"
+  pub "$AH" "$t" CTRL-pub-after >/dev/null
+  wait "$cp" 2>/dev/null; wait "$bp" 2>/dev/null
+  out="$(cat "$f.carol")"
+  has "[$p] carol's stream was live across the run (a later publish arrived)" CTRL-pub-after "$out"
+  lacks "[$p] carol is never given the event published while the topic was bob's" PLAN-FOR-BOB "$out"
+  if [ "$mode" = iso ]; then
+    [ "$(gaps "$out")" = 1 ] && ok "[$p] carol gets exactly one gap instead" || bad "[$p] wanted one gap on carol's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+    lacks "[$p] the run's own onChange is dropped with the rest of its events" 'event: onChange' "$out"
+  fi
+  out="$(cat "$f.bob")"
+  if [ "$mode" = iso ]; then
+    lacks "[$p] bob, who cannot read the topic now, is given nothing" PLAN-FOR-BOB "$out"
+    [ "$(gaps "$out")" = 0 ] && ok "[$p] ...no gap either" || bad "[$p] a subscriber who cannot read the topic was sent a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  else
+    has "[$p] bob, who could read the topic then, was given the event (control)" PLAN-FOR-BOB "$out"
+  fi
+  out="$(sse "$CH" "$t" "$e0" hdr)"
+  resume "[$p] carol resumes" "$out" CTRL-pub-after PLAN-FOR-BOB
+
+  # after: the event is published after the run's own commit, so a capture point could not tell it from a late one
+  t="$p/oc2"
+  code "[$p] $t created with team=carol" 201 -H "$AH" -X PUT -H "$JA" -d "$(teamobj carol)" "$B/v1/$t"
+  curl -gsN --max-time 9 -H "$CH" -H 'Accept: text/event-stream' "$B/v1/$t" >"$f.carol" 2>/dev/null &
+  cp=$!
+  sleep 1
+  code "[$p] alice hands $t to bob" 204 -H "$AH" -X PUT -H "$JA" -d '{"team":"bob"}' "$B/v1/$t"
+  code "[$p] a verb hands $t to carol and then publishes" 200 -H "$AH" -X POST -H "$JA" -d '{"t":"'"$t"'","d":"{\"m\":\"AFTER-THE-COMMIT\"}","v":"carol"}' "$B/v1/$t:setpub"
+  pub "$AH" "$t" CTRL-pub-later >/dev/null
+  wait "$cp" 2>/dev/null
+  out="$(cat "$f.carol")"
+  has "[$p] carol's stream was live across the run (a later publish arrived)" CTRL-pub-later "$out"
+  if [ "$mode" = iso ]; then
+    lacks "[$p] an event the run published after its own commit is dropped too" AFTER-THE-COMMIT "$out"
+    [ "$(gaps "$out")" = 1 ] && ok "[$p] ...and carol gets one gap" || bad "[$p] wanted one gap on carol's stream, got $(gaps "$out"): $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+  fi
+  rm -f "$f" "$f.code" "$f.carol" "$f.bob"
+}
+
+# (12) Under isolation a run that publishes nothing still takes a dispatch value from the event sequence. A
+# subscriber resuming across such runs sees the next event with no gap: the values no event used are not events
+# the log lost.
+quiet_runs_case() {
+  local p="$1" t e1 i out
+  say "[$p] (12) a resume across isolated runs that publish nothing gets no gap"
+  code "[$p] alice deploys rfp/{id}:pub" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:pub&kind=action&lang=text/javascript&exec=public&$WALL"
+  code "[$p] alice deploys rfp/{id}:nop" 201 -H "$AH" -X POST -H 'Content-Type: text/javascript' \
+    --data-binary 'function invoke(i){ return "ok"; }' \
+    "$B/v1/modules?verb=rfp/%7Bid%7D:nop&kind=action&lang=text/javascript&exec=public&$WALL"
+  t="$p/qr"
+  code "[$p] alice creates $t" 201 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/$t"
+  e1="$(pubid "$AH" "$t" QR1)"
+  [ -n "$e1" ] && ok "[$p] the cursor event has an id ($e1)" || bad "[$p] no id for the cursor event"
+  for i in 1 2 3; do
+    code "[$p] a run that publishes nothing ($i)" 200 -H "$AH" -X POST -H "$JA" -d '{}' "$B/v1/rfp/qr$i:nop"
+  done
+  pub "$AH" "$t" QR2 >/dev/null
+  out="$(sse "$AH" "$t" "$e1" hdr)"
+  has "[$p] the next event is replayed" QR2 "$out"
+  [ "$(gaps "$out")" = 0 ] && ok "[$p] ...with no gap" || bad "[$p] a resume across quiet runs got a gap: $(printf '%s' "$out" | tr '\n' '~' | cut -c1-300)"
+}
+
 say "Build host"
-cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+if [ -n "$PG_ADMIN_URL" ]; then
+  command -v docker >/dev/null 2>&1 || command -v psql >/dev/null 2>&1 || { echo "RESTACT_DATABASE_URL is set but neither psql nor docker is available"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+else
+  cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+fi
 if [ ! -f "$JS_RUNNER" ]; then
   [ "${RESTACT_REQUIRE_JS:-}" = 1 ] && { echo "RESTACT_REQUIRE_JS=1 but the JS runner is not built (scripts/build-js-runner.sh)"; exit 2; }
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
 fi
 : >"$LOG"
 
+if [ -n "$PG_ADMIN_URL" ]; then
+  say "In-process (PostgreSQL)"
+  start_host || exit 1
+  matrix pginproc
+  prop_cases pginproc
+  own_commit_cases pginproc inproc
+  say "Under process isolation (PostgreSQL)"
+  start_host RESTACT_ISOLATION=process || exit 1
+  matrix pgisolation
+  prop_cases pgisolation
+  late_cases pgisolation
+  own_commit_cases pgisolation iso
+  quiet_runs_case pgisolation
+  say "Under process isolation at atomic-invocation (PostgreSQL)"
+  start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
+  own_commit_cases pgatomic iso
+  say "Results: $PASS passed, $FAIL failed"
+  [ "$FAIL" = 0 ] || exit 1
+  exit 0
+fi
+
 say "In-process"
 start_host || exit 1
 matrix inproc
 prop_cases inproc
+own_commit_cases inproc inproc
 tombstone_cases inproc
 durable_cases inprocd ""
 
@@ -531,8 +762,15 @@ start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
 prop_cases isolation
 tombstone_cases isolation
+late_cases isolation
+own_commit_cases isolation iso
+quiet_runs_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
 durable_cases isolationd "RESTACT_ISOLATION=process"
+
+say "Under process isolation at atomic-invocation"
+start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1
+own_commit_cases atomic iso
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

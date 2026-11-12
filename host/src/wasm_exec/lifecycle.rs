@@ -60,7 +60,7 @@ impl WasmtimeExecutor {
     /// worker cannot be reintroduced by a stray call.
     #[cfg(test)]
     pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default())
@@ -69,7 +69,7 @@ impl WasmtimeExecutor {
     /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
     #[cfg(test)]
     pub fn new_with_wasi_limits(store: Arc<dyn VerbStore>, limits: WasiLimits) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits)
@@ -81,7 +81,7 @@ impl WasmtimeExecutor {
         store: Arc<dyn VerbStore>,
         cache: Option<crate::compile_cache::CompileCacheConfig>,
     ) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default())
@@ -124,7 +124,7 @@ impl WasmtimeExecutor {
     /// limit. A pool that cannot be built is an error, never the on-demand fallback.
     #[cfg(test)]
     pub fn new_single_slot_pool(store: Arc<dyn VerbStore>) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), true, false)
@@ -134,7 +134,7 @@ impl WasmtimeExecutor {
     /// host takes when the pool cannot be reserved at startup (restact#1041).
     #[cfg(test)]
     pub fn new_on_demand(store: Arc<dyn VerbStore>) -> Result<Self> {
-        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), false, true)

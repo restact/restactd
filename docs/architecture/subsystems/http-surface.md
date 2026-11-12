@@ -5,6 +5,7 @@ name: >-
   egress
 sources:
   - path: host/src/lib.rs
+  - path: host/src/boot_error.rs
   - path: host/src/server
   - path: host/src/edge_auth.rs
   - path: host/src/sse.rs
@@ -21,6 +22,7 @@ sources:
   - path: host/src/replay_floor.rs
   - path: host/src/http_util.rs
   - path: host/src/principal_inflight.rs
+  - path: host/src/body_budget.rs
   - path: host/src/site.rs
   - path: docs/http-api.md
   - path: spec/decisions/0001-url-verb-convention.md
@@ -30,19 +32,26 @@ sources:
 # HTTP surface
 
 `host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
-embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`).
+embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`). Both return
+`Result<(), BootError>` (`host/src/boot_error.rs`): every refusal or failure is logged once where it
+happens and the library never exits the process, so the caller maps the error to an exit status
+(`e.into()`, 1).
 `host/src/server/router.rs` holds `build_router` (the route table), `host/src/custom_routes.rs` the
 `custom_route_handler` (adapts embedder routes and resolves the request's principal ONCE, before the
 handler runs — ADR-0094 amendment A1), and `host/src/server/dispatch.rs` `handle_v1`, the
 `/v1/...` dispatcher. `host/src/edge_auth.rs` walks the identity chain per request. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
 contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
-before authentication. Handlers are split per concern over the shared `AppState`
+before authentication. The outermost layer, `server/inflight.rs`, takes the request permit; under authentication it first classifies the caller (`edge_auth::budget_class`) and takes an anonymous request a slot of its share without waiting (ADR-0170). The innermost router-wide layer, `body_budget.rs`, charges each request body to a
+per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of ADR-0170); the guards above it never read a body. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
 
+- `server/inflight.rs` — the request cap (`RESTACT_MAX_INFLIGHT`) with its anonymous share (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, ADR-0170). The slot step classifies every request before any permit, using the router's delegation predicate, and attaches the class for the body layer. An anonymous request takes a slot without waiting and answers `429` `quota` at once when none is free; the slot and the permit are owned guards, returned at the response head, on a client disconnect and on a panic. `/healthz` and `/readyz` skip both, and with CORS configured an `OPTIONS` skips the share. The classifier in `edge_auth.rs` grants nothing: it names a principal only when the identity chain would, from the same headers, authenticate one with no sub-token scope, reads no store (a delegated token counts by signature and expiry, so a revoked grant keeps its class until it expires) and records nothing. For OIDC it verifies against the keys held and never fetches or waits: a miss starts one detached, single-flight JWKS refresh (`OidcVerifier::refresh_detached`), and the request that missed stays anonymous. The identity chain waits on an in-flight fetch only for a `kid` it does not hold.
+- `body_budget.rs` — the per-node byte budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`): a counting body charges each frame before the reader sees it, a bodiless request bypasses it, and a body that does not fit is refused `503` `unavailable` with `Retry-After: 1` before any handler acts. The charge is returned when the response head is produced; an async operation's continuation keeps it until the verb ends. Under authentication an anonymous charge also counts against the anonymous share (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`), taken before the node budget and given back if the node refuses; a full share answers `429` `quota`. A verified caller's body that does not reach its end leaves an `access body-incomplete` line when `RESTACT_ACCESS_LOG` is on.
+- `server/listen.rs` — the owned accept loop (ADR-0166), built on hyper's HTTP/1 connection because axum's own loop reaches none of its options. A permit is taken after each accept; over the cap (`RESTACT_MAX_CONNECTIONS`) the socket is reset before any byte moves. Each connection gets a header-read deadline (`RESTACT_HEADER_READ_TIMEOUT_MS`, which is also the keep-alive idle close), a send-stall guard on its IO (`RESTACT_SEND_TIMEOUT_MS`, which counts only the time a write is blocked) and a 128 KiB request-head limit (a bare `431`). The boot plan raises the open-file limit to the cap plus headroom, or clamps the cap. `serve_listeners` runs the loops under one shutdown: the signal runs the stop side effects once, every loop stops accepting and drains, and a loop that returns early is a fault that fails `run`. HTTP/2 stays uncompiled. With `RESTACT_PROBE_BIND` a second loop serves only `/healthz` and `/readyz` (`build_probe_router`) under the same shutdown, outside the cap.
 - `principal_inflight.rs` — the per-principal cap on concurrent wasm invocations: a non-waiting slot taken before the global permit at each site that can run guest code and held until the wasm finishes; over the cap the request is refused with `429` `quota`.
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
   operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
-- `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane. A `get`/`list` accessor deploy or policy write carries a `Restact-Warning` advisory when its `execute` is narrower than the read it fronts (ADR-0149); the check is `Executor::accessor_read_advisory`.
+- `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane; a `GET …/code` carries the same nosniff and strict-CSP headers verb output does. A `get`/`list` accessor deploy or policy write carries a `Restact-Warning` advisory when its `execute` is narrower than the read it fronts (ADR-0149); the check is `Executor::accessor_read_advisory`.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
   dispatch, lifecycle hooks under registrant authority (an `onDelete` hook's read check decides on the read set captured under the delete lock and carried with the event, never a later walk of the anchors, ADR-0159). A binary `PUT` runs the same lifecycle reaction as a JSON `PUT` (ADR-0157). Member values are typed JSON (feature `typed-values`, ADR-0136; `canonical_json.rs` normalizes), `filter=` matches strings byte-for-byte or non-strings by canonical form.
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
@@ -65,7 +74,9 @@ before authentication. Handlers are split per concern over the shared `AppState`
   the PostgreSQL event log (`EventTransport::retains_under`; at boot, then hourly, on every serving parent). The one
   `replay_start` function takes every floor as a term. Live delivery asks one function, `EventBus::live_floor_refusal`,
   from the exact and subtree SSE streams and the subscription loop: it drops an event below the topic's deletion floor
-  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered.
+  (ADR-0156), and, on PostgreSQL, one the stream's own replay snapshot already covered. A late event is then held
+  to the floor in `event_read_gate`, after the read check, and a withheld one reaches an exact stream as a floor
+  `gap` only if the subscriber can read the topic (ADR-0158 D7).
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
 documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under

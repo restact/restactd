@@ -11,13 +11,15 @@ Verified against `docs/building-applications.md` and `host/src/lib.rs`, `host/sr
 rev-pinned `git` dep (it is **not** published to crates.io).
 
 ```rust
-restactd::run(builder: HostBuilder) -> anyhow::Result<()>   // embed: your builder
-restactd::run_default()             -> anyhow::Result<()>   // stock extension set
+restactd::run(builder: HostBuilder) -> Result<(), restactd::BootError>   // embed: your builder
+restactd::run_default()             -> Result<(), restactd::BootError>   // stock extension set
 ```
 
 `run(builder)` opens the configured backends (same `RESTACT_DATA_DIR` /
 `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies the builder,
-bootstraps, and serves. `run_default()` is `run(configure_host())`.
+bootstraps, and serves. `run_default()` is `run(configure_host())`. A refusal is logged once and
+returned as the `BootError` (`exit_code()` 1); map it with `fn main() -> ExitCode`, not by returning
+the `Result` from `main`, which prints a second `Error:` line.
 
 Public items re-exported from `restactd`:
 `HostBuilder`, `NativeCtx`, `NativeVerbSpec`, `NativeHandler`, `InvocationError`,
@@ -110,7 +112,7 @@ RouteContext {              // #[non_exhaustive]
     method: String, path: String, query: String,
     headers: Vec<(String, String)>,   // names lowercased; use rc.header("user-agent")
     body: Vec<u8>,
-}
+}                           // the body counts against the host's request-body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, and for an anonymous caller under authentication the anonymous share, `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`) while the handler runs; a full budget → `503`, a full share → `429`, before it is called
 rc.caller() -> &Principal           // the host-verified caller (anonymous with no credential)
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style
