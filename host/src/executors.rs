@@ -78,6 +78,8 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
+    /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
+    pub http: Option<crate::http_verb::HttpDecl>,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation

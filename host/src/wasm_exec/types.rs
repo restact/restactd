@@ -240,6 +240,8 @@ pub enum DeployError {
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
     InvalidAccessor(String),
+    /// A record whose HTTP shape breaks an invariant (ADR-0161 D9, D22) → 400.
+    InvalidInput(String),
     /// A `function` declared a call edge to a (currently-deployed) action, which
     /// the function-purity rule forbids — "a function MUST NOT invoke an action"
     /// (C2, draft §HTTP Method Semantics) → 400.
@@ -328,6 +330,7 @@ impl std::fmt::Display for DeployError {
             DeployError::ValidationTimeout => write!(f, "source validation timed out"),
             DeployError::Internal(m) => write!(f, "internal: {m}"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
+            DeployError::InvalidInput(m) => write!(f, "invalid input: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
         }

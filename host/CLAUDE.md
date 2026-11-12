@@ -15,7 +15,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`boot.rs`** (env helpers, auth-env and OIDC checks, the data-dir lock, coordinator selection,
   `open_backends`, the `fatal_*` boot refusals), **`server/`** (`serve.rs` the `serve()` boot sequence and
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
-  CORS layers, `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
+  CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
@@ -41,8 +41,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
-  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
-  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  and the host-side splice — one of the two callers of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam; the other is the deploy-time verify check in `http_verb/verify_deploy.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the

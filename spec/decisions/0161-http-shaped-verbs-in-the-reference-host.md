@@ -12,9 +12,12 @@ summary: >-
 **Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
 D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
 Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and
-"The cost of a check" on 2026-11-11 (a per-node byte budget). D20 was amended on 2026-11-12 to match
+"The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on
+2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots
+until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
-pays no storage. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
+pays no storage. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
 `verify` from a verb that runs as its owner (D22), on the release gate (D2) and on the board's open
@@ -863,7 +866,8 @@ Several of the draft's rules meet the engine as it stands:
   human-mode deploy prints the host's `warnings` to stderr. `restact call` exits 0 on a `201`,
   `302` or `303` with a `Location`, which it prints to stderr (`--json` includes it), and takes a
   repeatable `--header`, refused locally with the declared list when discovery lists the verb. It
-  decides whose error it is by the bridge's test.
+  decides whose error it is by the bridge's test, and counts a `302` or `303` as success only from
+  an HTTP verb whose kind and redirect grant admit it, as the HTTP Verbs draft's Status table does.
 - **`plugins/` skills.** The deploy cheat-sheets, the script contract and the authoring guide gain
   an HTTP section, and a cheat-sheet covers `verifiers`. The `deploy_verb` description lists the
   new parameters. The deploy cheat-sheets name the `runs_as` rule for `verify=none`. The webhook
