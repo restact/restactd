@@ -140,6 +140,27 @@ PY
   esac
 }
 
+# preflight <declared body bytes>: prints the response head of a CORS preflight that declares that many
+# body bytes (never sent), lower-cased.
+preflight() {
+  python3 -I - "$PORT" "$1" <<'PY'
+import socket, sys
+port, n = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(("127.0.0.1", port)); s.settimeout(5)
+h = "OPTIONS /v1/x HTTP/1.1\r\nHost: localhost\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: PUT\r\n"
+if n:
+    h += "Content-Length: %d\r\n" % n
+s.sendall((h + "\r\n").encode())
+buf = b""
+while b"\r\n\r\n" not in buf:
+    c = s.recv(65536)
+    if not c:
+        break
+    buf += c
+print(buf.split(b"\r\n\r\n")[0].decode(errors="replace").lower())
+PY
+}
+
 matrix() {
   local p="$1"
   say "[$p] Host guard"
@@ -171,6 +192,17 @@ say "Process-isolation backend"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix isolation
 stop_host
+
+for BE in inproc isolation; do
+  say "[$BE] a CORS preflight that declares a body announces the close"
+  if [ "$BE" = isolation ]; then start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example RESTACT_ISOLATION=process || exit 1; else start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example || exit 1; fi
+  h="$(preflight 7)"
+  case "$h" in *"connection: close"*) ok "[$BE] preflight with a 7-byte body carries Connection: close" ;; *) bad "[$BE] preflight with a body lacks Connection: close: $h" ;; esac
+  h="$(preflight 0)"
+  case "$h" in *"access-control-allow-origin"*) ok "[$BE] the control preflight is answered by CORS" ;; *) bad "[$BE] the control preflight was not answered by CORS: $h" ;; esac
+  case "$h" in *"connection: close"*) bad "[$BE] a bodiless preflight carries Connection: close" ;; *) ok "[$BE] a bodiless preflight keeps its connection" ;; esac
+  stop_host
+done
 
 for BE in inproc isolation; do
   say "[$BE] /mcp (RESTACT_MCP=1)"
