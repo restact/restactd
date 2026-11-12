@@ -6928,6 +6928,9 @@ pub(crate) mod invoke_http_tests;
 pub(crate) mod http_isolation_tests;
 
 #[cfg(test)]
+pub(crate) mod http_script_isolation_tests;
+
+#[cfg(test)]
 mod http_response_tests;
 
 #[cfg(test)]

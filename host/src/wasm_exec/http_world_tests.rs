@@ -218,9 +218,8 @@ fn wit_http_declares_exactly_the_four_approved_worlds() {
 
 /// A script verb that never deployed with `http=true` may not set a response: the setter answers
 /// a sticky `500 invalid-verb-response`, even if the script swallows the first error. Needs the
-/// runner's `response` global, so it stays ignored until the JavaScript runner exposes it.
+/// built JavaScript runner's `response` global.
 #[test]
-#[ignore = "needs the JS runner's `response` global"]
 fn a_non_http_script_verb_calling_a_setter_gets_a_sticky_500() {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {

@@ -2,6 +2,16 @@
 # Port knob + port-scoped cleanup: RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
+# HTTP-shaped verbs (ADR-0161) wired through serve(), on both executor backends (in-process and
+# RESTACT_ISOLATION=process). Two groups share one host setup, port handling and cleanup.
+#
+# Request-header ceiling (JavaScript verbs; needs the JS runner, RESTACT_REQUIRE_JS=1 fails without it):
+#   (a) a boot with RESTACT_TRUSTED_IDENTITY_HEADER and the same name in RESTACT_VERB_HTTP_REQUEST_HEADERS
+#       is refused, and the refusal names the variable (a client could otherwise forge the identity);
+#   (b) with the ceiling unset, a deploy declaring request_headers=x-remote-user answers 400 with the shared
+#       "not in this server's request-header allowlist" detail;
+#   (c) controls: a header on the ceiling deploys (201), so the 400 is the ceiling's.
+#
 # What an HTTP verb's outcome means when another verb composes it and when a registration fires it
 # (ADR-0161 D15), on both executor backends (in-process and RESTACT_ISOLATION=process).
 #
@@ -24,6 +34,9 @@ PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/rel
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
 JA='Content-Type: application/json'
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+HANDLE='function handle(i){ return {status: 201, body: "ok"}; }'
+DETAIL="not in this server's request-header allowlist"
 PY='Content-Type: text/x-python'
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init http-verbs; LOG="$RUN_DIR/host.log"
 
@@ -36,13 +49,59 @@ stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/
 cleanup()   { local rc=$?; stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
+have_py=1; have_js=1
 if [ ! -f "$PY_RUNNER" ]; then
   [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }
-  echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0
+  echo "skip: Python runner not built (scripts/build-py-runner.sh)"; have_py=0
 fi
+if [ ! -f "$JS_RUNNER" ]; then
+  # RESTACT_REQUIRE_JS=1 (CI) turns a missing runner into a failure, not a skip.
+  if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner not built ($JS_RUNNER) but RESTACT_REQUIRE_JS=1: scripts/build-js-runner.sh" >&2; exit 1; fi
+  echo "skip: JS runner not built (scripts/build-js-runner.sh)"; have_js=0
+fi
+[ "$have_py$have_js" = 00 ] && exit 0
 
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+
+fresh_data() { [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-http-verbs.XXXXXX")"; }
+
+start_host_idhdr() { # start_host KEY=VAL...
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_OBJECT_BINDING=implicit RESTACT_TRUSTED_IDENTITY_HEADER=X-Remote-User "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to start (see $LOG)"; return 1
+}
+
+deploy_js() { # deploy <verb> <extra query> -> body, newline, status
+  curl -gs -w '\n%{http_code}' -X POST -H 'X-Remote-User: alice' -H 'Content-Type: text/javascript' --data-binary "$HANDLE" \
+    "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&http=true&exec=public&wall_ms=30000$2"
+}
+
+matrix_ceiling() { # matrix <label> [KEY=VAL...]
+  local p="$1"; shift
+  say "[$p] the identity header may not be on the ceiling"
+  fresh_data
+  local rc out
+  out="$(env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_TRUSTED_IDENTITY_HEADER=X-Remote-User \
+    RESTACT_VERB_HTTP_REQUEST_HEADERS=x-remote-user "$@" timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
+  [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && ok "[$p] the boot is refused (exit $rc)" || bad "[$p] a boot naming the identity header on the ceiling must refuse, exit $rc: $out"
+  case "$out" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[$p] the refusal names the variable";; *) bad "[$p] the refusal does not name RESTACT_VERB_HTTP_REQUEST_HEADERS: $out";; esac
+
+  say "[$p] with the ceiling unset a verb may not declare the identity header"
+  fresh_data
+  start_host_idhdr "$@" || return 1
+  local r s
+  r="$(deploy_js ok:plain '')"; s="${r##*$'\n'}"
+  [ "$s" = 201 ] && ok "[$p] control: an HTTP script verb deploys ($s)" || bad "[$p] control: the script verb should deploy, got '$r'"
+  r="$(deploy_js ok:hdr '&request_headers=x-remote-user')"; s="${r##*$'\n'}"
+  [ "$s" = 400 ] && ok "[$p] request_headers=x-remote-user -> 400" || bad "[$p] request_headers=x-remote-user: wanted 400, got '$r'"
+  case "$r" in *"$DETAIL"*) ok "[$p] the detail is the shared allowlist sentence";; *) bad "[$p] the 400 does not carry '$DETAIL': $r";; esac
+  r="$(deploy_js ok:accept '&request_headers=accept')"; s="${r##*$'\n'}"
+  [ "$s" = 201 ] && ok "[$p] control: a default-ceiling header deploys ($s)" || bad "[$p] control: request_headers=accept should deploy, got '$r'"
+  stop_host
+}
 
 start_host() { # start_host [KEY=VAL...]
   stop_host
@@ -143,10 +202,18 @@ matrix() {
   code "[$p] the write stands" 200 "$B/v1/hk/1"
 }
 
-say "Backend: in-process"
-matrix inproc ""
-say "Backend: process isolation"
-matrix process 1
+if [ "$have_js" = 1 ]; then
+  say "Request-header ceiling: in-process"
+  matrix_ceiling in-proc
+  say "Request-header ceiling: process isolation"
+  matrix_ceiling iso RESTACT_ISOLATION=process
+fi
+if [ "$have_py" = 1 ]; then
+  say "Backend: in-process"
+  matrix inproc ""
+  say "Backend: process isolation"
+  matrix process 1
+fi
 
 printf '\n\033[1;34m==>\033[0m Results: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

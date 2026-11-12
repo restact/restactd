@@ -10,18 +10,22 @@
 //! script and the request input without a new WIT import:
 //!
 //!   [0x52 0x41]       magic "RA"
-//!   [mode]            0x01 = run, 0x02 = compile-only validate (ADR-0024)
+//!   [mode]            0x01 = run, 0x02 = compile-only validate (ADR-0024),
+//!                     0x03 = run of an HTTP verb (ADR-0161 D16)
 //!   [u32 LE]          script byte length
 //!   [script bytes]
 //!   [request input bytes]
 //!
-//! The user writes `function invoke(input) { ... }`. The runner exposes the host
+//! The user writes `function invoke(input) { ... }`; in an HTTP verb (mode 0x03) a script may define
+//! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
 //! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
-//! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027) — each
+//! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027), and the HTTP view of the
+//! frame, `request.method()`/`request.header(name)` and `response.setStatus(n)`/`setHeader(n, v)`/
+//! `setContentType(v)` (ADR-0161 D6) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
 //! graph) is still
 //! enforced by the host exactly as for a hand-written wasm verb; `caller` is
@@ -37,13 +41,14 @@
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, event, identity, llm, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use rquickjs::function::Opt;
+use rquickjs::object::Filter;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
     Runtime, TypedArray, Value,
@@ -732,7 +737,155 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // record; a string, or null when no delegation bounds the frame.
     caller.set("actor", Function::new(ctx.clone(), identity::actor)?)?;
     g.set("caller", caller)?;
+
+    // request / response → the ambient HTTP view of the frame (ADR-0161 D6). Present in every mode;
+    // the host decides what a setter may do (a non-HTTP verb's setter is refused naming `http=true`).
+    let request_obj = Object::new(ctx.clone())?;
+    request_obj.set("method", Function::new(ctx.clone(), request::method)?)?;
+    request_obj.set(
+        "header",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            match request::header(&name) {
+                Ok(Some(v)) => v.into_js(&ctx),
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(throw(&ctx, &e.code, &e.message)),
+            }
+        })?,
+    )?;
+    g.set("request", request_obj)?;
+    let response_obj = Object::new(ctx.clone())?;
+    response_obj.set(
+        "setStatus",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, status: Value<'js>| -> rquickjs::Result<()> {
+            // The same integer-in-range rule as a returned `status`; the host's table decides the rest.
+            let status = status.as_number().and_then(status_u16).ok_or_else(|| rquickjs::Error::new_from_js("value", "u16"))?;
+            response::set_status(status).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    response_obj.set(
+        "setHeader",
+        Function::new(ctx.clone(), |ctx: Ctx, name: String, value: String| -> rquickjs::Result<()> {
+            response::set_header(&name, &value).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    response_obj.set(
+        "setContentType",
+        Function::new(ctx.clone(), |ctx: Ctx, value: String| -> rquickjs::Result<()> {
+            response::set_content_type(&value).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    g.set("response", response_obj)?;
     Ok(())
+}
+
+/// The error for a `handle` return the runner cannot apply (ADR-0161 D16), minted here like
+/// `cpu-budget` so the host trusts the code.
+fn bad_return(detail: String) -> InvocationError {
+    err("invalid-verb-response", detail)
+}
+
+/// A JS number as a status the host can be asked about: an integer in 0..=65535.
+fn status_u16(n: f64) -> Option<u16> {
+    (n.fract() == 0.0 && (0.0..=65535.0).contains(&n)).then_some(n as u16)
+}
+
+/// A script-chosen name is echoed in a detail only when it is a short token (the host's rule for
+/// field names), so a huge or control-laden name cannot ride into the record the host attests.
+fn printable<'a>(name: &'a str, placeholder: &'a str) -> &'a str {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(tchar) {
+        name
+    } else {
+        placeholder
+    }
+}
+
+/// Apply the `{status, headers, body}` a `handle` returned through the response setters and
+/// produce the body bytes. `undefined` counts as `{}`; an absent member leaves earlier setter calls
+/// in force and a returned one replaces them (ADR-0161 D16).
+fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, InvocationError> {
+    const SHAPE: &str = "return {status, headers, body}";
+    if ret.is_undefined() {
+        return Ok(Vec::new());
+    }
+    let obj = match ret.as_object() {
+        Some(o) if !ret.is_array() && !ret.is_function() => o.clone(),
+        _ => {
+            let what = if ret.is_null() {
+                "null"
+            } else if ret.is_array() {
+                "an array"
+            } else if ret.is_function() {
+                "a function"
+            } else if ret.is_string() {
+                "a string"
+            } else if ret.is_bool() {
+                "a boolean"
+            } else if ret.is_number() {
+                "a number"
+            } else if ret.is_symbol() {
+                "a symbol"
+            } else {
+                "a bigint"
+            };
+            return Err(bad_return(format!("handle returned {what}; {SHAPE}")));
+        }
+    };
+    let script_err = |e: rquickjs::Error| err("script-error", e.to_string());
+    // Own properties only, non-enumerable ones included, so a misspelled key cannot hide and an
+    // inherited member is never applied.
+    let (mut has_status, mut has_headers, mut has_body) = (false, false, false);
+    for key in obj.own_keys::<String>(Filter::new().string()) {
+        let key = key.map_err(script_err)?;
+        match key.as_str() {
+            "status" => has_status = true,
+            "headers" => has_headers = true,
+            "body" => has_body = true,
+            _ => {
+                return Err(bad_return(format!(
+                    "handle returned '{}'; its keys are status, headers, body",
+                    printable(&key, "(unprintable key)")
+                )))
+            }
+        }
+    }
+    let member = |present: bool, name: &str| -> Result<Value<'js>, InvocationError> {
+        if present {
+            obj.get(name).map_err(script_err)
+        } else {
+            Ok(Value::new_undefined(ctx.clone()))
+        }
+    };
+    let status = member(has_status, "status")?;
+    let headers = member(has_headers, "headers")?;
+    let body = member(has_body, "body")?;
+    if !status.is_undefined() {
+        let Some(n) = status.as_number().and_then(status_u16) else {
+            return Err(bad_return("handle returned a status that is not an HTTP status code (an integer)".to_string()));
+        };
+        response::set_status(n)?;
+    }
+    if !headers.is_undefined() {
+        let Some(h) = headers.as_object().filter(|_| !headers.is_array() && !headers.is_function()) else {
+            return Err(bad_return("handle returned headers that are not an object of names to strings".to_string()));
+        };
+        for name in h.keys::<String>() {
+            let name = name.map_err(script_err)?;
+            let value: Value = h.get(name.as_str()).map_err(script_err)?;
+            let Some(value) = value.as_string().map(|v| v.to_string()) else {
+                return Err(bad_return(format!("handle returned header '{}' with a value that is not a string", printable(&name, "(unprintable field name)"))));
+            };
+            let value = value.map_err(|e| err("script-error", e.to_string()))?;
+            // Names match case-insensitively; content-type has its own setter and declared set.
+            let r = if name.eq_ignore_ascii_case("content-type") {
+                response::set_content_type(&value)
+            } else {
+                response::set_header(&name, &value)
+            };
+            r?;
+        }
+    }
+    value_to_bytes(ctx, body)
 }
 
 /// Coerce a JS return value to response bytes: a string passes through; a `Uint8Array` or
@@ -823,6 +976,14 @@ fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<
 }
 
 fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> Result<Vec<u8>, InvocationError> {
+    run_mode(script, input, max_ticks, heap, false)
+}
+
+/// Evaluate the script and call its entry point. `http` is the frame mode 0x03 of a verb deployed
+/// with `http=true`: it calls `handle(input)` when the script defines one and applies its return
+/// through the response setters; otherwise (and in mode 0x01, which never looks for `handle`) it
+/// calls `invoke(input)` (ADR-0161 D16).
+fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool) -> Result<Vec<u8>, InvocationError> {
     let (rt, tripped) = new_runtime(max_ticks, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
     let script = script.to_vec();
@@ -830,13 +991,30 @@ fn run_with_limits(script: &[u8], input: &[u8], max_ticks: u32, heap: usize) -> 
 
     let result = ctx.with(|ctx| {
         install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
-        // Defining `invoke` does not execute it; only the script's top level runs.
+        // Defining the entry point does not execute it; only the script's top level runs.
         ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
-        let invoke: Function = ctx
-            .globals()
-            .get("invoke")
-            .map_err(|_| err("invalid-input", "script must define a function `invoke(input)`"))?;
-        match invoke.call::<_, Value>((input,)).catch(&ctx) {
+        // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
+        let handle: Option<Function> = if http {
+            match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
+                v if v.is_undefined() => None,
+                v => Some(v.into_function().ok_or_else(|| err("invalid-input", "handle is not a function"))?),
+            }
+        } else {
+            None
+        };
+        let entry: Function = match &handle {
+            Some(h) => h.clone(),
+            None => {
+                let missing = if http {
+                    "script must define a function `handle(input)` or `invoke(input)`"
+                } else {
+                    "script must define a function `invoke(input)`"
+                };
+                ctx.globals().get("invoke").map_err(|_| err("invalid-input", missing))?
+            }
+        };
+        match entry.call::<_, Value>((input,)).catch(&ctx) {
+            Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
             Ok(ret) => value_to_bytes(&ctx, ret),
             // An UNCAUGHT host-capability error surfaces with its original code
             // (property-final → 409, forbidden → 403); a script-level throw — incl.
@@ -880,8 +1058,10 @@ impl Guest for Component {
         // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.
         let cap = tick_cap(std::env::var_os(TICK_CAP_VAR).as_deref())?;
         match mode {
-            // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
-            FRAME_RUN | FRAME_HTTP => run_with_tick_cap(script, input, cap),
+            FRAME_RUN => run_with_tick_cap(script, input, cap),
+            // ADR-0161 D16: the run of an HTTP verb calls `handle` when the script defines one, under
+            // the same embedder interrupt cap as a plain run.
+            FRAME_HTTP => run_mode(script, input, cap, SCRIPT_HEAP_BYTES, true),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
         }
@@ -969,8 +1149,8 @@ mod tests {
         }
     }
 
-    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
-    /// `handle`, so the mode is accepted and behaves as a run.
+    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A script with no `handle`
+    /// runs `invoke(input)` in mode 0x03 exactly as in 0x01.
     #[test]
     fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
         use super::{Component, Guest};
@@ -1184,7 +1364,7 @@ mod tests {
     }
 
     /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
-    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`) and the script's own `invoke`.
+    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own `invoke`.
     const PINNED_GLOBALS: &[&str] = &[
         "AggregateError",
         "Array",
@@ -1262,9 +1442,230 @@ mod tests {
         "performance",
         "publish",
         "queueMicrotask",
+        "request",
+        "response",
         "undefined",
         "unescape",
     ];
+}
+
+/// Frame mode 0x03 (ADR-0161 D16) and the `request`/`response` globals. Every cell here is one the
+/// runner alone decides, before any host import is called (the imports are wasm-only, so a cell
+/// that reached a setter would not run natively); the setter-bound cells are in
+/// `host/src/tests/http_verb_js_tests.rs`.
+#[cfg(test)]
+mod http_mode_tests {
+    use super::{Component, Guest};
+
+    const HTTP: u8 = 0x03;
+
+    fn frame(mode: u8, script: &str, input: &str) -> Vec<u8> {
+        let mut f = vec![0x52, 0x41, mode];
+        f.extend_from_slice(&(script.len() as u32).to_le_bytes());
+        f.extend_from_slice(script.as_bytes());
+        f.extend_from_slice(input.as_bytes());
+        f
+    }
+
+    fn call(mode: u8, script: &str) -> Result<Vec<u8>, super::InvocationError> {
+        <Component as Guest>::invoke(frame(mode, script, "in"))
+    }
+
+    fn refusal(script: &str) -> String {
+        let e = call(HTTP, script).expect_err("a bad return is refused");
+        assert_eq!(e.code, "invalid-verb-response", "{}", e.message);
+        e.message
+    }
+
+    #[test]
+    fn a_key_outside_status_headers_body_is_refused_naming_it() {
+        let m = refusal("function handle(i){ return { statusCode: 201 }; }");
+        assert!(m.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{m}");
+        // One stray key spoils an otherwise valid object, and the stray one is named.
+        let m = refusal("function handle(i){ return { body: 'x', bodyy: 'y' }; }");
+        assert!(m.contains("handle returned 'bodyy'; its keys are status, headers, body"), "{m}");
+    }
+
+    #[test]
+    fn a_return_that_is_not_an_object_is_refused_naming_its_type() {
+        for (expr, ty) in [("'ok'", "string"), ("7", "number"), ("true", "boolean")] {
+            let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
+            assert!(m.contains(&format!("handle returned a {ty}; return {{status, headers, body}}")), "{m}");
+        }
+    }
+
+    #[test]
+    fn null_and_an_array_are_not_objects() {
+        let m = refusal("function handle(i){ return null; }");
+        assert!(m.contains("handle returned null; return {status, headers, body}"), "{m}");
+        let m = refusal("function handle(i){ return [1]; }");
+        assert!(m.contains("handle returned an array; return {status, headers, body}"), "{m}");
+    }
+
+    /// A key or header name the script chose is echoed only when it is a short token, so a huge or
+    /// control-laden name cannot ride into the detail the host attests.
+    #[test]
+    fn a_key_or_header_name_is_echoed_only_when_it_is_a_short_token() {
+        let m = refusal("function handle(i){ return { ['k'.repeat(1000000)]: 1 }; }");
+        assert!(m.len() < 200, "{} bytes", m.len());
+        assert!(m.contains("handle returned '(unprintable key)'; its keys are status, headers, body"), "{m}");
+        for key in ["a".repeat(65), "a b".to_string(), "a\\nb".to_string(), "\\u202Ex".to_string(), String::new()] {
+            let m = refusal(&format!("function handle(i){{ return {{ '{key}': 1 }}; }}"));
+            assert!(m.contains("(unprintable key)"), "{key:?}: {m}");
+        }
+        let m = refusal("function handle(i){ return { headers: { ['h'.repeat(1000000)]: 5 } }; }");
+        assert!(m.len() < 200 && m.contains("(unprintable field name)"), "{} bytes: {m}", m.len());
+        let m = refusal("function handle(i){ return { headers: { 'X-A\\r\\nB': 5 } }; }");
+        assert!(m.contains("(unprintable field name)") && !m.contains('\r') && !m.contains('\n'), "{m:?}");
+        // A plain name stays verbatim.
+        let m = refusal("function handle(i){ return { statusCode: 1 }; }");
+        assert!(m.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{m}");
+        let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
+        assert!(m.contains("header 'Content-Language' with a value that is not a string"), "{m}");
+    }
+
+    #[test]
+    fn a_status_that_is_not_an_integer_status_is_a_bad_return() {
+        for ret in ["{ status: null }", "{ status: '201' }", "{ status: 201.5 }", "{ status: NaN }", "{ status: 70000 }", "{ status: -1 }"] {
+            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
+            assert!(m.contains("handle returned a status that is not an HTTP status code"), "{ret}: {m}");
+        }
+    }
+
+    #[test]
+    fn headers_that_are_not_an_object_of_strings_are_a_bad_return() {
+        for ret in ["{ headers: null }", "{ headers: [] }", "{ headers: 5 }", "{ headers: 'a: b' }"] {
+            let m = refusal(&format!("function handle(i){{ return {ret}; }}"));
+            assert!(m.contains("handle returned headers that are not an object of names to strings"), "{ret}: {m}");
+        }
+        let m = refusal("function handle(i){ return { headers: { 'Content-Language': 5 } }; }");
+        assert!(m.contains("a value that is not a string"), "{m}");
+    }
+
+    #[test]
+    fn members_left_undefined_are_absent() {
+        let ok = call(HTTP, "function handle(i){ return { status: undefined, headers: undefined, body: 'x' }; }").unwrap();
+        assert_eq!(ok, b"x");
+    }
+
+    #[test]
+    fn a_function_a_symbol_and_a_bigint_are_not_objects() {
+        for (expr, what) in [("function(){}", "a function"), ("Symbol()", "a symbol"), ("10n", "a bigint")] {
+            let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
+            assert!(m.contains(&format!("handle returned {what}; return {{status, headers, body}}")), "{expr}: {m}");
+        }
+    }
+
+    #[test]
+    fn set_status_refuses_what_a_status_cannot_be_before_the_host_is_called() {
+        let probe = |arg: &str| {
+            let src = format!("function invoke(i){{ try {{ response.setStatus({arg}); return 'applied'; }} catch (e) {{ return 'threw'; }} }}");
+            call(super::FRAME_RUN, &src).unwrap_or_else(|e| panic!("{arg}: {e:?}"))
+        };
+        for arg in ["201.5", "70000", "-1", "NaN", "'201'"] {
+            assert_eq!(probe(arg), b"threw", "{arg}");
+        }
+    }
+
+    #[test]
+    fn only_own_properties_are_the_return() {
+        // An inherited member is not applied, and an own non-enumerable stray key is still refused.
+        let ok = call(HTTP, "class R { get status() { return 201; } get body() { return 'inh'; } } function handle(i){ return new R(); }").unwrap();
+        assert_eq!(ok, b"");
+        assert_eq!(call(HTTP, "function handle(i){ return Object.create({ body: 'inh' }); }").unwrap(), b"");
+        let m = refusal("function handle(i){ const o = { body: 'x' }; Object.defineProperty(o, 'statusCode', { value: 1, enumerable: false }); return o; }");
+        assert!(m.contains("handle returned 'statusCode'"), "{m}");
+    }
+
+    #[test]
+    fn a_handle_that_is_not_a_function_is_invalid_input_in_mode_0x03_only() {
+        let e = call(HTTP, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").expect_err("not callable");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        assert!(e.message.contains("handle is not a function"), "{}", e.message);
+        assert_eq!(call(super::FRAME_RUN, "var handle = { status: 201 }; function invoke(i){ return 'invoke'; }").unwrap(), b"invoke");
+    }
+
+    #[test]
+    fn the_missing_entry_message_names_the_entries_of_the_mode() {
+        let e = call(HTTP, "var x = 1;").expect_err("nothing to call");
+        assert!(e.message.contains("script must define a function `handle(input)` or `invoke(input)`"), "{}", e.message);
+        let e = call(super::FRAME_RUN, "var x = 1;").expect_err("nothing to call");
+        assert!(e.message.contains("script must define a function `invoke(input)`") && !e.message.contains("handle"), "{}", e.message);
+    }
+
+    #[test]
+    fn undefined_counts_as_an_empty_object() {
+        for script in [
+            "function handle(i){ }",
+            "function handle(i){ return undefined; }",
+            "function handle(i){ return {}; }",
+        ] {
+            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"", "{script}");
+        }
+    }
+
+    #[test]
+    fn body_follows_the_return_rules_of_invoke() {
+        let ok = |expr: &str| call(HTTP, &format!("function handle(i){{ return {{ body: {expr} }}; }}")).unwrap();
+        assert_eq!(ok("'plain'"), b"plain");
+        assert_eq!(ok("{a:1}"), br#"{"a":1}"#);
+        assert_eq!(ok("new Uint8Array([104, 105])"), b"hi");
+        assert_eq!(ok("undefined"), b"");
+        assert_eq!(ok("null"), b"");
+    }
+
+    #[test]
+    fn handle_receives_the_input_text() {
+        assert_eq!(call(HTTP, "function handle(i){ return { body: 'got:' + i }; }").unwrap(), b"got:in");
+    }
+
+    #[test]
+    fn without_a_handle_the_return_of_invoke_keeps_its_meaning() {
+        // An object with a `status` key is a body here, not a response.
+        assert_eq!(call(HTTP, "function invoke(i){ return { status: 201 }; }").unwrap(), br#"{"status":201}"#);
+        assert_eq!(call(HTTP, "function invoke(i){ return 'text'; }").unwrap(), b"text");
+        // `handle` wins when both exist.
+        assert_eq!(
+            call(HTTP, "function invoke(i){ return 'invoke'; } function handle(i){ return { body: 'handle' }; }").unwrap(),
+            b"handle"
+        );
+    }
+
+    #[test]
+    fn a_script_with_neither_function_is_invalid_input() {
+        let e = call(HTTP, "var x = 1;").expect_err("nothing to call");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+    }
+
+    #[test]
+    fn mode_run_never_looks_for_handle() {
+        // Only `handle`: mode 0x01 asks for `invoke` and does not fall back.
+        let e = call(super::FRAME_RUN, "function handle(i){ return { body: 'x' }; }").expect_err("no invoke");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        // Both: `invoke` runs, and a `handle` that would be refused in mode 0x03 is never called.
+        assert_eq!(
+            call(super::FRAME_RUN, "function handle(i){ return { statusCode: 1 }; } function invoke(i){ return 'invoke-ran'; }").unwrap(),
+            b"invoke-ran"
+        );
+    }
+
+    #[test]
+    fn request_and_response_are_installed_in_both_modes() {
+        let probe = "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
+                     typeof response.setHeader, typeof response.setContentType].join(','); }";
+        let want = b"function,function,function,function,function";
+        assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
+        assert_eq!(call(HTTP, probe).unwrap(), want);
+    }
+
+    #[test]
+    fn a_top_level_binding_shadows_the_global_in_both_modes() {
+        let shadow = "const response = { setStatus: 'mine' }; let request = 5; \
+                      function invoke(i){ return typeof response.setStatus + ':' + request; } \
+                      function handle(i){ return { body: typeof response.setStatus + ':' + request }; }";
+        assert_eq!(call(super::FRAME_RUN, shadow).unwrap(), b"string:5");
+        assert_eq!(call(HTTP, shadow).unwrap(), b"string:5");
+    }
 }
 
 /// The interrupt handler's tick cap. The production cap is far too large to hit in a unit
@@ -1298,6 +1699,17 @@ mod interrupt_tests {
     #[test]
     fn infinite_loop_trips_cpu_budget() {
         assert_eq!(code("function invoke(i){ while(true){} }"), "cpu-budget");
+    }
+
+    /// An HTTP verb's `handle` runs under the same cap as `invoke` (ADR-0161 D16).
+    #[test]
+    fn an_http_handle_loop_trips_cpu_budget() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::run_mode(b"function handle(i){ while(true){} }", b"", CAP, super::SCRIPT_HEAP_BYTES, true));
+        });
+        let r = rx.recv_timeout(Duration::from_secs(30)).expect("the handle loop must be cut off, not run forever");
+        assert_eq!(r.expect_err("a capped handle loop").code, "cpu-budget");
     }
 
     #[test]
@@ -1519,7 +1931,7 @@ mod tick_cap_tests {
 /// process's own.
 #[cfg(test)]
 mod tick_env_tests {
-    use super::{Component, Guest, FRAME_RUN, FRAME_VALIDATE};
+    use super::{Component, Guest, FRAME_HTTP, FRAME_RUN, FRAME_VALIDATE};
     use std::io::Read;
     use std::time::{Duration, Instant};
 
@@ -1541,7 +1953,11 @@ mod tick_env_tests {
     #[ignore]
     fn env_child() {
         let Ok(script) = std::env::var("TICK_SCRIPT") else { return };
-        let mode = if std::env::var("TICK_MODE").as_deref() == Ok("validate") { FRAME_VALIDATE } else { FRAME_RUN };
+        let mode = match std::env::var("TICK_MODE").as_deref() {
+            Ok("validate") => FRAME_VALIDATE,
+            Ok("http") => FRAME_HTTP,
+            _ => FRAME_RUN,
+        };
         let line = match Component::invoke(frame(mode, script.as_bytes())) {
             Ok(b) => format!("ok\t{}", String::from_utf8_lossy(&b)),
             Err(e) => format!("err\t{}\t{}", e.code, e.message),
@@ -1586,6 +2002,15 @@ mod tick_env_tests {
 
     fn run_in_child(ticks: Option<&str>, script: &str) -> String {
         frame_in_child(ticks, "run", script)
+    }
+
+    /// An HTTP verb's `handle` runs under the embedder's cap too (ADR-0161 D16).
+    #[test]
+    fn a_lowered_cap_cuts_a_spinning_handle_in_http_mode() {
+        assert_eq!(
+            frame_in_child(Some("20"), "http", "function handle(i){ while(true){} }"),
+            "err\tcpu-budget\tscript CPU budget exhausted"
+        );
     }
 
     #[test]

@@ -290,7 +290,7 @@ fn text(o: &HttpOutcome) -> String {
 }
 
 /// The HTTP status, code and detail the edge would serve for a refusal, and its `Retry-After`.
-fn served(e: InvokeError) -> (u16, String, String, Option<String>) {
+pub(crate) fn served(e: InvokeError) -> (u16, String, String, Option<String>) {
     let resp = crate::http_util::invoke_error_to_problem("t/main:run", e);
     let retry = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
     let status = resp.status().as_u16();
