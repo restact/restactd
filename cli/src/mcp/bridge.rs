@@ -9779,3 +9779,82 @@ mod http_verb_result_tests {
         assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}));
     }
 }
+
+/// A verify-gated receiver is reachable only by a signed delivery (ADR-0161 D22, Channel reach):
+/// the bridge offers no way to call it, and says why where a caller looks for one.
+#[cfg(test)]
+mod webhook_verb_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
+
+    const SIGNED_ONLY: &str = "signed deliveries only";
+
+    fn server(url: &str) -> BridgeServer {
+        let host = HostClient::new(url, None).unwrap();
+        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true])
+    }
+
+    fn hook_descriptor() -> Value {
+        json!({"name": "hook", "kind": "action", "httpVerb": {
+            "requestHeaders": ["x-github-event"], "produces": ["application/json"], "redirects": "none",
+            "verify": {"scheme": "github"}}})
+    }
+
+    async fn host() -> MockHost {
+        let doc = json!({
+            "service": {"features": ["verb-http-handler", "webhook-verification"]},
+            "verbs": [{"route": "demo:hook", "verb": hook_descriptor()}]
+        });
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", "/.well-known/restact") => json_reply(200, &doc),
+                ("GET", "/v1/demo:hook/meta") => json_reply(200, &json!({"route": "demo:hook", "verb": hook_descriptor()})),
+                ("GET", "/v1/demo:hook/policy") => json_reply(200, &json!({"owner": "alice", "read": "public", "execute": "public", "write": "owner"})),
+                _ => (403, "content-type: application/problem+json\r\n".to_string(), br#"{"title":"signature-invalid","status":403}"#.to_vec()),
+            }
+        })
+        .await
+    }
+
+    fn texts(r: &CallToolResult) -> String {
+        r.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n")
+    }
+
+    /// `invoke_verb` on a signed receiver is a tool error that says so and sends no request to the
+    /// verb: an unsigned call could only ever be refused, and the bridge holds no key to sign one.
+    #[tokio::test]
+    async fn invoke_verb_offers_no_recipe_for_a_verify_gated_verb() {
+        let h = host().await;
+        let args = match json!({"route": "demo:hook"}) { Value::Object(m) => Some(m), _ => None };
+        let r = bounded(server(&h.url).call_invoke_verb_impl(args, None)).await;
+        let refused = match &r {
+            Err(e) => e.message.to_string(),
+            Ok(r) => {
+                assert_eq!(r.is_error, Some(true), "{}", texts(r));
+                texts(r)
+            }
+        };
+        assert!(refused.contains(SIGNED_ONLY), "{refused}");
+        assert!(
+            !h.requests().iter().any(|q| q.path.split('?').next() == Some("/v1/demo:hook")),
+            "the verb route was never called: {:?}",
+            h.requests().iter().map(|q| format!("{} {}", q.method, q.path)).collect::<Vec<_>>()
+        );
+    }
+
+    /// The verb's own descriptor read says it is reachable only by a signed delivery.
+    #[tokio::test]
+    async fn get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only() {
+        let h = host().await;
+        let args = match json!({"object": "demo", "verb": "hook"}) { Value::Object(m) => Some(m), _ => None };
+        let r = bounded(server(&h.url).call_admin_tool_impl(admin_tools::GET_VERB, args, None)).await.expect("a result");
+        assert_ne!(r.is_error, Some(true), "{}", texts(&r));
+        let sc = r.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["reachable"], json!(SIGNED_ONLY), "{sc}");
+        assert!(texts(&r).contains(SIGNED_ONLY), "{}", texts(&r));
+        assert_eq!(sc["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "the descriptor is still there: {sc}");
+    }
+}

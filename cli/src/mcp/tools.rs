@@ -5763,4 +5763,53 @@ mod tests {
         assert!(props.get("runs_as").is_none(), "{props}");
         assert!(props.get("http").is_some(), "control: the HTTP parameters need no admin gate: {props}");
     }
+
+    // --- verify-gated verbs (ADR-0161 D22, Channel reach) -----------------------------------
+
+    /// A discovery doc with a verify-gated receiver `demo:hook`, a plain HTTP verb `demo:go` and a
+    /// plain verb `demo:plain`.
+    fn webhook_doc() -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({
+            "service": {"features": ["verb-http-handler", "webhook-verification"]},
+            "verbs": [
+                {"route": "demo:hook", "verb": {"name": "hook", "kind": "action", "httpVerb": {
+                    "requestHeaders": ["x-github-event"], "produces": ["application/json"], "redirects": "none",
+                    "verify": {"scheme": "github"}}}},
+                {"route": "demo:go", "verb": {"name": "go", "kind": "action", "httpVerb": {
+                    "requestHeaders": [], "produces": ["application/json"], "redirects": "none"}}},
+                {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}},
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// A call without a signature is a 403 at the host, so a tool for the verb would only ever fail.
+    #[test]
+    fn a_verify_gated_verb_is_not_a_tool_and_its_neighbours_stay_tools() {
+        let doc = webhook_doc();
+        let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
+        let names: Vec<&str> = catalog.tools.iter().map(|t| t.name.as_ref()).collect();
+        assert!(!names.iter().any(|n| n.contains("hook")), "no tool for the signed receiver: {names:?}");
+        assert!(catalog.by_name.values().all(|e| e.route != "demo:hook"), "nor a dispatch entry");
+        assert!(names.contains(&"demo__go"), "control: a plain HTTP verb stays a tool: {names:?}");
+        assert!(names.contains(&"demo__plain"), "control: a plain verb stays a tool: {names:?}");
+    }
+
+    /// `deploy_verb` offers `verify` and `verify_secret`, and its description carries the D22 rule
+    /// on clearing `verify` verbatim.
+    #[test]
+    fn deploy_verb_declares_verify_and_names_the_clearing_rule() {
+        let doc = webhook_doc();
+        let gates = Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let t = tool_named(&catalog, "deploy_verb");
+        let props = &tool_input(t)["properties"];
+        for k in ["verify", "verify_secret"] {
+            assert_eq!(props[k]["type"], "string", "{k}: {props}");
+            assert!(props[k]["description"].is_string(), "{k}");
+        }
+        let d = t.description.clone().unwrap_or_default();
+        assert!(d.contains("clearing verify on a verb that runs as its owner also needs runs_as"), "{d}");
+        assert!(d.contains("verify_secret"), "{d}");
+    }
 }
