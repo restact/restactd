@@ -1080,16 +1080,6 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     result
 }
 
-/// QuickJS reports an exhausted heap as an `out of memory` exception. Under a frame's heap cap the
-/// outcome is the runner's `memory-limit` (ADR-0171 D4); a call with no cap keeps the engine's
-/// `script-error`, so an embedder that sends no cap sees no change.
-fn oom_as_memory_limit(e: InvocationError) -> InvocationError {
-    if (e.code == "script-error" || e.code == "syntax-error") && e.message.contains("out of memory") {
-        return err("memory-limit", "script heap limit exceeded");
-    }
-    e
-}
-
 /// Compile-only syntax check (ADR-0024): `Module::declare` parses + bytecode-
 /// compiles the source with `COMPILE_ONLY`, WITHOUT evaluating it. Strict-module
 /// parsing is a superset of the strict-script syntax the runner uses at invoke,
@@ -1117,18 +1107,14 @@ impl Guest for Component {
         let heap = effective_heap(f.heap_cap);
         // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.
         let cap = tick_cap(std::env::var_os(TICK_CAP_VAR).as_deref())?;
-        let result = match f.mode {
+        match f.mode {
             FRAME_RUN => run_with_limits(&f.script, &f.input, cap, heap),
             // ADR-0161 D16: the run of an HTTP verb calls `handle` when the script defines one, under
             // the same embedder interrupt cap as a plain run.
             FRAME_HTTP => run_mode(&f.script, &f.input, cap, heap, true),
             FRAME_VALIDATE => validate_with_heap(&f.script, heap),
             _ => Err(err("internal", "unknown script frame mode")),
-        };
-        if f.heap_cap.is_some() {
-            return result.map_err(oom_as_memory_limit);
         }
-        result
     }
 }
 
@@ -1328,7 +1314,8 @@ mod tests {
         assert_eq!(e.code, "internal");
         let mem = b"function invoke(i){ var k = []; for (var n = 0; n < 8; n++) k.push('x'.repeat(1048576) + n); return String(k.length); }";
         let e = <Component as Guest>::invoke(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
-        assert_eq!(e.code, "memory-limit");
+        assert_eq!(e.code, "script-error");
+        assert!(e.message.contains("out of memory"), "{}", e.message);
         assert_eq!(<Component as Guest>::invoke(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
     }
 

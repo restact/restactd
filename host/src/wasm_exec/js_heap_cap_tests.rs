@@ -71,9 +71,11 @@ fn guest_code(r: &Outcome) -> (String, String) {
     }
 }
 
+/// Heap exhaustion answers what it answers with no cap: the engine's `script-error`, out of memory.
 fn assert_memory_limit(r: &Outcome, what: &str) {
     let (code, message) = guest_code(r);
-    assert_eq!(code, "memory-limit", "{what}: {message}");
+    assert_eq!(code, "script-error", "{what}: {message}");
+    assert!(message.contains("out of memory"), "{what}: not an out-of-memory error: {message}");
 }
 
 fn assert_frame_error(r: &Outcome, what: &str) {
@@ -81,7 +83,7 @@ fn assert_frame_error(r: &Outcome, what: &str) {
     assert_eq!(code, "internal", "{what}: a malformed frame is a host fault, not memory-limit: {message}");
 }
 
-/// A call that retains about 8 MiB succeeds with no cap and fails `memory-limit` under a 4 MiB cap,
+/// A call that retains about 8 MiB succeeds with no cap and fails out of memory under a 4 MiB cap,
 /// on the same runner.
 #[test]
 fn a_cap_below_what_the_script_retains_is_memory_limit() {
