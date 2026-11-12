@@ -6666,6 +6666,9 @@ pub(crate) mod store_read_fault_tests;
 mod set_at_if_non_reader_tests;
 
 #[cfg(test)]
+mod component_charge_tests;
+
+#[cfg(test)]
 mod http_world_tests;
 
 #[cfg(test)]
@@ -6850,7 +6853,3 @@ mod tree_deadline_unit_tests {
         assert!(!d.passed(), "no deadline never passes");
     }
 }
-
-// Last, so the production-source scan in `blob_gc_tests` sees every code line above it.
-#[cfg(test)]
-mod component_charge_tests;

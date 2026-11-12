@@ -1,17 +1,23 @@
 //! What one loaded component is charged against `RESTACT_LOADED_COMPONENTS_MAX_BYTES` (ADR-0168).
 use wasmtime::component::Component;
+use std::ops::Range;
+use wasmtime_environ::collections::{TryIndexMap, TryPrimaryMap, TryString, TryVec};
+use wasmtime_environ::prelude::IndexMap;
 use wasmtime_environ::component::{
     CanonicalOptions, CanonicalOptionsDataModel, CompiledComponentInfo, Component as ComponentInfo, ComponentArtifacts,
-    ComponentExtern, ComponentExternData, CoreDef, CoreExport, Export, ExportItem, ExtractCallback, ExtractMemory,
-    ExtractPostReturn, ExtractRealloc, ExtractTable, GlobalInitializer, InstantiateModule, LinearMemoryOptions,
-    Resource, StringEncoding, TypeDef,
+    ComponentExtern, ComponentExternData, CoreDef, CoreExport, DefinedResourceIndex, Export, ExportIndex, ExportItem,
+    ExtractCallback, ExtractMemory, ExtractPostReturn, ExtractRealloc, ExtractTable, GlobalInitializer, ImportIndex,
+    InstantiateModule, LinearMemoryOptions, NameMap, OptionsIndex, Resource, ResourceIndex, RuntimeComponentInstanceIndex,
+    RuntimeImportIndex, StringEncoding, TrampolineIndex, TypeDef, UnsafeIntrinsic,
 };
 use wasmtime_environ::object::elf::FileHeader64;
 use wasmtime_environ::object::read::elf::{FileHeader, SectionHeader};
 use wasmtime_environ::object::Endianness;
 use wasmtime_environ::{
-    CompiledModuleInfo, FunctionName, Initializer, MemoryInitialization, Metadata, Module, ModuleStartup, WasmCompositeInnerType,
-    WasmCompositeType, WasmSubType,
+    Atom, CompiledModuleInfo, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex, EntityIndex, FuncIndex,
+    FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory, MemoryIndex, MemoryInitialization, Metadata,
+    Module, ModuleInternedTypeIndex, ModuleStartup, PassiveElemIndex, PrimaryMap, RuntimeDataIndex, StaticModuleIndex, StringPool, Table,
+    TableIndex, Tag, TagIndex, TypeIndex, WasmCompositeInnerType, WasmCompositeType, WasmRefType, WasmSubType, WasmValType,
 };
 
 /// The charge is a multiple of this, and every charge includes one.
@@ -46,11 +52,11 @@ pub(crate) const C_INITIALIZER: u64 = 256;
 pub(crate) const C_COMPONENT_IMPORT: u64 = 256;
 pub(crate) const C_CANONICAL: u64 = 256;
 pub(crate) const C_ARGUMENT: u64 = 160;
-/// Field 19, a placeholder until fitted; never below 176 B.
+/// Field 19: provisional at 224 B, never below 176 B.
 pub(crate) const C_INTERNED_STRING: u64 = 224;
 
 /// The counted items of a component, read from the compiled form Wasmtime decodes at every load, in field
-/// order 1 to 18. The encoding is a version byte then each field as a little-endian `u64`: 145 bytes.
+/// order 1 to 19. The encoding is a version byte then each field as a little-endian `u64`: 153 bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Census {
     /// 1. Functions of every core module, defined and imported.
@@ -116,8 +122,6 @@ impl Census {
             instantiation_args,
             interned_strings,
         } = self;
-        // Not yet counted or encoded.
-        let _ = interned_strings;
         [
             *functions,
             *core_exports,
@@ -137,10 +141,11 @@ impl Census {
             *component_imports,
             *canonical_entries,
             *instantiation_args,
+            *interned_strings,
         ]
     }
 
-    /// The bytes sealed beside the artifact: a version byte first, then 18 little-endian `u64`s.
+    /// The bytes sealed beside the artifact: a version byte first, then 19 little-endian `u64`s.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ENCODED_LEN);
         out.push(CENSUS_VERSION);
@@ -150,7 +155,7 @@ impl Census {
         out
     }
 
-    /// The inverse of [`encode`](Self::encode); an unknown version, a length other than 145, a trailing byte or a
+    /// The inverse of [`encode`](Self::encode); an unknown version, a length other than 153, a trailing byte or a
     /// buffer over 1 KiB is an error.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_ENCODED_LEN {
@@ -168,7 +173,7 @@ impl Census {
         for (slot, chunk) in f.iter_mut().zip(chunks) {
             *slot = u64::from_le_bytes(*chunk);
         }
-        let [functions, core_exports, core_imports, globals, memories_tables_tags, segments, table_slots, type_entries, modules, core_types, core_valtypes, component_type_bytes, export_items, export_names, initializers, component_imports, canonical_entries, instantiation_args] =
+        let [functions, core_exports, core_imports, globals, memories_tables_tags, segments, table_slots, type_entries, modules, core_types, core_valtypes, component_type_bytes, export_items, export_names, initializers, component_imports, canonical_entries, instantiation_args, interned_strings] =
             f;
         Ok(Census {
             functions,
@@ -189,12 +194,12 @@ impl Census {
             component_imports,
             canonical_entries,
             instantiation_args,
-            interned_strings: 0,
+            interned_strings,
         })
     }
 }
 
-const FIELDS: usize = 18;
+const FIELDS: usize = 19;
 const ENCODED_LEN: usize = 1 + 8 * FIELDS;
 /// The census field of a sealed entry is never longer than this.
 const MAX_ENCODED_LEN: usize = 1024;
@@ -219,20 +224,24 @@ const COEFFICIENTS: [u64; FIELDS] = [
     C_COMPONENT_IMPORT,
     C_CANONICAL,
     C_ARGUMENT,
+    C_INTERNED_STRING,
 ];
 
 fn n(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
-/// Running sums for the census; every addition is checked and an overflow is an error.
-#[derive(Default)]
-struct Tally(Census);
-
 fn add(slot: &mut u64, by: u64) -> Result<(), String> {
     *slot = slot.checked_add(by).ok_or("census count overflows")?;
     Ok(())
 }
+
+/// Holds a value the census reaches but does not count to `Copy`: a type that is `Copy` owns no heap, so a
+/// Wasmtime upgrade that gives one a collection fails the build here (ADR-0168 D1).
+fn leaf<T: Copy>(_: &T) {}
+
+/// The same for a type reached only through a collection the census counts by length.
+fn leaf_type<T: Copy>() {}
 
 /// The census of a serialized artifact: its `.wasmtime.info` section decoded as Wasmtime decodes it at load. A
 /// non-ELF artifact, a missing section, a decode failure or a remainder after the decode is an error.
@@ -267,44 +276,48 @@ pub(crate) fn census_of_info(info: &[u8]) -> Result<Census, String> {
     count(&artifacts)
 }
 
-/// Every field of every structure the load decodes is bound here by name, so a field Wasmtime adds fails the build
-/// until it is classified (ADR-0168 D1).
+/// The structures Wasmtime decodes at load that this census walks (`ComponentArtifacts`, `CompiledComponentInfo`,
+/// `Component`, `CompiledModuleInfo`, `Metadata`, `Module`, `FunctionType`, `FunctionName`) are destructured with no
+/// `..`, so a field an upgrade adds fails the build until it is classified. Each counted collection carries its type,
+/// the enums that hold or select a collection are matched with no `_` arm, and every other value reached is held to
+/// `Copy` by [`leaf`] (ADR-0168 D1).
 fn count(artifacts: &ComponentArtifacts) -> Result<Census, String> {
     let ComponentArtifacts { ty, info, table, types, static_modules, checksum } = artifacts;
     // Fixed per component: the base pays for them.
-    let _ = (ty, checksum);
-    // The compiled-functions table's rows belong to functions, trampolines and types, which are counted below.
+    leaf(ty);
+    let _ = checksum;
+    // The compiled-functions table's rows belong to functions, trampolines and types, counted below.
     let _ = table;
     let CompiledComponentInfo { component } = info;
-    let mut t = Tally::default();
+    let mut c = Census::default();
 
     // Field 12: the component type tables, whose fields are private, by encoded size less the core types' share.
     let all = postcard::experimental::serialized_size(types).map_err(|e| format!("component types: {e}"))?;
     let module_types = types.module_types();
     let core = postcard::experimental::serialized_size(module_types).map_err(|e| format!("core types: {e}"))?;
-    add(&mut t.0.component_type_bytes, n(all.saturating_sub(core)))?;
+    add(&mut c.component_type_bytes, n(all.saturating_sub(core)))?;
     // Fields 10 and 11.
-    add(&mut t.0.core_types, n(module_types.len_types()))?;
+    add(&mut c.core_types, n(module_types.len_types()))?;
     for (_, sub) in module_types.wasm_types() {
-        add(&mut t.0.core_valtypes, valtypes(sub))?;
+        add(&mut c.core_valtypes, valtypes(sub))?;
     }
 
     // Field 9 and everything inside each module.
-    let static_modules: &wasmtime_environ::PrimaryMap<wasmtime_environ::StaticModuleIndex, CompiledModuleInfo> =
-        static_modules;
-    add(&mut t.0.modules, n(static_modules.len()))?;
+    let static_modules: &PrimaryMap<StaticModuleIndex, CompiledModuleInfo> = static_modules;
+    add(&mut c.modules, n(static_modules.len()))?;
     for (_, m) in static_modules.iter() {
-        count_module(&mut t.0, m)?;
+        count_module(&mut c, m)?;
     }
-    count_component(&mut t.0, component)?;
-    Ok(t.0)
+    count_component(&mut c, component)?;
+    Ok(c)
 }
 
 fn valtypes(sub: &WasmSubType) -> u64 {
     let WasmSubType { is_final, supertype, composite_type } = sub;
-    let _ = (is_final, supertype);
+    leaf(is_final);
+    leaf(supertype);
     let WasmCompositeType { inner, shared } = composite_type;
-    let _ = shared;
+    leaf(shared);
     match inner {
         WasmCompositeInnerType::Func(f) => n(f.params().len()) + n(f.results().len()),
         WasmCompositeInnerType::Struct(s) => n(s.fields.len()),
@@ -317,10 +330,18 @@ fn valtypes(sub: &WasmSubType) -> u64 {
 fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
     let CompiledModuleInfo { module, meta, func_names, checksum } = m;
     let Metadata { has_unparsed_debuginfo, code_section_offset, has_wasm_debuginfo, dwarf } = meta;
-    // Fixed per module: field 9 pays for them; the DWARF list is bounded by the section kinds.
-    let _ = (has_unparsed_debuginfo, code_section_offset, has_wasm_debuginfo, dwarf, checksum);
-    // A function's name belongs to the function (field 1).
-    let _: &Vec<FunctionName> = func_names;
+    // Fixed per module, so field 9 pays for them; the DWARF list has one slot per section kind.
+    leaf(has_unparsed_debuginfo);
+    leaf(code_section_offset);
+    leaf(has_wasm_debuginfo);
+    let _ = (dwarf, checksum);
+    // At most one name per function, paid by field 1.
+    let func_names: &Vec<FunctionName> = func_names;
+    for FunctionName { idx, offset, len } in func_names {
+        leaf(idx);
+        leaf(offset);
+        leaf(len);
+    }
     let Module {
         module_index,
         strings,
@@ -347,53 +368,78 @@ fn count_module(c: &mut Census, m: &CompiledModuleInfo) -> Result<(), String> {
         global_initializers,
         tags,
     } = module;
-    // Fixed per module, or owned by a counted item: a string's bytes are in the image and its allocation is in its
-    // owner's coefficient; the counters restate lengths counted below.
-    let _ = (
-        module_index,
-        strings,
-        name,
-        num_imported_funcs,
-        num_imported_tables,
-        num_imported_memories,
-        num_imported_globals,
-        num_imported_tags,
-        needs_gc_heap,
-        num_escaped_funcs,
-        global_initializers,
-    );
+    // Fixed per module, or restating a length counted below.
+    leaf(module_index);
+    leaf::<Option<Atom>>(name);
+    leaf(num_imported_funcs);
+    leaf(num_imported_tables);
+    leaf(num_imported_memories);
+    leaf(num_imported_globals);
+    leaf(num_imported_tags);
+    leaf(needs_gc_heap);
+    leaf(num_escaped_funcs);
+    // One per defined global, paid by field 4.
+    let _: &TryVec<(DefinedGlobalIndex, GlobalConstValue)> = global_initializers;
+    leaf_type::<(DefinedGlobalIndex, GlobalConstValue)>();
     match startup {
         ModuleStartup::None => {}
-        ModuleStartup::Always(ty) | ModuleStartup::IfMemoriesNeedInit(ty) => {
-            let _ = ty;
-        }
+        ModuleStartup::Always(ty) | ModuleStartup::IfMemoriesNeedInit(ty) => leaf::<EngineOrModuleTypeIndex>(ty),
     }
     match memory_initialization {
         MemoryInitialization::Segmented => {}
-        // One entry per memory, owned by it (field 5).
+        // One entry per memory, paid by field 5.
         MemoryInitialization::Static { map } => {
-            let _ = map;
+            let _: &TryPrimaryMap<MemoryIndex, Option<(u64, RuntimeDataIndex)>> = map;
+            leaf_type::<Option<(u64, RuntimeDataIndex)>>();
         }
     }
+
+    // Field 19: the pool's own copy of every distinct string.
+    let strings: &StringPool = strings;
+    add(&mut c.interned_strings, n(strings.len()))?;
+    let functions: &TryPrimaryMap<FuncIndex, FunctionType> = functions;
     add(&mut c.functions, n(functions.len()))?;
+    for FunctionType { signature, func_ref } in functions.values() {
+        leaf(signature);
+        leaf(func_ref);
+    }
+    let exports: &TryIndexMap<Atom, EntityIndex> = exports;
     add(&mut c.core_exports, n(exports.len()))?;
+    leaf_type::<EntityIndex>();
+    let initializers: &TryVec<Initializer> = initializers;
     for init in initializers.iter() {
         match init {
             Initializer::Import { name, field, index } => {
-                let _ = (name, field, index);
+                leaf(name);
+                leaf(field);
+                leaf(index);
                 add(&mut c.core_imports, 1)?;
             }
         }
     }
+    let globals: &TryPrimaryMap<GlobalIndex, Global> = globals;
+    let memories: &TryPrimaryMap<MemoryIndex, Memory> = memories;
+    let tables: &TryPrimaryMap<TableIndex, Table> = tables;
+    let tags: &TryPrimaryMap<TagIndex, Tag> = tags;
+    leaf_type::<(Global, Memory, Table, Tag)>();
     add(&mut c.globals, n(globals.len()))?;
     add(&mut c.memories_tables_tags, n(memories.len()))?;
     add(&mut c.memories_tables_tags, n(tables.len()))?;
     add(&mut c.memories_tables_tags, n(tags.len()))?;
+    let runtime_data: &TryPrimaryMap<RuntimeDataIndex, Range<u32>> = runtime_data;
+    let passive_elements: &TryPrimaryMap<PassiveElemIndex, (WasmRefType, u64)> = passive_elements;
+    leaf_type::<WasmRefType>();
+    for Range { start, end } in runtime_data.values() {
+        leaf(start);
+        leaf(end);
+    }
     add(&mut c.segments, n(runtime_data.len()))?;
     add(&mut c.segments, n(passive_elements.len()))?;
+    let table_initialization: &TryPrimaryMap<DefinedTableIndex, TryVec<FuncIndex>> = table_initialization;
     for (_, slots) in table_initialization.iter() {
         add(&mut c.table_slots, n(slots.len()))?;
     }
+    let types: &TryPrimaryMap<TypeIndex, EngineOrModuleTypeIndex> = types;
     add(&mut c.type_entries, n(types.len()))?;
     Ok(())
 }
@@ -423,24 +469,23 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
         defined_resource_instances,
         options,
     } = component;
-    // Fixed-size counters and arrays, paid by the base, or restating lengths counted in this function.
-    let _ = (
-        num_runtime_instances,
-        num_runtime_component_instances,
-        num_runtime_memories,
-        num_runtime_tables,
-        num_runtime_reallocs,
-        num_runtime_callbacks,
-        num_runtime_post_returns,
-        unsafe_intrinsics,
-        num_lowerings,
-        num_resources,
-        num_future_tables,
-        num_stream_tables,
-        num_error_context_tables,
-    );
+    // Fixed-size counters and arrays, paid by the base.
+    leaf(num_runtime_instances);
+    leaf(num_runtime_component_instances);
+    leaf(num_runtime_memories);
+    leaf(num_runtime_tables);
+    leaf(num_runtime_reallocs);
+    leaf(num_runtime_callbacks);
+    leaf(num_runtime_post_returns);
+    leaf(unsafe_intrinsics);
+    leaf(num_lowerings);
+    leaf(num_resources);
+    leaf(num_future_tables);
+    leaf(num_stream_tables);
+    leaf(num_error_context_tables);
 
     // Field 16.
+    let import_types: &PrimaryMap<ImportIndex, (String, ComponentExtern)> = import_types;
     add(&mut c.component_imports, n(import_types.len()))?;
     for (_, (name, ext)) in import_types.iter() {
         let _: &String = name;
@@ -448,31 +493,40 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
         classify_extern_data(data);
         classify_type_def(ty);
     }
+    let imports: &PrimaryMap<RuntimeImportIndex, (ImportIndex, Vec<String>)> = imports;
     add(&mut c.component_imports, n(imports.len()))?;
-    for (_, (_, path)) in imports.iter() {
+    for (_, (import, path)) in imports.iter() {
+        leaf(import);
+        let path: &Vec<String> = path;
         add(&mut c.component_imports, n(path.len()))?;
     }
 
     // Fields 13 and 14.
+    let export_items: &PrimaryMap<ExportIndex, Export> = export_items;
     add(&mut c.export_items, n(export_items.len()))?;
+    let exports: &NameMap<TryString, (ExportIndex, ComponentExternData)> = exports;
     add(&mut c.export_names, n(exports.raw_iter().count()))?;
     for (_, item) in export_items.iter() {
         match item {
             Export::LiftedFunction { ty, func, options } => {
-                let _ = (ty, options);
+                leaf(ty);
+                leaf(options);
                 classify_core_def(func);
             }
             Export::ModuleStatic { ty, index } => {
-                let _ = (ty, index);
+                leaf(ty);
+                leaf(index);
             }
             Export::ModuleImport { ty, import } => {
-                let _ = (ty, import);
+                leaf(ty);
+                leaf(import);
             }
             Export::Instance { ty, exports } => {
-                let _ = ty;
+                leaf(ty);
+                let exports: &NameMap<TryString, (ExportIndex, ComponentExternData)> = exports;
                 add(&mut c.export_names, n(exports.raw_iter().count()))?;
                 for (_, (idx, data)) in exports.raw_iter() {
-                    let _ = idx;
+                    leaf(idx);
                     classify_extern_data(data);
                 }
             }
@@ -480,7 +534,7 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
         }
     }
     for (_, (idx, data)) in exports.raw_iter() {
-        let _ = idx;
+        leaf(idx);
         classify_extern_data(data);
     }
 
@@ -490,15 +544,19 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
     for init in initializers {
         match init {
             GlobalInitializer::InstantiateModule(inst, instance) => {
-                let _ = instance;
+                leaf(instance);
                 match inst {
                     InstantiateModule::Static(idx, args) => {
-                        let _ = idx;
+                        leaf(idx);
+                        // The exact type is the point: a different container could count differently.
+                        #[allow(clippy::borrowed_box)]
+                        let args: &Box<[CoreDef]> = args;
                         add(&mut c.instantiation_args, n(args.len()))?;
                         args.iter().for_each(classify_core_def);
                     }
                     InstantiateModule::Import(idx, map) => {
-                        let _ = idx;
+                        leaf(idx);
+                        let map: &IndexMap<String, IndexMap<String, CoreDef>> = map;
                         for inner in map.values() {
                             add(&mut c.instantiation_args, n(inner.len()))?;
                             inner.values().for_each(classify_core_def);
@@ -507,30 +565,33 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
                 }
             }
             GlobalInitializer::LowerImport { index, import } => {
-                let _ = (index, import);
+                leaf(index);
+                leaf(import);
             }
             GlobalInitializer::ExtractMemory(ExtractMemory { index, export }) => {
-                let _ = index;
+                leaf(index);
                 classify_core_export(export);
             }
             GlobalInitializer::ExtractRealloc(ExtractRealloc { index, def }) => {
-                let _ = index;
+                leaf(index);
                 classify_core_def(def);
             }
             GlobalInitializer::ExtractCallback(ExtractCallback { index, def }) => {
-                let _ = index;
+                leaf(index);
                 classify_core_def(def);
             }
             GlobalInitializer::ExtractPostReturn(ExtractPostReturn { index, def }) => {
-                let _ = index;
+                leaf(index);
                 classify_core_def(def);
             }
             GlobalInitializer::ExtractTable(ExtractTable { index, export }) => {
-                let _ = index;
+                leaf(index);
                 classify_core_export(export);
             }
             GlobalInitializer::Resource(Resource { index, rep, dtor, instance }) => {
-                let _ = (index, rep, instance);
+                leaf(index);
+                leaf::<WasmValType>(rep);
+                leaf(instance);
                 if let Some(def) = dtor {
                     classify_core_def(def);
                 }
@@ -539,20 +600,31 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
     }
 
     // Field 17.
+    let trampolines: &PrimaryMap<TrampolineIndex, ModuleInternedTypeIndex> = trampolines;
+    let options: &PrimaryMap<OptionsIndex, CanonicalOptions> = options;
+    let imported_resources: &PrimaryMap<ResourceIndex, RuntimeImportIndex> = imported_resources;
+    let defined_resource_instances: &PrimaryMap<DefinedResourceIndex, RuntimeComponentInstanceIndex> =
+        defined_resource_instances;
+    leaf_type::<(ModuleInternedTypeIndex, RuntimeImportIndex, RuntimeComponentInstanceIndex)>();
     add(&mut c.canonical_entries, n(trampolines.len()))?;
     add(&mut c.canonical_entries, n(options.len()))?;
     add(&mut c.canonical_entries, n(imported_resources.len()))?;
     add(&mut c.canonical_entries, n(defined_resource_instances.len()))?;
     for (_, o) in options.iter() {
         let CanonicalOptions { instance, string_encoding, callback, post_return, async_, core_type, data_model } = o;
-        let _ = (instance, callback, post_return, async_, core_type);
+        leaf(instance);
+        leaf(callback);
+        leaf(post_return);
+        leaf(async_);
+        leaf(core_type);
         match string_encoding {
             StringEncoding::Utf8 | StringEncoding::Utf16 | StringEncoding::CompactUtf16 => {}
         }
         match data_model {
             CanonicalOptionsDataModel::Gc {} => {}
             CanonicalOptionsDataModel::LinearMemory(LinearMemoryOptions { memory, realloc }) => {
-                let _ = (memory, realloc);
+                leaf(memory);
+                leaf(realloc);
             }
         }
     }
@@ -564,25 +636,17 @@ fn count_component(c: &mut Census, component: &ComponentInfo) -> Result<(), Stri
 fn classify_core_def(def: &CoreDef) {
     match def {
         CoreDef::Export(e) => classify_core_export(e),
-        CoreDef::InstanceFlags(i) => {
-            let _ = i;
-        }
-        CoreDef::Trampoline(t) => {
-            let _ = t;
-        }
-        CoreDef::UnsafeIntrinsic(u) => {
-            let _ = u;
-        }
+        CoreDef::InstanceFlags(i) => leaf(i),
+        CoreDef::Trampoline(t) => leaf(t),
+        CoreDef::UnsafeIntrinsic(u) => leaf::<UnsafeIntrinsic>(u),
     }
 }
 
-fn classify_core_export<T>(e: &CoreExport<T>) {
+fn classify_core_export<T: Copy>(e: &CoreExport<T>) {
     let CoreExport { instance, item } = e;
-    let _ = instance;
+    leaf(instance);
     match item {
-        ExportItem::Index(i) => {
-            let _ = i;
-        }
+        ExportItem::Index(i) => leaf(i),
         ExportItem::Name(s) => {
             let _: &String = s;
         }
@@ -596,27 +660,13 @@ fn classify_extern_data(d: &ComponentExternData) {
 
 fn classify_type_def(t: &TypeDef) {
     match t {
-        TypeDef::Component(i) => {
-            let _ = i;
-        }
-        TypeDef::ComponentInstance(i) => {
-            let _ = i;
-        }
-        TypeDef::ComponentFunc(i) => {
-            let _ = i;
-        }
-        TypeDef::Interface(i) => {
-            let _ = i;
-        }
-        TypeDef::Module(i) => {
-            let _ = i;
-        }
-        TypeDef::CoreFunc(i) => {
-            let _ = i;
-        }
-        TypeDef::Resource(i) => {
-            let _ = i;
-        }
+        TypeDef::Component(i) => leaf(i),
+        TypeDef::ComponentInstance(i) => leaf(i),
+        TypeDef::ComponentFunc(i) => leaf(i),
+        TypeDef::Interface(i) => leaf(i),
+        TypeDef::Module(i) => leaf(i),
+        TypeDef::CoreFunc(i) => leaf(i),
+        TypeDef::Resource(i) => leaf(i),
     }
 }
 
@@ -656,11 +706,10 @@ pub(crate) fn default_bound() -> u64 {
 
 /// The bound from the environment; `Err` names [`VARIABLE`] and is a boot refusal.
 pub(crate) fn resolve(lookup: impl Fn(&str) -> Option<String>) -> Result<u64, String> {
-    let Some(v) = lookup(VARIABLE) else { return Ok(default_bound()) };
     let floor = floor();
-    match v.trim().parse::<u64>() {
-        Ok(bound) if bound >= floor => Ok(bound),
-        Ok(_) => Err(format!("{VARIABLE}={v:?} is below the floor of {floor} bytes (128 MiB)")),
-        Err(_) => Err(format!("{VARIABLE}={v:?} is not a whole number of bytes (at least {floor})")),
+    let bound = crate::boot::parse_u64_strict(VARIABLE, lookup(VARIABLE).as_deref(), default_bound())?;
+    if bound < floor {
+        return Err(format!("{VARIABLE}={bound} is below the floor of {floor} bytes ({} MiB)", floor >> 20));
     }
+    Ok(bound)
 }

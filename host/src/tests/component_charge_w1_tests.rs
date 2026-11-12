@@ -264,10 +264,12 @@ fn hostile_shapes() -> Vec<Shape> {
     v.push(shape("tables-100", core_module_component(&tables)));
 
     // Imports satisfied inside the component: module B imports what module A exports.
-    let a_exports = funcs(n, true);
-    let b_imports: String = (0..n).map(|i| format!(r#"(import "a" "f{i}" (func))"#)).collect();
+    // Each import interns two strings (field 19), so full size takes fewer than `n` to stay under the ceiling.
+    let imports_n = if full { 55_000 } else { n };
+    let a_exports = funcs(imports_n, true);
+    let b_imports: String = (0..imports_n).map(|i| format!(r#"(import "a" "f{i}" (func))"#)).collect();
     v.push(shape(
-        format!("imports-{n}"),
+        format!("imports-{imports_n}"),
         format!(
             "(component (core module $a {a_exports}) (core module $b {b_imports}) (core instance $ia (instantiate $a)) (core instance (instantiate $b (with \"a\" (instance $ia)))))"
         ),
