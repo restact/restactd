@@ -693,6 +693,19 @@ pub(crate) async fn serve(
             tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_BODY_BYTES is off; buffered request bodies are bounded only by RESTACT_MAX_INFLIGHT and RESTACT_REQUEST_TIMEOUT_MS, and by nothing when either is 0");
         }
     }
+    let response_budget = response_budget::from_env().map_err(boot_fatal)?;
+    match &response_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: {} bytes", b.cap_bytes());
+            if max_inflight == 0 || request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT=0 or RESTACT_REQUEST_TIMEOUT_MS=0 leaves the wait unbounded; an unsafe request whose response does not fit waits without a bound");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_RESPONSE_BYTES is off; response bodies held for slow readers are bounded only by RESTACT_MAX_CONNECTIONS times the largest response");
+        }
+    }
     let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
@@ -704,6 +717,7 @@ pub(crate) async fn serve(
     };
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
     let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
+    let probe_send_buffer = conn_limits.send_buffer;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -778,6 +792,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         principal_inflight: Arc::new(principal_inflight),
         body_budget,
+        response_budget,
         ready_ping: Default::default(),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
@@ -1077,7 +1092,7 @@ pub(crate) async fn serve(
         (Some(l), Some(app)) => Some(listen::serve_with_limits(
             l,
             app,
-            listen::probe_limits(),
+            listen::probe_limits(probe_send_buffer),
             Arc::new(listen::ConnStats::default()),
             listen::when_stopped(stop_tx.subscribe()),
         )),
@@ -1126,6 +1141,9 @@ async fn shutdown_signal() {
         "shutdown signal received; draining in-flight requests"
     );
 }
+
+#[cfg(test)]
+pub(crate) use super::listen::apply_send_buffer;
 
 /// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
 fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {

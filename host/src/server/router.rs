@@ -357,6 +357,8 @@ pub(crate) fn build_router_rooted(
     router
         // ADR-0165 D8: innermost, so the guards below refuse first without touching the budget.
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::body_budget::layer))
+        // ADR-0169 D2: directly outside it, so the request charge is back before a response waits for room.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::response_budget::layer))
         // #863: innermost of the transport guards, so they keep precedence; refused before auth.
         .layer(axum::middleware::from_fn(nul_path_guard))
         // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
