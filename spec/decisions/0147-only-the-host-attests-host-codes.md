@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0147 — Only the host attests host codes
 
-Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `invalid-verb-response` and `signature-invalid` join the codes a guest cannot raise.
+Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): `invalid-verb-response` and `signature-invalid` join the codes a guest cannot raise. The script runners mint `invalid-verb-response` for a `handle` return that breaks ADR-0161 D16 and honour it as one of their own codes.
 
 Accepted 2026-11-05 by Chris Byrd on restactd#975, from that review's finding F1. Generalises the
 `delegation-bound`, `verb-unlinkable` and `verb-not-deployed` gates ([ADR-0138](0138-verb-not-deployed-error.md))
@@ -35,9 +35,10 @@ answer a caller as if the host had refused the request.
   the host's recorded detail. The check runs at each frame's boundary and at the root, so a callee's
   forgery never reaches its caller.
 - The JS and Python runners honour a hand-built tag for the codes they mint themselves
-  (`cpu-budget`, `memory-limit`, `internal`) only when they raised that exact
-  message, and answer a forged one `invalid-input` naming it; a runner-raised code from a script
-  frame is recorded as the host's.
+  (`cpu-budget`, `memory-limit`, `internal` and `invalid-verb-response`, which a runner mints when a
+  script's `handle` return breaks ADR-0161 D16) only when they raised that exact message,
+  and answer a forged one `invalid-input` naming it; a runner-raised code from a script frame is
+  recorded as the host's.
 - Under process isolation the worker runs the same gate, and the parent takes the status from the
   table for the reply's code, never from the wire's status number.
 - The reserved codes are one table, `CODES` in `http_util.rs`: `(code, status, guest-raisable)`. It

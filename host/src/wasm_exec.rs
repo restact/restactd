@@ -97,7 +97,7 @@ pub type NativeHandler = std::sync::Arc<
 >;
 
 use frame::{
-    frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
+    frame, looks_like_component, run_mode, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
 };
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
@@ -3689,9 +3689,11 @@ impl rest_act::plugin::request::Host for HostState {
             end -= 1;
         }
         let shown = &name[..end];
+        let call = self.http.as_ref().map_or(crate::http_verb::frame::Spelling::Component, |h| h.spelling())
+            .call(crate::http_verb::frame::HttpCall::RequestHeader);
         Err(ie(
             "invalid-input",
-            format!("request.header('{shown}') is available only to a verb that declares the header in request_headers"),
+            format!("{call}('{shown}') is available only to a verb that declares the header in request_headers"),
         ))
     }
 }
@@ -3714,6 +3716,16 @@ impl rest_act::plugin::response::Host for HostState {
     }
     fn set_content_type(&mut self, value: String) -> std::result::Result<(), InvocationError> {
         self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d))
+    }
+}
+
+/// The spelling a verb's setter and `request.header` details use: its source language's, else the component's.
+fn spelling_for(dv: &DeployedVerb) -> crate::http_verb::frame::Spelling {
+    use crate::http_verb::frame::Spelling;
+    match (&dv.source_sha256, crate::telemetry::facade::verb_tier(&dv.source_media_type)) {
+        (None, _) | (_, "wasm") => Spelling::Component,
+        (_, "py") => Spelling::Python,
+        _ => Spelling::JavaScript,
     }
 }
 
@@ -3950,6 +3962,15 @@ fn gate_guest_codes(
             })
         }
         other => other,
+    }
+}
+
+/// Record a runner-minted code from a script frame, so the gate keeps it instead of calling it a forgery.
+fn record_runner_refusal(r: &std::result::Result<Vec<u8>, InvokeError>, refusal: &DelegationRefusal) {
+    if let Err(InvokeError::Guest { code, message }) = r {
+        if frame::RUNNER_CODES.contains(&code.as_str()) {
+            refusal.lock_safe().record(code, message);
+        }
     }
 }
 
@@ -4560,7 +4581,8 @@ fn invoke_core_resolved(
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
     }
-    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)));
+    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
+    .with_spelling(spelling_for(&dv));
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -4695,7 +4717,7 @@ fn invoke_core_resolved(
     // so a missing-source blob is a clean early return.
     let input = match &dv.source_sha256 {
         None => input,
-        Some(src) => frame(FRAME_RUN, ctx.source_bytes(src)?.as_slice(), &input),
+        Some(src) => frame(run_mode(&dv), ctx.source_bytes(src)?.as_slice(), &input),
     };
 
     // Cycle + depth checks against the shared call stack.
@@ -4864,11 +4886,7 @@ fn invoke_core_resolved(
             // The script runners mint these themselves and refuse a script's forgery of them, so
             // from a script frame they are the host's.
             if dv.source_sha256.is_some() {
-                if let Err(InvokeError::Guest { code, message }) = &r {
-                    if frame::RUNNER_CODES.contains(&code.as_str()) {
-                        delegation_refusal.lock_safe().record(code, message);
-                    }
-                }
+                record_runner_refusal(&r, delegation_refusal);
             }
             // Refund this frame's unburned fuel to the shared pool. Combined with the
             // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
@@ -6912,6 +6930,9 @@ pub(crate) mod http_commit_tests;
 mod http_edge_tests;
 
 #[cfg(test)]
+mod http_mcp_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 
@@ -7048,6 +7069,24 @@ mod frame_boundary_tests {
         let t = tree.lock_safe();
         assert_eq!(t.attested_detail("precondition-failed", "x").as_deref(), Some("stale"));
         assert!(t.attested_detail("quota", "x").is_none());
+    }
+
+    /// A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
+    /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
+    /// the call site, pinned by the Wasm leg of `attested-codes-test.sh`.
+    #[test]
+    fn a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not() {
+        for code in ["cpu-budget", "invalid-verb-response"] {
+            let guest = || Err(InvokeError::Guest { code: code.to_string(), message: "m".into() });
+            let refusal = Arc::new(Mutex::new(TreeRefusals::default()));
+            record_runner_refusal(&guest(), &refusal);
+            let out = gate_guest_codes(guest(), &refusal);
+            assert_eq!(code_of(&out.expect_err("err")), code, "{code}: a runner-minted code keeps its code");
+
+            let bare = Arc::new(Mutex::new(TreeRefusals::default()));
+            let out = gate_guest_codes(guest(), &bare);
+            assert_eq!(code_of(&out.expect_err("err")), "invalid-input", "{code}: unrecorded is a forgery");
+        }
     }
 
     #[test]

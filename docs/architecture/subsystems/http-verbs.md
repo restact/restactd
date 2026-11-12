@@ -205,6 +205,10 @@ plain path unchanged. `Prefer: respond-async` is ignored for an HTTP verb. The r
 carries the operator's listed redirect origins, which `frame_rules` hands every frame's `Location`
 check.
 
+The `/mcp` facet's `invoke_verb` is the second caller: it passes no request header fields, and
+`http_verb_response` marks the response `HttpVerbResponse` (crate-private) so `mcp_facet.rs` answers it
+with the draft's envelope; refusals are unmarked.
+
 `http_verb_response` builds the response from the `HttpOutcome`: the verb's status, body and
 `Location`, `Content-Language` and `Content-Disposition`, under the host's marking. A function answers
 `Cache-Control: private, no-cache` plus the verb's `no-store` or `must-revalidate`, and `Vary:

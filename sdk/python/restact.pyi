@@ -1,7 +1,7 @@
 """Types for the names the REST:ACT Python runner provides to a verb script.
 
 The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
-`log`, `compose`, `publish`, `obj`, `llm` and `caller` directly. This stub exists so an editor knows them.
+`log`, `compose`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
 Property values and verb input are strings. Convert numbers and structures with `str()` and
@@ -15,6 +15,15 @@ Most calls take positional arguments only: the runner ignores keyword arguments 
 
 The script defines the entry point itself: `def invoke(input): ...`, returning a string, bytes,
 None, or a value that is sent as JSON.
+
+A verb deployed with `http=true` may define `def handle(input): ...` instead, and the runner calls
+it in place of `invoke`. `handle` returns a dict whose keys are only `status` (an int), `headers`
+(a dict of str to str) and `body` (what `invoke` may return), or None, which counts as `{}`. Any
+other key, such as `status_code`, or any other return type is a 500 `invalid-verb-response`. Header
+names match case-insensitively, and `content-type` sets the content type. A member left out, or None, keeps
+what earlier `response` calls set; a member returned replaces it. A refusal by one of those calls
+is final, even when the script catches it. A verb not deployed with `http=true` never has `handle`
+called, so an existing function of that name keeps working.
 """
 
 from typing import Literal, NamedTuple, NotRequired, Optional, TypedDict, Union
@@ -219,6 +228,37 @@ class Llm:
         "user" or "assistant" is refused. Raises if the call is refused."""
         ...
 
+class Request:
+    """The request that started this run (ADR-0161)."""
+
+    def method(self, /) -> str:
+        """The HTTP method. A call that did not come from an HTTP request reports a synthetic one."""
+        ...
+
+    def header(self, name: str, /) -> Optional[str]:
+        """A request header the verb declared in `request_headers`, matched case-insensitively, or None
+        when the request lacks it. An undeclared name, or any call in a verb not deployed with
+        `http=true`, raises."""
+        ...
+
+class Response:
+    """The verb's own HTTP response. Only a verb deployed with `http=true` may use it; the host
+    refuses a status, header or content type the verb may not answer, and a refusal is final."""
+
+    def set_status(self, status: int, /) -> None:
+        """Set the response status."""
+        ...
+
+    def set_header(self, name: str, value: str, /) -> None:
+        """Set a response header field from the allowed set."""
+        ...
+
+    def set_content_type(self, value: str, /) -> None:
+        """Set the response content type, which must be one the verb declared."""
+        ...
+
 obj: Obj
 llm: Llm
 caller: Caller
+request: Request
+response: Response

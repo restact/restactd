@@ -615,6 +615,32 @@ async fn a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record() {
     }
 }
 
+/// An HTTP script verb that returns from `invoke` answers through the runner whatever mode the
+/// host frames the call in. It fails if the host sends a mode a runner does not know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_http_verb_that_returns_a_string_still_answers_200_through_the_runner() {
+    let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
+    let py = runner_path(PY_RUNNER_REL, "RESTACT_REQUIRE_PY");
+    for be in backends() {
+        let st = open_scripts(be.store.clone(), true, &js, py.as_deref());
+        let tok = token("alice");
+        let ns = uniq("t12z").replace('-', "");
+        let mut cases = vec![("js", "text/javascript", "function invoke(i){ return 'A'; }")];
+        if py.is_some() {
+            cases.push(("py", "text/x-python", "def invoke(i):\n    return 'A'\n"));
+        }
+        for (tag, lang, src) in cases {
+            let route = format!("{ns}:{tag}");
+            let r = deploy_src(&st, &tok, &format!("verb={route}&kind=function&lang={lang}&http=true"), lang, src).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{}] {tag} setup: {}", be.name, r.text);
+            assert_eq!(requires_of(&st, &route), [HTTP_TOKEN], "[{}] {tag}: control, the verb is an HTTP verb", be.name);
+            let r = send(&st, "GET", &format!("/v1/{route}"), &tok, "application/json", Vec::new(), &[]).await;
+            assert_eq!(r.status, StatusCode::OK, "[{}] {tag}: {}", be.name, r.text);
+            assert_eq!(r.text.trim_matches('"'), "A", "[{}] {tag}", be.name);
+        }
+    }
+}
+
 // ---- boot lines ---------------------------------------------------------------------------------
 
 /// What `f` logged, as (level, message) pairs.

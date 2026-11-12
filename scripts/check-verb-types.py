@@ -25,7 +25,7 @@ import os
 import re
 import sys
 
-NAMESPACES = ("obj", "caller", "llm", "console")  # globals that are objects, not functions
+NAMESPACES = ("obj", "caller", "llm", "request", "response", "console")  # globals that are objects, not functions
 JS_RECEIVERS = {"g": "", "obj": "obj", "caller": "caller", "llm_obj": "llm", "console": "console"}
 JS_ENTRY = {"invoke"}  # the entry point the author defines
 TYPING_MODULES = {"typing", "typing_extensions", "__future__"}
