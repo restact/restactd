@@ -1323,6 +1323,8 @@ async fn t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_
     until("the policy write waits in the scheduler", Duration::from_secs(4), || r.sched.waiting() == 1).await;
     fs.hide_blob(&crate::store::sha256_hex(&wat_unique(296)));
     r.st.exec.replace_code(&verb, &wat_unique(297), None, None, None).expect("verb exists").expect("the direct replace");
+    // The new code is unreadable too, so only the planned-sha comparison tells this race from stored-code loss.
+    fs.hide_blob(&crate::store::sha256_hex(&wat_unique(297)));
     drop(held);
     let reply = pending.await.unwrap();
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "a changed record is a race, not stored-code loss: {}", reply.text);
@@ -1345,6 +1347,22 @@ async fn t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_
     assert!(reply.headers.contains_key(header::RETRY_AFTER), "a retryable fault carries Retry-After");
     assert_eq!(r.sched.running(), 0, "nothing is left running");
     fs.heal();
+}
+
+/// Bytes that fail content-address verification are bytes gone (ADR-0089 D7): the 409, with no retry invited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged_record_is_409() {
+    let (r, fs) = fault_rig(RigOpts { exe: probe_exe, cache: false, ..RigOpts::default() });
+    let verb = vname();
+    let first = deploy_at(&r.st, "alice", &verb, &wat_unique(299), Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    fs.corrupt_get_blob(&crate::store::sha256_hex(&wat_unique(299)));
+    for attempt in 1..=2 {
+        let reply = write(&r.st, "alice", Write::Policy, &verb, 0, 0, Some(Duration::from_secs(60))).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "attempt {attempt}: corrupt bytes are gone: {}", reply.text);
+        assert!(!reply.headers.contains_key(header::RETRY_AFTER), "attempt {attempt}: a 409 does not invite a retry");
+    }
+    assert_eq!(r.sched.running(), 0, "nothing is left running");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
