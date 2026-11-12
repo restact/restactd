@@ -165,6 +165,9 @@ impl WasmtimeExecutor {
         // own default, so both are pinned.
         config.wasm_gc(false);
         config.wasm_function_references(false);
+        // externref is a GC type reference types alone leave on: a component using it gets a GC
+        // store at instantiation (a second pool memory slot).
+        config.gc_support(false);
         config.wasm_exceptions(false);
         // Wasmtime 49 turned wide-arithmetic on by default; same rule.
         config.wasm_wide_arithmetic(false);
