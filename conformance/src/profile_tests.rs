@@ -811,3 +811,24 @@ fn only_restactd_rows_are_exempt_from_the_heading_rule() {
         assert!(heads.contains(&r.section), "{} / {:?} needs an exact heading of {}", r.id, r.section, r.doc.slug());
     }
 }
+
+/// A function's input travels in `?input=`: the draft allows `GET` content only as a MAY, so a
+/// core check that sent it there would fail a compliant server that refuses it.
+#[test]
+fn core_checks_send_no_content_on_a_get() {
+    let src = runner_source();
+    let mut offenders = Vec::new();
+    for seg in src.split("r.run(\"CORE/").skip(1) {
+        let (id, rest) = seg.split_once('"').unwrap_or((seg, ""));
+        // The next registration ends this check's body.
+        let body = ["r.run(", "r.run_cond(", "r.skip("].iter().filter_map(|m| rest.find(m)).min().map_or(rest, |e| &rest[..e]);
+        // CORE/QINPUT-02 sends both on purpose: the refusal is what it asserts.
+        if id == "QINPUT-02" {
+            continue;
+        }
+        for line in body.lines().filter(|l| l.contains("send(\"GET\"") && l.contains("Some(")) {
+            offenders.push(format!("CORE/{id}: {}", line.trim()));
+        }
+    }
+    assert!(offenders.is_empty(), "core checks with GET content: {offenders:#?}");
+}

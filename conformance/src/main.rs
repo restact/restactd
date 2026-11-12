@@ -246,6 +246,19 @@ fn truncate(s: &str) -> String {
 /// Load a wasm fixture. A variable that is unset or names an unreadable file makes the checks
 /// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
 /// tier can still be judged on the rest of the suite.
+/// `path` with a function's input in `?input=`, percent-encoded; `GET` content is only a MAY.
+fn qin(path: &str, input: &str) -> String {
+    let mut out = format!("{path}?input=");
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn fixture(var: &str) -> Result<Vec<u8>, String> {
     match fix_path(var) {
         Some(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={} is unreadable ({e})", p.display())),
@@ -1250,14 +1263,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
-        let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/METH-02", Must, |c| {
         status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405)
     });
     r.run("CORE/METH-03", Must, |c| {
-        status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
+        status(&c.send("GET", "/v1/conf:run", &[], None)?, 405)
     });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
@@ -1304,7 +1317,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         status(&dep, 201)?;
         // Deployed: the runtime MUST refuse when the function composes the action.
-        let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
+        let r = c.send("GET", &qin("/v1/conf:fnpure", "call conf:other echo z"), &[], None)?;
         status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
     });
     // Function purity, the OTHER half. METH-05 above pins only the composition edge
@@ -1358,12 +1371,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 201,
             )?;
             // Bound-object write.
-            let bound = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"own"))?;
+            let bound = c.send("GET", &qin("/v1/confpure:fnwrite", "own"), &[], None)?;
             status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden-side-effect"))?;
             let after = c.send("GET", "/v1/confpure", &[], None)?;
             status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))?;
             // Foreign-object write.
-            let fgn = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"at"))?;
+            let fgn = c.send("GET", &qin("/v1/confpure:fnwrite", "at"), &[], None)?;
             status(&fgn, 403).and_then(|_| contains(&fgn.body, "forbidden-side-effect"))?;
             let after_fgn = c.send("GET", "/v1/confpurefgn", &[], None)?;
             status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
@@ -3400,7 +3413,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/RES-02", Must, |c| {
         // `conf/{id}:item` matches any concrete entity id.
-        let r = c.send("GET", "/v1/conf/42:item", &[], Some(b"one two"))?;
+        let r = c.send("GET", &qin("/v1/conf/42:item", "one two"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if ROOT_DEPLOY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3421,7 +3434,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let left_wins = |c: &Client, name: &str, when: &str| -> Result<(), String> {
             for i in 0..3 {
                 let body = format!("echo LEFT{i}");
-                let r = c.send("GET", &format!("/v1/conf/1/p:{name}"), &[], Some(body.as_bytes()))?;
+                let r = c.send("GET", &qin(&format!("/v1/conf/1/p:{name}"), &body), &[], None)?;
                 status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
                 contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
             }
@@ -3442,7 +3455,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             left_wins(c, name, &format!("(after redeploying {route_q})"))?;
         }
         // Each pattern still answers where only it matches.
-        let r = c.send("GET", "/v1/conf/2/p:crossa", &[], Some(b"one two three"))?;
+        let r = c.send("GET", &qin("/v1/conf/2/p:crossa", "one two three"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/RES-04", Must, |c| {
@@ -3456,12 +3469,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // (word-count would instead return a digit count).
         for i in 0..6 {
             let body = format!("echo OVR{i}");
-            let r = c.send("GET", "/v1/conf/7:item", &[], Some(body.as_bytes()))?;
+            let r = c.send("GET", &qin("/v1/conf/7:item", &body), &[], None)?;
             status(&r, 200)?;
             contains(&r.body, &format!("OVR{i}"))?;
         }
         // A non-overridden id still resolves the wildcard (word-count of 3 → "3").
-        let w = c.send("GET", "/v1/conf/8:item", &[], Some(b"one two three"))?;
+        let w = c.send("GET", &qin("/v1/conf/8:item", "one two three"), &[], None)?;
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
