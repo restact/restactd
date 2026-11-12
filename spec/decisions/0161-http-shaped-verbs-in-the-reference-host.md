@@ -324,8 +324,8 @@ Several of the draft's rules meet the engine as it stands:
     the deny without another edit; and the connection-specific fields. A credential a proxy injects
     under another name stays out of reach unless the operator adds that name to the ceiling.
   - **At deployment.** A declared name outside the ceiling or on the deny is refused
-    `400 invalid-input` naming `request_headers`, and the detail adds "see
-    `service.httpVerbs.requestHeaders` in discovery".
+    `400 invalid-input` naming `request_headers` and the refused name as outside the server's
+    request-header allowlist; `service.httpVerbs.requestHeaders` lists the ceiling. *(Amended 2026-11-12.)*
   - **Extraction.** On the raw `HeaderMap`, after the record resolves and before the verb runs: a
     declared name outside the ceiling or on the deny gives `501`, its detail naming the field and
     `RESTACT_VERB_HTTP_REQUEST_HEADERS` (except for a denied field); a value with a byte other than
