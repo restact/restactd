@@ -18,9 +18,9 @@ fn runner(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
 }
 
-/// A header-valid frame whose mode byte is neither run (0x01) nor validate (0x02).
+/// A header-valid frame whose mode byte no mode uses: run is 0x01, validate 0x02, an HTTP verb's run 0x03.
 fn unknown_mode() -> Vec<u8> {
-    frame(0x7f, b"def invoke(i): return 1\n", b"")
+    frame(0x04, b"def invoke(i): return 1\n", b"")
 }
 
 /// The script length claims more bytes than the payload holds.

@@ -61,6 +61,59 @@ fn the_first_refusal_is_kept_and_a_later_one_does_not_replace_it() {
     assert_eq!(f.refusal(), Some("response.setHeader('x-foo'): a verb may set only content-disposition"));
 }
 
+// ---- the spelling a setter's refusal uses (M-8) ----
+
+/// A refusal names the call as the caller spelled it: kebab-case in a component's WIT, camelCase in
+/// JavaScript, snake_case in Python. `request.header` reads the same in all three.
+fn spellings() -> [(Spelling, [&'static str; 4]); 3] {
+    [
+        (Spelling::Component, ["response.set-status", "response.set-header", "response.set-content-type", "request.header"]),
+        (Spelling::JavaScript, ["response.setStatus", "response.setHeader", "response.setContentType", "request.header"]),
+        (Spelling::Python, ["response.set_status", "response.set_header", "response.set_content_type", "request.header"]),
+    ]
+}
+
+#[test]
+fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
+    for (sp, [status, header, ctype, req]) in spellings() {
+        assert_eq!(sp.call(HttpCall::SetStatus), status, "{sp:?}");
+        assert_eq!(sp.call(HttpCall::SetHeader), header, "{sp:?}");
+        assert_eq!(sp.call(HttpCall::SetContentType), ctype, "{sp:?}");
+        assert_eq!(sp.call(HttpCall::RequestHeader), req, "{sp:?}");
+    }
+}
+
+/// The frame's own refusal detail carries the spelling, for a verb with no `http=true` and for one
+/// whose call is refused by the rules. Each detail names its own spelling and not another's.
+#[test]
+fn a_setter_refusal_detail_names_the_callers_spelling() {
+    use crate::http_verb::response::RedirectGrant;
+    let rules = || FrameRules { kind: VerbKind::Action, accessor: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new() };
+    for (sp, [status, header, ctype, _]) in spellings() {
+        let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[..3].to_vec()).collect();
+
+        // No declaration: every setter is refused naming the declaration it needs.
+        let mut f = HttpFrame::synthetic(VerbKind::Action, None).with_spelling(sp);
+        for (call, want) in [(f.call_set_status(201), status), (f.call_set_header("content-language", "en"), header), (f.call_set_content_type("text/csv"), ctype)] {
+            let d = call.expect_err("a plain verb's setter is refused");
+            assert!(d.contains(want) && d.contains("http=true"), "{sp:?}: {d}");
+            for o in &others {
+                assert!(!d.contains(o), "{sp:?}: {d} must not use {o}");
+            }
+        }
+
+        // Declared, but the value is outside the rules.
+        let mut f = HttpFrame::synthetic(VerbKind::Action, None).with_rules(Some(rules())).with_spelling(sp);
+        let d = f.call_set_status(99).expect_err("99 is outside the table");
+        assert!(d.contains(status) && d.contains("99"), "{sp:?}: {d}");
+        let d = f.call_set_header("x-foo", "1").expect_err("x-foo is not settable");
+        assert!(d.contains(header) && d.contains("x-foo"), "{sp:?}: {d}");
+        assert!(f.refusal().is_some_and(|r| r.contains(status)), "{sp:?}: the sticky detail is the first call's, spelled the same");
+        let d = HttpFrame::synthetic(VerbKind::Action, None).with_rules(Some(rules())).with_spelling(sp).call_set_content_type("text/x-undeclared").expect_err("undeclared type");
+        assert!(d.contains(ctype), "{sp:?}: {d}");
+    }
+}
+
 fn code_and_detail(r: Result<Vec<u8>, InvokeError>) -> (String, String) {
     match r.expect_err("an error outcome") {
         InvokeError::Refused { code, detail } => (code, detail),

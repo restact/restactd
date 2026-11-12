@@ -148,7 +148,7 @@ fn run(bytes: &[u8], fuel: u64) -> std::result::Result<Vec<u8>, InvokeError> {
 fn a_refused_setter_is_sticky_even_when_the_verb_swallows_it() {
     let (status, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then(""), 1_000_000).expect_err("sticky refusal"));
     assert_eq!((status.as_u16(), code.as_str()), (500, "invalid-verb-response"), "{detail}");
-    assert!(detail.contains("response.setStatus") && detail.contains("http=true"), "{detail}");
+    assert!(detail.contains("response.set-status") && detail.contains("http=true"), "{detail}");
 }
 
 /// The sticky refusal also replaces a guest's own error return (tag 1 at the result area).
