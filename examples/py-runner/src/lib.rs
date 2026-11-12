@@ -54,11 +54,11 @@ mod bindings;
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::{log, LogLevel};
 #[cfg(not(test))]
-use bindings::rest_act::plugin::{compose, event, identity, llm, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
 use test_host::host::{log, LogLevel};
 #[cfg(test)]
-use test_host::{compose, event, identity, llm, object};
+use test_host::{compose, event, identity, llm, object, request, response};
 #[cfg(test)]
 mod test_host;
 use bindings::{Guest, InvocationError, Payload};
@@ -491,12 +491,16 @@ const USAGE_CLASS: u128 = 6;
 const QUERY_PAGE_CLASS: u128 = 7;
 const QUERY_ROW_CLASS: u128 = 8;
 const QUERY_CURSOR_CLASS: u128 = 9;
+const REQUEST_CLASS: u128 = 10;
+const RESPONSE_CLASS: u128 = 11;
 const OBJ_INSTANCE: u128 = 0x11;
 const CALLER_INSTANCE: u128 = 0x12;
 const SHAPE_INSTANCE: u128 = 0x13;
 const LLM_INSTANCE: u128 = 0x14;
 const COMPLETION_INSTANCE: u128 = 0x15;
 const USAGE_INSTANCE: u128 = 0x16;
+const REQUEST_INSTANCE: u128 = 0x17;
+const RESPONSE_INSTANCE: u128 = 0x18;
 
 fn host_class(name: &str, id: u128) -> MontyObject {
     MontyObject::class_type(name, MontyUuid::from_u128(id), true, true, [])
@@ -522,6 +526,16 @@ fn caller_dataclass() -> MontyObject {
 /// method-call `FunctionCall` (ADR-0095 D3).
 fn llm_dataclass() -> MontyObject {
     MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
+}
+
+/// `request` resolves to this host class instance (ADR-0161 D6): `.method()` and `.header(name)`.
+fn request_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Request", REQUEST_CLASS), MontyUuid::from_u128(REQUEST_INSTANCE), [])
+}
+
+/// `response` resolves to this host class instance (ADR-0161 D6): the three setters.
+fn response_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Response", RESPONSE_CLASS), MontyUuid::from_u128(RESPONSE_INSTANCE), [])
 }
 
 fn int_of(v: u64) -> MontyObject {
@@ -979,6 +993,16 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
         "invoker" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
         "actor" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        // request.method() / request.header(name) and response.set_status / set_header /
+        // set_content_type (ADR-0161 D6): the host validates each call.
+        "method" if on(REQUEST_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::string(request::method()))),
+        "header" if on(REQUEST_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| match request::header(&n) {
+            Ok(v) => ret(opt_string_to_obj(v)),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        }),
+        "set_status" if on(RESPONSE_INSTANCE) => set_status_call(args),
+        "set_header" if on(RESPONSE_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(response::set_header(&n, &v))),
+        "set_content_type" if on(RESPONSE_INSTANCE) => with_strs(function_name, args, ["value"], |[v]| unit_result(response::set_content_type(&v))),
         other if receiver.is_some() => ExtFunctionResult::Error(MontyException::new(
             ExcType::AttributeError,
             Some(format!("object has no attribute '{other}'")),
@@ -987,6 +1011,26 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
         )),
+    }
+}
+
+/// `response.set_status(status)`: one `int` in 0..=65535, positional or keyword. The host decides
+/// whether the status is allowed for this verb.
+fn set_status_call(args: &CallArgs) -> ExtFunctionResult {
+    if args.args().len() > 1 || args.kwargs().any(|(k, _)| k.as_str() != Some("status")) {
+        return invalid_input("`set_status` takes status");
+    }
+    let v = match arg_or_kw(args, 0, "status") {
+        Ok(Some(v)) => v,
+        Ok(None) => return invalid_input("`status` is required"),
+        Err(m) => return invalid_input(m),
+    };
+    match unstable::node(v) {
+        MontyNode::Int(i) => match u16::try_from(*i) {
+            Ok(s) => unit_result(response::set_status(s)),
+            Err(_) => invalid_input("`status` must be between 0 and 65535"),
+        },
+        _ => invalid_input("`status` must be an integer"),
     }
 }
 
@@ -1002,13 +1046,117 @@ fn value_to_bytes(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
 }
 
+/// The Python type word D16 names for a returned value that is not a dict.
+fn type_word(v: &MontyObject) -> &'static str {
+    match unstable::root_node(v) {
+        MontyNode::String(_) => "str",
+        MontyNode::Bytes(_) => "bytes",
+        MontyNode::Bool(_) => "bool",
+        MontyNode::Int(_) | MontyNode::BigInt(_) => "int",
+        MontyNode::Float(_) => "float",
+        MontyNode::List(_) => "list",
+        MontyNode::Tuple(_) => "tuple",
+        MontyNode::Set(_) => "set",
+        MontyNode::FrozenSet(_) => "frozenset",
+        _ => "object",
+    }
+}
+
+fn bad_return(detail: impl Into<String>) -> InvocationError {
+    err("invalid-verb-response", detail)
+}
+
+/// Apply what an HTTP verb's `handle` returned (ADR-0161 D16): `None` is `{}`, anything but a
+/// dict is refused, and the keys are `status`, `headers` and `body`. Everything is checked
+/// before the first setter runs; an absent member (or `None`) leaves earlier setter calls in
+/// force, a returned one replaces them, and a refused setter ends the call with its own error.
+fn finish_http(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
+    if matches!(unstable::root_node(&v), MontyNode::None) {
+        return Ok(Vec::new());
+    }
+    let root = v.as_ref();
+    let Some(pairs) = root.pairs().filter(|_| matches!(unstable::root_node(&v), MontyNode::Dict(_))) else {
+        return Err(bad_return(format!("handle returned a {}; return {{status, headers, body}}", type_word(&v))));
+    };
+    let (mut status, mut headers, mut body) = (None, None, None);
+    for (k, val) in &pairs {
+        match k.as_str() {
+            Some("status") => status = Some(*val),
+            Some("headers") => headers = Some(*val),
+            Some("body") => body = Some(*val),
+            Some(other) => return Err(bad_return(format!("handle returned '{other}'; its keys are status, headers, body"))),
+            None => return Err(bad_return("handle returned a non-string key; its keys are status, headers, body")),
+        }
+    }
+    let status = match status.filter(|s| !is_none(*s)) {
+        None => None,
+        Some(s) => match unstable::node(s) {
+            MontyNode::Int(i) => Some(u16::try_from(*i).map_err(|_| bad_return("handle returned a status outside 0..=65535"))?),
+            _ => return Err(bad_return("handle returned a status that is not an int")),
+        },
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if let Some(h) = headers.filter(|h| !is_none(*h)) {
+        let Some(hp) = h.pairs().filter(|_| matches!(unstable::node(h), MontyNode::Dict(_))) else {
+            return Err(bad_return("handle returned headers that are not a dict of str to str"));
+        };
+        for (n, val) in hp {
+            match (n.as_str(), val.as_str()) {
+                (Some(n), Some(val)) => fields.push((n.to_string(), val.to_string())),
+                _ => return Err(bad_return("handle returned headers that are not a dict of str to str")),
+            }
+        }
+    }
+    let body = match body {
+        Some(b) => value_to_bytes(b.to_owned())?,
+        None => Vec::new(),
+    };
+    if let Some(s) = status {
+        response::set_status(s)?;
+    }
+    for (n, val) in &fields {
+        if n.eq_ignore_ascii_case("content-type") {
+            response::set_content_type(val)?;
+        } else {
+            response::set_header(n, val)?;
+        }
+    }
+    Ok(body)
+}
+
+/// The HTTP-mode tail's `(used_handle, value)`: a `handle` return is applied, an `invoke` return
+/// keeps its plain meaning (ADR-0161 D16).
+fn finish_entry(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
+    let items = v.as_ref().items().unwrap_or_default();
+    match items.as_slice() {
+        [flag, value] => {
+            let value = value.to_owned();
+            if flag.as_bool() == Some(true) { finish_http(value) } else { value_to_bytes(value) }
+        }
+        _ => Err(err("internal", "malformed HTTP-mode result")),
+    }
+}
+
 /// Interpret `script` and call its `invoke(input)` with the request input.
 /// monty's module implicitly returns the value of its final expression, so a
 /// trailing `invoke(__restact_input)` makes `RunProgress::Complete` carry the
 /// return value directly.
+#[cfg(test)]
 fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
+    run_in(script, input, false)
+}
+
+/// `run`, or for an HTTP verb (`http`, ADR-0161 D16) the script's `handle` when it defines one,
+/// else `invoke`, with the return applied through `finish_http`.
+fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, InvocationError> {
     let user = String::from_utf8_lossy(script);
-    let source = format!("{user}\ninvoke(__restact_input)\n");
+    let source = if http {
+        format!(
+            "{user}\ntry:\n    __restact_entry = handle\n    __restact_is_handle = True\nexcept NameError:\n    __restact_entry = invoke\n    __restact_is_handle = False\n(__restact_is_handle, __restact_entry(__restact_input))\n"
+        )
+    } else {
+        format!("{user}\ninvoke(__restact_input)\n")
+    };
     let input = String::from_utf8_lossy(input).into_owned();
 
     let runner = MontyRun::new(source, "verb", vec!["__restact_input".to_string()], CompileOptions::default())
@@ -1019,7 +1167,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
         .map_err(|e| exc_to_err(&e))?;
     loop {
         match progress {
-            RunProgress::Complete(v) => return value_to_bytes(v),
+            RunProgress::Complete(v) => return if http { finish_entry(v) } else { value_to_bytes(v) },
             RunProgress::NameLookup(lookup) => {
                 // The globals answer only a bare name; `caller.obj` or `obj.caller` is an attribute
                 // lookup on a host object and is undefined (an `AttributeError`).
@@ -1031,6 +1179,10 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                     NameLookupResult::Value(llm_dataclass())
                 } else if lookup.name == "caller" {
                     NameLookupResult::Value(caller_dataclass())
+                } else if lookup.name == "request" {
+                    NameLookupResult::Value(request_dataclass())
+                } else if lookup.name == "response" {
+                    NameLookupResult::Value(response_dataclass())
                 } else if EXTERNALS.contains(&lookup.name.as_str()) {
                     NameLookupResult::Value(MontyObject::function(lookup.name.clone(), None))
                 } else {
@@ -1076,7 +1228,7 @@ impl Guest for Component {
         let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
             // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
-            FRAME_RUN | FRAME_HTTP => run(script, input),
+            FRAME_RUN | FRAME_HTTP => run_in(script, input, mode == FRAME_HTTP),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
         }
@@ -1311,7 +1463,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "header", "invoker", "is_anonymous", "method", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "set_content_type", "set_header", "set_status", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -1351,9 +1503,11 @@ mod tests {
             ("get_bytes", "on(OBJ_INSTANCE)"),
             ("get_bytes_at", "on(OBJ_INSTANCE)"),
             ("groups", "on(CALLER_INSTANCE)"),
+            ("header", "on(REQUEST_INSTANCE)"),
             ("invoker", "on(CALLER_INSTANCE)"),
             ("is_anonymous", "on(CALLER_INSTANCE)"),
             ("log", "bare"),
+            ("method", "on(REQUEST_INSTANCE)"),
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
@@ -1364,6 +1518,9 @@ mod tests {
             ("set", "on(OBJ_INSTANCE)"),
             ("set_at", "on(OBJ_INSTANCE)"),
             ("set_at_if", "on(OBJ_INSTANCE)"),
+            ("set_content_type", "on(RESPONSE_INSTANCE)"),
+            ("set_header", "on(RESPONSE_INSTANCE)"),
+            ("set_status", "on(RESPONSE_INSTANCE)"),
             ("shape", "on(OBJ_INSTANCE)"),
             ("shape_at", "on(OBJ_INSTANCE)"),
             ("subject", "on(CALLER_INSTANCE)"),
