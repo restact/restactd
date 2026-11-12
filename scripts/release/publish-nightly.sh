@@ -15,6 +15,8 @@
 #     listed assets and checksums.txt from inside DIR, never a glob;
 #   - after the create, releases are pruned: only published prereleases tagged nightly-D[.N] are candidates, the
 #     newest candidate is always kept, and any other whose tag DATE is before today - keep-days is deleted with its tag.
+# If the create fails, a tag this run made is removed when no release (not even a draft) exists for it; a reused
+# tag is never removed, and nothing is pruned.
 # Failure: exit 1, `publish-nightly: <reason>` on stderr. Usage errors exit 2.
 set -u
 export LC_ALL=C
@@ -71,11 +73,13 @@ mkdir "$TMP/derive" && cp -a "$DIR/." "$TMP/derive/" || die "cannot copy the ass
 cmp -s "$TMP/derive/checksums.txt" "$DIR/checksums.txt" || die "checksums.txt differs from the one derived for $VERSION"
 mapfile -t FILES <<< "$NAMES"
 
+TAG_MADE=""
 # The tag ref. gh prints "(HTTP 404)" for an absent ref; any other failure is an error, never "absent".
 if REF_SHA="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha 2>"$TMP/err")"; then
   [ "$REF_SHA" = "$SHA" ] || die "the tag $TAG already points at $REF_SHA, not $SHA"
 elif grep -q 'HTTP 404' "$TMP/err"; then
   gh api -X POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null || die "cannot create the tag $TAG"
+  TAG_MADE=1
 else
   die "cannot read the tag $TAG: $(tr '\n' ' ' < "$TMP/err")"
 fi
@@ -94,8 +98,15 @@ A nightly prerelease of main at commit $SHA. It is not a release: it carries no 
 Verify the files you download with checksums.txt (sha256sum -c --ignore-missing checksums.txt).
 Nightlies are deleted after $KEEP days; the newest is always kept.
 NOTES
-(cd "$DIR" && gh release create "$TAG" --prerelease --verify-tag --title "$TAG" --notes-file "$TMP/notes.md" "${FILES[@]}" checksums.txt) \
-  || die "cannot create the release $TAG"
+if ! (cd "$DIR" && gh release create "$TAG" --prerelease --verify-tag --title "$TAG" --notes-file "$TMP/notes.md" "${FILES[@]}" checksums.txt); then
+  # A tag this run made and no release (not even a draft) to hold it would be an orphan: remove it so a re-run starts clean.
+  if [ -n "$TAG_MADE" ] && gh release view "$TAG" --json isDraft --jq .isDraft 2>&1 | grep -q 'release not found'; then
+    gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG" >/dev/null \
+      || die "cannot create the release $TAG, and cannot remove the tag $TAG it created"
+    die "cannot create the release $TAG (the tag it created was removed)"
+  fi
+  die "cannot create the release $TAG"
+fi
 
 # Prune. Candidates: published prereleases tagged exactly nightly-D[.N]. The newest is never deleted; the age is the tag's date.
 CAND="$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft --jq '.[] | select(.isPrerelease and (.isDraft | not)) | .tagName' 2>"$TMP/err")" \

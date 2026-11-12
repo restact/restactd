@@ -4,7 +4,7 @@
 #   workflow_dispatch   channel dry-run (the default): a dry run with a `version` input, everything up to `verify`,
 #                       never `publish`. Channel nightly: a nightly prerelease, see below.
 #   schedule            Monday 06:23 UTC: a nightly prerelease of main, skipped when main has not moved since the
-#                       newest nightly. Only the private repository's copy of the schedule does anything.
+#                       newest published nightly. Only the private repository's copy of the schedule does anything.
 #
 # A nightly is a private prerelease of the conformance runner and fixtures (the x86_64 Linux assets): no
 # attestation, no images, no CHANGELOG checks. Its tag is nightly-YYYYMMDD[.N] and its version is
@@ -96,6 +96,8 @@ jobs:
           DISPATCH_VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
           REPO_ID: ${{ github.repository_id }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -eu
           if [ "$EVENT" = push ]; then

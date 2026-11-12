@@ -13,7 +13,9 @@
 # Its tag is nightly-<date>, or nightly-<date>.N (N from 2) when a nightly for that date exists locally; only tags
 # of exactly that shape count. A nightly keeps the lockstep check and, for REF refs/heads/main (the only ref that
 # publishes), the ancestor-of-origin/main check; it skips the CHANGELOG and release-gate checks. With
-# --skip-unchanged, when the newest nightly tag already points at HEAD it prints only `skip=true` and exits 0.
+# --skip-unchanged (which needs GH_TOKEN and GH_REPO, and is the only thing that calls gh), when the newest PUBLISHED
+# nightly prerelease (a tag with no release, a draft or a non-prerelease never counts) already points at HEAD, prints
+# only `skip=true` and exits 0. A gh failure exits 1; a published tag missing from the checkout builds, with a note.
 # On failure exits 1 with `preflight: <reason>` on stderr and nothing on stdout. Usage errors exit 2.
 # Checks: the version is well formed; a tag run also passes check-release-gate.sh --tag; bump-version.sh --check passes; the CHANGELOG has a non-empty
 # section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
@@ -81,14 +83,27 @@ if [ "$MODE" = --nightly ]; then
   TAGS="$(git -C "$ROOT" tag -l 'nightly-*' | while IFS= read -r t; do
     if [[ "$t" =~ ^nightly-([0-9]{8})(\.([1-9][0-9]*))?$ ]]; then printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]:-1}" "$t"; fi
   done)"
-  if [ -n "$SKIP_UNCHANGED" ] && [ -n "$TAGS" ]; then
-    NEWEST="$(printf '%s\n' "$TAGS" | sort -k1,1 -k2,2n | tail -n 1 | cut -d' ' -f3)"
-    NEWEST_SHA="$(git -C "$ROOT" rev-parse --verify -q "refs/tags/$NEWEST^{commit}")" || die "cannot resolve the tag $NEWEST"
-    HEAD_SHA="$(git -C "$ROOT" rev-parse --verify -q HEAD)" || die "cannot resolve HEAD"
-    if [ "$NEWEST_SHA" = "$HEAD_SHA" ]; then
-      printf 'preflight: %s already points at HEAD: nothing to build\n' "$NEWEST" >&2
-      printf 'skip=true\n'
-      exit 0
+  if [ -n "$SKIP_UNCHANGED" ]; then
+    [ -n "${GH_TOKEN:-}" ] || die "--skip-unchanged needs GH_TOKEN in the environment"
+    [ -n "${GH_REPO:-}" ] || die "--skip-unchanged needs GH_REPO in the environment"
+    # Only a published nightly prerelease counts: a tag left by a failed publish must not hide a build.
+    PUB="$(gh release list --limit 1000 --json tagName,isPrerelease,isDraft --jq '.[] | select(.isPrerelease and (.isDraft | not)) | .tagName' 2>&1)" \
+      || die "cannot list the releases: $(printf '%s' "$PUB" | tr '\n' ' ')"
+    PUBKEYED="$(printf '%s\n' "$PUB" | while IFS= read -r t; do
+      if [[ "$t" =~ ^nightly-([0-9]{8})(\.([1-9][0-9]*))?$ ]]; then printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]:-1}" "$t"; fi
+    done)"
+    if [ -n "$PUBKEYED" ]; then
+      NEWEST="$(printf '%s\n' "$PUBKEYED" | sort -k1,1 -k2,2n | tail -n 1 | cut -d' ' -f3)"
+      HEAD_SHA="$(git -C "$ROOT" rev-parse --verify -q HEAD)" || die "cannot resolve HEAD"
+      if NEWEST_SHA="$(git -C "$ROOT" rev-parse --verify -q "refs/tags/$NEWEST^{commit}")"; then
+        if [ "$NEWEST_SHA" = "$HEAD_SHA" ]; then
+          printf 'preflight: %s already points at HEAD: nothing to build\n' "$NEWEST" >&2
+          printf 'skip=true\n'
+          exit 0
+        fi
+      else
+        printf 'preflight: the tag %s is not in this checkout: building\n' "$NEWEST" >&2
+      fi
     fi
   fi
   MAXN="$(printf '%s\n' "$TAGS" | awk -v d="$NDATE" '$1 == d && $2 > m { m = $2 } END { print m + 0 }')"
