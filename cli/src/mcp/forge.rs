@@ -394,6 +394,7 @@ pub async fn deploy_impl(
         (invocation, false, owner, llm)
     };
     let invocation = match invocation {
+        Ok(Invocation::Problem(p)) if via_post => Invocation::Problem(p.for_deploy()),
         Ok(invocation) => invocation,
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
@@ -1075,6 +1076,29 @@ mod tests {
             .path
             .contains("calls=demo%3Agreet%2Cdemo%3Awave"));
         assert!(captured[2].path.contains("produces=text%2Fplain"));
+    }
+
+    #[tokio::test]
+    async fn a_bare_414_on_a_create_deploy_names_the_query_string_and_a_proxy() {
+        let (url, _handle) = mock_sequence(vec![
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_EMPTY.as_bytes()),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
+            (414, String::new(), b""),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let args = DeployArgs {
+            object: "demo".to_string(),
+            verb: "shout".to_string(),
+            kind: VerbKind::Action,
+            language: Some("text/javascript".to_string()),
+            source: "return 1;".to_string(),
+            ..Default::default()
+        };
+        let (result, _) = deploy_impl(&host.with_bearer(None), args, "default", false).await.unwrap();
+        let text = text_blocks(&result).join("\n");
+        assert!(text.contains("query string"), "{text}");
+        assert!(text.contains("server or a proxy in front of it"), "{text}");
     }
 
     // --- Restact-Warning on a deploy ----------------------------------------------------

@@ -295,6 +295,19 @@ pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
 
 // ---- deploy ------------------------------------------------------------------------------
 
+/// A bare `414` to a deploy POST says the query string is the long part, not the URL.
+fn deploy_414(mut e: CliError) -> CliError {
+    if e.status != Some(414) {
+        return e;
+    }
+    let Some(raw) = e.problem.take() else { return e };
+    let problem = restact::problem::Problem::from_raw(414, raw).for_deploy();
+    let head = problem.title.as_deref().unwrap_or("HTTP 414");
+    e.message = format!("{head} (HTTP 414): {}", problem.detail.as_deref().unwrap_or(""));
+    e.problem = Some(problem.raw);
+    e
+}
+
 pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     let route_path = route_url_path(&a.verb).map_err(CliError::usage)?;
     let lang = language_for_path(&a.file).ok_or_else(|| {
@@ -471,6 +484,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             },
         )
         .await
+        .map_err(|e| if a.update { e } else { deploy_414(e) })
         .map_err(|e| {
             unsupported_on_absent(
                 e,
