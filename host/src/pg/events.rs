@@ -2089,9 +2089,11 @@ mod tests {
             let wipes = wipes.expect("wipes");
             watchdog.await.expect("watchdog");
             let claims: u64 = claimers.into_iter().map(|h| h.join().expect("claimer")).sum();
-            assert!(claims > 100, "the claimers ran ({claims} claims)");
+            // The reset assert goes first: a failed round ends the loop early, so the claim count can be low too,
+            // and only this message carries the error and the blockers.
             let (wipes, committed) = wipes;
             assert!(wipes.is_empty(), "every reset completes: {wipes:?}\n{}", blockers.lock().unwrap());
+            assert!(claims > 100, "the claimers ran ({claims} claims)");
             assert_eq!(committed, ROUNDS, "control: every reset committed");
             let text = layer.all_text();
             assert!(!text.contains("claim failed"), "a claim failed during a reset: {}\n{}", &text[..text.len().min(600)], blockers.lock().unwrap());
