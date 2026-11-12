@@ -78,8 +78,10 @@ JS="$R/scripts/build-js-runner.sh"
 # checkout root, so both must be mapped out for a path-independent runner.
 sb="$tmp/stub"; mkdir -p "$sb/scripts" "$sb/examples/js-runner" "$sb/release" "$sb/bin" "$sb/home"
 cp "$JS" "$sb/scripts/"; cp "$VE" "$sb/release/"
+# The stub is bash: dash, the Ubuntu runners' sh, drops CFLAGS_wasm32-wasip2 from the environment it
+# passes on (a hyphen is not a shell name), and the real cargo is a binary that receives it.
 cat > "$sb/bin/cargo" <<'STUB'
-#!/bin/sh
+#!/usr/bin/env bash
 case "$*" in
   *--version*) echo "cargo-component-component 0.0.0" ;;
   *"component build"*) env > "$STUB_ENV_OUT"; mkdir -p target/wasm32-wasip2/release; : > target/wasm32-wasip2/release/js_runner.wasm ;;
