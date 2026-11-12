@@ -692,7 +692,8 @@ pub(crate) async fn serve(
         0 => 0,
         n => usize::try_from(n).unwrap_or(usize::MAX),
     };
-    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams).map_err(boot_fatal)?;
+    let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -849,6 +850,7 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
+    let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -998,6 +1000,19 @@ pub(crate) async fn serve(
     // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
     // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // A bind failure refuses to start, like the main bind. Bound before serving so a taken port is
+    // found at boot.
+    let probe_listener = match probe_addr {
+        Some(a) => match tokio::net::TcpListener::bind(a).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let line = format!("RESTACT_PROBE_BIND {a} could not be bound: {e}; refusing to start");
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+                return Err(BootError::refused(line));
+            }
+        },
+        None => None,
+    };
     // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
     // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
     // (`restactd audit ancestry`) lists the pairs.
@@ -1033,7 +1048,17 @@ pub(crate) async fn serve(
         Arc::new(listen::ConnStats::default()),
         listen::when_stopped(stop_tx.subscribe()),
     );
-    let ended = listen::serve_listeners(main_loop, None::<std::future::Ready<()>>, stop_tx, shutdown_signal(), move || {
+    let probe_loop = match (probe_listener, probe_app) {
+        (Some(l), Some(app)) => Some(listen::serve_with_limits(
+            l,
+            app,
+            listen::probe_limits(),
+            Arc::new(listen::ConnStats::default()),
+            listen::when_stopped(stop_tx.subscribe()),
+        )),
+        _ => None,
+    };
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();

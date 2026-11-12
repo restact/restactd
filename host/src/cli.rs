@@ -40,7 +40,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Probe the running host's /healthz (or /readyz) on the RESTACT_BIND address
+    /// Probe the running host's /healthz (or /readyz) on the RESTACT_PROBE_BIND address when set, else RESTACT_BIND
     ///
     /// Silent and exit 0 on a 200; exit 1 with one line on stderr otherwise; exit 2 when
     /// RESTACT_BIND or an option is unusable. An unspecified bind address is probed on loopback; any
@@ -186,11 +186,20 @@ enum TokenCmd {
     },
 }
 
+/// The address to probe: `RESTACT_PROBE_BIND` when it names one, else `RESTACT_BIND`. The probe
+/// listener sits outside the connection cap, so a full main listener cannot fail the check.
+fn healthcheck_target() -> String {
+    match std::env::var("RESTACT_PROBE_BIND") {
+        Ok(v) if !v.trim().is_empty() && v.trim() != "off" => v.trim().to_string(),
+        _ => crate::bind_setting(),
+    }
+}
+
 /// Run `healthcheck`. Prints only on failure.
 fn run_healthcheck(ready: bool, timeout: Option<String>) -> std::process::ExitCode {
     let result = match timeout.as_deref().map(|t| duration::parse("--timeout", t)).transpose() {
         Ok(t) => {
-            healthcheck::run(&crate::bind_setting(), ready, t.unwrap_or(std::time::Duration::from_secs(3)))
+            healthcheck::run(&healthcheck_target(), ready, t.unwrap_or(std::time::Duration::from_secs(3)))
         }
         Err(msg) => Err(healthcheck::Failure { code: 2, msg }),
     };

@@ -74,8 +74,6 @@ pub(crate) fn parse_deadline_ms(key: &str, raw: Option<&str>, default_ms: u64) -
 }
 
 /// The probe listener's address: a literal loopback IP and a nonzero port, never the main port.
-// Only the boot wiring of the probe listener calls this outside the tests.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_probe_bind(raw: Option<&str>, main_bind: &str) -> Result<Option<SocketAddr>, String> {
     const VAR: &str = "RESTACT_PROBE_BIND";
     let Some(raw) = raw else { return Ok(None) };
@@ -232,6 +230,7 @@ pub(crate) fn limits_from_env(
     wasm_permits: usize,
     max_inflight: usize,
     sse_streams: usize,
+    probe: Option<SocketAddr>,
 ) -> Result<ConnLimits, String> {
     let configured = parse_max_connections(raw_env(MAX_CONNECTIONS_VAR).as_deref())?;
     let header_read = parse_deadline_ms(HEADER_VAR, raw_env(HEADER_VAR).as_deref(), DEFAULT_HEADER_READ_TIMEOUT_MS)?;
@@ -248,7 +247,7 @@ pub(crate) fn limits_from_env(
             None
         }
         Some(cap) => {
-            let (head, head_warnings) = headroom(process_isolation, u64::try_from(wasm_permits).unwrap_or(u64::MAX), false);
+            let (head, head_warnings) = headroom(process_isolation, u64::try_from(wasm_permits).unwrap_or(u64::MAX), probe.is_some());
             warnings.extend(head_warnings);
             let (effective, nofile_infos, nofile_warnings) = apply_nofile_limit(cap, head);
             infos.extend(nofile_infos);
@@ -278,9 +277,10 @@ pub(crate) fn limits_from_env(
         (_, Some(e)) => e.to_string(),
         _ => "off".to_string(),
     };
+    let probe_text = probe.map_or_else(|| "off".to_string(), |a| format!("on {a}"));
     tracing::info!(
         target: TARGET_BOOT,
-        "connection limits: max connections {cap_text}, header-read timeout {}, send timeout {}, head limit {} bytes{open_files}, probe listener off",
+        "connection limits: max connections {cap_text}, header-read timeout {}, send timeout {}, head limit {} bytes{open_files}, probe listener {probe_text}",
         ms_text(header_read),
         ms_text(send_stall),
         MAX_REQUEST_HEAD_BYTES,
@@ -292,6 +292,17 @@ pub(crate) fn limits_from_env(
         tracing::warn!(target: TARGET_BOOT, "{line}");
     }
     Ok(ConnLimits { max_connections, header_read, send_stall, head_bytes: MAX_REQUEST_HEAD_BYTES })
+}
+
+/// The probe listener's fixed bounds: its own 8 connections, never counted in the main cap.
+pub(crate) fn probe_limits() -> ConnLimits {
+    let five = Some(Duration::from_secs(5));
+    ConnLimits { max_connections: Some(8), header_read: five, send_stall: five, head_bytes: 16 * 1024 }
+}
+
+/// The probe listener's address from the environment, or `None` when it is off.
+pub(crate) fn probe_bind_from_env(main_bind: &str) -> Result<Option<SocketAddr>, String> {
+    parse_probe_bind(raw_env("RESTACT_PROBE_BIND").as_deref(), main_bind)
 }
 
 // ------------------------------------------------------------ stats and log
