@@ -4,6 +4,8 @@
 //!
 //! The deploy paths are `POST /v1/modules?verb=...` (the only one that takes parameters) and
 //! `PUT /v1/<route>/code` (a redeploy, which takes none). The tests named `*_pin` already hold.
+//!
+//! Also here (restactd#1351): the grant parameters take only `allow` or `deny`.
 
 use std::sync::Arc;
 
@@ -206,6 +208,10 @@ async fn c1153_every_known_parameter_is_still_accepted_pin() {
         "object=deny".into(),
         "event=deny".into(),
         "llm=deny".into(),
+        "compose=allow".into(),
+        "object=allow".into(),
+        "event=allow".into(),
+        "llm=allow".into(),
         "produces=text/plain".into(),
         "calls=other:thing".into(),
         "fuel=1000000".into(),
@@ -300,4 +306,85 @@ async fn c1153_put_code_detail_says_it_takes_no_parameters() {
     let r = send(&st, "PUT", &format!("/v1/{route}/code?frobnicate=1"), Some(&alice), "application/wasm", wasm()).await;
     let d = r.json["detail"].as_str().unwrap_or("");
     assert!(d.contains("'frobnicate'") && d.contains("takes no parameters"), "{d}");
+}
+
+// ---- the capability-grant parameters take allow or deny and nothing else -------------------------------
+
+/// An auth-configured state with mediated egress on, over the backend's own store.
+fn egress_state(store: Arc<dyn Store>) -> Arc<AppState> {
+    let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+        crate::egress::EgressBoot::On { config, .. } => config,
+        other => panic!("expected the feature to configure, got {other:?}"),
+    };
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_egress_config(cfg.clone());
+    let st = crate::tests::http_tests::with_egress(
+        crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default()),
+        cfg,
+    );
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    Arc::new(st)
+}
+
+fn stored_record(st: &Arc<AppState>, route: &str) -> Option<Value> {
+    st.store
+        .deployments()
+        .expect("deployments")
+        .into_iter()
+        .find(|r| r.route == route)
+        .map(|r| serde_json::to_value(r).expect("record"))
+}
+
+/// A value other than `allow` or `deny` must not grant: `object=no` is refused, not read as a grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
+    for be in backends() {
+        let st = auth_state(be.store.clone());
+        let alice = token("alice");
+        for (param, bad) in [("object", "Deny"), ("compose", "false"), ("event", "1"), ("llm", "no"), ("object", ""), ("object", "deny%20")] {
+            let route = format!("{}:strict", uniq("s1351"));
+            let what = format!("[{}] {param}={bad}", be.name);
+            let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&{param}={bad}")).await;
+            assert_refused_naming(&r, &what, &[param]);
+            assert!(r.json["detail"].as_str().unwrap_or("").contains("'allow' or 'deny'"), "{what}: states the rule: {}", r.text);
+            assert_eq!(meta(&st, &alice, &route).await.status, StatusCode::NOT_FOUND, "{what}: nothing was deployed");
+            assert!(stored_record(&st, &route).is_none(), "{what}: nothing was stored");
+        }
+        for (param, field) in [("object", "granted_data"), ("compose", "granted_compose"), ("event", "granted_event"), ("llm", "granted_llm")] {
+            for (ok, want) in [("allow", true), ("deny", false)] {
+                let route = format!("{}:strictok", uniq("s1351"));
+                // A grant is recorded only for a capability the component declares.
+                let component = crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "rest-act:plugin/{param}@0.1.0" (instance))"#));
+                // `llm` is deployable only on a host configured for mediated egress.
+                let llm_host = (param == "llm").then(|| egress_state(be.store.clone()));
+                let st = llm_host.as_ref().unwrap_or(&st);
+                let r = send(st, "POST", &format!("/v1/modules?verb={route}&kind=action&{param}={ok}"), Some(&alice), "application/wasm", component).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{}] {param}={ok}: {}", be.name, r.text);
+                let rec = stored_record(st, &route).unwrap_or_else(|| panic!("[{}] {param}={ok} stored", be.name));
+                assert_eq!(rec[field], Value::Bool(want), "[{}] {param}={ok} sets {field}: {rec}", be.name);
+            }
+        }
+    }
+}
+
+/// The refusal quotes at most 64 characters of the value, escaped, so a hostile value cannot flood
+/// or forge the problem detail.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_refusal_detail_truncates_and_escapes_the_value() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let alice = token("alice");
+    let route = format!("{}:strict", uniq("s1351"));
+    let long = "a".repeat(200);
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&object={long}")).await;
+    assert_refused_naming(&r, "200-char value", &["object"]);
+    let d = r.json["detail"].as_str().unwrap_or("");
+    assert!(d.contains(&"a".repeat(64)) && !d.contains(&"a".repeat(65)), "cut to 64 characters: {d}");
+
+    let r = deploy(&st, Some(&alice), &format!("verb={route}&kind=action&llm=x%0Ay")).await;
+    assert_refused_naming(&r, "control character", &["llm"]);
+    let d = r.json["detail"].as_str().unwrap_or("");
+    assert!(!d.contains('\n'), "the control character is escaped, not echoed raw: {d:?}");
+    assert!(d.contains("x\\ny"), "the value is echoed escaped, not dropped: {d:?}");
+    assert!(stored_record(&st, &route).is_none(), "nothing was stored");
 }

@@ -345,6 +345,18 @@ pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
     resp
 }
 
+/// The per-node request-body budget is full: 503 `unavailable` + `Retry-After`, nothing was done.
+pub(crate) fn body_budget_full_problem() -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server's buffer for request bodies is full; retry later".to_string(),
+        "",
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// A source validation that hit the operator's window (restact#491, ADR-0123): 503
 /// `unavailable` + `Retry-After`. Not a verdict on the source, and nothing was stored.
 pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
