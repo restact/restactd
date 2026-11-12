@@ -53,6 +53,8 @@ const FRAME_PREFIX: [u8; 2] = [0x52, 0x41];
 const FRAME_RUN: u8 = 0x01;
 /// Validate mode: compile-only syntax check, no execution (ADR-0024).
 const FRAME_VALIDATE: u8 = 0x02;
+/// Run mode of a verb deployed with `http=true` (ADR-0161 D16).
+const FRAME_HTTP: u8 = 0x03;
 
 fn err(code: &str, message: impl Into<String>) -> InvocationError {
     InvocationError { code: code.to_string(), message: message.into() }
@@ -844,7 +846,8 @@ impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
         let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
-            FRAME_RUN => run(script, input),
+            // The one place an HTTP run differs from a plain run.
+            FRAME_RUN | FRAME_HTTP => run(script, input),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
         }

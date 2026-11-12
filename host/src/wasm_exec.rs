@@ -96,7 +96,7 @@ pub type NativeHandler = std::sync::Arc<
 >;
 
 use frame::{
-    frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
+    frame, looks_like_component, run_mode, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
 };
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
@@ -3653,9 +3653,11 @@ impl rest_act::plugin::request::Host for HostState {
             end -= 1;
         }
         let shown = &name[..end];
+        let call = self.http.as_ref().map_or(crate::http_verb::frame::Spelling::Component, |h| h.spelling())
+            .call(crate::http_verb::frame::HttpCall::RequestHeader);
         Err(ie(
             "invalid-input",
-            format!("request.header('{shown}') is available only to a verb that declares the header in request_headers"),
+            format!("{call}('{shown}') is available only to a verb that declares the header in request_headers"),
         ))
     }
 }
@@ -3678,6 +3680,16 @@ impl rest_act::plugin::response::Host for HostState {
     }
     fn set_content_type(&mut self, value: String) -> std::result::Result<(), InvocationError> {
         self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d))
+    }
+}
+
+/// The spelling a verb's setter and `request.header` details use: its source language's, else the component's.
+fn spelling_for(dv: &DeployedVerb) -> crate::http_verb::frame::Spelling {
+    use crate::http_verb::frame::Spelling;
+    match (&dv.source_sha256, crate::telemetry::facade::verb_tier(&dv.source_media_type)) {
+        (None, _) | (_, "wasm") => Spelling::Component,
+        (_, "py") => Spelling::Python,
+        _ => Spelling::JavaScript,
     }
 }
 
@@ -4503,7 +4515,8 @@ fn invoke_core_resolved(
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
     }
-    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)));
+    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
+    .with_spelling(spelling_for(&dv));
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -4632,7 +4645,7 @@ fn invoke_core_resolved(
     // so a missing-source blob is a clean early return.
     let input = match &dv.source_sha256 {
         None => input,
-        Some(src) => frame(FRAME_RUN, ctx.source_bytes(src)?.as_slice(), &input),
+        Some(src) => frame(run_mode(&dv), ctx.source_bytes(src)?.as_slice(), &input),
     };
 
     // Cycle + depth checks against the shared call stack.

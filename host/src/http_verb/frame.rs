@@ -70,9 +70,46 @@ impl FrameRules {
     }
 }
 
+/// How the verb's own language spells the calls the frame refuses, so a detail names the call the
+/// author wrote (ADR-0161 D6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Spelling {
+    Component,
+    JavaScript,
+    Python,
+}
+
+/// The calls whose refusal details name the caller's spelling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HttpCall {
+    SetStatus,
+    SetHeader,
+    SetContentType,
+    RequestHeader,
+}
+
+impl Spelling {
+    pub(crate) fn call(self, call: HttpCall) -> &'static str {
+        use HttpCall::*;
+        match (self, call) {
+            (Self::Component, SetStatus) => "response.set-status",
+            (Self::Component, SetHeader) => "response.set-header",
+            (Self::Component, SetContentType) => "response.set-content-type",
+            (Self::JavaScript, SetStatus) => "response.setStatus",
+            (Self::JavaScript, SetHeader) => "response.setHeader",
+            (Self::JavaScript, SetContentType) => "response.setContentType",
+            (Self::Python, SetStatus) => "response.set_status",
+            (Self::Python, SetHeader) => "response.set_header",
+            (Self::Python, SetContentType) => "response.set_content_type",
+            (_, RequestHeader) => "request.header",
+        }
+    }
+}
+
 /// One frame's HTTP state, carried on its `HostState`.
 #[derive(Debug)]
 pub(crate) struct HttpFrame {
+    spelling: Spelling,
     root: bool,
     method: String,
     headers: Vec<(String, String)>,
@@ -104,6 +141,7 @@ impl HttpFrame {
 
     fn blank() -> Self {
         Self {
+            spelling: Spelling::Component,
             root: false,
             method: String::new(),
             headers: Vec::new(),
@@ -120,6 +158,15 @@ impl HttpFrame {
     pub(crate) fn with_rules(mut self, rules: Option<FrameRules>) -> Self {
         self.rules = rules;
         self
+    }
+
+    pub(crate) fn with_spelling(mut self, spelling: Spelling) -> Self {
+        self.spelling = spelling;
+        self
+    }
+
+    pub(crate) fn spelling(&self) -> Spelling {
+        self.spelling
     }
 
     pub(crate) fn method(&self) -> &str {
@@ -153,7 +200,7 @@ impl HttpFrame {
 
     /// `response.setStatus`: check at the call, store, or refuse (sticky). Returns the detail on refusal.
     pub(crate) fn call_set_status(&mut self, status: u16) -> Result<(), String> {
-        let call = "response.setStatus";
+        let call = self.spelling.call(HttpCall::SetStatus);
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         match response::check_status(r.kind, r.accessor.as_deref(), r.grant, status) {
             Ok(()) => {
@@ -166,7 +213,8 @@ impl HttpFrame {
 
     /// `response.setHeader`: the field is checked at the call and replaces an earlier one by name.
     pub(crate) fn call_set_header(&mut self, name: &str, value: &str) -> Result<(), String> {
-        let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain("response.setHeader")) };
+        let call = self.spelling.call(HttpCall::SetHeader);
+        let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         let (listed, declared) = (strs(&r.listed_origins), strs(&r.declared_types));
         match response::validate_header(&r.as_rules(&listed, &declared), name, value) {
             Ok(_) => {
@@ -178,14 +226,14 @@ impl HttpFrame {
                 Ok(())
             }
             Err(e) => {
-                Err(self.reject(&format!("response.setHeader('{}'): {}", response::printable(name), e.detail)))
+                Err(self.reject(&format!("{call}('{}'): {}", response::printable(name), e.detail)))
             }
         }
     }
 
     /// `response.setContentType`: must be one the verb declares.
     pub(crate) fn call_set_content_type(&mut self, value: &str) -> Result<(), String> {
-        let call = "response.setContentType";
+        let call = self.spelling.call(HttpCall::SetContentType);
         let Some(r) = self.rules.as_ref() else { return Err(self.reject_plain(call)) };
         let declared = strs(&r.declared_types);
         match response::check_content_type(value, &declared) {

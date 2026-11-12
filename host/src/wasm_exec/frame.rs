@@ -8,9 +8,21 @@
 
 use super::types::Limits;
 
-/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs.
+/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs and
+/// examples/py-runner/src/lib.rs.
 pub(crate) const FRAME_RUN: u8 = 0x01;
 pub(crate) const FRAME_VALIDATE: u8 = 0x02;
+/// A run of a verb deployed with `http=true` (ADR-0161 D16).
+pub(crate) const FRAME_HTTP: u8 = 0x03;
+
+/// The mode a script verb's run frame carries.
+pub(crate) fn run_mode(dv: &crate::registry::DeployedVerb) -> u8 {
+    if dv.http.is_some() {
+        FRAME_HTTP
+    } else {
+        FRAME_RUN
+    }
+}
 
 /// The heap both script runners give a verb's interpreter (ADR-0126 D5). The runners pin the
 /// same value in their own `SCRIPT_HEAP_BYTES`; a host unit test fails if either drifts.
