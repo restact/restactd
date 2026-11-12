@@ -544,6 +544,8 @@ impl WasmtimeExecutor {
         // `Function` kind can never reach this with `declares_llm(&imports)`
         // true.
         let granted_llm = declares_llm(&imports) && grant_llm;
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -845,11 +847,6 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // Store the source (content-addressed); the executable is the shared
-        // runner, already in the blob store + pre-cache.
-        let source_sha = sha256_hex(source);
-        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
-
         // Grants are computed against the RUNNER's imports (its world is the
         // superset); a grant only ever withholds a declared capability, and the
         // host still enforces allowed_calls + ACLs per verb at runtime.
@@ -869,6 +866,13 @@ impl WasmtimeExecutor {
         // upload handler, bootstrap seeding), so a policy or code re-save carries
         // the stored grant through.
         let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
+            .map_err(DeployError::InvalidInput)?;
+
+        // Store the source (content-addressed) only once the record is accepted; the
+        // executable is the shared runner, already in the blob store + pre-cache.
+        let source_sha = sha256_hex(source);
+        self.store.put_blob(&source_sha, source).map_err(|e| DeployError::Io(e.to_string()))?;
 
         // The record previously stored at THIS exact route, if any — see the
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior

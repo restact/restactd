@@ -138,7 +138,7 @@ fn run(prefix: &'static str, fault: Fault) -> (stub::Report, Vec<String>) {
 /// The stub saw requests under the prefix, so a pass is not a vacuous one.
 fn assert_reached(rep: &stub::Report, seen: &[String]) {
     assert!(seen.iter().any(|t| t == "GET /restact/.well-known/restact"), "the runner never asked the base for discovery: {seen:?}\n{}", rep.dump());
-    assert!(seen.iter().any(|t| t == "GET /restact/v1/conf:wc"), "no verb call reached the stub, so the CSP check cannot have run: {seen:?}");
+    assert!(seen.iter().any(|t| t == "GET /restact/v1/conf:wc?input=a%20b"), "no verb call reached the stub, so the CSP check cannot have run: {seen:?}");
 }
 
 fn assert_only_fails(rep: &stub::Report, failing: &str, seen: &[String]) {

@@ -290,7 +290,7 @@ pub(crate) struct AppState {
     pub(crate) http_verbs: Option<crate::http_verb::HttpVerbsConfig>,
     /// The boot-verified secrets backend (ADR-0087 D3), or `None` when no mount
     /// is configured. The SAME handle `serve()` wired into the engine, held here
-    /// so ADR-0094's splice — `resolve()`'s first and only caller — can reach it
+    /// so ADR-0094's splice and the deploy-time verify check — `resolve()`'s two callers — can reach it
     /// from the server process WITHOUT a value-returning method on the
     /// `Executor` seam. Present only in the parent: an `AppState` exists only
     /// where the HTTP plane is served, which is exactly D2.2's "one execution

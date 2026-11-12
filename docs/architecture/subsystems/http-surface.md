@@ -61,8 +61,8 @@ per-node byte budget as the bytes arrive (ADR-0165, with the anonymous share of 
 - `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
 - `cron.rs` — parses five-field UTC cron expressions and computes the next fire time (not yet used by schedules).
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops, which claim a firing and hand it to a shared pool (one in flight per owner, four host-wide, round-robin between owners).
-- `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
-  caller of `SecretsBackend::resolve()`.
+- `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), one of the two
+  callers of `SecretsBackend::resolve()`; the other is the deploy-time verify check (`http_verb/verify_deploy.rs`, ADR-0161 D22).
 
 - `events.rs` + `replay_floor.rs` — the event bus behind SSE (`sse_subscribe` in `sse.rs`) and the authorization floor
   of replay (ADR-0158). Live delivery holds each event once in a bus-wide window bounded by the larger of the two event budgets; the channels carry weak references, and `LiveReceiver` turns an expired one into a coalesced lag, which the SSE streams send as a `gap` (ADR-0169). Each change of an object's `$policy` or `$owner` records `$replay-floor`, the bus's `(epoch,
