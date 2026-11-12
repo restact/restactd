@@ -560,7 +560,9 @@ fn u6_a_revive_makes_room_by_the_same_order_as_any_insert() {
     assert!(!c.contains("x"));
     // V now holds 100, within its share; A holds 700, over: the revive takes A's least recently used.
     let Classified::Revive(r) = c.classify("x", &vv) else { panic!("a held value must revive") };
-    assert_eq!(r.evicted, names(3, "a"));
+    // 800 of 1000 is in use and x needs 300, so one victim frees the 100 missing: eviction stops once it fits.
+    assert_eq!(r.evicted, names(1, "a"));
+    assert_eq!(c.key_bytes(&a), 600);
     assert_eq!(c.key_bytes(&vv), 400);
 }
 
