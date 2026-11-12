@@ -152,6 +152,35 @@ pub mod identity {
     }
 }
 
+pub mod request {
+    use super::*;
+    /// The method the double reports; `GET` unless a test sets one.
+    pub fn method() -> String {
+        rec("request::method", vec![]);
+        text().unwrap_or_else(|| "GET".to_string())
+    }
+    pub fn header(name: &str) -> Result<Option<String>, InvocationError> {
+        rec("request::header", vec![name.to_string()]);
+        failure().map_or_else(|| Ok(text()), Err)
+    }
+}
+
+pub mod response {
+    use super::*;
+    pub fn set_status(status: u16) -> Result<(), InvocationError> {
+        rec("response::set_status", vec![status.to_string()]);
+        unit()
+    }
+    pub fn set_header(name: &str, value: &str) -> Result<(), InvocationError> {
+        rec("response::set_header", vec![name.to_string(), value.to_string()]);
+        unit()
+    }
+    pub fn set_content_type(value: &str) -> Result<(), InvocationError> {
+        rec("response::set_content_type", vec![value.to_string()]);
+        unit()
+    }
+}
+
 pub mod object {
     use super::*;
     pub use crate::bindings::rest_act::plugin::object::{ObjectShape, PropertyValue, QueryCursor, QueryPage};
@@ -265,6 +294,11 @@ mod pins {
     pin!(fn(&str) -> Option<String>; real::identity::claim, dbl::identity::claim);
     pin!(fn() -> Option<String>; real::identity::invoker, dbl::identity::invoker);
     pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
+    pin!(fn() -> String; real::request::method, dbl::request::method);
+    pin!(fn(&str) -> Result<Option<String>, E>; real::request::header, dbl::request::header);
+    pin!(fn(u16) -> Result<(), E>; real::response::set_status, dbl::response::set_status);
+    pin!(fn(&str, &str) -> Result<(), E>; real::response::set_header, dbl::response::set_header);
+    pin!(fn(&str) -> Result<(), E>; real::response::set_content_type, dbl::response::set_content_type);
     pin!(fn() -> Option<String>; real::object::path, dbl::object::path);
     pin!(fn(&str) -> Option<real::object::PropertyValue>; real::object::get, dbl::object::get);
     pin!(fn(&str, &real::object::PropertyValue) -> Result<(), E>; real::object::set, dbl::object::set);

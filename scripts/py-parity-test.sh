@@ -32,6 +32,8 @@
 #       `set_at_if`'s `expected` still means absent, while a `str` expected never matches a number;
 #   (5) the path, query, set_at_if and identity cells on both executor backends (in-process and
 #       `RESTACT_ISOLATION=process`); the cap leg and the HS256 leg run in-process only.
+#   (6) request/response: the globals in a plain verb (synthetic method; setters refused naming the
+#       Python spelling and http=true, sticky when caught; request.header refused; shadowing), both backends;
 # Needs the Python runner (scripts/build-py-runner.sh); RESTACT_PY_RUNNER_WASM overrides its path.
 set -u
 
@@ -651,6 +653,61 @@ nr_leg() {
   AUTH=()
 }
 
+# ---- request / response globals (ADR-0161 D16) --------------------------------------------------
+# A verb that is not an HTTP verb still has both globals, with the draft's synthetic request. Its
+# setters are refused naming the call as Python spells it and the declaration they need, and
+# `request.header` refuses every name. The refusal is sticky, so catching it changes nothing.
+http_globals_matrix() {
+  local p="$1"
+  dep "[$p] deploys hg:m (action) reading request.method()" 'hg:m' action 'def invoke(i):
+    return request.method()' '&exec=public'
+  exact "[$p] request.method() is the synthetic POST for an action" 'POST' -X POST --data x "$B/v1/hg:m"
+  dep "[$p] deploys hg:f (function) reading request.method()" 'hg:f' function 'def invoke(i):
+    return request.method()' '&exec=public'
+  exact "[$p] request.method() is the synthetic GET for a function" 'GET' "$B/v1/hg:f"
+
+  local c n v
+  for c in "ss:set_status:response.set_status(201)" "sh:set_header:response.set_header('content-language', 'en')" "sc:set_content_type:response.set_content_type('text/csv')"; do
+    v="${c%%:*}"; c="${c#*:}"; n="${c%%:*}"
+    dep "[$p] deploys hg:$v calling a setter without http=true" "hg:$v" action "def invoke(i):
+    ${c#*:}
+    return 'x'" '&exec=public'
+    code "[$p] response.$n in a plain verb is 500" 500 -X POST --data x "$B/v1/hg:$v"
+    body "[$p] response.$n names invalid-verb-response" 'invalid-verb-response' -X POST --data x "$B/v1/hg:$v"
+    body "[$p] response.$n names the Python spelling" "response.$n" -X POST --data x "$B/v1/hg:$v"
+    body "[$p] response.$n names http=true" 'http=true' -X POST --data x "$B/v1/hg:$v"
+    nbody "[$p] response.$n never uses the JavaScript spelling" 'response.setS' -X POST --data x "$B/v1/hg:$v"
+  done
+
+  dep "[$p] deploys hg:catch swallowing the refusal" 'hg:catch' action 'def invoke(i):
+    try:
+        response.set_status(201)
+    except Exception:
+        pass
+    return "carried on"' '&exec=public'
+  code "[$p] a caught refusal is still 500 (sticky)" 500 -X POST --data x "$B/v1/hg:catch"
+  nbody "[$p] and the verb's own answer is not served" 'carried on' -X POST --data x "$B/v1/hg:catch"
+
+  dep "[$p] deploys hg:hdr reading a request header" 'hg:hdr' action 'def invoke(i):
+    return str(request.header("x-a"))' '&exec=public'
+  code "[$p] request.header in a plain verb is 400" 400 -X POST --data x "$B/v1/hg:hdr"
+  body "[$p] request.header names the call" 'request.header' -X POST --data x "$B/v1/hg:hdr"
+  body "[$p] request.header names http=true" 'http=true' -X POST --data x "$B/v1/hg:hdr"
+
+  dep "[$p] deploys hg:shadow assigning both globals" 'hg:shadow' action 'response = "mine"
+request = "also"
+def invoke(i):
+    return response + "/" + request' '&exec=public'
+  exact "[$p] a module-level assignment shadows the globals" 'mine/also' -X POST --data x "$B/v1/hg:shadow"
+
+  dep "[$p] deploys hg:recv calling a setter on the wrong receiver" 'hg:recv' action 'def invoke(i):
+    return obj.set_status(201)' '&exec=public'
+  code "[$p] obj.set_status is an error, not a setter" 422 -X POST --data x "$B/v1/hg:recv"
+  dep "[$p] deploys hg:recv2 calling request.set_status" 'hg:recv2' action 'def invoke(i):
+    return request.set_status(201)' '&exec=public'
+  code "[$p] request.set_status is an error, not a setter" 422 -X POST --data x "$B/v1/hg:recv2"
+}
+
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
@@ -669,6 +726,7 @@ absent_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
 sandbox_matrix "inproc"
+http_globals_matrix "inproc"
 
 say "runs_as=owner, invoker and ACL parity under HS256 auth"
 if ! command -v openssl >/dev/null 2>&1; then
@@ -731,6 +789,7 @@ typed_matrix "isolation"
 absent_matrix "isolation"
 identity_matrix "isolation"
 sandbox_matrix "isolation"
+http_globals_matrix "isolation"
 
 nr_leg "inproc"
 nr_leg "isolation" RESTACT_ISOLATION=process

@@ -1197,7 +1197,7 @@ mod tests {
             "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview", "min",
             "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit", "range", "repr",
             "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
-            "tuple", "type", "vars", "zip", "llm", "compose", "publish", "log", "obj", "caller",
+            "tuple", "type", "vars", "zip", "llm", "compose", "publish", "log", "obj", "caller", "request", "response",
             "__builtins__", "__file__", "os", "sys", "json", "re", "math", "time", "datetime", "typing",
         ];
         let mut resolved: Vec<&str> = PROBED
@@ -1225,7 +1225,7 @@ mod tests {
         );
         // The runner's own names are a subset of the pin; `llm` (ADR-0095 D3, restact#558) is the
         // third host dataclass beside `obj` and `caller`.
-        for n in EXTERNALS.iter().chain(["obj", "caller", "llm"].iter()) {
+        for n in EXTERNALS.iter().chain(["obj", "caller", "llm", "request", "response"].iter()) {
             assert!(PINNED_NAMES.contains(n), "{n} must be pinned");
         }
         assert!(PINNED_NAMES.contains(&"llm"), "the py-runner binds the llm global");
@@ -1246,7 +1246,7 @@ mod tests {
         "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
         "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
         "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
-        "obj", "caller", "llm", "log", "compose", "publish",
+        "obj", "caller", "llm", "log", "compose", "publish", "request", "response",
     ];
 
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
@@ -2225,5 +2225,252 @@ mod tests {
         assert_eq!(run(d, b"").unwrap(), b"5");
         let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
         assert_eq!(run(f, b"").unwrap(), b"[][1]");
+    }
+
+    // ---- HTTP-shaped verbs: frame mode 0x03, `handle`, `request` and `response` (ADR-0161 D16) ----
+
+    const FRAME_HTTP: u8 = 0x03;
+
+    /// Run `script` as the runner would for an HTTP verb (`0x03`) or any other verb (`0x01`),
+    /// through the component entry point, so the frame's mode is what decides.
+    fn framed(mode: u8, script: &str, input: &str) -> Result<Vec<u8>, super::InvocationError> {
+        use super::{Component, Guest};
+        take_calls();
+        <Component as Guest>::invoke(frame(mode, script.as_bytes(), input.as_bytes()))
+    }
+
+    fn http(script: &str) -> Result<Vec<u8>, super::InvocationError> {
+        framed(FRAME_HTTP, script, "")
+    }
+
+    /// The recorded calls with header names folded, in a stable order: the order a runner applies
+    /// the members in is not part of the contract.
+    fn applied() -> Vec<(String, Vec<String>)> {
+        let mut v: Vec<(String, Vec<String>)> = take_calls()
+            .into_iter()
+            .map(|c| {
+                let mut a = c.args;
+                if c.func == "response::set_header" {
+                    a[0] = a[0].to_ascii_lowercase();
+                }
+                (c.func.to_string(), a)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn pair(func: &str, args: &[&str]) -> (String, Vec<String>) {
+        (func.to_string(), args.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// The lead cell: the returned members reach the host's setters and the body is the payload.
+    /// `content-type` goes to the content-type setter, never to `set_header`.
+    #[test]
+    fn handle_return_is_applied_through_the_setters() {
+        let out = http(
+            "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x', 'Content-Type': 'text/csv'}, 'body': 'ok'}\n",
+        )
+        .unwrap();
+        assert_eq!(out, b"ok");
+        assert_eq!(
+            applied(),
+            vec![pair("response::set_content_type", &["text/csv"]), pair("response::set_header", &["location", "/x"]), pair("response::set_status", &["201"])]
+        );
+    }
+
+    /// Header names match case-insensitively: `CONTENT-TYPE` is the content type too.
+    #[test]
+    fn returned_header_names_match_case_insensitively() {
+        http("def handle(i):\n    return {'headers': {'CONTENT-TYPE': 'text/csv'}}\n").unwrap();
+        assert_eq!(applied(), vec![pair("response::set_content_type", &["text/csv"])]);
+    }
+
+    /// `handle` gets the request input, and `invoke` is not called in this mode.
+    #[test]
+    fn handle_runs_in_mode_3_and_gets_the_input_while_invoke_does_not() {
+        let s = "def handle(i):\n    return {'body': 'h:' + i}\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(FRAME_HTTP, s, "in").unwrap(), b"h:in");
+    }
+
+    /// Mode `0x01` never looks for `handle`. Control: holds today.
+    #[test]
+    fn mode_1_never_calls_handle() {
+        let s = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(super::FRAME_RUN, s, "").unwrap(), b"invoke");
+        let e = framed(super::FRAME_RUN, "def handle(i):\n    return 'x'\n", "").unwrap_err();
+        assert_eq!(e.code, "script-error", "a handle alone is not an entry point in mode 1: {e:?}");
+    }
+
+    /// `None` counts as `{}`, with or without an explicit return: only the setter calls apply.
+    #[test]
+    fn a_handle_returning_none_applies_only_its_setter_calls() {
+        for s in ["def handle(i):\n    response.set_status(201)\n", "def handle(i):\n    response.set_status(201)\n    return None\n"] {
+            let out = http(s).unwrap();
+            assert!(out.is_empty());
+            assert_eq!(applied(), vec![pair("response::set_status", &["201"])]);
+        }
+    }
+
+    /// An absent member applies nothing of its own, so an earlier setter call stays in force.
+    #[test]
+    fn an_absent_member_applies_nothing() {
+        let out = http("def handle(i):\n    response.set_status(202)\n    return {'body': 'x'}\n").unwrap();
+        assert_eq!(out, b"x");
+        assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
+    }
+
+    /// An unknown key is `invalid-verb-response` with D16's text, before any setter is applied.
+    #[test]
+    fn an_unknown_returned_key_is_refused_before_any_setter_runs() {
+        let e = http("def handle(i):\n    return {'status': 201, 'status_code': 201}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert!(e.message.contains("handle returned 'status_code'; its keys are status, headers, body"), "{}", e.message);
+        assert_eq!(applied(), vec![], "a refused return applies none of its members");
+    }
+
+    /// A return that is not a dict and not `None` is refused, naming its type.
+    #[test]
+    fn a_non_dict_return_is_refused_naming_its_type() {
+        for (ret, ty) in [("'text'", "str"), ("[1]", "list"), ("7", "int"), ("True", "bool"), ("1.5", "float")] {
+            let e = http(&format!("def handle(i):\n    return {ret}\n")).unwrap_err();
+            assert_eq!(e.code, "invalid-verb-response", "{ret}: {e:?}");
+            assert!(e.message.contains("handle returned a") && e.message.contains(ty) && e.message.contains("return {status, headers, body}"), "{ret}: {}", e.message);
+        }
+    }
+
+    /// `body` follows `invoke`'s return rules.
+    #[test]
+    fn a_returned_body_is_rendered_as_invoke_renders_a_return() {
+        assert_eq!(http("def handle(i):\n    return {'body': 'text'}\n").unwrap(), b"text");
+        assert_eq!(http("def handle(i):\n    return {'body': b'raw'}\n").unwrap(), b"raw");
+        assert_eq!(http("def handle(i):\n    return {'body': None}\n").unwrap(), b"");
+        let v: serde_json::Value = serde_json::from_slice(&http("def handle(i):\n    return {'body': {'a': 1}}\n").unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"a": 1}));
+    }
+
+    /// A refused setter reaches the caller with its own code and the host's detail verbatim, so the
+    /// spelling the host chose (`response.set_status`) is what the caller sees (M-8).
+    #[test]
+    fn a_refused_setter_propagates_its_code_and_detail() {
+        use super::test_host::set_error;
+        set_error("invalid-verb-response", "response.set_status(401): not allowed");
+        let e = http("def handle(i):\n    response.set_status(401)\n    return {'body': 'x'}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+        // The same refusal through a returned member.
+        let e = http("def handle(i):\n    return {'status': 401}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+    }
+
+    /// Both globals exist in both modes and make exactly the call written.
+    #[test]
+    fn request_and_response_calls_reach_the_host_in_both_modes() {
+        use super::test_host::set_text;
+        set_text(Some("PATCH"));
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let s = "def invoke(i):\n    response.set_status(201)\n    response.set_header('Location', '/x')\n    response.set_content_type('text/csv')\n    return request.method() + '/' + str(request.header('x-a'))\n\ndef handle(i):\n    return {'body': invoke(i)}\n";
+            let out = framed(mode, s, "").unwrap_or_else(|e| panic!("mode {mode}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "PATCH/PATCH", "mode {mode}");
+            assert_eq!(
+                take_calls(),
+                vec![
+                    call("response::set_status", &["201"]),
+                    call("response::set_header", &["Location", "/x"]),
+                    call("response::set_content_type", &["text/csv"]),
+                    call("request::method", &[]),
+                    call("request::header", &["x-a"]),
+                ],
+                "mode {mode}"
+            );
+        }
+    }
+
+    /// A module-level assignment shadows the global in both modes, and no host call is made.
+    #[test]
+    fn a_module_level_assignment_shadows_request_and_response() {
+        for mode in [super::FRAME_RUN, FRAME_HTTP] {
+            let s = "response = 'mine'\nrequest = 'also'\n\ndef invoke(i):\n    return response + request\n\ndef handle(i):\n    return {'body': response + request}\n";
+            assert_eq!(framed(mode, s, "").unwrap(), b"minealso", "mode {mode}");
+            assert_eq!(take_calls(), vec![], "mode {mode}");
+        }
+    }
+
+    /// Arguments are read as strictly as every other host method: a wrong call raises
+    /// `invalid-input` before any import is reached.
+    #[test]
+    fn malformed_request_and_response_calls_raise_before_any_import() {
+        let cases = [
+            ("status_str", "response.set_status('201')"),
+            ("status_none", "response.set_status(None)"),
+            ("status_negative", "response.set_status(-1)"),
+            ("status_too_big", "response.set_status(70000)"),
+            ("status_none_args", "response.set_status()"),
+            ("status_two", "response.set_status(201, 202)"),
+            ("header_one", "response.set_header('a')"),
+            ("header_int", "response.set_header('a', 1)"),
+            ("ctype_none", "response.set_content_type(None)"),
+            ("ctype_two", "response.set_content_type('a', 'b')"),
+            ("req_header_none", "request.header()"),
+            ("req_header_int", "request.header(1)"),
+            ("req_method_arg", "request.method(1)"),
+        ];
+        for (label, call) in cases {
+            take_calls();
+            let e = run(format!("def invoke(i):\n    {call}\n    return 'ok'\n").as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: no import was reached");
+        }
+    }
+
+    /// Each method answers only on its own receiver. Negative: another host object cannot be made
+    /// to call the setters, and `request`/`response` expose nothing else.
+    #[test]
+    fn request_and_response_methods_answer_only_on_their_own_receiver() {
+        let cases = [
+            "obj.set_status(201)",
+            "caller.set_header('a', 'b')",
+            "llm.set_content_type('a')",
+            "request.set_status(201)",
+            "response.method()",
+            "response.header('a')",
+            "request.set_header('a', 'b')",
+            "request.get('a')",
+            "response.set('a', 'b')",
+            "obj.method()",
+            "caller.header('a')",
+            "request.response",
+            "response.request",
+        ];
+        for call in cases {
+            take_calls();
+            let e = run(format!("def invoke(i):\n    {call}\n    return 'ok'\n").as_bytes(), b"").expect_err(call);
+            assert!(e.message.contains("AttributeError"), "{call}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{call}: no import was reached");
+        }
+    }
+
+    /// An error from `request.header` (an undeclared name) reaches the caller with its code.
+    #[test]
+    fn a_refused_request_header_propagates_its_error() {
+        use super::test_host::set_error;
+        set_error("invalid-input", "request.header('x-b') needs request_headers");
+        let e = run(b"def invoke(i):\n    return request.header('x-b')\n", b"").unwrap_err();
+        assert_eq!(e.code, "invalid-input");
+        assert_eq!(e.message, "request.header('x-b') needs request_headers");
+    }
+
+    /// The editor stub documents `handle`, its three keys and the globals.
+    #[test]
+    fn the_python_stubs_document_handle_and_the_globals() {
+        const PYI: &str = include_str!("../../../sdk/python/restact.pyi");
+        const BUILTINS: &str = include_str!("../../../sdk/python/__builtins__.pyi");
+        for needle in ["def handle", "status", "headers", "body", "set_status", "set_header", "set_content_type", "def method", "def header"] {
+            assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
+        }
+        for g in ["request", "response"] {
+            assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
+        }
     }
 }
