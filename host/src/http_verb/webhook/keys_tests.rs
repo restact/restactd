@@ -76,6 +76,9 @@ struct TestBackend {
     vals: Mutex<HashMap<String, Vec<u8>>>,
     failing: Mutex<HashSet<String>>,
     holds: Mutex<HashMap<String, Arc<Latch>>>,
+    /// Keys whose resolve reads the value first and parks after, so a write can land between.
+    read_then_hold: Mutex<HashSet<String>>,
+    panics: Mutex<HashSet<String>>,
     per_key: Mutex<HashMap<String, usize>>,
     total: AtomicUsize,
     puts: AtomicUsize,
@@ -108,6 +111,17 @@ impl TestBackend {
         self.holds.lock().unwrap().insert(key.to_string(), l.clone());
         l
     }
+    /// Like `hold`, but the resolve has already read the value when it parks.
+    fn hold_after_read(&self, key: &str) -> Arc<Latch> {
+        self.read_then_hold.lock().unwrap().insert(key.to_string());
+        self.hold(key)
+    }
+    fn panic_on(&self, key: &str) {
+        self.panics.lock().unwrap().insert(key.to_string());
+    }
+    fn calm(&self, key: &str) {
+        self.panics.lock().unwrap().remove(key);
+    }
     fn resolves(&self) -> usize {
         self.total.load(Ordering::SeqCst)
     }
@@ -133,7 +147,17 @@ impl SecretsBackend for TestBackend {
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         self.total.fetch_add(1, Ordering::SeqCst);
         *self.per_key.lock().unwrap().entry(key.to_string()).or_default() += 1;
+        if self.panics.lock().unwrap().contains(key) {
+            panic!("backend panicked");
+        }
         let latch = self.holds.lock().unwrap().get(key).cloned();
+        if self.read_then_hold.lock().unwrap().contains(key) {
+            let read = self.vals.lock().unwrap().get(key).map(|v| Zeroizing::new(v.clone()));
+            if let Some(l) = latch {
+                l.park()?;
+            }
+            return Ok(read);
+        }
         if let Some(l) = latch {
             l.park()?;
         }
@@ -463,6 +487,173 @@ async fn concurrent_refreshes_for_one_reference_make_one_call_between_them() {
         }
     }
     assert_eq!(be.resolves(), 2, "the first lookup and one shared refresh");
+}
+
+// ---- a write that lands while a resolve is in flight ---------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key() {
+    let (be, _clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
+    let inner: Arc<dyn SecretsBackend> = be.clone();
+    let dec = InvalidatingBackend::new(inner, cache.clone());
+    let latch = be.hold_after_read("r");
+    let first = spawn_lookup(&cache, A, "r");
+    latch.entered().await;
+    dec.put("r", b"new-key-0123456789ab").expect("the write lands while the resolve holds the old value");
+    let later: Vec<_> = [B, [3; 16], [4; 16]].into_iter().map(|o| spawn_lookup(&cache, o, "r")).collect();
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    latch.release();
+    for t in later {
+        let k = done(t).await.expect("served");
+        assert_eq!(bytes(&k), b"new-key-0123456789ab", "a lookup begun after the write returned sees the written key");
+    }
+    let k = done(first).await.expect("the starter is served the written key too");
+    assert_eq!(bytes(&k), b"new-key-0123456789ab");
+    assert_eq!(be.resolves(), 2, "the poisoned resolve and one shared fresh one");
+    assert_eq!(bytes(&cache.lookup(A, "r").await.expect("cached")), b"new-key-0123456789ab");
+    assert_eq!(be.resolves(), 2, "the fresh result was cached");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key() {
+    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
+    let inner: Arc<dyn SecretsBackend> = be.clone();
+    let dec = InvalidatingBackend::new(inner, cache.clone());
+    let stale = clk.now();
+    clk.advance(secs(6));
+    let latch = be.hold_after_read("r");
+    let first = spawn_lookup(&cache, A, "r");
+    latch.entered().await;
+    dec.put("r", b"new-key-0123456789ab").expect("put");
+    let c = cache.clone();
+    let refresher = tokio::spawn(async move { c.refresh(B, "r", stale).await });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    latch.release();
+    match done(refresher).await {
+        RefreshOutcome::Refreshed(k) => assert_eq!(bytes(&k), b"new-key-0123456789ab"),
+        other => panic!("want the written key, got {other:?}"),
+    }
+    assert_eq!(bytes(&done(first).await.expect("served")), b"new-key-0123456789ab");
+}
+
+// ---- one memory of failures ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call() {
+    let (be, clk, cache) = fixture(&[]);
+    be.fail("r");
+    let stale = clk.now();
+    clk.advance(secs(6));
+    assert_eq!(cache.lookup(A, "r").await.expect_err("down"), KeyRefusal::SecretUnavailable);
+    assert_eq!(be.resolves(), 1);
+    clk.advance(ms(4_999));
+    let out = cache.refresh(A, "r", stale).await;
+    assert!(matches!(out, RefreshOutcome::Mismatch), "got {out:?}");
+    assert_eq!(be.resolves(), 1, "the refresh shares the lookup's failure window");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call() {
+    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
+    let old = cache.lookup(A, "r").await.expect("resolved");
+    clk.advance(secs(28));
+    be.fail("r");
+    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Mismatch));
+    assert_eq!(be.resolves(), 2);
+    clk.advance(ms(2_001));
+    assert_eq!(cache.lookup(A, "r").await.expect_err("expired key, failure remembered"), KeyRefusal::SecretUnavailable);
+    assert_eq!(be.resolves(), 2, "the lookup shares the refresh's failure window");
+    clk.advance(ms(3_000));
+    be.heal("r");
+    assert!(cache.lookup(A, "r").await.is_ok());
+    assert_eq!(be.resolves(), 3, "one retry after the window");
+}
+
+// ---- the refresh path's owner bound --------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
+    let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
+    let old = cache.lookup(A, "r1").await.expect("resolved");
+    clk.advance(ms(5_001));
+    let l2 = be.hold("r2");
+    let held = spawn_lookup(&cache, A, "r2");
+    l2.entered().await;
+    assert_eq!(cache.free_permits(), 3);
+    let out = tokio::time::timeout(secs(5), cache.refresh(A, "r1", old.resolved_at)).await.expect("refused, not queued");
+    assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
+    assert_eq!(be.resolves_of("r1"), 1, "no call");
+    assert_eq!(cache.free_permits(), 3, "no permit taken");
+    l2.release();
+    done(held).await.expect("ok");
+}
+
+// ---- expired entries -----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill() {
+    let (be, clk, cache) = fixture(&[("r1", "old-key-0123456789ab"), ("r2", "key-r2-0123456789ab")]);
+    cache.lookup(A, "r1").await.expect("resolved");
+    assert_eq!(cache.entry_count(), 1);
+    clk.advance(ms(30_001));
+    let l2 = be.hold("r2");
+    let held = spawn_lookup(&cache, A, "r2");
+    l2.entered().await;
+    assert_eq!(cache.lookup(A, "r1").await.expect_err("owner busy"), KeyRefusal::RateLimited);
+    assert_eq!(cache.entry_count(), 0, "the expired key is gone, not left for the sweep");
+    l2.release();
+    done(held).await.expect("ok");
+}
+
+// ---- the other invalidation and failure paths ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_through_the_decorator_drops_a_remembered_failure() {
+    let (be, _clk, cache) = fixture(&[]);
+    be.fail("r");
+    let inner: Arc<dyn SecretsBackend> = be.clone();
+    let dec = InvalidatingBackend::new(inner, cache.clone());
+    assert!(cache.lookup(A, "r").await.is_err());
+    be.heal("r");
+    dec.put("r", b"fresh-key-0123456789").expect("put");
+    let k = cache.lookup(A, "r").await.expect("the put cleared the remembered failure");
+    assert_eq!(bytes(&k), b"fresh-key-0123456789");
+    assert_eq!(be.resolves(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalidate_clears_a_failed_refreshs_window() {
+    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab")]);
+    let old = cache.lookup(A, "r").await.expect("resolved");
+    clk.advance(ms(5_001));
+    be.fail("r");
+    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Mismatch));
+    assert_eq!(be.resolves(), 2);
+    be.heal("r");
+    be.set("r", b"rotated-key-0123456789");
+    cache.invalidate("r");
+    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Refreshed(_)), "the write reopened the refresh");
+    assert_eq!(be.resolves(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered() {
+    let (be, clk, cache) = fixture(&[("bad", "x"), ("r2", "key-r2-0123456789ab")]);
+    be.panic_on("bad");
+    assert_eq!(cache.lookup(A, "bad").await.expect_err("a panic is a failed resolve"), KeyRefusal::SecretUnavailable);
+    eventually("every permit back", || cache.free_permits() == 4).await;
+    assert_eq!(cache.lookup(A, "bad").await.expect_err("remembered"), KeyRefusal::SecretUnavailable);
+    assert_eq!(be.resolves_of("bad"), 1, "the failure is remembered for 5 s");
+    let k = cache.lookup(A, "r2").await.expect("the owner's slot is free");
+    assert_eq!(bytes(&k), b"key-r2-0123456789ab");
+    clk.advance(ms(5_001));
+    be.calm("bad");
+    assert!(cache.lookup(A, "bad").await.is_ok(), "the next lookup resolves");
+    assert_eq!(be.resolves_of("bad"), 2);
 }
 
 // ---- a dropped request ---------------------------------------------------------------------------------
