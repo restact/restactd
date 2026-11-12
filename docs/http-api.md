@@ -63,6 +63,9 @@ curl -X GET --data-binary 'count a b c'        localhost:8080/v1/text:wc      # 
 curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # query string
 ```
 
+`?input=` is part of the request target, which is limited to 64 KiB (path and query together, as sent),
+so larger input goes in the body. See [Request line and header limits](#request-line-and-header-limits).
+
 ### Run an action
 
 ```sh
@@ -380,6 +383,11 @@ deployed. Names are case-sensitive (`Kind` is unknown) and are matched after per
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
 
+All of a deploy's metadata travels in the query string, so a deploy whose schemas, `description` and
+`calls` push the request target past 64 KiB once encoded is refused `414` even when each field is within
+its own limit; shorten them. A proxy in front may allow far less: nginx accepts an 8 KiB request line by
+default and an AWS ALB 16 KiB. See [Request line and header limits](#request-line-and-header-limits).
+
 `description` is deployer-authored prose, for people and models — documentation, not a
 declaration of behavior; no effect on invocation, authorization, or any other property. UTF-8, ≤
 1024 bytes after decoding; over the bound is `400 invalid-input`, never truncated. (The `verb` route is likewise bounded: 1024 decoded bytes by default, `RESTACT_MAX_ROUTE_BYTES`; over it is `400 invalid-input`, `route exceeds N bytes (got M)`.) Absent or empty
@@ -439,7 +447,8 @@ grant can only withhold, never add) — `event` is the event-publish capability;
 the typed-connector capability. Deploy refuses a `function`-kind wasm-component verb
 that declares `llm` at all. A source-language verb is never refused at deploy time; its
 effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
-since it never has the grant `deny` would withhold.
+since it never has the grant `deny` would withhold. `object`, `compose`, `event` and `llm` each take
+exactly `allow` or `deny`; any other value is `400 invalid-input` naming the parameter.
 
 > [!WARNING]
 > `produces: text/html` is attacker-controlled output. A verb that renders object data to
@@ -465,7 +474,7 @@ since it never has the grant `deny` would withhold.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256` and `imports`.
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none).
 
 **`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
 
@@ -710,14 +719,16 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
+| `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
-| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`) |
+| `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
+| `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
 | `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table among them), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `504` | wall-clock timeout (epoch; time a verb spends sleeping or waiting on a WASI clock counts) or the request timeout (`restact_code: timeout`) |
+| `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, among them: nothing was done, retry after `Retry-After`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code) or the request timeout (`restact_code: timeout`) |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
@@ -744,6 +755,20 @@ parse error). A disabled schedule or subscription surface still answers `501`. A
 before any lookup (the detail never echoes the value); a `$policy` matcher or a secrets-mount `value`
 holding it is refused too. Verb input is not parsed by
 the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
+
+### Request line and header limits
+
+The request target (path and query together) may be at most 64 KiB; a longer one is answered `414` with no
+body. The request line plus all headers may be at most 128 KiB, with at most 100 header fields; a larger or
+longer head is answered `431` with no body and the connection closes. Neither limit is configurable.
+Query strings are what reach the target limit: `?input=` on a function call and the metadata of a deploy
+(see [Deploy a verb](#deploy-a-verb)). A proxy in front can answer either status with a lower limit of its
+own, so a bare `414` or `431` does not say which hop refused.
+
+A node holding `RESTACT_MAX_CONNECTIONS` open connections resets new ones before any byte is exchanged, so a
+client sees a connection error, not a status; retrying later, or on another node, is safe. Connections that
+do not send a complete request head within `RESTACT_HEADER_READ_TIMEOUT_MS` are closed without a response,
+which also closes an idle keep-alive connection. A response sent before the request body was read to the end, a `405` or `408` for example, carries `Connection: close` on HTTP/1.x, so the client knows the connection ends and does not reuse it. See [Configuration](configuration.md).
 
 ### Conditional requests
 
@@ -825,12 +850,15 @@ need the `verb-conditional-requests` feature (see [Verb properties](#verb-proper
 
 ### Idempotency
 
-For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes (a multibyte value counts by its
-encoded length); a longer one is `400` `invalid-input` naming the header, for every caller (an anonymous one
+For retry-safe actions, send an `Idempotency-Key` header of at most 255 bytes made only of printable ASCII
+and sent once; any other one (longer, with another character, or repeated) is `400` `invalid-input` naming the header, for every caller (an anonymous one
 included) and with `Prefer: respond-async` too, and nothing is claimed, started or run. A repeat by the same authenticated caller on
-the same route replays the first result with its Content-Type, whatever the body. While the first request is still running,
+the same route replays the first result with its Content-Type, whatever the body. Both modes share the key: a result settled
+synchronously replays to a `respond-async` request and the stored `202` replays to a synchronous one. While the first request is still running,
 a repeat answers `409`. The key is scoped to the caller and the route, so the same key on another route
-runs normally. Anonymous callers share one identity, so their key (within the cap) is ignored and the action just runs.
+runs normally. With `Prefer: respond-async` the first request's `202` (its `Location` and body) is the stored
+result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
+a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
 meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`

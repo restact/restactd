@@ -4,6 +4,7 @@ name: 'HTTP-shaped verbs: configuration, deployment, responses and webhook verif
 sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
+  - path: host/src/http_verb/verify_deploy.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
   - path: host/src/management.rs
@@ -27,7 +28,7 @@ Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICAT
 They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open. A bad value refuses boot and names the variable. The off state is the host
+secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
@@ -51,8 +52,8 @@ as it was: the parameters are unknown and no config exists.
 `management::deploy_params` is the accepted deploy-parameter list: the core list, plus `http`,
 `request_headers`, `http_produces` and `redirects` when `http_verbs` is set, plus `verify` and
 `verify_secret` when webhooks are. The strict-parameter check refuses any other name, so a host
-without the token refuses them as unknown. While webhook verification is not built, `verify` is
-refused even when listed, so a receiver never deploys unverified.
+without the token refuses them as unknown, and the detail names the feature that would add the
+parameter.
 
 `http_verb::declaration` validates the four parameters and returns an `HttpDecl`, which is stored in
 `DeploymentRecord.http` and mirrored on `DeployedVerb` and `VerbInfo`:
@@ -69,7 +70,22 @@ refused even when listed, so a receiver never deploys unverified.
   checked in `wasm_exec/deploy.rs` with the other call-graph rules.
 
 A code replacement and a rollback copy `http` from the registration (`replace_options`); a profile
-deployment states it again, so omitting the parameters declares none.
+deployment states it again, so omitting the parameters declares none and draws a warning.
+
+`verify` and `verify_secret` are parsed by `http_verb::parse_verify` and resolved against the stored
+record by `management::resolve_verify`, inside the verb's critical section:
+
+- A verify-gated verb keeps its scheme, reference and whole `http` declaration when a profile
+  deployment omits `verify`; `verify=none` clears them, and that deployment declares `http` again or drops it with the warning. Only the owner sets, keeps or clears it
+  (`403` otherwise, on a deployment, `PUT :code` and a rollback).
+- `verify=none` on a verb that runs as its owner needs a stated `runs_as`.
+- `http_verb::check_record` holds the record's invariants and runs from the commit in
+  `wasm_exec/deploy.rs`, so every write of the record meets them, `PUT :verb/policy` included. It also
+  refuses `http` with `object-cas` and `llm` on a verify-gated verb, keyed on the effective grant.
+- `http_verb::verify_deploy::check_secret` runs the secret checks in the draft's order over two
+  closures: the deployer's own read of the reference and the backend's resolve.
+
+The deploy response carries `warnings` (always) and the effective `http`.
 
 ## The stamp, the off switch and the release gate
 
@@ -131,6 +147,9 @@ detail names the rule and the field, never the value the verb supplied.
   `Location` and a grant.
 
 ## Webhook schemes and the MAC
+
+A delivery is anonymous until its signature verifies, so under authentication it holds the anonymous shares of the
+request slots and the body budget from its arrival until its response head (ADR-0170); a full share answers it `429`.
 
 `host/src/http_verb/webhook/schemes.rs` is pure: it knows no executor, store or secrets backend,
 so the whole check is unit-testable against the registry's vectors.

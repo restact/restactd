@@ -23,6 +23,22 @@ pub struct CliError {
     pub reported: bool,
 }
 
+/// The one-line error for a problem answer. The title is one line; the detail may span lines but
+/// is cleaned of bidi and format characters, as every server-supplied string is.
+pub fn problem_message(problem: &Problem) -> String {
+    let head = problem
+        .restact_code
+        .as_deref()
+        .or(problem.title.as_deref())
+        .unwrap_or("unknown");
+    format!(
+        "{} (HTTP {}): {}",
+        sanitize_line(head),
+        problem.status.unwrap_or(0),
+        sanitize_text(problem.detail.as_deref().unwrap_or(""))
+    )
+}
+
 impl CliError {
     pub fn new(exit: u8, message: impl Into<String>) -> CliError {
         CliError {
@@ -314,18 +330,7 @@ impl Client {
             return Err(e);
         }
         let problem = Problem::from_http(status, content_type.as_deref(), &body);
-        // The title is one line; the detail may span lines but is cleaned of bidi and format characters.
-        let head = problem
-            .restact_code
-            .as_deref()
-            .or(problem.title.as_deref())
-            .unwrap_or("unknown");
-        let message = format!(
-            "{} (HTTP {}): {}",
-            sanitize_line(head),
-            problem.status.unwrap_or(0),
-            sanitize_text(problem.detail.as_deref().unwrap_or(""))
-        );
+        let message = problem_message(&problem);
         let mut e = CliError::new(exit::for_http_status(status), message);
         e.status = Some(status);
         e.problem = Some(problem.raw);

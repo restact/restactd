@@ -1,5 +1,29 @@
 //! The host's unit-test modules. Declared here so the crate root holds production code only.
 
+/// hyper's request-target cap, which the head limit derives from; runs without the owned loop.
+#[cfg(test)]
+pub(crate) mod listen_hyper_cap_tests;
+/// The owned accept loop's bounds.
+#[cfg(test)]
+pub(crate) mod listen_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_http_tests;
+/// A request answered without reading its body leaves the connection honest (RFC 9112 9.6).
+#[cfg(test)]
+pub(crate) mod unread_body_keepalive_tests;
+#[cfg(test)]
+pub(crate) mod body_budget_tests;
+/// ADR-0170: the anonymous shares of the body budget and the in-flight permits.
+#[cfg(test)]
+pub(crate) mod body_share_classify_tests;
+#[cfg(test)]
+pub(crate) mod body_share_http_tests;
+#[cfg(test)]
+pub(crate) mod inflight_share_tests;
+#[cfg(test)]
+pub(crate) mod oidc_refresh_tests;
+#[cfg(test)]
+pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
@@ -37,9 +61,14 @@ pub(crate) mod compile_child_tests;
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
 pub(crate) mod compile_child_calibration;
+#[cfg(test)]
+pub(crate) mod budget_read_fault_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+pub(crate) mod webhook_replay_tests;
 
 #[cfg(test)]
 pub(crate) mod require_artifact;
@@ -188,6 +217,10 @@ pub(crate) mod http_verb_deploy_tests;
 // The stamped `requires`, the off switch and the boot lines.
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
+
+// Webhook verification at deployment.
+#[cfg(test)]
+pub(crate) mod http_verb_verify_deploy_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]

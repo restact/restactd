@@ -11,7 +11,10 @@ summary: >-
 
 **Status.** Accepted 2026-11-10 by Chris Byrd; the board's open questions are decided as
 D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
-Chris Byrd: the frame reserves `S0` rather than capturing it. **Feature tokens:** `verb-http-handler`,
+Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and
+"The cost of a check" on 2026-11-11 (a per-node byte budget). ADR-0170 amended the same D17 note on
+2026-11-12: an unverified delivery holds the anonymous shares of the budget and the request slots until its response
+head, so a full share answers it `429`. **Feature tokens:** `verb-http-handler`,
 `webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -476,8 +479,8 @@ Several of the draft's rules meet the engine as it stands:
   - **The body cap.** `RESTACT_WEBHOOK_MAX_BODY_BYTES` (default 12 MiB, and an operator can only
     lower it) is step 1's limit. It bounds the content a MAC covers and the verb's input, not
     memory: the handler receives the body already buffered under the router-wide 12 MiB limit, which
-    is bounded as on every `/v1` route (one `RESTACT_MAX_INFLIGHT` permit per request, and the body
-    deadline cuts a slow body with `408` and returns the permit).
+    is bounded as on every `/v1` route (one `RESTACT_MAX_INFLIGHT` permit per request, the byte budget
+    of ADR-0165, and the body deadline, which cuts a slow body with `408` and returns the permit).
 - **D18 — The entry gate.** `invoke_core` refuses a verify-gated record, with `403 forbidden` and
   the draft's detail, in every frame except the root of an `invoke_http` call whose entry carries
   the verified mark. Only the parent sets the mark, after step 8; the worker receives it in
@@ -885,6 +888,7 @@ Several of the draft's rules meet the engine as it stands:
   backup, forgets identities accepted after it was taken, and each such delivery can run once more
   while its retention lasts. The draft's "anti-replay, not deduplication" note already tells a verb
   to deduplicate on the event's own identifier, which covers both.
+  A live checkpoint can miss an identity whose delivery committed during the copy, so a restore runs it once more.
 - **`github` has no timestamp.** Its identities are kept for 72 hours. After that, a captured
   delivery is accepted once more, and again every 72 hours, for as long as the secret is unchanged.
   - GitHub's delivery identifier travels in `X-GitHub-Delivery`, which is not signed, so a verb
@@ -943,9 +947,8 @@ Several of the draft's rules meet the engine as it stands:
   can be refused as a mismatch until the cached key expires. The sender's retry then verifies.
 - **The cost of a check.** An anonymous sender can make the host compute a MAC over up to 12 MiB per
   request; the semaphore bounds the CPU and the request timeout the wait. Every `/v1` request may
-  carry 12 MiB, so buffered bodies are bounded at `RESTACT_MAX_INFLIGHT` times 12 MiB (3 GiB at the
-  defaults), each held at most until the body deadline; with either variable `0` nothing bounds
-  them, and a byte budget for buffered bodies is a host-wide change outside this ADR.
+  carry 12 MiB; the byte budget of ADR-0165 bounds buffered bodies per node, whatever
+  `RESTACT_MAX_INFLIGHT` and `RESTACT_REQUEST_TIMEOUT_MS` are.
 - **Portability.** A verb that deploys on a server that buffers the whole subtree may be refused
   here (D7), as are a `verify=none` without `runs_as`, where another server would only warn,
   `http=true` with `requires: object-cas` (D9) and `llm=allow` on a verify-gated verb (D22). The
