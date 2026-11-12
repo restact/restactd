@@ -14,7 +14,7 @@ use crate::request::RequestContext;
 use crate::wasm_exec::{InvokeError, VerbKind};
 
 /// What the edge hands `invoke_http`: the request's method and the account the quota check and
-/// debit use. The header fields a verb sees are only those it declares (ADR-0161 D6); the edge
+/// debit use. The header fields a verb sees are only those it declares (ADR-0161 D12); the edge
 /// builds the entry from the raw header map (D8).
 #[derive(Clone, Debug)]
 pub(crate) struct HttpEntry {
@@ -178,8 +178,7 @@ impl HttpFrame {
                 Ok(())
             }
             Err(e) => {
-                let shown = if name.len() <= 64 && !name.chars().any(char::is_control) { name } else { "(unprintable field name)" };
-                Err(self.reject(&format!("response.setHeader('{shown}'): {}", e.detail)))
+                Err(self.reject(&format!("response.setHeader('{}'): {}", response::printable(name), e.detail)))
             }
         }
     }
@@ -225,6 +224,7 @@ impl HttpFrame {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_content_type(&mut self, value: &str) {
         self.content_type = Some(value.to_string());
     }

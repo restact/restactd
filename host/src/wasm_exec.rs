@@ -3640,8 +3640,8 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
     None
 }
 
-/// `request` and `response` for a verb that is not an HTTP verb (ADR-0161 D6): `method()` is the
-/// frame's method (the entry's at an `invoke_http` root, else its kind's), `header()` refuses every name, and a setter is refused for the rest of the frame.
+/// `request` for every frame (ADR-0161 D6, D12): `method()` is the frame's method (the entry's at an
+/// `invoke_http` root, else its kind's) and `header()` refuses every name.
 impl rest_act::plugin::request::Host for HostState {
     fn method(&mut self) -> String {
         self.http.as_ref().map_or_else(|| self.kind.method().to_string(), |h| h.method().to_string())
@@ -3682,13 +3682,13 @@ impl rest_act::plugin::response::Host for HostState {
 }
 
 /// The response rules a deployed HTTP verb's record fixes (ADR-0161 D11).
-fn frame_rules(dv: &DeployedVerb, h: &crate::http_verb::HttpDecl) -> crate::http_verb::frame::FrameRules {
+fn frame_rules(dv: &DeployedVerb, route_pattern: &str, h: &crate::http_verb::HttpDecl) -> crate::http_verb::frame::FrameRules {
     use crate::http_verb::response::RedirectGrant;
     use crate::http_verb::Redirects;
     crate::http_verb::frame::FrameRules {
         kind: dv.kind,
-        // The `:verb` route is never accessor dispatch, so no accessor name narrows the status table.
-        accessor: None,
+        // The verb's own name: an accessor-named verb gets the accessor's status subset whatever entry invoked it.
+        accessor: Some(split_route(route_pattern).1.to_string()),
         grant: match h.redirects {
             Redirects::None => RedirectGrant::None,
             Redirects::SameOrigin => RedirectGrant::SameOrigin,
@@ -4503,7 +4503,7 @@ fn invoke_core_resolved(
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
     }
-    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, h)));
+    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)));
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so

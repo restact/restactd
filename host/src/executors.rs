@@ -184,7 +184,8 @@ pub(crate) trait Executor: Send + Sync {
     /// `200` and its bytes. Never a second path: each backend runs its `invoke` path. In process the
     /// root sees the entry's method and the outcome carries the frame's content type; under
     /// `RESTACT_ISOLATION=process` the cost account is only the parent's quota key and never reaches
-    /// the worker, whose root sees its kind's method; the content type is `None`.
+    /// the worker, whose root sees its kind's method; the outcome is status `200`, no header
+    /// fields and content type `None`, and no assembled check runs.
     // Consumer: the HTTP edge's verb dispatch (ADR-0161 D8).
     #[allow(dead_code)]
     fn invoke_http(

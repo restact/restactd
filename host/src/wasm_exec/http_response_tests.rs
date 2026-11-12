@@ -115,7 +115,7 @@ fn http_action(e: &WasmtimeExecutor, object: &str) -> String {
 }
 
 fn run(e: &WasmtimeExecutor, route: &str, ops: Vec<Value>) -> Result<HttpOutcome, InvokeError> {
-    let method = if route.ends_with(":get") { "GET" } else { "POST" };
+    let method = if e.resolve_kind(route) == Some(VerbKind::Function) { "GET" } else { "POST" };
     e.invoke_http(route, None, &who("alice"), serde_json::to_vec(&ops).unwrap(), entry(method))
 }
 
@@ -221,10 +221,10 @@ fn a_status_outside_the_table_is_refused_and_an_admitted_one_is_not() {
 #[test]
 fn a_function_may_not_answer_201_and_an_action_may() {
     let e = rig();
-    put(&e, "pb/fn", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
-    let d = refused(run(&e, "pb/fn:get", vec![status(201)]));
+    put(&e, "pb/fn", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    let d = refused(run(&e, "pb/fn:view", vec![status(201)]));
     assert!(d.contains("response.setStatus") && d.contains("201"), "{d}");
-    assert_eq!(ok(run(&e, "pb/fn:get", vec![status(200)])).status, 200, "control: a function answers 200");
+    assert_eq!(ok(run(&e, "pb/fn:view", vec![status(200)])).status, 200, "control: a function answers 200");
     let r = http_action(&e, "pb/ac");
     assert_eq!(ok(run(&e, &r, vec![status(201)])).status, 201, "control: an action answers 201");
 }
@@ -294,17 +294,17 @@ fn a_204_with_a_body_is_refused_and_a_204_without_one_is_not() {
 #[test]
 fn a_redirect_needs_the_grant_the_right_status_for_its_kind_and_a_location() {
     let e = rig();
-    put(&e, "pb/fn0", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
-    put(&e, "pb/fn1", "get", VerbKind::Function, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
+    put(&e, "pb/fn0", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/fn1", "view", VerbKind::Function, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
     put(&e, "pb/ac0", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
     put(&e, "pb/ac1", "run", VerbKind::Action, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
     let go = |s: u16| vec![status(s), hdr("location", "/v1/x")];
 
     // 302 without the grant.
-    let d = refused(run(&e, "pb/fn0:get", go(302)));
+    let d = refused(run(&e, "pb/fn0:view", go(302)));
     assert!(d.contains("302") && d.contains("grant"), "{d}");
     // 303 from a function, grant or not: the detail says which status applies.
-    for r in ["pb/fn0:get", "pb/fn1:get"] {
+    for r in ["pb/fn0:view", "pb/fn1:view"] {
         let d = refused(run(&e, r, go(303)));
         assert!(d.contains("303") && d.contains("302"), "{r}: {d}");
     }
@@ -318,7 +318,7 @@ fn a_redirect_needs_the_grant_the_right_status_for_its_kind_and_a_location() {
     assert!(d.contains("303") && d.contains("grant"), "{d}");
 
     // Controls: with the grant and a Location each kind redirects with its own status.
-    for (r, s) in [("pb/fn1:get", 302u16), ("pb/ac1:run", 303)] {
+    for (r, s) in [("pb/fn1:view", 302u16), ("pb/ac1:run", 303)] {
         let o = ok(run(&e, r, go(s)));
         assert_eq!(o.status, s, "{r}");
         assert_eq!(header(&o, "location"), Some("/v1/x"), "{r}: the Location the server sends");
@@ -347,9 +347,37 @@ fn a_header_outside_the_allowed_set_is_refused_and_an_allowed_one_is_sent() {
     // Cache-Control is a function's alone: an action's is refused, a function's is sent.
     let d = refused(run(&e, &r, vec![hdr("cache-control", "no-store")]));
     assert!(d.contains("response.setHeader") && d.contains("cache-control") && d.contains("action"), "{d}");
-    put(&e, "pb/hdf", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
-    let o = ok(run(&e, "pb/hdf:get", vec![hdr("cache-control", "no-store")]));
+    put(&e, "pb/hdf", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    let o = ok(run(&e, "pb/hdf:view", vec![hdr("cache-control", "no-store")]));
     assert_eq!(header(&o, "cache-control"), Some("no-store"), "control: {:?}", o.headers);
+}
+
+/// A field name that is not a token is never echoed: the detail carries the placeholder and no
+/// control or format character, so a verb cannot write into the server's own refusal.
+#[test]
+fn a_header_name_with_a_bidi_control_is_refused_without_echoing_it() {
+    let e = rig();
+    let r = http_action(&e, "pb/bidi");
+    let d = refused(run(&e, &r, vec![hdr("x foo\u{202e}", "v")]));
+    assert!(d.contains("response.setHeader") && d.contains("(unprintable field name)"), "{d}");
+    assert!(!d.chars().any(|c| c.is_control() || c == '\u{202e}') && !d.contains("x foo"), "{d}");
+}
+
+/// A verb named for an accessor gets the accessor's status subset on its own route: no `204` for
+/// `get`, no `201` for `update`. `create` answers `201` (control).
+#[test]
+fn an_accessor_named_verb_gets_the_accessor_status_subset_on_its_route() {
+    let e = rig();
+    put(&e, "pb/acg", "get", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/acu", "update", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/acc", "create", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
+    let d = refused(run(&e, "pb/acg:get", vec![status(204)]));
+    assert!(d.contains("response.setStatus") && d.contains("204") && d.contains("get"), "{d}");
+    let d = refused(run(&e, "pb/acu:update", vec![status(201)]));
+    assert!(d.contains("response.setStatus") && d.contains("201") && d.contains("update"), "{d}");
+    assert_eq!(ok(run(&e, "pb/acc:create", vec![status(201)])).status, 201, "control: create answers 201");
+    assert_eq!(ok(run(&e, "pb/acu:update", vec![status(204)])).status, 204, "control: update answers 204");
+    assert_eq!(ok(run(&e, "pb/acg:get", vec![status(200)])).status, 200, "control: get answers 200");
 }
 
 /// A value the rules refuse is refused at the call, and what is sent for `Content-Disposition` is the
@@ -397,24 +425,25 @@ fn a_failed_frame_leaves_the_content_type_channel_empty() {
     let channel = |ops: Vec<Value>| {
         let ctx = Arc::new(RequestContext::new("POST", vec![]));
         let r = with_request(ctx.clone(), || run(&e, "pb/ch:run", ops));
-        (r, ctx.response_content_type())
+        (r, (ctx.response_content_type(), ctx.http_response()))
     };
 
     let (r, ct) = channel(vec![ctype("text/csv"), body("x")]);
     ok(r);
-    assert_eq!(ct.as_deref(), Some("text/csv"), "control: a successful return writes the channel");
+    assert_eq!(ct.0.as_deref(), Some("text/csv"), "control: a successful return writes the channel");
+    assert!(ct.1.is_some(), "control: a successful return writes the status channel");
 
     let (r, ct) = channel(vec![ctype("text/csv"), json!({"op": "trap"})]);
     assert!(matches!(r, Err(InvokeError::Trap(_))), "{r:?}");
-    assert_eq!(ct, None, "a trap discards what the verb set");
+    assert_eq!(ct, (None, None), "a trap discards what the verb set");
 
     let (r, ct) = channel(vec![ctype("text/csv"), json!({"op": "fail", "code": "invalid-input", "message": "m"})]);
     assert!(matches!(r, Err(InvokeError::Guest { .. })), "{r:?}");
-    assert_eq!(ct, None, "an invocation-error discards what the verb set");
+    assert_eq!(ct, (None, None), "an invocation-error discards what the verb set");
 
     let (r, ct) = channel(vec![ctype("text/csv"), status(500)]);
     refused(r);
-    assert_eq!(ct, None, "a refused frame discards what the verb set");
+    assert_eq!(ct, (None, None), "a refused frame discards what the verb set");
 }
 
 /// The same discard through `invoke_http`'s outcome: no part of a failed frame's response is
@@ -456,13 +485,14 @@ fn a_plain_verb_calling_a_setter_is_refused_naming_the_call_and_the_declaration(
 
 /// Each frame keeps its own response state: a composed child's setters, admitted or refused, never
 /// reach the root's outcome. Controls: the root's own setters do, and the child's output is the body.
+/// The child is a function: an HTTP verb composes functions only.
 #[test]
 fn a_composed_childs_setter_calls_never_reach_the_roots_outcome() {
     let e = rig();
-    put(&e, "pb/kid", "run", VerbKind::Action, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
-    put(&e, "pb/root", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid:run"]);
-    let child = json!({"op": "compose", "route": "pb/kid:run", "input": serde_json::to_string(&json!([
-        status(201), hdr("content-language", "fr"), ctype("text/csv"), body("kid-body")
+    put(&e, "pb/kid", "view", VerbKind::Function, Some(decl(&["text/csv"], Redirects::None)), None, &[]);
+    put(&e, "pb/root", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid:view"]);
+    let child = json!({"op": "compose", "route": "pb/kid:view", "input": serde_json::to_string(&json!([
+        status(404), hdr("content-language", "fr"), ctype("text/csv"), body("kid-body")
     ])).unwrap()});
 
     let o = ok(run(&e, "pb/root:run", vec![child.clone()]));
@@ -481,9 +511,10 @@ fn a_composed_childs_setter_calls_never_reach_the_roots_outcome() {
 #[test]
 fn a_childs_refused_setter_does_not_poison_the_roots_response() {
     let e = rig();
-    put(&e, "pb/kid2", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
-    put(&e, "pb/root2", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid2:run"]);
-    let bad_child = json!({"op": "compose", "route": "pb/kid2:run", "input": serde_json::to_string(&json!([status(500)])).unwrap()});
+    put(&e, "pb/kid2", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
+    put(&e, "pb/root2", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid2:view"]);
+    // 201 is not in a function's table.
+    let bad_child = json!({"op": "compose", "route": "pb/kid2:view", "input": serde_json::to_string(&json!([status(201)])).unwrap()});
     let o = ok(run(&e, "pb/root2:run", vec![status(202), bad_child]));
     assert_eq!(o.status, 202, "the root's own status stands");
     let text = String::from_utf8_lossy(&o.body).to_string();
@@ -495,9 +526,9 @@ fn a_childs_refused_setter_does_not_poison_the_roots_response() {
 #[test]
 fn a_plain_child_calling_a_setter_is_refused_in_its_own_frame_only() {
     let e = rig();
-    put(&e, "pb/kid3", "run", VerbKind::Action, None, None, &[]);
-    put(&e, "pb/root3", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid3:run"]);
-    let child = json!({"op": "compose", "route": "pb/kid3:run", "input": serde_json::to_string(&json!([status(201)])).unwrap()});
+    put(&e, "pb/kid3", "view", VerbKind::Function, None, None, &[]);
+    put(&e, "pb/root3", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid3:view"]);
+    let child = json!({"op": "compose", "route": "pb/kid3:view", "input": serde_json::to_string(&json!([status(200)])).unwrap()});
     let o = ok(run(&e, "pb/root3:run", vec![status(202), child]));
     assert_eq!(o.status, 202);
     let text = String::from_utf8_lossy(&o.body).to_string();

@@ -139,7 +139,8 @@ defaults to the caller's label) and an `HttpOutcome` (status, header fields, con
 extracted afterwards. It runs the `invoke` path on each backend, so the refusals, the quota check and
 the debit are the ones `invoke` makes; the account only changes the quota key. Under
 `RESTACT_ISOLATION=process` the account is only the parent's quota key and never reaches the worker:
-the worker's root sees its kind's method and the outcome's content type is `None`. `frame.rs` holds the frame's state.
+the worker's root sees its kind's method, the outcome is status `200` with no header fields and a
+content type of `None`, and no assembled check runs. `frame.rs` holds the frame's state.
 In process the root frame's request is the entry, for every verb kind; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
 thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
