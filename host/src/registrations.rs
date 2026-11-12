@@ -75,8 +75,8 @@ pub(crate) struct RegState {
 
 impl RegState {
     /// Production construction: env-configured bounds, registry reloaded from
-    /// the store.
-    pub(crate) fn from_env(store: Arc<dyn Store>) -> Self {
+    /// the store. `wasm_permits` is the boot-parsed `RESTACT_MAX_WASM_INFLIGHT`.
+    pub(crate) fn from_env(store: Arc<dyn Store>, wasm_permits: u64) -> Self {
         let env_u64 = |k: &str, d: u64| {
             std::env::var(k)
                 .ok()
@@ -101,7 +101,12 @@ impl RegState {
             env_u64("RESTACT_MAX_SUBSCRIPTIONS", 32) as usize,
             env_u64("RESTACT_SUB_MIN_GAP_MS", 1000),
         )
-        .with_firing_slots(firing_slots(env_u64("RESTACT_MAX_WASM_INFLIGHT", 256)))
+        .with_firing_slots(firing_slots(wasm_permits))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn firing_slot_count(&self) -> usize {
+        self.pool.slots
     }
 
     /// Replace the (empty) firing pool with one of `slots` slots.
