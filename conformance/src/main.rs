@@ -4135,7 +4135,7 @@ fn httpv_single_value_name(ceiling: &[String]) -> Option<String> {
 /// A ceiling name a check can declare and send once: the single-value one when there is one, else any name the
 /// client does not add on its own. `None` skips the check.
 fn httpv_readable_name(ceiling: &[String], single: Option<&str>) -> Option<String> {
-    single.map(String::from).or_else(|| ceiling.iter().find(|n| !matches!(n.as_str(), "accept" | "accept-language" | "content-type")).cloned())
+    single.map(String::from).or_else(|| ceiling.iter().find(|n| !matches!(n.as_str(), "accept" | "accept-language" | "accept-encoding" | "content-type" | "user-agent")).cloned())
 }
 
 /// The problem's `detail` member, empty when the body is not JSON or has none.
@@ -8498,14 +8498,15 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 };
                 let own = mcp(ah)?;
                 status(&own, 200)?;
-                if json_of(&own)["result"]["isError"] != serde_json::json!(false) {
+                // `isError` is optional and defaults to false.
+                if httpv_mcp_result(&own)?["isError"].as_bool() == Some(true) {
                     return Err(format!("control: the subject's own bearer was refused on /mcp: {}", truncate(&own.body)));
                 }
                 let refused = mcp(dt.as_str())?;
                 status(&refused, 200)?;
-                let v = json_of(&refused);
-                let sc = &v["result"]["structuredContent"];
-                if v["result"]["isError"] != serde_json::json!(true) || sc["restact_code"] != serde_json::json!("delegation-bound") || sc["status"] != serde_json::json!(403) {
+                let v = httpv_mcp_result(&refused)?;
+                let sc = &v["structuredContent"];
+                if v["isError"].as_bool() != Some(true) || sc["restact_code"] != serde_json::json!("delegation-bound") || sc["status"] != serde_json::json!(403) {
                     return Err(format!("a delegated token's tools/call is not a 403 delegation-bound tool error: {}", truncate(&refused.body)));
                 }
                 checked += 1;

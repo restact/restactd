@@ -272,7 +272,7 @@ fn is_json_essence(essence: &str) -> bool {
 
 /// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
 /// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
-/// as text.
+/// as text, or as one base64 item when it is not UTF-8.
 fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8], uri: &str) -> CallToolResult {
     let code = status.as_u16();
     let mut envelope = serde_json::Map::new();
@@ -318,8 +318,8 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
     result
 }
 
-/// The base64 item for bytes that are not UTF-8, as the bridge's `body_result` builds it: image and audio by
-/// media type, else a blob resource at the route's URI keeping the response's own Content-Type.
+/// The base64 item for bytes that are not UTF-8: image and audio by media type, else a blob resource at the
+/// route's URI. As the bridge's `body_result` does, an octet-stream type of any spelling is the bare type.
 fn binary_block(bytes: &[u8], content_type: Option<&str>, uri: &str) -> ContentBlock {
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -330,13 +330,16 @@ fn binary_block(bytes: &[u8], content_type: Option<&str>, uri: &str) -> ContentB
     } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
         ContentBlock::audio(data, mime)
     } else {
-        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
+        // Any other declared type keeps its own Content-Type, parameters included.
+        let mime = match essence.as_deref() {
+            None | Some("application/octet-stream") => "application/octet-stream",
+            Some(_) => content_type.map(str::trim).unwrap_or("application/octet-stream"),
+        };
         ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
     }
 }
 
 fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
-    use base64::Engine as _;
     // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
     let content_type = if undeclared { None } else { content_type };
     let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
@@ -366,18 +369,7 @@ fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, ve
             return CallToolResult::success(vec![ContentBlock::text(text)]);
         }
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mime = essence.as_deref().unwrap_or("application/octet-stream");
-    let block = if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
-        ContentBlock::image(data, mime)
-    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
-        ContentBlock::audio(data, mime)
-    } else {
-        // The resource keeps the response's own Content-Type, parameters included.
-        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
-        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
-    };
-    CallToolResult::success(vec![block])
+    CallToolResult::success(vec![binary_block(bytes, content_type, uri)])
 }
 
 /// Percent-encode a route or object path for a resource uri: everything a URL path cannot carry

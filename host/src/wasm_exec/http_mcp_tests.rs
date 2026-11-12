@@ -457,3 +457,17 @@ async fn a_valid_utf8_body_keeps_structured_body_and_a_text_item() {
     assert_eq!(r["content"].as_array().map(Vec::len), Some(2), "{r}");
     assert_eq!(text_of(&r, 1), "h\u{e9}llo", "{r}");
 }
+
+/// The draft keeps `body` and a text item for any UTF-8 answer, so a type that is not textual (an image type
+/// over UTF-8 bytes) is not turned into a base64 item.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_utf8_body_of_a_non_text_type_keeps_structured_body_and_a_text_item() {
+    let route = format!("{}/m:utf8img", uniq("t16"));
+    let st = host_with_probe(&route, "action");
+    let r = invoke_verb(&st, &route, &[op_ctype("image/png"), op_hex("68656c6c6f")]).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"], json!({"status": 200, "body": "hello"}), "{r}");
+    assert_eq!(r["content"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["content"][1]["type"], "text", "{r}");
+    assert_eq!(text_of(&r, 1), "hello", "{r}");
+}

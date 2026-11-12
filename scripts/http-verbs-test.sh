@@ -77,7 +77,6 @@ if [ ! -f "$JS_RUNNER" ]; then
   if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "FAIL: JS runner not built ($JS_RUNNER) but RESTACT_REQUIRE_JS=1: scripts/build-js-runner.sh" >&2; exit 1; fi
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; have_js=0
 fi
-[ "$have_py$have_js" = 00 ] && exit 0
 
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -307,7 +306,7 @@ matrix() {
 }
 
 
-# ---- the probe verb over HTTP (e)-(h) ---------------------------------------------------------------
+# ---- the probe verb over HTTP (e)-(g) ---------------------------------------------------------------
 
 # pdep <desc> <route> <kind> <extra query>: upload the probe component as an HTTP verb.
 pdep() { local d="$1" verb="$2" kind="$3"; shift 3; code "$d" 201 -X POST -H 'Content-Type: application/wasm' --data-binary @"$HPROBE" "$B/v1/modules?verb=$verb&kind=$kind&http=true$*"; }
@@ -342,7 +341,8 @@ probe_matrix() { # probe_matrix <label> <iso>
   case "$r" in *committed-9*) ok "[$p] control: a status below 400 commits the write";; *) bad "[$p] control: the 201 write is not stored (the intercept is vacuous): $r";; esac
   for st in 409 422; do
     r="$(pcall ptdc:act "[{\"op\":\"set\",\"value\":\"discarded-$st\"},{\"op\":\"set-status\",\"value\":$st},{\"op\":\"body\",\"value\":\"no\"}]")"
-    expect "[$p] a write answering $st keeps the verb's status and body" "$st" 'no' '' "$r"
+    expect "[$p] a write answering $st keeps the verb's status" "$st" '' '' "$r"
+    [ "$(pbody "$r")" = no ] && ok "[$p] a write answering $st keeps the verb's body" || bad "[$p] a write answering $st lost the verb's body: $r"
     r="$(curl -gs "$B/v1/ptdc")"
     case "$r" in *"discarded-$st"*) bad "[$p] a $st left its write behind: $r";; *) ok "[$p] a $st discards the write set";; esac
   done

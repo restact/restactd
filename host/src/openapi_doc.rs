@@ -69,9 +69,9 @@ fn operation_id(method: &str, route: &str) -> String {
 /// body schemas. `descriptor` MUST be the redacted descriptor (never the full
 /// one) so the document never exceeds unauthenticated discovery. `route` here
 /// is always the CANONICAL route string (verbatim from the registry, possibly
-/// with a duplicate `{id}` for a multi-wildcard binding) — it only feeds the
-/// operationId/summary text, so it stays untouched by the path-key
-/// disambiguation `openapi_paths` does. `param_names` is the (already
+/// with a duplicate `{id}` for a multi-wildcard binding) — it feeds the
+/// operationId/summary text and names the accessor an HTTP verb's statuses
+/// depend on, so it stays untouched by the path-key disambiguation `openapi_paths` does. `param_names` is the (already
 /// disambiguated, in path order) list of path-parameter names for the PATH KEY
 /// this operation is nested under; OpenAPI 3.1 requires a `parameters` entry
 /// for every `{...}` template variable in the path, so an entity-bound (`{id}`)
@@ -104,7 +104,7 @@ fn verb_operation(
     if let Some(h) = descriptor.get("httpVerb") {
         let action = kind == VerbKind::Action;
         // The accessor name narrows 201 and 204 as `response::check_status` does; an accessor never redirects.
-        let leaf = route.rsplit(':').next().unwrap_or("");
+        let leaf = crate::wasm_exec::split_route(route).1;
         let accessor = crate::wasm_exec::accessor_required_kind(leaf).is_some();
         let mut codes: Vec<&str> = vec!["200", "400", "403", "404", "409", "410", "415", "422"];
         if !accessor || matches!(leaf, "create" | "update" | "set" | "delete") {
