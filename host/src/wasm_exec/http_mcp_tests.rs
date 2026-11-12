@@ -229,7 +229,7 @@ async fn a_verb_reading_accept_through_the_facet_sees_none_of_the_mcp_requests()
     )
     .await;
     assert_eq!(r["isError"], false, "{r}");
-    let t = text_of(&r, 0);
+    let t = r["structuredContent"]["body"].as_str().unwrap_or_else(|| panic!("a text body in the envelope: {r}"));
     assert!(t.starts_with("accept=["), "the verb ran and answered: {r}");
     assert!(!t.contains("event-stream") && !t.contains("application/json"), "the MCP request's Accept reached the verb: {t}");
 }
@@ -240,7 +240,7 @@ async fn method_is_post_for_an_action_and_get_for_a_function_through_the_facet()
     let st = host_with_probes(&[(&act, "action"), (&func, "function")]);
     let ops = [op_ctype("text/plain"), json!({"op": "method"})];
     let r = invoke_verb(&st, &act, &ops).await;
-    assert_eq!(text_of(&r, 0), "POST", "{r}");
+    assert_eq!(r["structuredContent"]["body"], "POST", "{r}");
     let r = invoke_verb(&st, &func, &ops).await;
-    assert_eq!(text_of(&r, 0), "GET", "{r}");
+    assert_eq!(r["structuredContent"]["body"], "GET", "{r}");
 }
