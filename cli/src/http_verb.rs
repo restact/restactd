@@ -44,22 +44,34 @@ pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
     )
 }
 
-fn media_base(ct: &str) -> String {
+/// The media type before any `;` parameter, lowercased.
+pub fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
 /// The discovery entry for `route`: an exact match, else the best wildcard template it matches.
 pub fn find_verb<'a>(doc: &'a DiscoveryDoc, route: &str) -> Option<&'a VerbDescriptor> {
-    if let Some(e) = doc.verbs.iter().find(|e| e.route == route) {
-        return Some(&e.verb);
-    }
-    let mut best: Option<&crate::discovery::RouteEntry> = None;
-    for e in doc.verbs.iter().filter(|e| route_matches_template(route, &e.route)) {
-        if best.is_none_or(|b| template_outranks(&e.route, &b.route)) {
-            best = Some(e);
+    find_in(doc.verbs.iter().map(|e| (e.route.as_str(), &e.verb)), route)
+}
+
+/// [`find_verb`] over any listing of `(route text, value)` pairs.
+pub fn find_in<'a, T>(
+    entries: impl IntoIterator<Item = (&'a str, T)>,
+    route: &str,
+) -> Option<T> {
+    let mut best: Option<(&str, T)> = None;
+    for (text, value) in entries {
+        if text == route {
+            return Some(value);
+        }
+        if !route_matches_template(route, text) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| template_outranks(text, b)) {
+            best = Some((text, value));
         }
     }
-    best.map(|e| &e.verb)
+    best.map(|(_, v)| v)
 }
 
 #[cfg(test)]

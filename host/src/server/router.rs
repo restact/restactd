@@ -13,6 +13,8 @@ pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::tim
         .route("/readyz", probe_routes(get(readyz)))
         .with_state(state)
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
+        // ADR-0165 D11: outermost, as in `serve()`.
+        .layer(axum::middleware::from_fn(crate::unread_body::layer))
 }
 
 /// Build the application router and bind the shared state. Extracted from `main`

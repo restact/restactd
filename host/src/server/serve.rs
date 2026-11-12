@@ -123,6 +123,24 @@ pub(crate) async fn serve(
     // `set_secrets_backend`, once the executor exists, so the mediated mount
     // (D4, tranche c) can reach it.
     let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
+    // One wrapped backend for the mount's writers and every reader, so a write on this node drops
+    // the webhook key cache's entry (ADR-0161 D17); a worker never holds one.
+    let (secrets_backend, webhook_keys) = match secrets_backend {
+        Some(b) => {
+            let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(b);
+            (Some(wrapped), Some(cache))
+        }
+        None => (None, None),
+    };
+    if let Some(cache) = webhook_keys.clone() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                cache.sweep(std::time::Instant::now());
+            }
+        });
+    }
     // The per-owner object cap: a set-but-unusable value refuses boot, before the store opens.
     let object_cap = match quota::object_cap_from_env() {
         Ok(c) => c,
@@ -777,6 +795,7 @@ pub(crate) async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
         body_budget,
         ready_ping: Default::default(),
@@ -892,7 +911,7 @@ pub(crate) async fn serve(
     };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // applied outside the timeout so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
     let app = if request_timeout_ms > 0 {
@@ -987,6 +1006,9 @@ pub(crate) async fn serve(
     } else {
         app
     };
+    // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
+    // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
+    let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.

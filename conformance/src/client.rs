@@ -275,6 +275,26 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Resp, String> {
+        // `GET` content is only a MAY for a server, so a check that relies on it must say so.
+        if method.eq_ignore_ascii_case("GET") && body.is_some_and(|b| !b.is_empty()) {
+            return Err(format!("{method} {path}: a GET with content; send a function's input in ?input= or use send_get_content"));
+        }
+        self.send_any(method, path, headers, body)
+    }
+
+    /// Like `send`, for the checks that put content on a `GET` on purpose (an optional feature's
+    /// probe, or the refusal of a request carrying both `?input=` and content).
+    pub fn send_get_content(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Resp, String> {
+        self.send_any("GET", path, headers, Some(body))
+    }
+
+    fn send_any(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Resp, String> {
         if let Some(why) = self.setup_skipped.as_deref().filter(|_| is_setup_route(path)) {
             return Err(format!("{UNAVAILABLE}{why}"));
         }

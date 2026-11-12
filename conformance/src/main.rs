@@ -243,6 +243,19 @@ fn truncate(s: &str) -> String {
     }
 }
 
+/// `path` with a function's input in `?input=`, percent-encoded; `GET` content is only a MAY.
+fn qin(path: &str, input: &str) -> String {
+    let mut out = format!("{path}?input=");
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Load a wasm fixture. A variable that is unset or names an unreadable file makes the checks
 /// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
 /// tier can still be judged on the rest of the suite.
@@ -1251,14 +1264,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
-        let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/METH-02", Must, |c| {
         status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405)
     });
     r.run("CORE/METH-03", Must, |c| {
-        status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
+        status(&c.send("GET", "/v1/conf:run", &[], None)?, 405)
     });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
@@ -1305,7 +1318,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         status(&dep, 201)?;
         // Deployed: the runtime MUST refuse when the function composes the action.
-        let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
+        let r = c.send("GET", &qin("/v1/conf:fnpure", "call conf:other echo z"), &[], None)?;
         status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
     });
     // Function purity, the OTHER half. METH-05 above pins only the composition edge
@@ -1359,12 +1372,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 201,
             )?;
             // Bound-object write.
-            let bound = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"own"))?;
+            let bound = c.send("GET", &qin("/v1/confpure:fnwrite", "own"), &[], None)?;
             status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden-side-effect"))?;
             let after = c.send("GET", "/v1/confpure", &[], None)?;
             status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))?;
             // Foreign-object write.
-            let fgn = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"at"))?;
+            let fgn = c.send("GET", &qin("/v1/confpure:fnwrite", "at"), &[], None)?;
             status(&fgn, 403).and_then(|_| contains(&fgn.body, "forbidden-side-effect"))?;
             let after_fgn = c.send("GET", "/v1/confpurefgn", &[], None)?;
             status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
@@ -1848,7 +1861,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", Optional("object-data-access"), |c| {
-        let r = c.send("GET", "/v1/conf:htmlfn", &[], Some(b"a b c"))?;
+        let r = c.send("GET", &qin("/v1/conf:htmlfn", "a b c"), &[], None)?;
         status(&r, 200)?;
         contains(&r.ctype.clone().unwrap_or_default(), "text/html")?;
         match r.nosniff.as_deref() {
@@ -1916,7 +1929,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/QINPUT-02", Must, |c| {
         // Both `?input=` and content is ambiguous under a URL-keyed cache: refused, verb not run.
-        let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send_get_content("/v1/conf:wc?input=alpha%20beta", &[], b"alpha beta gamma")?;
         status(&r, 400).and_then(|_| contains(&r.body, "invalid-input"))
     });
     // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
@@ -1995,7 +2008,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
         status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
-        let b = c.send("GET", "/v1/confqa?input=alpha%20beta", &[], Some(b"alpha beta gamma delta"))?;
+        let b = c.send_get_content("/v1/confqa?input=alpha%20beta", &[], b"alpha beta gamma delta")?;
         status(&b, 400)
             .and_then(|_| contains(&b.body, "invalid-input"))
             .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
@@ -2730,7 +2743,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let fpath = "/v1/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
             status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?, 201)?;
             stored(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
-            let f = c.send("GET", "/v1/confrmfn/1:rm", &[], Some(b"rm b"))?;
+            let f = c.send_get_content("/v1/confrmfn/1:rm", &[], b"rm b")?;
             status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             let keep = c.send("GET", "/v1/confrmfn/1", &[], None)?;
             status(&keep, 200)?;
@@ -3066,7 +3079,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-GET", Optional("bare-path-accessor-dispatch"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:get&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send("GET", "/v1/cacc/1", &[], Some(b"alpha beta gamma"))?;
+            let r = c.send_get_content("/v1/cacc/1", &[], b"alpha beta gamma")?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         r.run("OPT/ACCESSOR-CREATE", Optional("bare-path-accessor-dispatch"), |c| {
@@ -3087,7 +3100,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-LIST", Optional("set-list-accessors"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=clst/%7Bid%7D:list&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send("GET", "/v1/clst/1", &[], Some(b"alpha beta gamma"))?;
+            let r = c.send_get_content("/v1/clst/1", &[], b"alpha beta gamma")?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         // PATCH falls back from `set` to `update`.
@@ -3401,7 +3414,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/RES-02", Must, |c| {
         // `conf/{id}:item` matches any concrete entity id.
-        let r = c.send("GET", "/v1/conf/42:item", &[], Some(b"one two"))?;
+        let r = c.send("GET", &qin("/v1/conf/42:item", "one two"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if ROOT_DEPLOY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3422,7 +3435,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let left_wins = |c: &Client, name: &str, when: &str| -> Result<(), String> {
             for i in 0..3 {
                 let body = format!("echo LEFT{i}");
-                let r = c.send("GET", &format!("/v1/conf/1/p:{name}"), &[], Some(body.as_bytes()))?;
+                let r = c.send("GET", &qin(&format!("/v1/conf/1/p:{name}"), &body), &[], None)?;
                 status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
                 contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
             }
@@ -3443,7 +3456,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             left_wins(c, name, &format!("(after redeploying {route_q})"))?;
         }
         // Each pattern still answers where only it matches.
-        let r = c.send("GET", "/v1/conf/2/p:crossa", &[], Some(b"one two three"))?;
+        let r = c.send("GET", &qin("/v1/conf/2/p:crossa", "one two three"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/RES-04", Must, |c| {
@@ -3457,12 +3470,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // (word-count would instead return a digit count).
         for i in 0..6 {
             let body = format!("echo OVR{i}");
-            let r = c.send("GET", "/v1/conf/7:item", &[], Some(body.as_bytes()))?;
+            let r = c.send("GET", &qin("/v1/conf/7:item", &body), &[], None)?;
             status(&r, 200)?;
             contains(&r.body, &format!("OVR{i}"))?;
         }
         // A non-overridden id still resolves the wildcard (word-count of 3 → "3").
-        let w = c.send("GET", "/v1/conf/8:item", &[], Some(b"one two three"))?;
+        let w = c.send("GET", &qin("/v1/conf/8:item", "one two three"), &[], None)?;
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
@@ -3868,13 +3881,12 @@ fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> 
         }
         return Ok(());
     }
-    let body = Some(&b"alpha beta gamma"[..]);
-    let clean = c.send("GET", "/v1/conf:wc", &[], body)?;
+    let clean = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
     if !(200..300).contains(&clean.status) {
         return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
     }
     for path in served {
-        let r = c.send("GET", path, &[], body)?;
+        let r = c.send("GET", &qin(path, "alpha beta gamma"), &[], None)?;
         if r.status == clean.status && r.body == clean.body {
             continue;
         }
@@ -3905,14 +3917,15 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 
     r.run("OPT/VND-01", vnd, |c| {
         for (method, path) in [("GET", "/v1/vnd1:nosuch"), ("POST", "/v1/vnd1:nosuch"), ("GET", "/v1/vnd1/deep/x:nosuch"), ("POST", "/v1/:vnd1nosuch")] {
-            let r = c.send(method, path, &[], Some(b"x"))?;
+            // A `GET` reads no input; only the `POST` arms carry content.
+            let r = c.send(method, path, &[], (method == "POST").then_some(&b"x"[..]))?;
             vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("{method} {path}: {e}"))?;
         }
         // The same route for an anonymous caller: the answer does not depend on who asks.
         let r = c.anonymous().send("POST", "/v1/vnd1:nosuch", &[], Some(b"x"))?;
         vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("anonymous: {e}"))?;
         // Control: resolution walks up the ancestry, so a deeper route finds `conf:wc`.
-        let r = c.send("GET", "/v1/conf/deep/x:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf/deep/x:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("OPT/VND-02", vnd, |c| {
@@ -3922,7 +3935,7 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
         vnd_problem(&r, 405, "method-not-allowed")?;
         // An entity verb resolves for an instance that was never stored.
         status(&c.send("POST", "/v1/modules?verb=vnd2ctr/%7Bid%7D:wc&kind=function", &[("content-type", "application/wasm")], Some(&wc))?, 201)?;
-        let r = c.send("GET", "/v1/vnd2ctr/never-stored:wc", &[], Some(b"a b"))?;
+        let r = c.send("GET", &qin("/v1/vnd2ctr/never-stored:wc", "a b"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if composition {
@@ -5830,8 +5843,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("GET", "/v1/vndpriv", &b, None)?, 404)?;
             let norm = |r: &Resp, o: &str| (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"));
             for (method, tail) in [("POST", "x:nosuch"), ("GET", "x:nosuch")] {
-                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, Some(b"x"))?;
-                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, Some(b"x"))?;
+                let content = (method == "POST").then_some(&b"x"[..]);
+                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, content)?;
+                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, content)?;
                 if norm(&hidden, "vndpriv") != norm(&free, "vndnever") {
                     return Err(format!("{method} {tail}: an unreadable object and a never-stored path answer differently: {} / {}", hidden.body, free.body));
                 }
@@ -9038,6 +9052,29 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::qin;
+
+    #[test]
+    fn qin_percent_encodes_the_input_bytes() {
+        assert_eq!(qin("/v1/x:f", "a b"), "/v1/x:f?input=a%20b");
+        assert_eq!(qin("/p", "x:y+z"), "/p?input=x%3Ay%2Bz");
+        assert_eq!(qin("/p", "A-z_0.9~"), "/p?input=A-z_0.9~");
+        assert_eq!(qin("/p", "100%"), "/p?input=100%25");
+        assert_eq!(qin("/p", "é"), "/p?input=%C3%A9");
+    }
+
+    #[test]
+    fn send_refuses_get_content_and_send_get_content_allows_it() {
+        // An unreachable base: the refusal comes before any connection, the allowed path reaches transport.
+        let c = crate::client::Client::new("http://127.0.0.1:9".to_string(), None);
+        let e = c.send("GET", "/v1/x:f", &[], Some(b"in")).err().unwrap_or_default();
+        assert!(e.contains("GET with content"), "{e}");
+        let ok = c.send("GET", "/v1/x:f", &[], Some(b"")).err().unwrap_or_default();
+        assert!(!ok.contains("GET with content"), "{ok}");
+        let allowed = c.send_get_content("/v1/x:f", &[], b"in").err().unwrap_or_default();
+        assert!(allowed.starts_with("transport"), "{allowed}");
+    }
+
     use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
 
     /// The default floor must keep the 10 s schedules and the 16 s quiet window the checks always had.
