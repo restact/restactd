@@ -13,7 +13,9 @@ const DISCOVERY: &str = include_str!("fixtures/discovery-real.json");
 struct Work(PathBuf);
 impl Work {
     fn new(tag: &str) -> Work {
-        let dir = std::env::temp_dir().join(format!("restact-bare-{tag}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("restact-bare-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Work(dir)
@@ -25,13 +27,13 @@ impl Drop for Work {
     }
 }
 
-async fn host(status: u16, content_type: &'static str, body: &'static str) -> MockHost {
+async fn host(status: u16, content_type: String, body: String) -> MockHost {
     let doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
     mock_router(move |req| {
         if req.path.starts_with("/.well-known/restact") {
             json_reply(200, &doc)
         } else {
-            (status, content_type.to_string(), body.as_bytes().to_vec())
+            (status, content_type.clone(), body.clone().into_bytes())
         }
     })
     .await
@@ -49,8 +51,8 @@ fn run(work: &Path, url: String, args: Vec<String>) -> Output {
         .unwrap()
 }
 
-async fn answer(status: u16, ct: &'static str, body: &'static str, deploy: bool) -> String {
-    let h = host(status, ct, body).await;
+async fn answer(status: u16, ct: &str, body: &str, deploy: bool) -> String {
+    let h = host(status, ct.to_string(), body.to_string()).await;
     let url = h.url.clone();
     let work = Work::new(if deploy { "d" } else { "g" });
     let args: Vec<String> = if deploy {
@@ -108,10 +110,18 @@ async fn a_bare_414_on_a_deploy_names_the_query_string() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_414_body_on_a_deploy_cannot_forge_a_line_or_reorder_text() {
     let forged = "x\nrestact: forged\n\u{202e}y";
-    let json: &'static str = Box::leak(
-        serde_json::json!({"status": 414, "title": "t\u{202e}itle", "detail": forged}).to_string().into_boxed_str(),
-    );
-    for (ct, body) in [("content-type: text/plain\r\n", forged), ("content-type: application/problem+json\r\n", json)] {
+    let problem = |detail: &str| {
+        serde_json::json!({"status": 414, "title": "t\u{202e}itle", "detail": detail}).to_string()
+    };
+    // The third body carries a detail that starts with the bare-414 line, so it takes the rewrite
+    // branch with a hostile title.
+    let bare = format!("the URL is longer than the server or a proxy in front of it accepts (restactd: 64 KiB); send large input in the request body{forged}");
+    let cases = [
+        ("content-type: text/plain\r\n", forged.to_string()),
+        ("content-type: application/problem+json\r\n", problem(forged)),
+        ("content-type: application/problem+json\r\n", problem(&bare)),
+    ];
+    for (ct, body) in &cases {
         let s = answer(414, ct, body, true).await;
         assert!(!s.contains('\u{202e}'), "{s:?}");
         assert!(s.contains("\n  restact: forged"), "forged line must be indented: {s:?}");
