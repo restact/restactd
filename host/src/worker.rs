@@ -20,7 +20,7 @@ use crate::*;
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
 /// reply can tell the parent (ADR-0161 D21).
-fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
     let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
     let r = request::with_request(ctx.clone(), f);
     (r, ctx.unknown_outcome())

@@ -5780,8 +5780,14 @@ impl WasmtimeExecutor {
         redirect_origins: Vec<String>,
     ) -> (std::result::Result<Vec<u8>, InvokeError>, u64, Option<String>, Option<crate::process_exec::WireHttp>) {
         let ctx = Arc::new(crate::request::RequestContext::new(entry.method(), Vec::new()).with_redirect_origins(redirect_origins));
+        let outer = crate::request::current();
         let (result, fuel, produces) =
             crate::request::with_request(ctx.clone(), || self.invoke_metered_entered(route, required, principal, input, Some(entry)));
+        // with_request clears rather than restores, so the mark the commit set here is carried to the context
+        // the worker reports from (ADR-0161 D21).
+        if let (Some(o), true) = (outer, ctx.unknown_outcome()) {
+            o.mark_unknown_outcome();
+        }
         let http = ctx.http_response().map(|(status, headers)| crate::process_exec::WireHttp {
             status,
             headers,

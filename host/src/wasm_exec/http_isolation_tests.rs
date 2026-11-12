@@ -95,6 +95,7 @@ impl Hold {
 pub(crate) struct Tune {
     pub(crate) quotas: Option<Arc<crate::quota::Quotas>>,
     pub(crate) storage_cap: Option<u64>,
+    pub(crate) fault: bool,
 }
 
 #[allow(dead_code)]
@@ -107,6 +108,8 @@ pub(crate) struct Rig {
     dir: tempfile::TempDir,
     sha: String,
     hold: Option<Hold>,
+    fault: Option<Arc<crate::tests::fault_store_tests::FaultStore>>,
+    wasm: Option<Arc<WasmtimeExecutor>>,
 }
 
 impl Rig {
@@ -142,6 +145,11 @@ impl Rig {
             Some((s, _)) => s,
             None => Arc::new(FsStore::open_with_caps(dir.path(), None, tune.storage_cap).expect("store")),
         };
+        let fault = tune.fault.then(|| crate::tests::fault_store_tests::FaultStore::new(store.clone()));
+        let store: Arc<dyn Store> = match &fault {
+            Some(f) => f.clone(),
+            None => store,
+        };
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let bytes = probe_bytes();
         let sha = crate::store::sha256_hex(&bytes);
@@ -157,8 +165,13 @@ impl Rig {
         let bus = inner.event_bus();
         let quotas = inner.ctx.quotas.clone();
         let hold = hold.then(|| Hold::new(dir.path()));
+        let mut wasm = None;
         let exec: Arc<dyn Executor> = match be {
-            Be::InProc => Arc::new(inner),
+            Be::InProc => {
+                let a = Arc::new(inner);
+                wasm = Some(a.clone());
+                a
+            }
             Be::Proc => {
                 let mut pe = crate::process_exec::ProcessExecutor::new(inner, pg_url.is_none().then(|| dir.path().to_str().unwrap().to_string())).expect("process executor");
                 let exe = match stub {
@@ -179,7 +192,7 @@ impl Rig {
         };
         // The handler token is advertised, as a host with the switch on does; a worker takes the set from the request.
         exec.set_advertised_features(Arc::new(std::collections::BTreeSet::from([crate::http_verb::TOKEN_HANDLERS.to_string()])));
-        Rig { be, exec, store, bus, quotas, dir, sha, hold }
+        Rig { be, exec, store, bus, quotas, dir, sha, hold, fault, wasm }
     }
 
     /// Store `route` as the probe (or `bytes` under `sha`) and index it on the parent.
@@ -902,3 +915,21 @@ fn an_over_quota_caller_gets_429_before_a_400_under_isolation() {
 }
 
 mod webhook_account;
+
+/// The worker's reply flag comes from the request context it runs the invocation in, and an HTTP frame
+/// runs in a context of its own: a commit fault must still reach the flag (ADR-0161 D21).
+/// Kills: a worker whose HTTP arm reports `unknown_outcome` false after the commit faulted.
+#[test]
+fn a_commit_fault_in_an_http_frame_reaches_the_workers_unknown_outcome_flag() {
+    let r = Rig::tuned(Be::InProc, "atomic-invocation", &Tune { fault: true, ..Tune::default() });
+    let w = world(&r, Some(decl()), &[]);
+    let fault = r.fault.clone().expect("fault store");
+    fault.fail_put_attrs(&w.bound);
+    let wasm = r.wasm.clone().expect("in-process executor");
+    let (out, flagged) = crate::worker::run_in_request_context(|| {
+        wasm.invoke_metered_http(&w.route, None, &who("alice"), serde_json::to_vec(&[set("v1")]).unwrap(), &entry("POST"), Vec::new())
+    });
+    assert!(fault.injected() > 0, "the commit's write must have hit the fault");
+    assert!(out.0.is_err(), "a faulted commit fails the invocation");
+    assert!(flagged, "the worker's reply must report the outcome unknown");
+}

@@ -10,7 +10,7 @@ use crate::quota::Quotas;
 
 fn tuned(be: Be, storage_cap: Option<u64>) -> Rig {
     let quotas = Arc::new(Quotas::from_lookup(&lookup(&[("RESTACT_QUOTA_CALLS", "1000")])));
-    Rig::tuned(be, "conditional", &Tune { quotas: Some(quotas), storage_cap })
+    Rig::tuned(be, "conditional", &Tune { quotas: Some(quotas), storage_cap, fault: false })
 }
 
 /// An object `alice` owns that any principal may read (so a third party's hook may be registered on it),
