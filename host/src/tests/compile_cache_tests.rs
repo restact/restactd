@@ -2526,9 +2526,10 @@ mod bound {
         assert!(!present(&b.dir, &b.bytes), "(a) the new entry was not written");
         assert_eq!(skipped(&b), 1, "(a) the skip is counted: {:?}", b.cache.skipped_by_reason());
 
-        // (b) 1 ms stats: the scan stops at the budget and leaves `bound` alone.
+        // (b) 1 ms stats: the scan stops at the budget and leaves `bound` alone. The stored total is a
+        // stale over-count, so a scan that ran on would rewrite it to the scanned total.
         let b = budgeted(&engine, 1024);
-        write_bound(&b.dir, c);
+        write_bound(&b.dir, c + 4096);
         let before = std::fs::read(b.dir.join("bound")).unwrap();
         b.cache.bound_seams().slow_step(SlowStep::Stat, Duration::from_millis(1));
         let deadline = now_ms() + 1600;
@@ -2579,6 +2580,57 @@ mod bound {
         assert!(left >= 504, "at most 501 probes fit in 0.5 s at 1 ms each: {left} of 1024 files remain");
         assert!(!present(&b.dir, &b.bytes), "the new entry was not written");
         assert_eq!(skipped_n(&b.cache, "no time for a pass"), 1, "the skip is counted: {:?}", b.cache.skipped_by_reason());
+    }
+
+    #[test]
+    fn an_entry_whose_type_is_unknown_and_cannot_be_statted_fails_the_scan_closed() {
+        let engine = engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = cfg_cap(tmp.path(), ROOMY);
+        let first = server(&cfg, &engine);
+        for i in 0..3 {
+            load(&first, &engine, &comp(i));
+        }
+        let dir = fpd(&first);
+        let victim = sha_hex(&comp(1));
+        let stat = FailPoint::StatEntry(victim.clone());
+
+        // A listing without `d_type` and a stat that fails other than ENOENT: the scan cannot tell what
+        // is there, so it writes nothing and evicts nothing.
+        drop_bound(&dir);
+        let eio = server(&cfg, &engine);
+        eio.bound_seams().force(stat.clone(), errno(rustix::io::Errno::IO));
+        crate::compile_cache::force_dt_unknown(&format!("{victim}.cwasm"));
+        load(&eio, &engine, &comp(5));
+        crate::compile_cache::clear_dt_unknown();
+        assert!(eio.bound_seams().fired(&stat) >= 1, "the entry reached the scan's own stat");
+        assert!(!present(&dir, &comp(5)), "the write is skipped");
+        assert_eq!(stored_total(&dir), None, "and bound reads as unknown");
+        assert_eq!(eio.stats().evicted, 0);
+        assert!((0..3).all(|i| present(&dir, &comp(i))), "no entry was evicted");
+    }
+
+    #[test]
+    fn the_boot_pass_logs_what_it_evicts() {
+        let engine = engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let cap = 6 * PAGE;
+        let cache = server(&cfg_cap(tmp.path(), cap), &engine);
+        let dir = make_fp_dir(&cache);
+        for i in 0..8u64 {
+            let p = dir.join(format!("{:064x}.cwasm", i + 1));
+            std::fs::write(&p, vec![0u8; PAGE as usize]).unwrap();
+            aged_secs(&p, 100 + 10 * i);
+        }
+        let guard = cache.hold();
+        let (_, layer) = capturing(|| cache.boot_pass(guard));
+        let evicted = cache.stats().evicted;
+        assert!(evicted > 0, "the boot pass evicts: {evicted}");
+        let infos = messages(&layer, "INFO");
+        assert!(
+            infos.iter().any(|m| m.contains(&format!("removed {evicted} least recently used entries"))),
+            "the eviction line names the count: {infos:?}"
+        );
     }
 }
 
@@ -2771,7 +2823,7 @@ mod wiring {
         let _ = exec.invoke(route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
     }
 
-    // -------------------------------------------------------------------------- recency (U4)
+    // -------------------------------------------------------------------------- recency
 
     #[test]
     fn a_call_served_from_memory_keeps_its_entry_recent() {
@@ -2803,7 +2855,7 @@ mod wiring {
         assert!(!planted[0].exists(), "the oldest unused entry went first");
     }
 
-    // ----------------------------------------------------------------------- pins (U7, U21)
+    // ----------------------------------------------------------------------- pins
 
     #[test]
     fn the_registered_runner_survives_a_flood() {
@@ -2866,7 +2918,7 @@ mod wiring {
         }
     }
 
-    // ------------------------------------------------------------- the lazy load's waits (U22, U23)
+    // ------------------------------------------------------------- the lazy load's waits
 
     pub(super) struct ColdWorld {
         _tmp: tempfile::TempDir,
@@ -3039,7 +3091,7 @@ mod needs_wiring {
         CompileCache::for_engine(wcfg, engine)
     }
 
-    // ------------------------------------------------------------------------------ U8
+    // ------------------------------------------------------------------------------ runners over the cap
 
     #[test]
     fn runners_over_the_cap_warn_stay_and_are_rewritten() {
@@ -3126,7 +3178,7 @@ mod needs_wiring {
         }
     }
 
-    // ------------------------------------------------------------------------------ U9
+    // ------------------------------------------------------------------------------ a worker uses its parent's cap and pins
 
     #[test]
     fn a_worker_cache_uses_its_parents_cap_and_pins() {
@@ -3160,7 +3212,7 @@ mod needs_wiring {
         assert_eq!(CompileCache::for_engine(bare, &engine).pins(), vec![sha_hex(&runner)], "a malformed pin is ignored");
     }
 
-    // ------------------------------------------------------------------------------ U13
+    // ------------------------------------------------------------------------------ the hold and the boot pass
 
     #[test]
     fn the_hold_evicts_nothing_and_the_boot_pass_rearms() {
@@ -3215,7 +3267,7 @@ mod needs_wiring {
         assert!(present(&dir2, &verb(1)) && stats(&exec2).evicted >= 1, "eviction is on once the guard is gone: {:?}", stats(&exec2));
     }
 
-    // ------------------------------------------------------------------------------ U26
+    // ------------------------------------------------------------------------------ a failed probe makes the cache read-only
 
     #[test]
     fn a_failed_probe_makes_the_cache_read_only() {
@@ -3260,7 +3312,7 @@ mod needs_wiring {
         assert!(planted.iter().all(|p| p.exists()) && present(&dir, &old), "nothing is deleted");
     }
 
-    // ------------------------------------------------------------------------------ U28
+    // ------------------------------------------------------------------------------ skip logs in workers and after the boot warning
 
     #[test]
     fn bound_skips_log_at_debug_in_workers_and_after_the_boot_warning() {

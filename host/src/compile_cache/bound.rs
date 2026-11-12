@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{list_dir, open_dir, open_dir_at, private_subdir, CompileCache, CWD_NONE};
+use super::{list_dir, list_names, open_dir, open_dir_at, private_subdir, CompileCache, CWD_NONE};
 use crate::sync::LockExt;
 use crate::telemetry::facade::{TARGET_BOOT, TARGET_WASM};
 
@@ -773,12 +773,13 @@ impl CompileCache {
             lock.set_unknown();
             Skip::ScanFailed(e)
         };
-        let names = phase!("list", list_dir(&dirs.dir)).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
+        // Raw types: an entry the directory does not type is statted below, and a failure there fails the scan.
+        let names = phase!("list", list_names(&dirs.dir)).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
         let mut s = Scan { total: 0, pinned_bytes: 0, inflight_bytes: 0, entries: 0, candidates: Vec::new() };
         #[cfg(test)]
         let mut stat_time = Duration::ZERO;
         for (name, kind) in names {
-            if kind != rustix::fs::FileType::RegularFile {
+            if kind != rustix::fs::FileType::RegularFile && kind != rustix::fs::FileType::Unknown {
                 continue;
             }
             if let Some(stem) = name.strip_suffix(".cwasm") {
@@ -804,6 +805,9 @@ impl CompileCache {
                 #[cfg(test)]
                 {
                     stat_time += t0.elapsed();
+                }
+                if st.st_mode & 0o170000 != 0o100000 {
+                    continue;
                 }
                 let size = self.counted(u64::try_from(st.st_size).unwrap_or(0));
                 s.total = s.total.saturating_add(size);
@@ -1091,9 +1095,9 @@ impl CompileCache {
         if s.total > cap {
             self.bound.counters.passes.fetch_add(1, Ordering::Relaxed);
             let (n, bytes, _) = self.evict(&dirs, &lock, &mut s, 0);
-            let c = &self.bound.counters;
-            c.evicted.fetch_add(n, Ordering::Relaxed);
-            c.evicted_bytes.fetch_add(bytes, Ordering::Relaxed);
+            if n > 0 {
+                self.note_evicted(n, bytes);
+            }
         }
         let _ = lock.write_total(s.total);
         drop(lock);

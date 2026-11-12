@@ -264,9 +264,16 @@ fn open_dir_at(parent: &OwnedFd, name: &str) -> std::io::Result<OwnedFd> {
     open_dir(Some(parent), Path::new(name))
 }
 
-/// Names and types of a directory's entries (types from the directory itself, never a followed
-/// link). Non-UTF-8 names are skipped: the cache never writes one.
-fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<(String, rustix::fs::FileType)>> {
+#[cfg(test)]
+thread_local! {
+    /// Names this thread's listings report as `DT_UNKNOWN` whose `statat` then fails, as a filesystem
+    /// without `d_type` and an unreadable entry would.
+    static DT_UNKNOWN: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Names and types of a directory's entries as the directory reports them: a type of `Unknown` is
+/// left for the caller to resolve. Non-UTF-8 names are skipped: the cache never writes one.
+fn list_names(dir: &OwnedFd) -> std::io::Result<Vec<(String, rustix::fs::FileType)>> {
     let mut out = Vec::new();
     for e in rustix::fs::Dir::read_from(dir)? {
         let e = e?;
@@ -274,16 +281,36 @@ fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<(String, rustix::fs::FileType)
         if name == "." || name == ".." {
             continue;
         }
-        let kind = match e.file_type() {
+        #[cfg(test)]
+        if DT_UNKNOWN.with(|s| s.borrow().contains(name)) {
+            out.push((name.to_string(), rustix::fs::FileType::Unknown));
+            continue;
+        }
+        out.push((name.to_string(), e.file_type()));
+    }
+    Ok(out)
+}
+
+/// Names and types of a directory's entries (types from the directory itself, never a followed
+/// link). An entry whose type the directory does not give and whose `statat` fails is skipped; the
+/// bound's scan lists with [`list_names`] and fails closed on it instead.
+fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<(String, rustix::fs::FileType)>> {
+    let mut out = Vec::new();
+    for (name, kind) in list_names(dir)? {
+        let kind = match kind {
             rustix::fs::FileType::Unknown => {
-                match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                #[cfg(test)]
+                if DT_UNKNOWN.with(|s| s.borrow().contains(&name)) {
+                    continue;
+                }
+                match rustix::fs::statat(dir, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) => rustix::fs::FileType::from_raw_mode(st.st_mode),
                     Err(_) => continue,
                 }
             }
             k => k,
         };
-        out.push((name.to_string(), kind));
+        out.push((name, kind));
     }
     Ok(out)
 }
@@ -1361,4 +1388,15 @@ impl TestSeams {
     pub(crate) fn spawn_errno(&self) -> Option<i32> {
         *self.spawn_errno.lock_safe()
     }
+}
+
+/// Make this thread's directory listings report `name` as `DT_UNKNOWN` with a failing `statat`.
+#[cfg(test)]
+pub(crate) fn force_dt_unknown(name: &str) {
+    DT_UNKNOWN.with(|s| s.borrow_mut().insert(name.to_string()));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_dt_unknown() {
+    DT_UNKNOWN.with(|s| s.borrow_mut().clear());
 }
