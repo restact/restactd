@@ -151,7 +151,7 @@ impl Scheduler {
     /// deadline. Dropping the returned future leaves the queue.
     pub async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission> {
         #[cfg(debug_assertions)]
-        assert!(!reseed_lease_held(), "ADR-0164 D4: a compile site asked the scheduler for its own turn while the reseed held the lease");
+        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
         let (rx, id) = {
             let mut st = self.state.lock_safe();
             if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {

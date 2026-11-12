@@ -1363,11 +1363,11 @@ async fn upload_module_inner(
             let free = {
                 let (exec, who, verb, opts) = (exec.clone(), who.clone(), verb.clone(), opts.clone());
                 move || {
-                    let readers = crate::executors::ExecutorReaders(&*exec);
+                    let readers_resolver = crate::executors::ExecutorReaders(&*exec);
                     let anon_refused = who.is_anonymous()
                         && exec
                             .verb_registration_at(&verb)
-                            .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers));
+                            .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
                     if anon_refused {
                         return crate::compile_cache::Free::Skip;
                     }
