@@ -195,6 +195,24 @@ enum DirsErr {
     Unusable,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The timed steps of the bound-lock hold running on this thread, for the F2 figure.
+    static PHASES: std::cell::RefCell<Vec<(&'static str, Duration)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Times one step of a hold in test builds; outside them it is the expression.
+macro_rules! phase {
+    ($name:expr, $e:expr) => {{
+        #[cfg(test)]
+        let started = Instant::now();
+        let r = $e;
+        #[cfg(test)]
+        PHASES.with(|p| p.borrow_mut().push(($name, started.elapsed())));
+        r
+    }};
+}
+
 /// The `bound` file, held under its exclusive lock for the life of the value.
 struct BoundLock<'a> {
     fd: OwnedFd,
@@ -212,7 +230,7 @@ impl BoundLock<'_> {
     /// The stored total, or `None` when the file is short, long or has the wrong magic.
     fn read_total(&self) -> Option<u64> {
         let mut buf = [0u8; 17];
-        let n = rustix::io::pread(&self.fd, &mut buf[..], 0).ok()?;
+        let n = phase!("read bound", rustix::io::pread(&self.fd, &mut buf[..], 0)).ok()?;
         if n != 16 || &buf[..8] != MAGIC {
             return None;
         }
@@ -223,7 +241,7 @@ impl BoundLock<'_> {
         let mut buf = [0u8; 16];
         buf[..8].copy_from_slice(MAGIC);
         buf[8..].copy_from_slice(&total.to_le_bytes());
-        match rustix::io::pwrite(&self.fd, &buf, 0)? {
+        match phase!("write bound", rustix::io::pwrite(&self.fd, &buf, 0))? {
             16 => Ok(()),
             _ => Err(Errno::IO),
         }
@@ -246,7 +264,8 @@ impl BoundLock<'_> {
 impl Drop for BoundLock<'_> {
     fn drop(&mut self) {
         if !self.pass {
-            self.cache.bound_seams().record_hold(self.since.elapsed());
+            let phases = PHASES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            self.cache.bound_seams().record_hold(self.since.elapsed(), phases);
         }
     }
 }
@@ -452,6 +471,8 @@ impl CompileCache {
                 Err(e) => return Err(Skip::LockFailed(e)),
             }
         }
+        #[cfg(test)]
+        PHASES.with(|p| p.borrow_mut().clear());
         Ok(BoundLock {
             fd,
             #[cfg(test)]
@@ -521,7 +542,7 @@ impl CompileCache {
         #[cfg(test)]
         self.locked_hook(&dirs, &lock);
         let entry = format!("{hex}.cwasm");
-        let replaced = match rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        let replaced = match phase!("stat replaced", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
             Ok(st) if st.st_mode & 0o170000 == 0o100000 => rounded(u64::try_from(st.st_size).unwrap_or(0)),
             _ => 0,
         };
@@ -531,7 +552,7 @@ impl CompileCache {
         let forced: Option<Errno> = None;
         let renamed = match forced {
             Some(e) => Err(e),
-            None => rustix::fs::renameat(&dirs.inflight, name.as_str(), &dirs.dir, entry.as_str()),
+            None => phase!("rename", rustix::fs::renameat(&dirs.inflight, name.as_str(), &dirs.dir, entry.as_str())),
         };
         match renamed {
             Ok(()) => lock.update(|t| t.saturating_sub(replaced)),
@@ -573,16 +594,16 @@ impl CompileCache {
 
         if ctx.seen == Seen::Miss {
             let entry = format!("{hex}.cwasm");
-            if let Ok(st) = rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            if let Ok(st) = phase!("stat entry", rustix::fs::statat(&dirs.dir, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW)) {
                 if st.st_mode & 0o170000 == 0o100000 {
                     return Err(Skip::AlreadyWritten);
                 }
             }
         }
 
-        let listed = list_dir(&dirs.inflight).map_err(|e| Skip::Io(e.to_string()))?;
+        let listed = phase!("list inflight", list_dir(&dirs.inflight)).map_err(|e| Skip::Io(e.to_string()))?;
         if listed.iter().any(|(n, _)| n == name) {
-            match probe(&dirs.inflight, name) {
+            match phase!("probe", probe(&dirs.inflight, name)) {
                 Probe::Live | Probe::Unknown => return Err(Skip::BeingWritten),
                 Probe::Dead => {
                     if unlink(&dirs.inflight, name).is_ok() {
@@ -609,7 +630,7 @@ impl CompileCache {
             if f_sum > 0 && f_sum.saturating_add(l) > limit {
                 let mut live = 0u64;
                 for (n, ln) in &others {
-                    match probe(&dirs.inflight, n) {
+                    match phase!("probe", probe(&dirs.inflight, n)) {
                         Probe::Dead => {
                             if unlink(&dirs.inflight, n).is_ok() {
                                 self.bound.counters.reclaimed.fetch_add(1, Ordering::Relaxed);
@@ -674,12 +695,12 @@ impl CompileCache {
         let back = |lock: &BoundLock<'_>| {
             let _ = lock.write_total(total.saturating_sub(l));
         };
-        let fd = match rustix::fs::openat(
+        let fd = match phase!("create inflight", rustix::fs::openat(
             &dirs.inflight,
             name,
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
-        ) {
+        )) {
             Ok(fd) => fd,
             Err(e) => {
                 back(&lock);
