@@ -148,7 +148,7 @@ Clients see "connection reset" or "connection refused" with no status, and the l
 
 The request target (path and query) is over 64 KiB. A deploy carries its metadata in the query string, so long `input_schema`, `output_schema`, `description` or `calls` values add up even when each is within its own limit. Shorten them. Behind a proxy, the proxy's own limit may be the one hit (nginx allows an 8 KiB request line by default, an AWS ALB 16 KiB): see [Running behind a filtering proxy](production.md#running-behind-a-filtering-proxy). The same `414` on a function call means `?input=` is too long; send the input in the body.
 
-### `431`
+### `431` on any request
 
 The request line plus headers are over 128 KiB, or the request has more than 100 header fields. Look for a very large cookie jar or bearer token, or a proxy that adds many headers. Behind a proxy, its own limit may be the one hit.
 
