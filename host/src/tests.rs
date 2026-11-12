@@ -30,6 +30,8 @@ pub(crate) mod store_checkpoint_tests;
 pub(crate) mod writer_no_read_tests;
 #[cfg(test)]
 pub(crate) mod store_probe_tests;
+#[cfg(test)]
+pub(crate) mod budget_read_fault_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support;
