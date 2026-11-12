@@ -8484,13 +8484,30 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 checked += 1;
             }
             if has_mcp {
-                let h = [
-                    ("authorization", dt.as_str()),
-                    ("content-type", "application/json"),
-                    ("accept", "application/json, text/event-stream"),
-                ];
-                let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-                status(&any(c).send("POST", "/mcp", &h, Some(init))?, 403)?;
+                // The MCP draft decides per tool call: the request is answered 200 and the tool result is the
+                // refusal, a 403 `delegation-bound` problem; a transport-level 403 is not that.
+                let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
+                let mcp = |auth: &str| {
+                    let h = [
+                        ("authorization", auth),
+                        ("content-type", "application/json"),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-protocol-version", "2025-11-25"),
+                    ];
+                    any(c).send("POST", "/mcp", &h, Some(call))
+                };
+                let own = mcp(ah)?;
+                status(&own, 200)?;
+                if json_of(&own)["result"]["isError"] != serde_json::json!(false) {
+                    return Err(format!("control: the subject's own bearer was refused on /mcp: {}", truncate(&own.body)));
+                }
+                let refused = mcp(dt.as_str())?;
+                status(&refused, 200)?;
+                let v = json_of(&refused);
+                let sc = &v["result"]["structuredContent"];
+                if v["result"]["isError"] != serde_json::json!(true) || sc["restact_code"] != serde_json::json!("delegation-bound") || sc["status"] != serde_json::json!(403) {
+                    return Err(format!("a delegated token's tools/call is not a 403 delegation-bound tool error: {}", truncate(&refused.body)));
+                }
                 checked += 1;
             }
             // The reference host's operator route, when it exists at all.
