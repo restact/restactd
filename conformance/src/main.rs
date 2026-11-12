@@ -4220,7 +4220,7 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("&http=true&http_produces=application/problem%2Bjson", "http_produces"),
             ("&http=true&http_produces=application/problem%2Bxml", "http_produces"),
             ("&http=true&http_produces=text/event-stream", "http_produces"),
-            ("&http=true&http_produces=text/csv%2Ctext/plain", "http_produces"),
+            ("&http=true&http_produces=text/csv%01", "http_produces"),
         ] {
             refused(p, n)?;
         }
@@ -4244,6 +4244,16 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
         let r = httpv_upload(c, "httpv-dp-acc:get", "function", "&http=true&redirects=same-origin")?;
         vnd_problem(&r, 400, "invalid-input").map_err(|e| format!("redirects on an accessor name: {e}"))?;
         contains(&r.body, "redirects").map_err(|e| format!("the detail must name `redirects`: {e}"))?;
+        // A comma separates entries, so two types in one value is a valid list, and discovery lists both after `produces`.
+        httpv_deploy(c, "httpv-dp:two", "function", "&produces=text/plain&http_produces=text/csv%2Ctext/html")?;
+        let d = c.send("GET", "/.well-known/restact", &[], None)?;
+        let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+        let entry = v["verbs"].as_array().and_then(|a| a.iter().find(|e| e["route"].as_str() == Some("httpv-dp:two"))).ok_or("the deployed verb is missing from discovery")?;
+        let produces: Vec<String> = entry["verb"]["httpVerb"]["produces"].as_array().ok_or("httpVerb.produces missing")?.iter().filter_map(|n| n.as_str().map(|s| s.to_ascii_lowercase())).collect();
+        let at = |t: &str| produces.iter().position(|p| p.starts_with(t));
+        if at("text/plain") != Some(0) || at("text/csv").is_none() || at("text/html").is_none() {
+            return Err(format!("httpVerb.produces is {produces:?}; want the produces type, then text/csv and text/html"));
+        }
         // Controls: a verb with none of these is deployed, so the refusals above are the parameters' doing.
         httpv_deploy(c, "httpv-dp:ok", "function", "&request_headers=&redirects=none&http_produces=text/csv")
     });
