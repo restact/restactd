@@ -19,12 +19,12 @@ use std::time::{Duration, Instant, SystemTime};
 use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{list_dir, list_names, open_dir, open_dir_at, private_subdir, CompileCache, CWD_NONE};
+use super::{list_names, open_dir, open_dir_at, private_subdir, CompileCache, CWD_NONE};
 use crate::sync::LockExt;
 use crate::telemetry::facade::{TARGET_BOOT, TARGET_WASM};
 
 #[cfg(test)]
-use super::FailPoint;
+use super::{list_dir, FailPoint};
 
 const MAGIC: &[u8; 8] = b"RACCBND1";
 const PAGE: u64 = 4096;
@@ -641,7 +641,7 @@ impl CompileCache {
             }
         }
 
-        let listed = phase!("list inflight", list_dir(&dirs.inflight)).map_err(|e| Skip::Io(e.to_string()))?;
+        let listed = phase!("list inflight", list_names(&dirs.inflight)).map_err(|e| Skip::Io(e.to_string()))?;
         if listed.iter().any(|(n, _)| n == name) {
             match phase!("probe", probe(&dirs.inflight, name)) {
                 Probe::Live | Probe::Unknown => return Err(Skip::BeingWritten),
@@ -828,7 +828,8 @@ impl CompileCache {
         }
         #[cfg(test)]
         PHASES.with(|p| p.borrow_mut().push(("stat entries", stat_time)));
-        let inflight = list_dir(&dirs.inflight).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
+        // Only names are used: an untyped file is still probed and counted at its L.
+        let inflight = list_names(&dirs.inflight).map_err(|e| fail(Errno::from_io_error(&e).unwrap_or(Errno::IO)))?;
         for (name, _) in inflight {
             if self.out_of_time(lock) {
                 return Err(Skip::NoTime);

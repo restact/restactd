@@ -2611,6 +2611,26 @@ mod bound {
     }
 
     #[test]
+    fn a_live_in_flight_file_of_unknown_type_is_still_counted_at_its_reservation() {
+        let engine = engine();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = server(&cfg_cap(tmp.path(), ROOMY), &engine);
+        let dir = make_fp_dir(&cache);
+        let inflight = dir.join("inflight");
+        std::fs::DirBuilder::new().mode(0o700).create(&inflight).unwrap();
+        let name = format!("{}.8192.tmp", "44".repeat(32));
+        let live = inflight.join(&name);
+        std::fs::write(&live, vec![2u8; 100]).unwrap();
+        let _held = hold_flock(&live);
+        // No `bound` yet, so the store scans. A listing without `d_type` and a failing stat must not hide the writer's reservation.
+        crate::compile_cache::force_dt_unknown(&name);
+        load(&cache, &engine, &comp(0));
+        crate::compile_cache::clear_dt_unknown();
+        assert!(live.exists(), "a live writer's file is kept");
+        assert_eq!(stored_total(&dir), Some(entries_sum(&dir) + 8192), "the scan counted the file at its L");
+    }
+
+    #[test]
     fn the_boot_pass_logs_what_it_evicts() {
         let engine = engine();
         let tmp = tempfile::tempdir().unwrap();
@@ -2636,8 +2656,7 @@ mod bound {
 
 
 // ==========================================================================================
-// Cells that name API ADR-0172 adds to `CompileCache`. They do not compile until it lands, so
-// the whole group is here, in one place. The names, as these cells use them:
+// Cells that name API ADR-0172 adds to `CompileCache`, in one place. The names, as these cells use them:
 //
 //   `CompileCache::set_deadline(&self, unix_ms: u64)`  (D2: a worker's `deadline_unix_ms`)
 //   `CompileCache::pin(&self, hex: &str)`              (D5)
