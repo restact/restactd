@@ -790,11 +790,8 @@ fn module_params(
             p.insert(key, v);
         }
     }
-    // The host refuses a new verify-gated verb that is not public to execute (a webhook sender calls
-    // anonymously; the signature is its authentication) or that holds `llm` (ADR-0161 D22), so a
-    // create naming a scheme sends both. This is the one place a call without verb admin sets
-    // `execute`. An existing verb is never widened: a redeploy sends neither. An explicit `exec`
-    // or `llm` wins.
+    // The host requires a new signed receiver to be public and llm-free (ADR-0161 D22), so a create
+    // naming a scheme sends both; a redeploy never does (D33). An explicit `exec` or `llm` wins.
     if base.is_none() && args.verify.as_deref().is_some_and(|v| v != "none") {
         p.entry("exec").or_insert_with(|| "public".to_string());
         p.entry("llm").or_insert_with(|| "deny".to_string());
@@ -1049,7 +1046,7 @@ fn deploy_success_result(
     content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
     content.extend(host_warnings.iter().map(|w| ContentBlock::text(format!("Warning: {}", w.text()))));
     let mut result = CallToolResult::success(content);
-    // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
+    // D9: `route`/`tool` are present (`tool` not for a verify-gated verb, D33); `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
@@ -1060,7 +1057,9 @@ fn deploy_success_result(
     let mut structured = json!({"route": route, "tool": tool_name, "created": created});
     if gated {
         // A verb no tool serves names no tool (the exception to D9).
-        structured.as_object_mut().map(|o| o.remove("tool"));
+        if let Some(o) = structured.as_object_mut() {
+            o.remove("tool");
+        }
         structured["reachable"] = json!(tools::SIGNED_DELIVERIES_ONLY);
     }
     if !warnings.is_empty() || !host_warnings.is_empty() {
