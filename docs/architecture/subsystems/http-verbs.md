@@ -12,6 +12,7 @@ sources:
   - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
+  - path: host/src/http_verb/webhook/account.rs
   - path: host/src/management.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/manage.rs
@@ -141,12 +142,13 @@ detail names the rule and the field, never the value the verb supplied.
 `Executor::invoke_http` is `invoke` plus an explicit `HttpEntry` (the method, and a cost account that
 defaults to the caller's label) and an `HttpOutcome` (status, header fields, content type, body)
 extracted afterwards. It runs the `invoke` path on each backend, so the refusals, the quota check and
-the debit are the ones `invoke` makes; the account only changes the quota key. `frame.rs` holds the
-frame's state.
+the debit are the ones `invoke` makes; the account changes the key they use, and the guest-log
+bucket's and the egress ledger's too. `frame.rs` holds the frame's state.
 
 Under `RESTACT_ISOLATION=process` the parent sends `WireRequest.http_entry`: the method, the entry
-kind, the operator's listed redirect origins, the verified webhook mark and the cost account (both
-reserved: the parent sends none until webhook verification fills them) and the pin, the SHA-256 of the whole resolved
+kind, the operator's listed redirect origins, the verified webhook mark (reserved: the parent sends
+none until webhook verification fills it), the cost account (a typed `CostAccount`, which keys the
+quota ledger, the guest-log bucket, the egress ledger and the in-flight slot) and the pin, the SHA-256 of the whole resolved
 `DeploymentRecord` in canonical JSON, schemas included. The worker takes them from there and never
 from its environment. Before any guest code it computes the pin over the record its own store
 resolves; on a difference it runs and commits nothing and answers `superseded`, which the parent

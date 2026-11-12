@@ -1,5 +1,5 @@
 //! The webhook account through invocations (ADR-0161 D20): a delivery is an `invoke_http` whose entry carries
-//! the owner's webhook account. Cells marked (a) are the account and its billing, (b) the default caps.
+//! the owner's webhook account.
 //!
 //! Each runs on the in-process executor and under process isolation over a filesystem store (the worker
 //! reads the same directory), and the in-process executor also over a memory store. The cells that need a
@@ -102,9 +102,9 @@ fn account() -> CostAccount {
     CostAccount::webhook("alice")
 }
 
-// ---- billing (a) ------------------------------------------------------------------------------------------
+// ---- billing ------------------------------------------------------------------------------------------
 
-/// (a) An invocation with a cost account debits it, and leaves both `anonymous` and the owner's own usage
+/// An invocation with a cost account debits it, and leaves both `anonymous` and the owner's own usage
 /// unchanged. Control: a plain call bills the caller's own label, so the zeros below are not a quota that is off.
 #[test]
 fn a_delivery_debits_the_owners_webhook_account_and_leaves_anonymous_and_the_owner_unchanged() {
@@ -129,7 +129,7 @@ fn a_delivery_debits_the_owners_webhook_account_and_leaves_anonymous_and_the_own
     }
 }
 
-/// (a) An exhausted account is `429 quota` before the verb runs, naming the owner's webhook account, with a
+/// An exhausted account is `429 quota` before the verb runs, naming the owner's webhook account, with a
 /// `Retry-After` of at most a day; a principal at the same cap is refused without that name; another owner's
 /// account and the owner's own label are not refused by it.
 #[test]
@@ -159,7 +159,7 @@ fn an_exhausted_account_is_refused_429_and_nothing_else_is() {
     }
 }
 
-/// (a) The guest-log bucket is the account's: a delivery whose verb logs fills a bucket keyed by the account,
+/// The guest-log bucket is the account's: a delivery whose verb logs fills a bucket keyed by the account,
 /// not by the caller's label. In process only: a worker's limiter is its own.
 #[test]
 fn the_guest_log_bucket_of_a_delivery_is_the_accounts() {
@@ -210,9 +210,9 @@ fn logging_guest() -> Vec<u8> {
     wat::parse_str(src).expect("fixture is valid WAT")
 }
 
-// ---- the default (b), through invocations ------------------------------------------------------------------
+// ---- the default, through invocations ------------------------------------------------------------------
 
-/// (b) With no `RESTACT_QUOTA_*` set, a delivery billed to an account whose calls tally stands at 65536 is
+/// With no `RESTACT_QUOTA_*` set, a delivery billed to an account whose calls tally stands at 65536 is
 /// refused `429` naming the owner's webhook account with a `Retry-After` no greater than 86400, while a
 /// principal's 65537th call on the same host is admitted.
 #[test]
@@ -232,7 +232,7 @@ fn with_no_quota_variable_a_delivery_past_65536_calls_is_refused_and_a_principal
     }
 }
 
-/// (b) The same with the fuel tally at 13107200000000.
+/// The same with the fuel tally at 13107200000000.
 #[test]
 fn with_no_quota_variable_a_delivery_past_13107200000000_fuel_is_refused() {
     for (be, stored) in combos() {
@@ -250,7 +250,7 @@ fn with_no_quota_variable_a_delivery_past_13107200000000_fuel_is_refused() {
     }
 }
 
-/// (b) `RESTACT_QUOTA_CALLS=5` caps a principal and the account at 5, and the account's fuel stays at its default.
+/// `RESTACT_QUOTA_CALLS=5` caps a principal and the account at 5, and the account's fuel stays at its default.
 #[test]
 fn an_operators_calls_cap_binds_the_principal_and_the_account_alike() {
     for (be, stored) in combos() {
@@ -271,7 +271,7 @@ fn an_operators_calls_cap_binds_the_principal_and_the_account_alike() {
     }
 }
 
-/// (b) `RESTACT_QUOTA_WINDOW_SECS=60` sets the account's window to 60 s, and a clock past it resets the tally.
+/// `RESTACT_QUOTA_WINDOW_SECS=60` sets the account's window to 60 s, and a clock past it resets the tally.
 /// With it unset and `RESTACT_QUOTA_CALLS` set, a principal's cap stays lifetime and the account's window is 86400 s.
 #[test]
 fn the_accounts_window_is_the_operators_else_a_day_and_a_principals_cap_stays_lifetime() {

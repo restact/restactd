@@ -13,9 +13,8 @@ summary: >-
 D17, D20, D21, D24 and Channel reach state them. D10 was amended on 2026-11-11 by
 Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D17's body-cap note and
 "The cost of a check" on 2026-11-11 (a per-node byte budget). D20 was amended on 2026-11-12 to match
-ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account pays
-no storage. **Feature tokens:** `verb-http-handler`,
-`webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
+ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
+pays no storage. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
 `verify` from a verb that runs as its owner (D22), on the release gate (D2) and on the board's open
@@ -506,8 +505,9 @@ Several of the draft's rules meet the engine as it stands:
     webhook account of an owner, and it becomes the U+0001 string only at the quota-key and storage
     boundary. A sentinel string passed beside principal labels would invite a later path, such as a
     log line, a registrant field or an idempotency key, to treat it as a principal.
-  - **Billing.** The cost account travels in `HttpEntry` and `WireRequest.cost_account`, and the
-    tree's quota checks and debits use it in place of the principal's label (D8). It pays for fuel
+  - **Billing.** The cost account travels in `HttpEntry` and `WireHttpEntry.cost_account` (reached as
+    `WireRequest.http_entry`), and the tree's quota checks and debits use it in place of the
+    principal's label (D8). It pays for fuel
     and calls; egress calls, bytes and wall time; the guest-log bucket; and the in-flight slot.
     - Storage stays with the object's `$owner`: the object count (ADR-0129) and the blob bytes held
       (ADR-0152). A receiver that runs as the caller creates objects and bytes counted against
@@ -934,7 +934,8 @@ Several of the draft's rules meet the engine as it stands:
 - **Several nodes.** All nodes on one store must run identical `RESTACT_VERB_HTTP_*` and
   `RESTACT_WEBHOOK_*` values; the stamped `requires` makes a lagging node fail closed. The in-flight
   slot and the MAC permits are per node, so N nodes admit N times the cap. PostgreSQL's per-owner
-  count can overshoot between its 10-second refreshes. Nodes need NTP. `docs/configuration.md` has a row; a follow-up adds a discovery hash so a mismatch shows.
+  count can overshoot between its 10-second refreshes. Nodes need NTP. `docs/configuration.md` has a
+  row; a follow-up adds a discovery hash so a mismatch shows.
 - **Whose error it is, in the bridge.** A `400` that axum or hyper answers itself, with no
   problem body, to a request for a verb that declares `text/plain` passes the bridge's test and is
   shown as the verb's own.

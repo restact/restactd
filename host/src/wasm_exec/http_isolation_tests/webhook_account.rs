@@ -1,6 +1,6 @@
 //! The webhook account over the stored probe (ADR-0161 D20), on both backends: what a delivery's writes bill.
 //! Blob bytes stay with the object's `$owner` (ADR-0152); a reaction its writes fire bills its registrant, so a
-//! hook the owner registered bills the owner's own account and a third party's bills the third party. Cells marked (a).
+//! hook the owner registered bills the owner's own account and a third party's bills the third party.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
@@ -44,7 +44,7 @@ fn hook_by(r: &Rig, object: &str, owner: &str, marker: &str) {
     r.put_hook_as(object, &bytes, &["rest-act:plugin/object@0.1.0"], owner);
 }
 
-/// (a) A hook registered by a third party, fired by a delivery's write, bills that registrant, and the account
+/// A hook registered by a third party, fired by a delivery's write, bills that registrant, and the account
 /// pays only for the delivery's own tree. Negative: the account and the owner's own usage are not charged for it.
 #[test]
 fn a_hook_a_third_party_registered_bills_that_registrant_not_the_account() {
@@ -63,7 +63,7 @@ fn a_hook_a_third_party_registered_bills_that_registrant_not_the_account() {
     }
 }
 
-/// (a) A hook the owner registered bills the owner's own account (their label), not the webhook account: the
+/// A hook the owner registered bills the owner's own account (their label), not the webhook account: the
 /// draft's promise that deliveries cannot exhaust the owner's quota covers the delivery's own call tree.
 #[test]
 fn a_hook_the_owner_registered_bills_the_owners_own_account() {
@@ -79,7 +79,7 @@ fn a_hook_the_owner_registered_bills_the_owners_own_account() {
     }
 }
 
-/// (a) With a storage cap set, a blob a delivery writes is held against the object's `$owner` (ADR-0152), as
+/// With a storage cap set, a blob a delivery writes is held against the object's `$owner` (ADR-0152), as
 /// the object count is: the webhook account holds no storage.
 #[test]
 fn a_blob_a_delivery_writes_is_held_by_the_objects_owner_not_the_account() {

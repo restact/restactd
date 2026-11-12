@@ -1,7 +1,6 @@
 //! The webhook account on PostgreSQL (ADR-0161 D20). The key starts with U+0001, which a `text` column holds
 //! and a NUL-free value must; the window is the account's own, per call, judged by the database's clock, so
-//! these cells move time by editing `window_start`, never by waiting. Cells marked (a) are the account,
-//! (b) the default caps. They need `RESTACT_DATABASE_URL` (a skip without one unless `RESTACT_TEST_REQUIRE_PG` is set).
+//! these cells move time by editing `window_start`, never by waiting. They need `RESTACT_DATABASE_URL` (a skip without one unless `RESTACT_TEST_REQUIRE_PG` is set).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io;
@@ -79,7 +78,7 @@ fn owner(tag: &str) -> String {
     uniq(tag).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 
-/// (a) The tenant column is `text`, so the U+0001 key is stored as written and read back as its own row,
+/// The tenant column is `text`, so the U+0001 key is stored as written and read back as its own row,
 /// beside the owner's label which stays a separate row.
 #[test]
 fn the_webhook_key_with_its_control_bytes_is_one_row_of_a_text_column() {
@@ -100,7 +99,7 @@ fn the_webhook_key_with_its_control_bytes_is_one_row_of_a_text_column() {
     });
 }
 
-/// (b) With no `RESTACT_QUOTA_*` set, an account whose calls tally stands at 65536 is refused naming the
+/// With no `RESTACT_QUOTA_*` set, an account whose calls tally stands at 65536 is refused naming the
 /// owner's webhook account with a `Retry-After` of at most a day; its fuel at 13107200000000 likewise; a
 /// principal at the same tallies is admitted.
 #[test]
@@ -124,7 +123,7 @@ fn with_no_quota_variable_set_the_account_is_capped_on_postgres_and_a_principal_
     });
 }
 
-/// (b) `RESTACT_QUOTA_CALLS=5` caps both a principal and the account at 5; the account's fuel stays at its default.
+/// `RESTACT_QUOTA_CALLS=5` caps both a principal and the account at 5; the account's fuel stays at its default.
 #[test]
 fn an_operators_calls_cap_binds_both_on_postgres_and_the_accounts_fuel_keeps_its_default() {
     with_ledger("an_operators_calls_cap_binds_both_on_postgres_and_the_accounts_fuel_keeps_its_default", &[("RESTACT_QUOTA_CALLS", "5")], |b, q, _| {
@@ -145,7 +144,7 @@ fn an_operators_calls_cap_binds_both_on_postgres_and_the_accounts_fuel_keeps_its
     });
 }
 
-/// (b) `RESTACT_QUOTA_WINDOW_SECS=60` is the account's window, and the database's clock past it resets the tally.
+/// `RESTACT_QUOTA_WINDOW_SECS=60` is the account's window, and the database's clock past it resets the tally.
 #[test]
 fn the_operators_window_is_the_accounts_window_on_postgres() {
     with_ledger("the_operators_window_is_the_accounts_window_on_postgres", &[("RESTACT_QUOTA_CALLS", "1"), ("RESTACT_QUOTA_WINDOW_SECS", "60")], |b, q, _| {
@@ -160,7 +159,7 @@ fn the_operators_window_is_the_accounts_window_on_postgres() {
     });
 }
 
-/// (b) With the window unset and `RESTACT_QUOTA_CALLS` set, a principal's cap stays lifetime and the account's
+/// With the window unset and `RESTACT_QUOTA_CALLS` set, a principal's cap stays lifetime and the account's
 /// window is 86400 s. The window is passed per call, so one ledger serves both kinds.
 #[test]
 fn with_no_window_set_a_principals_cap_is_lifetime_and_the_accounts_a_day_on_postgres() {
