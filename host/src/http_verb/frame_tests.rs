@@ -61,7 +61,7 @@ fn the_first_refusal_is_kept_and_a_later_one_does_not_replace_it() {
     assert_eq!(f.refusal(), Some("response.setHeader('x-foo'): a verb may set only content-disposition"));
 }
 
-// ---- the spelling a setter's refusal uses (M-8) ----
+// ---- the spelling a setter's refusal uses ----
 
 /// A refusal names the call as the caller spelled it: kebab-case in a component's WIT, camelCase in
 /// JavaScript, snake_case in Python. `request.header` reads the same in all three.

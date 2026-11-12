@@ -554,8 +554,8 @@ fn a_component_setter_refusal_names_the_wit_spelling() {
 }
 
 /// The host picks the frame mode for a run: an HTTP verb's is 0x03, every other script verb's 0x01.
-/// Validate stays 0x02. The mode is invisible over HTTP until a runner reads `handle`, so this pins
-/// the choice itself, from the deployed record.
+/// Validate stays 0x02. This pins the choice itself, from the deployed
+/// record.
 #[test]
 fn an_http_verb_runs_in_mode_0x03_and_a_plain_verb_in_0x01() {
     use crate::wasm_exec::frame::{run_mode, FRAME_VALIDATE};

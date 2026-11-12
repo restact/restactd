@@ -81,7 +81,7 @@ static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 struct Component;
 
-/// Frame prefix: ASCII "RA". Byte 2 is the mode (run vs. compile-only validate).
+/// Frame prefix: ASCII "RA". Byte 2 is the mode: run, compile-only validate, or the run of an HTTP verb.
 const FRAME_PREFIX: [u8; 2] = [0x52, 0x41];
 /// Run mode: evaluate the script and call its `invoke(input)`.
 const FRAME_RUN: u8 = 0x01;
@@ -1075,7 +1075,7 @@ impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
         let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
         match mode {
-            // The one place an HTTP run differs from a plain run.
+            // ADR-0161 D16: an HTTP verb's run (mode 0x03) is a run.
             FRAME_RUN | FRAME_HTTP => run(script, input),
             FRAME_VALIDATE => validate(script),
             _ => Err(err("internal", "unknown script frame mode")),
@@ -1162,8 +1162,8 @@ mod tests {
         }
     }
 
-    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A later task adds the
-    /// script's `handle`; until then the mode must be accepted and behave as a run.
+    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
+    /// `handle`, so the mode is accepted and behaves as a run.
     #[test]
     fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
         use super::{Component, Guest};
