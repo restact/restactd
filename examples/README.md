@@ -28,6 +28,9 @@ bindings` does it without compiling.
   `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
 - **[`bytes-sdk/`](bytes-sdk)** — a test fixture on the SDK's `object` feature that reads and writes binary
   values through `object::get_bytes_at`, `set_bytes` and `set_bytes_at`. `scripts/binary-test.sh` drives it.
+- **[`http-sdk/`](http-sdk)** — a verb on the SDK's `http` feature (the `plugin-http-handler` world): it imports
+  `request` and `response` and nothing else, and answers `201` with a plain-text body. Deploy it with
+  `http=true&produces=text/plain`; `scripts/http-sdk-test.sh` drives it.
 
 ## Object-data capability
 
