@@ -112,6 +112,17 @@ async fn until_classified(st: &Arc<AppState>, tok: &str) -> String {
     panic!("the key never arrived");
 }
 
+/// Wait until the endpoint has been hit `n` times (it counts before it stalls).
+async fn wait_hits(server: &JwksServer, n: usize) {
+    for _ in 0..250 {
+        if server.hits.load(Ordering::SeqCst) >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the endpoint was never hit {n} times");
+}
+
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
@@ -242,7 +253,79 @@ async fn r6_the_chain_waits_for_a_refresh_the_classifier_started() {
     let (st, _) = host(&server, 3600);
     let h = bearer(&key.token("alice"));
     assert_eq!(classify(&st, &key.token("alice")).await, None);
+    wait_hits(&server, 1).await;
     let (p, _, _) = crate::authenticate_request_inner(&st, &h).await.unwrap_or_else(|_| panic!("the chain authenticates the first request"));
     assert_eq!(p.subject.as_deref(), Some("alice"));
     assert_eq!(server.hits.load(Ordering::SeqCst), 1, "the chain shared the refresh's fetch");
+}
+
+/// A key source whose first lookup panics.
+struct PanicsOnce {
+    calls: AtomicUsize,
+}
+
+impl JwksProvider for PanicsOnce {
+    fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<jsonwebtoken::jwk::Jwk>, crate::oidc::JwksError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("the key source panicked");
+        }
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r7_a_panicking_refresh_does_not_stop_later_refreshes() {
+    let key = OidcKey::generate();
+    let provider = Arc::new(PanicsOnce { calls: AtomicUsize::new(0) });
+    let verifier = OidcVerifier::new(&config("http://unused.invalid/jwks", 3600), provider.clone());
+    let tok = key.token("alice");
+    verifier.refresh_detached(&tok, now_unix());
+    for _ in 0..250 {
+        if provider.calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..250 {
+        verifier.refresh_detached(&tok, now_unix());
+        if provider.calls.load(Ordering::SeqCst) >= 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no second refresh ever started after the first one panicked");
+}
+
+/// A held key is served while a refresh stalls, even past its TTL: the chain waits only for a key it lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn r8_the_chain_serves_a_held_key_while_a_refresh_stalls() {
+    let key = OidcKey::generate();
+    let server = serve(&key.jwks);
+    let (st, provider) = host(&server, 100);
+    warm(&provider, &key.kid, 200).await;
+    server.delay_ms.store(2000, Ordering::SeqCst);
+    assert_eq!(classify(&st, &key.token("alice")).await, None, "stale: the classifier starts the refresh");
+    wait_hits(&server, 2).await;
+    let h = bearer(&key.token("alice"));
+    let started = std::time::Instant::now();
+    let (p, _, _) = crate::authenticate_request_inner(&st, &h).await.unwrap_or_else(|_| panic!("the chain authenticates with the held key"));
+    assert_eq!(p.subject.as_deref(), Some("alice"));
+    assert!(started.elapsed() < Duration::from_millis(500), "the chain waited {:?} for a key it already held", started.elapsed());
+}
+
+/// The classifier never joins a fetch: every call returns at once while one stalls.
+#[tokio::test(flavor = "multi_thread")]
+async fn r9_the_classifier_stays_prompt_while_a_fetch_stalls() {
+    let key = OidcKey::generate();
+    let server = serve(&key.jwks);
+    server.delay_ms.store(2000, Ordering::SeqCst);
+    let (st, _) = host(&server, 3600);
+    let tok = key.token("alice");
+    assert_eq!(classify(&st, &tok).await, None);
+    wait_hits(&server, 1).await;
+    for i in 0..5 {
+        let started = std::time::Instant::now();
+        assert_eq!(classify(&st, &tok).await, None, "call {i}: the key has not landed");
+        assert!(started.elapsed() < Duration::from_millis(500), "call {i} took {:?} while a fetch stalled", started.elapsed());
+    }
 }

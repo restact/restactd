@@ -285,7 +285,7 @@ async fn k10_the_classifier_never_outranks_the_chain() {
 fn p1_the_classifier_functions_never_touch_the_chain_or_log() {
     let src = include_str!("../edge_auth.rs");
     let lines: Vec<&str> = src.lines().collect();
-    let forbidden = ["authenticate_request", "authenticate_in_span", "reserve_subject", "record_auth", "tracing::", ".store", ".verify("];
+    let forbidden = ["authenticate_request", "authenticate_in_span", "reserve_subject", "record_auth", "tracing::", ".store", ".verify(", "jwk_for_kid("];
     let mut found = 0;
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();

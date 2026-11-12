@@ -314,6 +314,10 @@ impl HttpJwksProvider {
                 }
             }
             if c.fetching {
+                // A held key is served as the throttled branch does; only a key not held is worth the wait.
+                if let Some(j) = c.keys.get(kid) {
+                    return Ok(Some(j.clone()));
+                }
                 let (g, timeout) = self.settled.wait_timeout(c, FETCH_WAIT).unwrap_or_else(|e| e.into_inner());
                 c = g;
                 if timeout.timed_out() && c.fetching {
@@ -499,9 +503,16 @@ impl OidcVerifier {
         }
         let (provider, flag) = (self.provider.clone(), self.refreshing.clone());
         drop(tokio::task::spawn_blocking(move || {
+            // Cleared however the lookup ends, a panic included, or no refresh would ever start again.
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(flag);
             // The outcome is the chain's to report; a failure is recorded by the source.
             let _ = provider.jwk_for_kid(&kid, now);
-            flag.store(false, Ordering::Release);
         }));
     }
 

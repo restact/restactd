@@ -41,7 +41,8 @@ B=localhost:$RESTACT_TEST_PORT
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 FLOOR=12582912
 BODY=9000000
-TMO_MS=6000
+# Wide enough that an admitted 9 MB POST, which a process-isolation worker must decode, finishes well inside it on a loaded box.
+TMO_MS=12000
 SECRET="body-budget-secret-$$-padding-to-32-bytes"
 PASS=0; FAIL=0; HOST=; DATA=; HOLDER=; HP=()
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-body-budget.XXXXXX")"
@@ -132,7 +133,7 @@ if mode == "hold":
     print(f"HELD {time.time()-t0:.1f}")
 
 elif mode == "post":
-    # post PORT PATH SIZE PREFIX [expect] [async] : a complete request of SIZE bytes (PREFIX then 'x').
+    # post PORT PATH SIZE PREFIX [expect] [early] [async] : (early: wait for a refusal before sending the body) a complete request of SIZE bytes (PREFIX then 'x').
     path, size, prefix = sys.argv[3], int(sys.argv[4]), sys.argv[5].encode()
     flags = sys.argv[6:]
     extra = f"Content-Type: text/plain\r\nContent-Length: {size}\r\n" + options(flags)["hdr"]
@@ -141,8 +142,8 @@ elif mode == "post":
     body = prefix + b"x" * (size - len(prefix))
     s = conn(port); s.sendall(head("POST", path, port, extra))
     buf = b""; cont = False
-    # a refusal that needs no body arrives before any byte is sent
-    if readable(s, 1.5):
+    # a refusal that needs no body arrives before any byte is sent; only a cell expecting one waits for it
+    if ("expect" in flags or "early" in flags) and readable(s, 1.5):
         buf += recv(s)
     if buf.startswith(b"HTTP/1.1 100"):
         cont = True; buf = buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in buf else b""
@@ -299,7 +300,7 @@ matrix() {
   curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/bb-obj"
   curl -s -o /dev/null -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'blob-bytes' "$B/v1/bb-blob"
   hold_start 10000000 "$BODY" $((TMO_MS/1000 + 12)) || return
-  out="$(py post /v1/bb-none:act "$BODY" '')"
+  out="$(py post /v1/bb-none:act "$BODY" '' early)"
   [ "$(status_of "$out")" = 503 ] && ok "C1 a complete 9 MB POST with the budget held is 503" || bad "C1 wanted 503, got: $out"
   has "$out" '"restact_code": *"unavailable"' && ok "C1 restact_code unavailable" || bad "C1 lacks restact_code unavailable: $out"
   has "$out" '^RETRY-AFTER 1$' && ok "C1 Retry-After: 1" || bad "C1 lacks Retry-After: 1: $out"
@@ -334,7 +335,7 @@ matrix() {
   [ "$(status_of "$out")" = 202 ] && ok "C5 respond-async answers 202" || bad "C5 wanted 202, got: $out"
   opid="$(printf '%s\n' "$out" | sed -n 's/.*"name": *"operations\/\([^"]*\)".*/\1/p' | head -1)"
   [ -n "$opid" ] || bad "C5 no operation id in: $out"
-  out="$(py post /v1/bb-none:act "$BODY" '')"
+  out="$(py post /v1/bb-none:act "$BODY" '' early)"
   [ "$(status_of "$out")" = 503 ] && ok "C5 a 9 MB POST while the operation holds its input is 503" || bad "C5 wanted 503, got: $out"
   done_=
   for _ in $(seq 1 200); do
@@ -422,7 +423,7 @@ anon_matrix() {
   [ "$(status_of "$out")" = 404 ] && ok "S8 alice's completed 1 KB POST is 404" || bad "S8 wanted 404, got: $out"
   for i in 1 2; do hold_n "$i" 10000000 "$BODY" $((TMO_MS/1000 + 12)) "$(AUTH "$bob")" 'path=/v1/bb-none:act?input=marker' || return; done
   sleep 1
-  out="$(py post /v1/bb-none:act "$BODY" '' "$(AUTH "$alice")")"
+  out="$(py post /v1/bb-none:act "$BODY" '' "$(AUTH "$alice")" early)"
   [ "$(status_of "$out")" = 503 ] && ok "S8 alice's 9 MB POST beside bob's holders is 503 (the intercept fired)" || bad "S8 wanted 503, got: $out"
   rm -f "$WORK/close3"
   hold_n 3 2000000 1000000 $((TMO_MS/1000 + 12)) "close=$WORK/close3" || return
@@ -469,7 +470,7 @@ say "[inproc] RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0: the budget st
 start_host RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0 && {
   grep -E 'RESTACT_MAX_INFLIGHT_BODY_BYTES' "$LOG" | grep -q 'RESTACT_REQUEST_TIMEOUT_MS' && ok "C6 the boot log warns about a body deadline of 0" || bad "C6 no boot warning naming both variables"
   hold_start 10000000 "$BODY" 60 && {
-    out="$(py post /v1/bb-none:act "$BODY" '')"
+    out="$(py post /v1/bb-none:act "$BODY" '' early)"
     [ "$(status_of "$out")" = 503 ] && ok "C6 a 9 MB POST is 503 with no request cap and no deadline" || bad "C6 wanted 503, got: $out"
     stop_holder
     got=
