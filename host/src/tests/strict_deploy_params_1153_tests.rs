@@ -4,6 +4,8 @@
 //!
 //! The deploy paths are `POST /v1/modules?verb=...` (the only one that takes parameters) and
 //! `PUT /v1/<route>/code` (a redeploy, which takes none). The tests named `*_pin` already hold.
+//!
+//! Also here (restactd#1351): the grant parameters take only `allow` or `deny`.
 
 use std::sync::Arc;
 
@@ -206,6 +208,10 @@ async fn c1153_every_known_parameter_is_still_accepted_pin() {
         "object=deny".into(),
         "event=deny".into(),
         "llm=deny".into(),
+        "compose=allow".into(),
+        "object=allow".into(),
+        "event=allow".into(),
+        "llm=allow".into(),
         "produces=text/plain".into(),
         "calls=other:thing".into(),
         "fuel=1000000".into(),
@@ -330,7 +336,7 @@ fn stored_record(st: &Arc<AppState>, route: &str) -> Option<Value> {
         .map(|r| serde_json::to_value(r).expect("record"))
 }
 
-/// Any value but `allow` or `deny` used to grant: `object=no` or `llm=Deny` was a grant.
+/// A value other than `allow` or `deny` must not grant: `object=no` is refused, not read as a grant.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
     for be in backends() {
@@ -379,5 +385,6 @@ async fn the_grant_refusal_detail_truncates_and_escapes_the_value() {
     assert_refused_naming(&r, "control character", &["llm"]);
     let d = r.json["detail"].as_str().unwrap_or("");
     assert!(!d.contains('\n'), "the control character is escaped, not echoed raw: {d:?}");
+    assert!(d.contains("x\\ny"), "the value is echoed escaped, not dropped: {d:?}");
     assert!(stored_record(&st, &route).is_none(), "nothing was stored");
 }
