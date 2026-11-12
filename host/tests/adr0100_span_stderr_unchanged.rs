@@ -313,6 +313,7 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 && !l.starts_with("response budget: ")
                 // ADR-0169: the send buffer's boot line.
                 && !l.starts_with("send buffer: ")
+                && !l.starts_with("anonymous shares: ")
                 // ADR-0166: the connection limits boot line and the open-file raise line.
                 && !l.starts_with("connection limits: ")
                 && !l.starts_with("open-file limit raised ")

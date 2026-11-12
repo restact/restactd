@@ -21,7 +21,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     cron = component "cron" "A standalone UTC cron parser and next-fire evaluator for schedules." "Rust module" "Component"
                     custom_routes = component "custom_routes" "Embedder-registered HTTP routes: RouteContext and its executor handle." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
-                    edge_auth = component "edge_auth" "Request authentication: the identity chain and anonymous-mutation refusal." "Rust module" "Component"
+                    edge_auth = component "edge_auth" "Request authentication: the identity chain, anonymous-mutation refusal, and the pre-permit budget classifier." "Rust module" "Component"
                     egress = component "egress" "The mediated outbound call (feature mediated-egress)." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     http_util = component "http_util" "HTTP response and error builders." "Rust module" "Component"
@@ -35,6 +35,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     response_budget = component "response_budget" "A per-node byte budget for response bodies the node holds while a client reads slowly." "Rust module" "Component"
                     site = component "site" "Static-site and in-repo document serving." "Rust module" "Component"
                     sse = component "sse" "Server-sent event subscriptions and framing." "Rust module" "Component"
+                    unread_body = component "unread_body" "A response that goes out before its request body was read to the end announces the close." "Rust module" "Component"
                 }
                 group "Execution engine" {
                     registry = component "registry" "In-memory verb registry." "Rust module" "Component"
@@ -363,6 +364,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
+        r_server_edge_auth = restactd.host.server -> restactd.host.edge_auth "uses" "" "Minor"
         r_server_lib = restactd.host.server -> restactd.host.lib "uses" "" "Minor"
         r_server_response_budget = restactd.host.server -> restactd.host.response_budget "uses" "" "Minor"
         r_server_telemetry = restactd.host.server -> restactd.host.telemetry "uses"
@@ -380,6 +382,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_telemetry_auth = restactd.host.telemetry -> restactd.host.auth "uses" "" "Minor"
         r_telemetry_egress = restactd.host.telemetry -> restactd.host.egress "uses" "" "Minor"
         r_telemetry_wasm_exec = restactd.host.telemetry -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_unread_body_lib = restactd.host.unread_body -> restactd.host.lib "uses" "" "Minor"
         r_verb_schema_canonical_json = restactd.host.verb_schema -> restactd.host.canonical_json "uses" "" "Minor"
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
         r_wasm_exec_app_state = restactd.host.wasm_exec -> restactd.host.app_state "uses" "" "Minor"
@@ -535,18 +538,19 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.events
             include restactd.host.http_util
+            include restactd.host.invoke
             include restactd.host.llm
             include restactd.host.registrations
             include restactd.host.wasm_exec
             exclude r_http_util_wasm_exec
             exclude r_llm_wasm_exec
             exclude r_registrations_http_util
+            exclude r_registrations_invoke
             exclude r_wasm_exec_app_state
             autoLayout tb
         }
         component restactd.host "HostHttpSurface2" {
             include restactd.host.app_state
-            include restactd.host.invoke
             include restactd.host.lib
             include restactd.host.management
             include restactd.host.object_list
@@ -557,6 +561,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.site
             include restactd.host.sse
             include restactd.host.store
+            include restactd.host.unread_body
             include restactd.host.wasm_exec
             exclude r_lib_app_state
             exclude r_lib_store

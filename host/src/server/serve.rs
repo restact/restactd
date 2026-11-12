@@ -706,6 +706,7 @@ pub(crate) async fn serve(
             tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_RESPONSE_BYTES is off; response bodies held for slow readers are bounded only by RESTACT_MAX_CONNECTIONS times the largest response");
         }
     }
+    let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
     // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
@@ -792,6 +793,7 @@ pub(crate) async fn serve(
         principal_inflight: Arc::new(principal_inflight),
         body_budget,
         response_budget,
+        ready_ping: Default::default(),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -874,6 +876,11 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
+    // Both read before `state` moves: the slot step classifies under the router's own delegation
+    // answer, and the shares take the budget the state holds.
+    let grants_live = grants::delegation_live(&state);
+    let slot_state = state.clone();
+    log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
     let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
@@ -887,14 +894,16 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers) {
+    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers);
+    let cors_on = cors.is_some();
+    let app = if let Some(cors) = cors {
         app.layer(cors)
     } else {
         app
     };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // applied outside the timeout so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
     let app = if request_timeout_ms > 0 {
@@ -981,10 +990,17 @@ pub(crate) async fn serve(
         app
     };
     let app = if max_inflight > 0 {
-        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
+        app.layer(server::inflight::layer(
+            slot_state,
+            server::inflight::InflightLimits { permits: max_inflight, anonymous: anonymous_slots, cors: cors_on },
+            grants_live,
+        ))
     } else {
         app
     };
+    // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
+    // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
+    let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
@@ -1128,3 +1144,25 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 pub(crate) use super::listen::apply_send_buffer;
+
+/// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
+fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {
+    let line = if !authenticated {
+        "anonymous shares: inactive (no authentication configured)".to_string()
+    } else {
+        let requests = match (slots, permits) {
+            (_, 0) => "inactive".to_string(),
+            (Some(n), p) => format!("{n} of {p} requests"),
+            (None, _) => "off".to_string(),
+        };
+        let bytes = match budget {
+            None => "inactive".to_string(),
+            Some(b) => match b.share_cap() {
+                Some(n) => format!("{n} of {} request-body bytes", b.cap()),
+                None => "off".to_string(),
+            },
+        };
+        format!("anonymous shares: {requests}; {bytes}")
+    };
+    tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
+}

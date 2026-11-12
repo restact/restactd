@@ -53,6 +53,7 @@ mod app_state;
 mod auth;
 mod body_budget;
 mod response_budget;
+mod unread_body;
 mod boot_error;
 mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`

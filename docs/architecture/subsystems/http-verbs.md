@@ -132,6 +132,9 @@ detail names the rule and the field, never the value the verb supplied.
 
 ## Webhook schemes and the MAC
 
+A delivery is anonymous until its signature verifies, so under authentication it holds the anonymous shares of the
+request slots and the body budget from its arrival until its response head (ADR-0170); a full share answers it `429`.
+
 `host/src/http_verb/webhook/schemes.rs` is pure: it knows no executor, store or secrets backend,
 so the whole check is unit-testable against the registry's vectors.
 

@@ -302,6 +302,15 @@ pub(crate) struct AppState {
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
     /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
     pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
+    /// The store ping `/readyz` probes share while one runs (ADR-0170 D6).
+    pub(crate) ready_ping: std::sync::Mutex<Option<ReadyPing>>,
+}
+
+/// One store ping, awaited by every concurrent readiness probe until `done`. `Err(None)` is a ping task
+/// that failed to run.
+pub(crate) struct ReadyPing {
+    pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {
