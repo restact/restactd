@@ -144,6 +144,18 @@ The binary was built without `--features otel`. See [OpenTelemetry](observabilit
 
 Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached`. The node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
 
+### `503` on large reads
+
+A `GET` for a large blob, object or listing answers `503` `unavailable` with `Retry-After: 1`, while small responses keep working. The node's budget for response bodies held for slow readers (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`) is full: clients that read slowly, or never finish a download, hold their share until they read it or disconnect. The refusal changed nothing, so retry. If it recurs, find the slow readers (a proxy that buffers badly, a stalled client, an abandoned download), or raise the budget if the node has the memory. See [Sizing](performance.md#sizing).
+
+### Large downloads are slow from far away
+
+With `RESTACT_SEND_BUFFER_BYTES` at its default of 64 KiB the kernel no longer grows a connection's send buffer, so a client's throughput is capped at about the queued payload per round trip: roughly 9 MiB/s at a 10 ms round trip and 0.9 MiB/s at 100 ms. Put the host behind a proxy on the same host or network, which keeps the cost out of the client's path, or raise the value. `off` restores autotuning and the larger kernel queue per connection. The boot line `send buffer: requested ..., kernel reports ...` shows what the kernel applied.
+
+### Event streams report a `gap`
+
+A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
+
 ### `414` on a deploy
 
 The request target (path and query) is over 64 KiB. A deploy carries its metadata in the query string, so long `input_schema`, `output_schema`, `description` or `calls` values add up even when each is within its own limit. Shorten them. Behind a proxy, the proxy's own limit may be the one hit (nginx allows an 8 KiB request line by default, an AWS ALB 16 KiB): see [Running behind a filtering proxy](production.md#running-behind-a-filtering-proxy). The same `414` on a function call means `?input=` is too long; send the input in the body.
