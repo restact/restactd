@@ -923,7 +923,7 @@ Several of the draft's rules meet the engine as it stands:
   untrusted owners lowers the owner cap or raises the host's.
 - **Clock skew.** A node whose clock lags by more than 60 seconds can accept a timestamped delivery
   whose identity has already been pruned, so the delivery can run again at that node.
-- **Leases on PostgreSQL.** A node that dies between its commit and its accept leaves a pending
+- **Leases on PostgreSQL.** A node that dies between its commit and its accept, or whose accept fails, leaves a pending
   claim that lapses, so the delivery can run once more. A node that stalls past its lease, such as
   a suspended VM or a store call beyond its timeout, can commit after another node has run the same
   identity. A follow-up issue joins the accept to the commit's transaction, fenced on the holder
