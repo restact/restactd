@@ -41,9 +41,11 @@ happens and the library never exits the process, so the caller maps the error to
 handler runs — ADR-0094 amendment A1), and `host/src/server/dispatch.rs` `handle_v1`, the
 `/v1/...` dispatcher. `host/src/edge_auth.rs` walks the identity chain per request. Inside the Host and cross-origin guards, a router-wide layer refuses any request whose URL path
 contains `%00` with `400 invalid-input`, on every method and route, embedder routes included,
-before authentication. Handlers are split per concern over the shared `AppState`
+before authentication. The innermost router-wide layer, `body_budget.rs`, charges each request body to a
+per-node byte budget as the bytes arrive (ADR-0165); the guards above it never read a body. Handlers are split per concern over the shared `AppState`
 (`host/src/app_state.rs`):
 
+- `body_budget.rs` — the per-node byte budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`): a counting body charges each frame before the reader sees it, a bodiless request bypasses it, and a body that does not fit is refused `503` `unavailable` with `Retry-After: 1` before any handler acts. The charge is returned when the response head is produced; an async operation's continuation keeps it until the verb ends.
 - `principal_inflight.rs` — the per-principal cap on concurrent wasm invocations: a non-waiting slot taken before the global permit at each site that can run guest code and held until the wasm finishes; over the cap the request is refused with `429` `quota`.
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
   operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).
