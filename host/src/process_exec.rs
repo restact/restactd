@@ -88,7 +88,7 @@ pub struct WireRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WireHttpEntry {
     pub method: String,
-    /// The kind of entry; `http` for an ordinary request.
+    /// The kind of entry: `http` for a route request, `accessor` for an accessor a data-plane request dispatched to.
     pub kind: String,
     /// The verified webhook mark. Reserved; the parent sends none until webhook verification fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,7 +193,7 @@ impl HttpRun {
         Ok(Self {
             wire: WireHttpEntry {
                 method: entry.method().to_string(),
-                kind: "http".to_string(),
+                kind: entry.wire_kind().to_string(),
                 mark: None,
                 cost_account: None,
                 pin: pinned.map(|p| p.digest),

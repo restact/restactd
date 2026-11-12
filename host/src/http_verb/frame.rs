@@ -20,11 +20,37 @@ use crate::wasm_exec::{InvokeError, VerbKind};
 pub(crate) struct HttpEntry {
     method: String,
     cost_account: Option<String>,
+    accessor: bool,
 }
 
 impl HttpEntry {
     pub(crate) fn new(method: &str) -> Self {
-        Self { method: method.to_string(), cost_account: None }
+        Self { method: method.to_string(), cost_account: None, accessor: false }
+    }
+
+    /// An accessor a data-plane request dispatched to: the request's own method, the root for the
+    /// response, and no route request, so it sees the synthetic request (ADR-0161 D8, D15).
+    pub(crate) fn accessor(method: &str) -> Self {
+        Self { accessor: true, ..Self::new(method) }
+    }
+
+    /// The entry a worker rebuilds from the wire's kind.
+    pub(crate) fn from_wire(method: &str, kind: &str) -> Self {
+        if kind == "accessor" { Self::accessor(method) } else { Self::new(method) }
+    }
+
+    pub(crate) fn is_accessor(&self) -> bool {
+        self.accessor
+    }
+
+    pub(crate) fn wire_kind(&self) -> &'static str {
+        if self.accessor { "accessor" } else { "http" }
+    }
+
+    /// The request context the run's tree-wide collector holds: a route entry keeps the request's
+    /// header fields, an accessor entry none.
+    pub(crate) fn request_context(&self, headers: Vec<(String, String)>) -> RequestContext {
+        RequestContext::new(&self.method, if self.accessor { Vec::new() } else { headers })
     }
 
     /// Bill `account` instead of the caller's own label.
@@ -150,13 +176,9 @@ impl HttpFrame {
         Self { root: true, method: entry.method.clone(), ..Self::blank() }
     }
 
-    /// Any other frame: the kind's method, or the accessor's data-plane method when one is passed.
-    pub(crate) fn synthetic(kind: VerbKind, accessor_method: Option<&str>) -> Self {
-        Self {
-            root: false,
-            method: accessor_method.unwrap_or_else(|| kind.method()).to_string(),
-            ..Self::blank()
-        }
+    /// Any other frame: the kind's method.
+    pub(crate) fn synthetic(kind: VerbKind) -> Self {
+        Self { root: false, method: kind.method().to_string(), ..Self::blank() }
     }
 
     fn blank() -> Self {

@@ -550,10 +550,14 @@ const COMPOSITION_TABLE: [(u16, &str); 7] = [
     (409, "conflict"),
 ];
 
-/// What the probe appended for its `compose` op: the callee's output, or `ERR:<code>:<message>;`.
-fn composed(e: &WasmtimeExecutor, root: &str, child_route: &str, child_ops: Vec<Value>) -> String {
+/// The root's outcome after its `compose` op: its body holds the callee's output, or `ERR:<code>:<message>;`.
+fn composed_outcome(e: &WasmtimeExecutor, root: &str, child_route: &str, child_ops: Vec<Value>) -> HttpOutcome {
     let call = json!({"op": "compose", "route": child_route, "input": serde_json::to_string(&child_ops).unwrap()});
-    String::from_utf8_lossy(&ok(run(e, root, vec![call])).body).into_owned()
+    ok(run(e, root, vec![call]))
+}
+
+fn composed(e: &WasmtimeExecutor, root: &str, child_route: &str, child_ops: Vec<Value>) -> String {
+    String::from_utf8_lossy(&composed_outcome(e, root, child_route, child_ops).body).into_owned()
 }
 
 #[test]
@@ -570,7 +574,12 @@ fn a_composed_http_function_answering_400_or_more_is_the_tables_error() {
         put(&e, &http_root, "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &calls);
         put(&e, &plain_root, "run", VerbKind::Action, None, None, &calls);
         for root in [format!("{http_root}:run"), format!("{plain_root}:run")] {
-            let text = composed(&e, &root, &child_route, vec![status(*st), body("kid-body-must-not-pass")]);
+            let o = composed_outcome(&e, &root, &child_route, vec![status(*st), hdr("content-language", "fr"), body("kid-body-must-not-pass")]);
+            let text = String::from_utf8_lossy(&o.body).into_owned();
+            // A failed child leaves the root's own outcome untouched: no status, field or type of the child's.
+            assert_eq!(o.status, 200, "{root}: the child's {st} is not the root's status");
+            assert!(o.headers.is_empty(), "{root}: the child's header fields are dropped: {:?}", o.headers);
+            assert_eq!(o.content_type, None, "{root}: the child's content type is dropped");
             assert!(
                 text.starts_with(&format!("ERR:{code}:")),
                 "{root}: a child answering {st} must reach the caller as `{code}`, got `{text}`"

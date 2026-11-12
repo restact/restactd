@@ -3701,7 +3701,7 @@ impl rest_act::plugin::request::Host for HostState {
 impl HostState {
     fn http_frame(&mut self) -> &mut crate::http_verb::frame::HttpFrame {
         let kind = self.kind;
-        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind, None))
+        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind))
     }
 }
 
@@ -4573,7 +4573,7 @@ fn invoke_core_resolved(
     let request = if is_root { crate::request::current() } else { None };
     let mut http_frame = match entry {
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
-        _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
+        _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind),
     }
     .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, &route_pattern, h)))
     .with_spelling(spelling_for(&dv));

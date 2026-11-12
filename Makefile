@@ -466,6 +466,10 @@ isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=proc
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
+.PHONY: http-verbs-test
+http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
+	./scripts/http-verbs-test.sh
+
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
 	./scripts/accessor-test.sh
