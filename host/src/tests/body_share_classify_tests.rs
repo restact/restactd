@@ -260,7 +260,10 @@ async fn k10_the_classifier_never_outranks_the_chain() {
                         _ => assert!(class.is_none(), "{what}: the chain saw an anonymous or confined caller, the classifier gave {:?}", who(&class)),
                     },
                     Err(_) if rec && is_delegated_without_grant_check(&st, &h) => {
-                        assert!(class.is_some(), "{what}: the documented divergence is a subject for a verified delegated token");
+                        let c = crate::edge_auth::bearer_token(&h)
+                            .and_then(|t| crate::auth::verified_delegated_claims(t, SECRET, crate::store::now_unix()))
+                            .expect("a verified delegated token");
+                        assert_eq!(who(&class), Some((c.sub.expect("sub"), c.act_sub)), "{what}: the documented divergence is the token's own subject and actor");
                         divergences += 1;
                     }
                     Err(_) => assert!(class.is_none(), "{what}: the chain refused, the classifier gave {:?}", who(&class)),

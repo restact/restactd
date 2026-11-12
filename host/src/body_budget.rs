@@ -2,7 +2,7 @@
 //!
 //! Every data frame of a body is charged when it arrives, so the bound never depends on a
 //! client-declared length. Nothing waits on the budget: a frame that does not fit fails the read and
-//! the request is answered `503 unavailable`. The charge is one shared handle, returned when the last
+//! the request is answered `503 unavailable`, or `429 quota` when the anonymous share refused it. The charge is one shared handle, returned when the last
 //! holder drops it: the layer until the response head, the body until it is dropped, and an async
 //! operation's continuation until the verb ends.
 //!
@@ -46,6 +46,10 @@ impl BodyBudget {
 
     pub(crate) fn anonymous_used(&self) -> usize {
         self.share_used.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn share_cap(&self) -> Option<usize> {
+        self.share_cap
     }
 
     pub(crate) fn has_share(&self) -> bool {
@@ -136,7 +140,6 @@ impl Charge {
         self.try_take(n).is_ok()
     }
 
-    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::SeqCst)
     }
@@ -155,7 +158,11 @@ impl Drop for Charge {
 /// `RESTACT_MAX_INFLIGHT_BODY_BYTES`: unset is the default, `off` or `0` is no budget, a whole number
 /// of bytes at or above the largest request body is the budget, anything else refuses to start.
 pub(crate) fn parse(raw: Option<&str>) -> Result<Option<usize>, String> {
-    let Some(raw) = raw else { return Ok(Some(DEFAULT_BYTES)) };
+    raw.map_or(Ok(Some(DEFAULT_BYTES)), |r| parse_bytes(VAR, r))
+}
+
+/// The grammar both byte variables share; `None` is `off`.
+fn parse_bytes(var: &str, raw: &str) -> Result<Option<usize>, String> {
     let v = raw.trim();
     if v == "off" {
         return Ok(None);
@@ -168,48 +175,28 @@ pub(crate) fn parse(raw: Option<&str>) -> Result<Option<usize>, String> {
             // Below the ceiling a body the host accepts could never fit, so 503 would mean "never".
             if n < MAX_REQUEST_BODY_BYTES {
                 return Err(format!(
-                    "{VAR}={n} is below {MAX_REQUEST_BODY_BYTES}, the largest request body the host accepts; refusing to start"
+                    "{var}={n} is below {MAX_REQUEST_BODY_BYTES}, the largest request body the host accepts; refusing to start"
                 ));
             }
             return Ok(Some(n));
         }
     }
     Err(format!(
-        "{VAR}='{}' is not a whole number of bytes, `0` or `off`; refusing to start",
+        "{var}='{}' is not a whole number of bytes, `0` or `off`; refusing to start",
         crate::egress::escape_field(raw)
     ))
 }
 
-/// `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`: unset is half the budget clamped to the floor, `off`
-/// or `0` is no share, a whole number of bytes at or above the floor is the share. A budget that is
-/// off has no share to set; the value is still checked so a typo refuses boot.
+/// `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`: unset is half the budget, clamped to the floor and at
+/// most the budget; otherwise the same grammar as the budget. A budget that is off has no share to
+/// set; the value is still checked so a typo refuses boot.
 pub(crate) fn parse_anonymous_share(raw: Option<&str>, budget: Option<usize>) -> Result<Option<usize>, String> {
-    let share = match raw {
-        None => None,
-        Some(raw) => {
-            let v = raw.trim();
-            if v == "off" {
-                return Ok(None);
-            }
-            match v.bytes().all(|b| b.is_ascii_digit()).then(|| v.parse::<usize>().ok()).flatten().filter(|_| !v.is_empty()) {
-                Some(0) => return Ok(None),
-                Some(n) if n < MAX_REQUEST_BODY_BYTES => {
-                    return Err(format!(
-                        "{SHARE_VAR}={n} is below {MAX_REQUEST_BODY_BYTES}, the largest request body the host accepts; refusing to start"
-                    ));
-                }
-                Some(n) => Some(n),
-                None => {
-                    return Err(format!(
-                        "{SHARE_VAR}='{}' is not a whole number of bytes, `0` or `off`; refusing to start",
-                        crate::egress::escape_field(raw)
-                    ));
-                }
-            }
-        }
-    };
+    let explicit = raw.map(|r| parse_bytes(SHARE_VAR, r)).transpose()?;
     let Some(budget) = budget else { return Ok(None) };
-    Ok(Some(share.unwrap_or_else(|| (budget / 2).clamp(MAX_REQUEST_BODY_BYTES.min(budget), budget))))
+    Ok(match explicit {
+        Some(share) => share,
+        None => Some((budget / 2).clamp(MAX_REQUEST_BODY_BYTES.min(budget), budget)),
+    })
 }
 
 /// The budget and its anonymous share. The share applies only when authentication is configured
@@ -245,10 +232,30 @@ impl std::fmt::Display for BudgetFull {
 
 impl std::error::Error for BudgetFull {}
 
+/// Who to name if the body ends early: the verified caller and the request it sent.
+struct Holder {
+    who: crate::edge_auth::Verified,
+    method: String,
+    path: String,
+}
+
 struct CountingBody {
     inner: axum::body::Body,
     charge: Arc<Charge>,
     refused: Arc<AtomicU8>,
+    holder: Option<Holder>,
+    polled: bool,
+    ended: bool,
+}
+
+impl Drop for CountingBody {
+    // The one point a refusal, a deadline cut and a disconnect all pass (ADR-0170 D10). A body the
+    // handler never read is not a held body, so only one that was polled and not finished counts.
+    fn drop(&mut self) {
+        if let (Some(h), true, false) = (&self.holder, self.polled, self.ended) {
+            crate::server::access_log::body_incomplete(&h.method, &h.path, &h.who.subject, h.who.actor.as_deref(), self.charge.held());
+        }
+    }
 }
 
 impl http_body::Body for CountingBody {
@@ -257,6 +264,7 @@ impl http_body::Body for CountingBody {
 
     fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        this.polled = true;
         if this.refused.load(Ordering::SeqCst) != NOT_REFUSED {
             return Poll::Ready(Some(Err(Box::new(BudgetFull))));
         }
@@ -268,10 +276,16 @@ impl http_body::Body for CountingBody {
                         return Poll::Ready(Some(Err(Box::new(BudgetFull))));
                     }
                 }
+                if this.inner.is_end_stream() {
+                    this.ended = true;
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e)))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -301,14 +315,17 @@ pub(crate) async fn layer(
     // The class the slot step decided wins; without one (no slot step, or a router built without
     // serve.rs) classify here, before the body is polled. Off an authenticated host, or with no
     // share, everyone counts against the node only.
-    let anonymous = if budget.has_share() && state.auth_configured() {
+    let verified = if budget.has_share() && state.auth_configured() {
         match parts.extensions.get::<crate::server::inflight::CallerClass>() {
-            Some(class) => class.0.is_none(),
-            None => crate::edge_auth::budget_class(&state, &parts.headers).await.is_none(),
+            Some(class) => Some(class.0.clone()),
+            None => Some(crate::edge_auth::budget_class(&state, &parts.headers).await),
         }
     } else {
-        false
+        None
     };
+    let anonymous = matches!(verified, Some(None));
+    let holder = |who: crate::edge_auth::Verified| Holder { who, method: parts.method.to_string(), path: parts.uri.path().to_string() };
+    let holder = verified.flatten().map(holder);
     let declared = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -321,13 +338,16 @@ pub(crate) async fn layer(
                 return crate::http_util::anonymous_body_share_full_problem();
             }
             if len > budget.free() as u64 {
+                if let Some(h) = &holder {
+                    crate::server::access_log::body_incomplete(&h.method, &h.path, &h.who.subject, h.who.actor.as_deref(), 0);
+                }
                 return crate::http_util::body_budget_full_problem();
             }
         }
     }
     let charge = if anonymous { budget.charge_for(None) } else { budget.charge() };
     let refused = Arc::new(AtomicU8::new(NOT_REFUSED));
-    let body = axum::body::Body::new(CountingBody { inner: body, charge: charge.clone(), refused: refused.clone() });
+    let body = axum::body::Body::new(CountingBody { inner: body, charge: charge.clone(), refused: refused.clone(), holder, polled: false, ended: false });
     let req = axum::extract::Request::from_parts(parts, body);
     let resp = CHARGE.scope(charge, next.run(req)).await;
     // Every body reader refuses on a read error before it acts, with a 4xx; a reader that

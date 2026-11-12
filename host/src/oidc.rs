@@ -153,6 +153,13 @@ pub(crate) trait JwksProvider: Send + Sync {
     /// the key is genuinely absent; `Err` means the source itself failed (the
     /// caller fails closed either way).
     fn jwk_for_kid(&self, kid: &str, now: u64) -> Result<Option<Jwk>, JwksError>;
+
+    /// The key for `kid` if it is held now, never fetching: the pre-permit classifier's lookup, so a
+    /// slow key endpoint cannot hold an unclassified connection or use up the refetch window the
+    /// identity chain needs (ADR-0170 D2).
+    fn cached_jwk_for_kid(&self, kid: &str, now: u64) -> Option<Jwk> {
+        self.jwk_for_kid(kid, now).ok().flatten()
+    }
 }
 
 /// HTTPS-backed JWKS provider with a TTL cache and throttled refetch.
@@ -321,6 +328,11 @@ impl HttpJwksProvider {
 }
 
 impl JwksProvider for HttpJwksProvider {
+    fn cached_jwk_for_kid(&self, kid: &str, now: u64) -> Option<Jwk> {
+        let c = self.lock();
+        (now.saturating_sub(c.fetched_at) < self.ttl).then(|| c.keys.get(kid).cloned()).flatten()
+    }
+
     fn jwk_for_kid(&self, kid: &str, now: u64) -> Result<Option<Jwk>, JwksError> {
         self.jwk_for_kid_with(kid, now, || self.fetch())
     }
@@ -428,19 +440,31 @@ impl OidcVerifier {
     /// unavailable, fail-closed). This is synchronous + may block on a JWKS
     /// fetch via the provider, so callers run it off the reactor.
     pub(crate) fn verify(&self, token: &str, now: u64) -> Result<Principal, OidcError> {
+        self.verify_with(token, now, false)
+    }
+
+    /// [`Self::verify`] against the keys held now, never fetching (see `cached_jwk_for_kid`).
+    pub(crate) fn verify_cached(&self, token: &str, now: u64) -> Result<Principal, OidcError> {
+        self.verify_with(token, now, true)
+    }
+
+    fn verify_with(&self, token: &str, now: u64, cached_only: bool) -> Result<Principal, OidcError> {
         let header = decode_header(token).map_err(|e| OidcError::Malformed(e.to_string()))?;
         let kid = header.kid.ok_or(OidcError::MissingKid)?;
-        let jwk = self
-            .provider
-            .jwk_for_kid(&kid, now)
-            .map_err(|e| OidcError::Jwks(e.0))?
-            .ok_or_else(|| {
-                // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+        let found = if cached_only {
+            self.provider.cached_jwk_for_kid(&kid, now)
+        } else {
+            self.provider.jwk_for_kid(&kid, now).map_err(|e| OidcError::Jwks(e.0))?
+        };
+        let jwk = found.ok_or_else(|| {
+            // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+            if !cached_only {
                 if let Ok(mut g) = self.keys.lock() {
                     g.remove(&kid);
                 }
-                OidcError::UnknownKid
-            })?;
+            }
+            OidcError::UnknownKid
+        })?;
 
         // Pin the algorithm from the KEY, never the token header.
         let alg = pin_algorithm(&jwk)?;

@@ -364,15 +364,12 @@ pub(crate) fn anonymous_body_share_full_problem() -> Response {
 }
 
 /// The anonymous share of in-flight requests is full (ADR-0170 D7).
-#[allow(dead_code)] // answered by the slot step
 pub(crate) fn anonymous_slots_full_problem() -> Response {
     anonymous_share_problem("too many requests from unauthenticated callers are in progress; retry later")
 }
 
 fn anonymous_share_problem(detail: &str) -> Response {
-    let mut resp = problem(StatusCode::TOO_MANY_REQUESTS, "quota", detail.to_string(), "");
-    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
-    resp
+    problem(StatusCode::TOO_MANY_REQUESTS, "quota", detail.to_string(), "")
 }
 
 /// A source validation that hit the operator's window (restact#491, ADR-0123): 503

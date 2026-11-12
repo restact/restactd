@@ -1,4 +1,5 @@
-//! Request authentication: the identity chain and anonymous-mutation refusal.
+//! Request authentication: the identity chain, anonymous-mutation refusal, and the pre-permit budget
+//! classifier (ADR-0170).
 
 use crate::*;
 
@@ -16,9 +17,6 @@ use crate::*;
 /// to the HS256 path so an HS256 service token on the same header still
 /// authenticates (and a genuinely-bad token then yields a 401 there or via the
 /// no-secret path — a present-but-invalid token never silently becomes anonymous).
-///
-/// [`budget_class`] below mirrors this order for the anonymous shares; a new mechanism added here
-/// belongs there too, or its callers count as anonymous (ADR-0170).
 ///
 /// `async` because the OIDC step may block on a JWKS fetch, which it runs off the
 /// reactor via `spawn_blocking`.
@@ -105,6 +103,9 @@ pub(crate) async fn authenticate_in_span(
         .await
 }
 
+/// [`budget_class`] mirrors this order for the anonymous shares; a new mechanism or a new refusal
+/// here belongs there too, or the classifier is more generous than the chain (ADR-0170).
+///
 /// [`authenticate_request`]'s body, additionally returning WHICH mechanism
 /// (if any) produced the principal — `None` for anonymous (D4: "there is no
 /// `anonymous` mechanism value") — so the wrapper above can record
@@ -355,7 +356,6 @@ pub(crate) fn deny_anonymous_mutation(
 
 /// A caller the classifier verified: the subject, and for a delegated token the actor (`act.sub`).
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // the access-log holder line reads both fields
 pub(crate) struct Verified {
     pub(crate) subject: String,
     pub(crate) actor: Option<String>,
@@ -378,7 +378,7 @@ pub(crate) async fn budget_class(state: &AppState, headers: &HeaderMap) -> Optio
         if let Some(token) = verifier.extract_bearer(headers) {
             let verifier = verifier.clone();
             let now = store::now_unix();
-            match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
+            match tokio::task::spawn_blocking(move || verifier.verify_cached(&token, now)).await {
                 Ok(Ok(p)) => return budget_class_subject(state, p, "oidc"),
                 Ok(Err(e)) if !e.is_benign_fallthrough() => return None,
                 Ok(Err(_)) => {}

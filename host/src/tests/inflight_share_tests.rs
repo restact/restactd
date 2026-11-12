@@ -379,9 +379,9 @@ async fn n9_a_dropped_or_panicking_request_returns_its_slot_and_its_permit() {
     assert!(panicked.expect_err("the handler panics").is_panic(), "the task panicked, it was not cancelled");
 
     assert_eq!(available(), (4, 2), "no permit or slot leaked on drop or unwind");
+    let base = gate.reached.load(Ordering::SeqCst);
     let first = spawn(&app, get_req("/n1", None));
     let second = spawn(&app, get_req("/n2", None));
-    let base = gate.reached.load(Ordering::SeqCst);
     wait_reached(&gate, base + 2).await;
     let third = at_once(spawn(&app, get_req("/n3", None)), "a third anonymous request").await;
     assert_slot_quota(&third, "the share is exactly two, not fewer");
