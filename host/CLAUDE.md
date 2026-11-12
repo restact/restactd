@@ -20,7 +20,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
-  **`tests.rs`** and live under **`tests/`**. **`main.rs`** is a thin binary that
+  **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the

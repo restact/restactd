@@ -1,6 +1,8 @@
 //! Layout guard: test modules live under `src/tests/`, and the crate root declares exactly one
 //! test module (`tests`). A new `*_tests.rs` at the top of `src/` or a second `#[cfg(test)] mod`
-//! in lib.rs fails here, instead of waiting for a reviewer to notice.
+//! in lib.rs fails here, instead of waiting for a reviewer to notice. Every `.rs` file must also be
+//! reached by a `mod` declaration: rustc never reports an undeclared file, so its tests would
+//! silently stop running (dropping a line from `src/tests.rs` in a merge is the usual way).
 
 use std::path::PathBuf;
 
@@ -78,10 +80,23 @@ fn the_guard_sees_every_shape_of_test_gate() {
 
 #[test]
 fn every_src_file_is_declared_by_a_mod() {
-    // Integration tests may `#[path]`-include a src file (e.g. tests/require_artifact.rs); that counts as reached.
-    let roots = mod_tree::integration_roots(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"));
+    // A src file reached only from an integration test (`#[path]`) is compiled there, so it counts.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let roots = mod_tree::integration_roots(&manifest.join("tests"));
     let problems = mod_tree::orphans(&src(), &roots);
     assert!(problems.is_empty(), "declare each file in its parent module (a `mod` line, or `src/tests.rs` for a test module), or delete it:\n{}", problems.join("\n"));
+}
+
+#[test]
+fn every_file_of_the_support_crates_is_declared_by_a_mod() {
+    // cwasm is a workspace member; the sdk and the examples (both runner TCBs) are outside it, but a walk needs no build.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![manifest.join("cwasm/src"), manifest.join("../sdk/rust/src")];
+    let examples = manifest.join("../examples");
+    dirs.extend(std::fs::read_dir(&examples).expect("read examples/").filter_map(Result::ok).map(|e| e.path().join("src")).filter(|p| p.is_dir()));
+    assert!(dirs.len() > 10, "expected cwasm, the sdk and the examples: {dirs:?}");
+    let problems: Vec<String> = dirs.iter().flat_map(|d| mod_tree::orphans(d, &[]).into_iter().map(move |p| format!("{}: {p}", d.display()))).collect();
+    assert!(problems.is_empty(), "declare each file in its parent module, or delete it:\n{}", problems.join("\n"));
 }
 
 #[test]
