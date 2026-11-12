@@ -351,6 +351,7 @@ EXTERNREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbwMCAQAKBQEDAAALAVoAYXNtAQAAAAEPAmAEf39/fwF/YAJ/fwF/AwMCAAEFAwEAAQcdAwZtZW1vcnkCAAdyZWFsbG9jAAAGaW52b2tlAAEKCwIEAEEACwQAQQALAAkEbmFtZQACAW0CBAEAAQAHEgFyAgRjb2RlcwdtZXNzYWdlcwsWAQAQaW52b2NhdGlvbi1lcnJvcgMAAAcVBHB9cH1qAQMBAUABBWlucHV0AgAEBiMDAAABAAZpbnZva2UAAgEABm1lbW9yeQAAAQAHcmVhbGxvYwgKAQAAAAIDAAQBBQsMAQAGaW52b2tlAQAAADEOY29tcG9uZW50LW5hbWUBBgARAQEBbQEGABIBAAFpARADAwAEZXJyMAEDZXJyBQFm" | base64 -d > "$EXTERNREF_PROBE"
 check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
 check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
+check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
 # A component's import name is attacker text and reaches the refusal detail: the detail a client
 # decodes must hold no control, format or line-separator character, and the visible word stays.
 # Fixture: the wasm-tools parse of
