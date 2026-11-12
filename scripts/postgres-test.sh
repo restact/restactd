@@ -1179,7 +1179,7 @@ sse_events kpr$$/1
 pev=$(grep -ac '^event:' "$PF")
 [ "$pev" = 3 ] \
   && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
-  || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -a '^\(event\|id\):' "$PF" | tr '\n' ' ')"
+  || bad "bounded log: replay returned $pev events (want exactly 3); stream: $(grep -aE '^(event|id):' "$PF" | tr '\n' ' ')"
 # A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
 sse_events kq$$/1

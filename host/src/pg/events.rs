@@ -2685,6 +2685,66 @@ mod tests {
         assert_eq!(ondelete_frames_after_a_delete(true).await, 1, "the stream must receive the racing onDelete exactly once");
     }
 
+    /// A delete that commits between a stream's first head read and its replay, and that the log then trims
+    /// while the node's drain lags, is in neither the replay nor the live rows: the stream must at least get the
+    /// catch-up gap.
+    /// Kills: dropping every catch-up gap; measuring a gap against the replay's head rather than the earlier one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_trimmed_racing_ondelete_leaves_the_stream_a_gap() {
+        use tokio_stream::StreamExt as _;
+        use tower::ServiceExt as _;
+        if std::env::var("RESTACT_DATABASE_URL").map_or(true, |u| u.is_empty()) {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
+            return;
+        }
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let exec = crate::wasm_exec::WasmtimeExecutor::new(pg.store.clone()).expect("executor");
+            let bus = exec.event_bus();
+            let wrapper = Arc::new(CommitBeforeReplay { inner: pg.event_transport.clone(), armed: Default::default() });
+            bus.set_transport(wrapper.clone());
+            let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+            Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+            assert_eq!(http(&st, "PUT", "/v1/pgrace/y", r#"{"k":"v"}"#).await, axum::http::StatusCode::CREATED);
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            // The delete and three rows on another topic commit inside the stream's open: the log trims through the delete.
+            let commit = |t: &PgEventTransport| {
+                let set = crate::policy::PreDeleteRead::from_atoms(vec![crate::policy::ReadAtom::Everyone]);
+                t.publish("pgrace/y", "onDelete", "{}", Some(&set));
+                for i in 0..3 {
+                    t.publish("pgrace/other", &format!("e{i}"), "{}", None);
+                }
+            };
+            *wrapper.armed.lock().unwrap() = Some(Box::new(commit) as Box<dyn FnOnce(&PgEventTransport) + Send>);
+            let resp = crate::grants::test_router(&st)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/v1/pgrace/y")
+                        .header(axum::http::header::ACCEPT, "text/event-stream")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            assert!(wrapper.armed.lock().unwrap().is_none(), "setup: the commit ran inside the stream's open");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let mut stream = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            while !text.contains("event: gap") {
+                match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
+                    Ok(Some(Ok(c))) => text.push_str(&String::from_utf8_lossy(&c)),
+                    _ => break,
+                }
+            }
+            assert!(text.contains("event: gap"), "the delete was trimmed unseen, so the stream must be told: {text:?}");
+        })
+        .await;
+    }
+
     /// Control: a delete committed after the stream is open arrives once.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_a_stream_gets_a_later_ondelete_exactly_once() {
