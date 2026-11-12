@@ -457,11 +457,18 @@ async fn post_route(st: &Arc<AppState>, route: &str) -> Out {
     Out { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
-/// Through the router: a bad `handle` return is a 500 problem+json naming `invalid-verb-response`.
-/// The returned status and headers reach a client only through the HTTP edge, so the cells above
-/// pin them at `invoke_http`.
+/// Through the router: a `handle` return's status, header and body reach the client, and a bad
+/// return is a 500 problem+json naming `invalid-verb-response`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_sees_a_bad_handle_return_as_a_500() {
+async fn a_client_sees_the_handle_return_and_a_bad_one_as_a_500() {
+    let good = "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x'}, 'body': 'ok'}\n";
+    each_backend!("t13y1", HTTP_ACTION, good, |st, route, be| {
+        let o = post_route(&st, &route).await;
+        assert_eq!(o.status, StatusCode::CREATED, "[{be}] {}", o.text);
+        let loc = o.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).map(|(_, v)| v.as_str());
+        assert_eq!(loc, Some("/x"), "[{be}] {:?}", o.headers);
+        assert!(o.text.contains("ok"), "[{be}] {}", o.text);
+    });
     let bad = "def handle(i):\n    return {'status_code': 201}\n";
     each_backend!("t13y2", HTTP_ACTION, bad, |st, route, be| {
         let o = post_route(&st, &route).await;
