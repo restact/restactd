@@ -30,7 +30,8 @@
 # No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
 # what a pull request could have written. Every artifact is kept for seven days in the public repository, so a
 # re-run of a failed publish still finds them, and for one day in the private one (a dry run or a nightly).
-# The private-repository gates read the repository id, not the event payload, so they hold on every trigger.
+# The private-repository gates read the repository id, not the event payload, so they hold on every trigger
+# (publish, which runs only on a tag push, also keeps its payload check).
 #
 # The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
 # Verify an asset with

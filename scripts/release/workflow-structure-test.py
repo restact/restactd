@@ -329,7 +329,7 @@ def check_release_r1(t, d):
     if norm(pub.get('if', '')) != want_pub:
         out.append(f'R22-PUBLISH-IF publish: if must be exactly [{want_pub}], got [{norm(pub.get("if", ""))}]')
     if norm(jobs['build-hosted'].get('if', '')) != NOT_PRIVATE:
-        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [{NOT_PRIVATE}] (a schedule carries no repository payload), got [{norm(jobs["build-hosted"].get("if", ""))}]')
+        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [{NOT_PRIVATE}] (the event payload is not guaranteed on every trigger), got [{norm(jobs["build-hosted"].get("if", ""))}]')
     for n, job in jobs.items():
         if n == 'publish':
             continue
@@ -1447,14 +1447,14 @@ def check_release_nightly(t, d):
     for what, text in (('the preflight if', str(pf.get('if', ''))), ('the channel step', yaml.safe_dump(pstep or {}))):
         if 'repository.private' in text:
             out.append(f'N20-REPO-ID {what}: a nightly decision must use github.repository_id, never github.event.repository.private')
-    # A schedule run has no webhook payload, so `github.event.repository.*` is empty there: only the push-only publish job may read it.
+    # The event payload is not guaranteed on every trigger (a schedule's is not a webhook's): only the push-only publish job may read it.
     # Every string in a job, and in the workflow-level env/defaults, is normalised (case, spaces around dots, ['x'] index syntax) first.
     for n, part in [(n, job) for n, job in jobs.items() if n != 'publish'] + [(k, d[k]) for k in ('env', 'defaults') if k in d]:
         text = _norm_expr(part)
         if 'github.event.repository' in text:
-            out.append(f'N20-REPO-ID {n}: reads github.event.repository.* (empty on a schedule); decide on github.repository_id')
+            out.append(f'N20-REPO-ID {n}: reads github.event.repository.* (not guaranteed on every trigger); decide on github.repository_id')
         if 'github_event_path' in text:
-            out.append(f'N20-REPO-ID {n}: reads $GITHUB_EVENT_PATH (the payload a schedule does not carry); decide on github.repository_id')
+            out.append(f'N20-REPO-ID {n}: reads $GITHUB_EVENT_PATH (the payload is not guaranteed on every trigger); decide on github.repository_id')
     return out
 
 
