@@ -1969,11 +1969,18 @@ mod tests {
                 .execute(&mut admin)
                 .await
                 .expect("deadlock_timeout");
-            // The reset is one serial TRUNCATE queued behind the in-flight claimers on a 4-connection pool, which a
-            // loaded machine stretches past the 35 s default; a deadlock still fails in 20 ms, so the budget only
-            // has to fit the work.
-            let pg = crate::pg::test_support::connect_with_env(&url, &[("RESTACT_PG_OP_TIMEOUT_MS", "120000")])
-                .expect("connect scratch database");
+            // A reset holds the pool's other connections behind its locks, and a loaded machine stretches it. So
+            // the acquire, statement and op limits are all raised (statement below op, as in the host); a deadlock
+            // still fails in 20 ms.
+            let pg = crate::pg::test_support::connect_with_env(
+                &url,
+                &[
+                    ("RESTACT_PG_OP_TIMEOUT_MS", "120000"),
+                    ("RESTACT_PG_STATEMENT_TIMEOUT_MS", "115000"),
+                    ("RESTACT_PG_ACQUIRE_TIMEOUT_MS", "110000"),
+                ],
+            )
+            .expect("connect scratch database");
             // The watchdog's own connection, opened inside the reserved budget before any round starts.
             let mut probe = conn(&url).await;
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
@@ -2019,8 +2026,9 @@ mod tests {
                 let mut failed = Vec::new();
                 let mut committed = 0usize;
                 for r in 0..ROUNDS {
-                    for i in 0..4 {
-                        store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).expect("register");
+                    if let Err(e) = (0..4).try_for_each(|i| store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race"))) {
+                        failed.push(format!("round {r}: register: {e}"));
+                        continue;
                     }
                     std::thread::sleep(Duration::from_millis(30));
                     rn.store(r as u64, Ordering::SeqCst);
@@ -2034,7 +2042,7 @@ mod tests {
                 }
                 (failed, committed)
             });
-            // Once a round passes 10 s, capture who holds or awaits what, so a failing round names its blocker.
+            // Once a round passes 5 s, capture who holds or awaits what, so a failing round names its blocker.
             let watchdog_stop = Arc::new(AtomicBool::new(false));
             let blockers = Arc::new(std::sync::Mutex::new(String::new()));
             let watchdog = {
@@ -2045,42 +2053,46 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         let began = rb.load(Ordering::SeqCst);
                         let round = rn.load(Ordering::SeqCst);
-                        if began == u64::MAX || captured == Some(round) || (started.elapsed().as_millis() as u64).saturating_sub(began) < 10_000 {
+                        if began == u64::MAX || captured == Some(round) || (started.elapsed().as_millis() as u64).saturating_sub(began) < 5_000 {
                             continue;
                         }
                         captured = Some(round);
-                        let dump: Result<String, _> = sqlx::query_scalar(
-                            "SELECT 'activity:' || E'\\n' || coalesce((SELECT string_agg(row_to_json(a)::text, E'\\n') FROM (\
+                        let probe_query = sqlx::query_scalar::<_, String>(
+                            "SELECT 'activity:' || E'\\n' || coalesce((SELECT string_agg(row_to_json(a)::text, E'\\n' ORDER BY a.pid) FROM (\
                                  SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by, \
                                         now() - xact_start AS xact_age, left(query, 160) AS query \
                                  FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()) a), '') \
-                              || E'\\nlocks:\\n' || coalesce((SELECT string_agg(row_to_json(k)::text, E'\\n') FROM (\
+                              || E'\\nlocks:\\n' || coalesce((SELECT string_agg(row_to_json(k)::text, E'\\n' ORDER BY k.granted, k.relation, k.pid) FROM (\
                                  SELECT l.pid, c.oid::regclass::text AS relation, l.mode, l.granted \
                                  FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
                                  WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                                 ORDER BY l.granted, c.oid::regclass::text, l.pid) k), '')",
+                                   AND l.pid <> pg_backend_pid()) k), '')",
                         )
-                        .fetch_one(&mut probe)
-                        .await;
-                        let text = dump.unwrap_or_else(|e| format!("blocker query failed: {e}"));
-                        blockers.lock().unwrap().push_str(&format!("round {round} still running after 10s:\n{text}\n"));
+                        .fetch_one(&mut probe);
+                        let text = match tokio::time::timeout(Duration::from_secs(5), probe_query).await {
+                            Ok(Ok(t)) => t,
+                            Ok(Err(e)) => format!("blocker query failed: {e}"),
+                            Err(_) => "blocker query timed out".to_string(),
+                        };
+                        blockers.lock().unwrap().push_str(&format!("round {round} still running after 5s:\n{text}\n"));
                     }
                 })
             };
-            let wipes = wipes_task.await.expect("wipes");
-            watchdog_stop.store(true, Ordering::SeqCst);
-            watchdog.await.expect("watchdog");
+            let wipes = wipes_task.await;
             stop.store(true, Ordering::SeqCst);
+            watchdog_stop.store(true, Ordering::SeqCst);
+            let wipes = wipes.expect("wipes");
+            watchdog.await.expect("watchdog");
             let claims: u64 = claimers.into_iter().map(|h| h.join().expect("claimer")).sum();
             assert!(claims > 100, "the claimers ran ({claims} claims)");
             let (wipes, committed) = wipes;
             assert!(wipes.is_empty(), "every reset completes: {wipes:?}\n{}", blockers.lock().unwrap());
             assert_eq!(committed, ROUNDS, "control: every reset committed");
             let text = layer.all_text();
-            assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
+            assert!(!text.contains("claim failed"), "a claim failed during a reset: {}\n{}", &text[..text.len().min(600)], blockers.lock().unwrap());
             // A hang guard only: `deadlock_timeout` (20ms) turns a deadlock into a reset error or a "claim
             // failed" line above. Generous because CI runs the `pg_` tests in parallel.
-            assert!(started.elapsed() < Duration::from_secs(240), "took {:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(240), "took {:?}\n{}", started.elapsed(), blockers.lock().unwrap());
         })
         .await;
     }
