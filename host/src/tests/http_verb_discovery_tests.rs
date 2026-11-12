@@ -39,6 +39,7 @@ fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
         request_headers: headers.iter().map(|s| s.to_string()).collect(),
         produces: produces.iter().map(|s| s.to_string()).collect(),
         redirects,
+        verify: None,
     }
 }
 
