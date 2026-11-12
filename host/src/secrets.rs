@@ -117,6 +117,46 @@ pub trait SecretsBackend: Send + Sync {
     fn label(&self) -> &'static str;
 }
 
+/// A backend whose writes drop the webhook key cache's entry for the key (ADR-0161 D17), so a
+/// rotated or deleted verify key stops serving on this node at once. Reads pass straight through:
+/// the cache resolves through the inner backend.
+pub(crate) struct InvalidatingBackend {
+    inner: Arc<dyn SecretsBackend>,
+    cache: Arc<crate::http_verb::webhook::keys::KeyCache>,
+}
+
+impl InvalidatingBackend {
+    pub(crate) fn new(inner: Arc<dyn SecretsBackend>, cache: Arc<crate::http_verb::webhook::keys::KeyCache>) -> Self {
+        Self { inner, cache }
+    }
+}
+
+impl SecretsBackend for InvalidatingBackend {
+    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+        // Invalidate whatever the write's outcome: a failed write may still have landed.
+        let r = self.inner.put(key, value);
+        self.cache.invalidate(key);
+        r
+    }
+    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
+        self.inner.meta(key)
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        let r = self.inner.delete(key);
+        self.cache.invalidate(key);
+        r
+    }
+    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.resolve(key)
+    }
+    fn ping(&self) -> io::Result<()> {
+        self.inner.ping()
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The file backend (ADR-0087 D2): a single JSON map at an operator-configured
 // path, refusing permissions looser than owner-only, written with the atomic

@@ -138,6 +138,15 @@ pub(crate) trait QuotaClock: Send + Sync {
     fn now(&self) -> Instant;
 }
 
+/// The real monotonic clock.
+pub(crate) struct InstantClock;
+
+impl QuotaClock for InstantClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 /// A clock that moves only when told to.
 #[cfg(test)]
 pub(crate) struct ManualClock {
