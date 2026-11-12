@@ -203,6 +203,7 @@ Set the same value on every node for `RESTACT_OBJECT_BINDING` (a mixed cluster t
 - [ ] `RESTACT_QUOTA_OBJECTS` (for example `10000`) when untrusted principals can write; needs auth to be per-user.
 - [ ] `RESTACT_QUOTA_VERBS` (for example `200`) when untrusted principals or agents can deploy verbs.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_MAX_INFLIGHT_BODY_BYTES` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
+- [ ] `RESTACT_MAX_CONNECTIONS` sized for SSE streams + in-flight requests + idle proxy connections, and `RESTACT_HEADER_READ_TIMEOUT_MS` above any fronting proxy's idle timeout; liveness probes through `RESTACT_PROBE_BIND`.
 - [ ] `RESTACT_BIND` deliberate, behind TLS termination.
 - [ ] Management plane reachable only by trusted principals.
 - [ ] Postgres: `sslmode=verify-full` (not `RESTACT_PG_ALLOW_PLAINTEXT`); `/readyz` readiness +

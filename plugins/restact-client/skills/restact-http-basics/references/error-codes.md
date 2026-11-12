@@ -23,10 +23,12 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `409` | `ancestor-claim` | creating an object that sits above another principal's object or verb definition (the guard is on only when the host advertises `ancestor-creation-guard`) | create it under your own path; the owner (or the host operator) creates the parent |
 | `412` | — | `If-Match` precondition failed (someone else wrote), or `If-None-Match: *` on an object that already exists | re-GET, re-apply, retry with the fresh ETag |
 | `413` | `payload-too-large`, `object-too-large` | module/request body/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
+| `414` | — | the request target (path and query) is over 64 KiB, or a proxy in front refused a shorter one; the response has no body. A deploy sends its metadata in the query, so large schemas, `description` or `calls` can reach it | shorten the query; send function `?input=` in the body instead |
 | `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
 | `415` | `invalid-input` | a non-empty data-plane `PUT` body, on a path no `:update` accessor serves, has no `Content-Type`, a blank or malformed one (a comma anywhere in it, or not `type/subtype`), or any `PUT` has more than one `Content-Type` line | send `application/json` (or a `+json` type) to merge properties, or the value's own media type for a binary value |
 | `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
 | `429` | — | fuel budget or per-tenant quota (calls/fuel/storage/objects) exhausted, a deploy (or a `:code`/`:policy` write at a new `{id}` instance path) that would create a verb past the owner's verb cap (`quota`, no `Retry-After`; delete a verb to free a slot), a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or too many of the caller's verbs already executing, or of its in-flight `Idempotency-Key` requests | back off; quotas are cumulative per tenant; the concurrency refusal clears when one finishes (`Retry-After: 1`) |
+| `431` | — | the request line plus headers are over 128 KiB or have more than 100 header fields, or a proxy in front refused a smaller head; no body | drop oversized headers or cookies |
 | `500` | `internal` | the runner failed while validating your upload (not your source); nothing was stored | retry, or tell the operator; do not rewrite the source |
 | `500` | `verb-unlinkable` | a stored verb no longer links against this host (an interface it imports was removed or changed); it still shows in discovery and never ran | redeploy the verb against this host, or delete it |
 | `501` | `unsupported-feature` | feature not supported by this host (or disabled: schedules/subscriptions off), or a needed setting is absent (no HS256 secret to issue a token) | gate on `service.features` before using an optional feature |
@@ -34,6 +36,8 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `504` | — | wall-clock limit hit mid-invocation (sleeping or waiting on a WASI clock counts), or the request deadline (`RESTACT_REQUEST_TIMEOUT_MS`) | optimize the verb or raise `?wall_ms=` (server-clamped); in a call tree the root's `wall_ms` bounds the whole tree, so raise the root's |
 | `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
+
+A node at its connection cap resets a new connection before any byte, so the client sees a connection error and no status; the request never ran, so retrying later or on another node is safe.
 
 ## Script-tier runtime errors
 
