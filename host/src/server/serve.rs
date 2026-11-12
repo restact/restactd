@@ -911,7 +911,7 @@ pub(crate) async fn serve(
     };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // applied outside the timeout so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
     let app = if request_timeout_ms > 0 {
@@ -1006,6 +1006,9 @@ pub(crate) async fn serve(
     } else {
         app
     };
+    // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
+    // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
+    let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
