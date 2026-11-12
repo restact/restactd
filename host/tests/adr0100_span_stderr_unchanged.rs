@@ -309,6 +309,9 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
                 && !l.starts_with("wasm in-flight caps: ")
                 // ADR-0165: the per-node request-body budget, one boot line.
                 && !l.starts_with("request-body budget: ")
+                // ADR-0166: the connection limits boot line and the open-file raise line.
+                && !l.starts_with("connection limits: ")
+                && !l.starts_with("open-file limit raised ")
                 && !l.starts_with("[guest ")
                 // A fixed, environment-fact boot warning: this worktree has no
                 // built wasm DEMO artifact (confirmed before writing this

@@ -3,7 +3,7 @@
 //! open-file plan that backs the cap, and the two-loop shutdown contract. axum's own loop reaches
 //! none of hyper's connection options, so this one builds the HTTP/1 connection itself (ADR-0166).
 
-use crate::telemetry::facade::{TARGET_BOOT, TARGET_CONNECTIONS};
+use crate::telemetry::facade::TARGET_BOOT;
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -517,7 +517,7 @@ pub(crate) async fn serve_with_limits(
                         let cap = limits.max_connections.unwrap_or(0);
                         let open = stats.open();
                         tracing::warn!(
-                            target: TARGET_CONNECTIONS,
+                            target: crate::telemetry::facade::TARGET_CONNECTIONS,
                             "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connections in the last 10s, {open} open"
                         );
                     }
@@ -539,7 +539,7 @@ pub(crate) async fn serve_with_limits(
             // Dropped when the task ends, on every path: close, timeout, 431, stall, reset, panic.
             let _hold = (permit, open);
             if let Err(e) = watcher.watch(conn).await {
-                tracing::debug!(target: TARGET_CONNECTIONS, "connection ended: {e}");
+                tracing::debug!(target: crate::telemetry::facade::TARGET_CONNECTIONS, "connection ended: {e}");
             }
         });
     }
