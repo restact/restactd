@@ -178,8 +178,8 @@ impl Client {
         // variables by default; ureq 2 never did.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            // Follow up to 5 redirects, then hand back the last response rather than erroring.
-            .max_redirects(5)
+            // A redirect is handed back as sent: checks judge the status and Location a server answered with.
+            .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(30)))

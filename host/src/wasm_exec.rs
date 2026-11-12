@@ -6984,6 +6984,9 @@ pub(crate) mod http_commit_tests;
 mod http_edge_tests;
 
 #[cfg(test)]
+mod http_import_grant_tests;
+
+#[cfg(test)]
 mod http_mcp_tests;
 
 #[cfg(test)]

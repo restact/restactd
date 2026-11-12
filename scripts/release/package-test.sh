@@ -8,7 +8,7 @@
 #   top dir = asset name minus .tar.gz; bin/<binary> (0755); data 0644; entries sorted; owner 0/0 (numeric);
 #   every mtime = --mtime; gzip header carries no name/time; byte-identical under any umask / input modes.
 #   --runners DIR holds js_runner.wasm py_runner.wasm SHA256SUMS -> share/restactd/runners/ (server flavours + runners tarball)
-#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm counter.js -> share/restact-conformance/fixtures/
+#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js -> share/restact-conformance/fixtures/
 #   --docs DIR holds README.md CHANGELOG.md [LICENSE*] -> top dir (README+CHANGELOG required, LICENSE* copied if present)
 #   Must run on macOS: do not rely on GNU tar flags or sha256sum (pack e.g. with python3 tarfile); this test inspects CONTENTS only.
 #   Missing input => non-zero exit and nothing (no partial/temp file) left in --out.
@@ -31,7 +31,7 @@ in="$tmp/in"; mkdir -p "$in/runners" "$in/fix" "$in/docs"
 printf '#!/bin/sh\necho restactd\n' >"$in/restactd";   printf 'full\n' >"$in/restactd-full"
 printf 'cli\n' >"$in/restact"; printf 'conf\n' >"$in/restact-conformance"
 printf 'js\n' >"$in/runners/js_runner.wasm"; printf 'py\n' >"$in/runners/py_runner.wasm"; printf 'sums\n' >"$in/runners/SHA256SUMS"
-for f in demo.wasm word_count.wasm netizen.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
 printf 'readme\n' >"$in/docs/README.md"; printf 'log\n' >"$in/docs/CHANGELOG.md"; printf 'lic\n' >"$in/docs/LICENSE"
 chmod 0700 "$in/restactd" "$in/restactd-full" "$in/restact" "$in/restact-conformance"; chmod 0600 "$in/runners/"* "$in/fix/"* "$in/docs/"*
 
@@ -86,7 +86,7 @@ PY
       printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/share/' && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
     restact-conformance)
       has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
-      for f in demo.wasm word_count.wasm netizen.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
+      for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
     restactd-runners)
       printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/bin/' && bad "$p: has bin/" || ok "$p: no bin/"
       has share/restactd/runners/js_runner.wasm && ok "$p: runners/js_runner.wasm" || bad "$p: runner missing" ;;
