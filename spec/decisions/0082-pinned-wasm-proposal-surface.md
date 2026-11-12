@@ -66,8 +66,8 @@ change this host's accepted surface.
   wasm-gc) will get the 400 up front; the unlock is a deliberate ADR, which is the point.
 - The pin lists proposals *newly enabled since the surface was last reviewed*; long-stable defaults
   the deployed corpus relies on (reference types, bulk memory, SIMD, multi-value) stay at wasmtime's
-  defaults, apart from `externref` (see the amendment of 2026-11-12): funcref tables, multiple
-  tables and `ref.func` stay on. If a later review wants a fully-enumerated allowlist instead, that is an extension of
+  defaults, apart from `externref` (see the amendment of 2026-11-12): funcref tables and `ref.func`
+  stay on. If a later review wants a fully-enumerated allowlist instead, that is an extension of
   this decision, not a reversal.
 
 ## Amendment (2026-11-04, restactd#1041): the threads proposal is pinned off

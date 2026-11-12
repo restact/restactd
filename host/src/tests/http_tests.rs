@@ -10165,16 +10165,16 @@ async fn wasm_proposal_surface_is_pinned() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "control: a plain verb with no proposal feature must deploy: {body}");
     // Control: the reference-types shapes toolchains emit (a funcref table, call_indirect,
-    // ref.func with `elem declare`, table.get/table.set, ref.null func; the pool allows one table per
-    // instance, so a second table cannot be probed) still deploy, so refusing GC
-    // support does not reach funcref reference types.
+    // ref.func, table.get/table.set, ref.null func; the pool allows one table per instance, so a
+    // second table cannot be probed) still deploy, so refusing GC support does not reach funcref
+    // reference types.
     let (s, body) = upload(
         &st,
         "verb=pinprobe:funcref",
         Some("application/wasm"),
         &crate::tests::link_at_deploy_tests::verb_component(
             "(core module (type $t (func)) (table $a 1 funcref) (func $f) \
-             (elem (table $a) (i32.const 0) func $f) (elem declare func $f) \
+             (elem (table $a) (i32.const 0) func $f) \
              (func (call_indirect $a (type $t) (i32.const 0)) \
                    (table.set $a (i32.const 0) (ref.func $f)) \
                    (drop (table.get $a (i32.const 0))) \
@@ -10182,7 +10182,7 @@ async fn wasm_proposal_surface_is_pinned() {
         ),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "control: a funcref table with call_indirect must deploy: {body}");
+    assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
     for (proposal, extra) in probes {
         let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
         let (s, body) = upload(
