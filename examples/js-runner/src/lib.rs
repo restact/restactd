@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
-    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`) and the script's own `invoke`.
+    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`, `request`, `response`) and the script's own `invoke`.
     const PINNED_GLOBALS: &[&str] = &[
         "AggregateError",
         "Array",
@@ -1191,9 +1191,131 @@ mod tests {
         "performance",
         "publish",
         "queueMicrotask",
+        "request",
+        "response",
         "undefined",
         "unescape",
     ];
+}
+
+/// Frame mode 0x03 (ADR-0161 D16) and the `request`/`response` globals. Every cell here is one the
+/// runner alone decides, before any host import is called (the imports are wasm-only, so a cell
+/// that reached a setter would not run natively); the setter-bound cells are in
+/// `host/src/tests/http_verb_js_tests.rs`.
+#[cfg(test)]
+mod http_mode_tests {
+    use super::{Component, Guest};
+
+    const HTTP: u8 = 0x03;
+
+    fn frame(mode: u8, script: &str, input: &str) -> Vec<u8> {
+        let mut f = vec![0x52, 0x41, mode];
+        f.extend_from_slice(&(script.len() as u32).to_le_bytes());
+        f.extend_from_slice(script.as_bytes());
+        f.extend_from_slice(input.as_bytes());
+        f
+    }
+
+    fn call(mode: u8, script: &str) -> Result<Vec<u8>, super::InvocationError> {
+        <Component as Guest>::invoke(frame(mode, script, "in"))
+    }
+
+    fn refusal(script: &str) -> String {
+        let e = call(HTTP, script).expect_err("a bad return is refused");
+        assert_eq!(e.code, "invalid-verb-response", "{}", e.message);
+        e.message
+    }
+
+    #[test]
+    fn a_key_outside_status_headers_body_is_refused_naming_it() {
+        let m = refusal("function handle(i){ return { statusCode: 201 }; }");
+        assert!(m.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{m}");
+        // One stray key spoils an otherwise valid object, and the stray one is named.
+        let m = refusal("function handle(i){ return { body: 'x', bodyy: 'y' }; }");
+        assert!(m.contains("handle returned 'bodyy'; its keys are status, headers, body"), "{m}");
+    }
+
+    #[test]
+    fn a_return_that_is_not_an_object_is_refused_naming_its_type() {
+        for (expr, ty) in [("'ok'", "string"), ("7", "number"), ("true", "boolean")] {
+            let m = refusal(&format!("function handle(i){{ return {expr}; }}"));
+            assert!(m.contains(&format!("handle returned a {ty}; return {{status, headers, body}}")), "{m}");
+        }
+    }
+
+    #[test]
+    fn undefined_counts_as_an_empty_object() {
+        for script in [
+            "function handle(i){ }",
+            "function handle(i){ return undefined; }",
+            "function handle(i){ return {}; }",
+        ] {
+            assert_eq!(call(HTTP, script).unwrap_or_else(|e| panic!("{script}: {e:?}")), b"", "{script}");
+        }
+    }
+
+    #[test]
+    fn body_follows_the_return_rules_of_invoke() {
+        let ok = |expr: &str| call(HTTP, &format!("function handle(i){{ return {{ body: {expr} }}; }}")).unwrap();
+        assert_eq!(ok("'plain'"), b"plain");
+        assert_eq!(ok("{a:1}"), br#"{"a":1}"#);
+        assert_eq!(ok("new Uint8Array([104, 105])"), b"hi");
+        assert_eq!(ok("undefined"), b"");
+        assert_eq!(ok("null"), b"");
+    }
+
+    #[test]
+    fn handle_receives_the_input_text() {
+        assert_eq!(call(HTTP, "function handle(i){ return { body: 'got:' + i }; }").unwrap(), b"got:in");
+    }
+
+    #[test]
+    fn without_a_handle_the_return_of_invoke_keeps_its_meaning() {
+        // An object with a `status` key is a body here, not a response.
+        assert_eq!(call(HTTP, "function invoke(i){ return { status: 201 }; }").unwrap(), br#"{"status":201}"#);
+        assert_eq!(call(HTTP, "function invoke(i){ return 'text'; }").unwrap(), b"text");
+        // `handle` wins when both exist.
+        assert_eq!(
+            call(HTTP, "function invoke(i){ return 'invoke'; } function handle(i){ return { body: 'handle' }; }").unwrap(),
+            b"handle"
+        );
+    }
+
+    #[test]
+    fn a_script_with_neither_function_is_invalid_input() {
+        let e = call(HTTP, "var x = 1;").expect_err("nothing to call");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+    }
+
+    #[test]
+    fn mode_run_never_looks_for_handle() {
+        // Only `handle`: mode 0x01 asks for `invoke` and does not fall back.
+        let e = call(super::FRAME_RUN, "function handle(i){ return { body: 'x' }; }").expect_err("no invoke");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+        // Both: `invoke` runs, and a `handle` that would be refused in mode 0x03 is never called.
+        assert_eq!(
+            call(super::FRAME_RUN, "function handle(i){ return { statusCode: 1 }; } function invoke(i){ return 'invoke-ran'; }").unwrap(),
+            b"invoke-ran"
+        );
+    }
+
+    #[test]
+    fn request_and_response_are_installed_in_both_modes() {
+        let probe = "function invoke(i){ return [typeof request.method, typeof request.header, typeof response.setStatus, \
+                     typeof response.setHeader, typeof response.setContentType].join(','); }";
+        let want = b"function,function,function,function,function";
+        assert_eq!(call(super::FRAME_RUN, probe).unwrap(), want);
+        assert_eq!(call(HTTP, probe).unwrap(), want);
+    }
+
+    #[test]
+    fn a_top_level_binding_shadows_the_global_in_both_modes() {
+        let shadow = "const response = { setStatus: 'mine' }; let request = 5; \
+                      function invoke(i){ return typeof response.setStatus + ':' + request; } \
+                      function handle(i){ return { body: typeof response.setStatus + ':' + request }; }";
+        assert_eq!(call(super::FRAME_RUN, shadow).unwrap(), b"string:5");
+        assert_eq!(call(HTTP, shadow).unwrap(), b"string:5");
+    }
 }
 
 /// The interrupt handler's tick cap. The production cap is far too large to hit in a unit

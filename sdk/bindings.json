@@ -119,42 +119,37 @@
       "py": "obj.query"
     },
     "request.method": {
-      "js": null,
+      "js": "request.method",
       "py": null,
       "exempt": {
-        "js": { "issue": 975 },
         "py": { "issue": 975 }
       }
     },
     "request.header": {
-      "js": null,
+      "js": "request.header",
       "py": null,
       "exempt": {
-        "js": { "issue": 975 },
         "py": { "issue": 975 }
       }
     },
     "response.set-status": {
-      "js": null,
+      "js": "response.setStatus",
       "py": null,
       "exempt": {
-        "js": { "issue": 975 },
         "py": { "issue": 975 }
       }
     },
     "response.set-header": {
-      "js": null,
+      "js": "response.setHeader",
       "py": null,
       "exempt": {
-        "js": { "issue": 975 },
         "py": { "issue": 975 }
       }
     },
     "response.set-content-type": {
-      "js": null,
+      "js": "response.setContentType",
       "py": null,
       "exempt": {
-        "js": { "issue": 975 },
         "py": { "issue": 975 }
       }
     }
