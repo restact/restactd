@@ -1589,8 +1589,16 @@ struct HttpAnswer<'a> {
     truncated: bool,
 }
 
+/// The ADR-0137 D8 sentence for a declared object output answered with a non-object.
+fn non_object_sentence(route: &str) -> String {
+    format!(
+        "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
+        restact::output::sanitize_line(route)
+    )
+}
+
 /// An HTTP verb's tool result (ADR-0161 Channel reach, the ADR-0137 D8 amendment). Whether the
-/// verb's own answer is a success or an error is decided here and nowhere else: a 2xx and a
+/// verb's own answer is a success or an error is applied here, using the rule in `restact::http_verb`: a 2xx and a
 /// redirect the verb is granted are successes, an error answer in a type the verb produces is a
 /// tool error with the same envelope, and anything else keeps the host's problem shape (it may
 /// have come from the server or a proxy in front of it).
@@ -1675,10 +1683,7 @@ fn http_envelope_result(
             // something the agent must not repeat. Only `body` is withheld, so the envelope
             // still validates against the declared schema.
             envelope.remove("body");
-            blocks.push(ContentBlock::text(format!(
-                "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
-                restact::output::sanitize_line(route)
-            )));
+            blocks.push(ContentBlock::text(non_object_sentence(route)));
             non_object = true;
         }
         blocks.extend(body_result(a.body, a.content_type, uri).content);
@@ -1759,10 +1764,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
         ),
     };
     CallToolResult::error(vec![
-        ContentBlock::text(format!(
-            "verb '{}' returned non-object output; its declared outputSchema expects a JSON object",
-            restact::output::sanitize_line(route)
-        )),
+        ContentBlock::text(non_object_sentence(route)),
         ContentBlock::text(debug),
     ])
 }

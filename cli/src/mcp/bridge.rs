@@ -9677,6 +9677,18 @@ mod http_verb_result_tests {
     }
 
     #[tokio::test]
+    async fn a_verbs_error_body_over_the_cap_says_it_was_cut() {
+        let big = vec![b'a'; restact::host::PROBLEM_BODY_CAP + 10];
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", &big)).await;
+        let r = call_tool(&h, "demo:go").await;
+        assert_eq!(r.is_error, Some(true));
+        assert!(texts(&r).iter().any(|t| t.contains("truncated at 64 KiB")), "{:?}", texts(&r).iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert_eq!(meta(&r)["truncated"], true);
+        let small = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"short")).await;
+        assert!(meta(&call_tool(&small, "demo:go").await).get("truncated").is_none());
+    }
+
+    #[tokio::test]
     async fn every_status_a_verb_may_answer_at_400_or_more_is_its_own_when_produced() {
         for status in [400u16, 403, 404, 409, 410, 415, 422] {
             let h = host("action", "none", &PRODUCES, None, reply(status, "content-type: application/json\r\n", br#"{"why":"x"}"#)).await;

@@ -599,11 +599,6 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.redirects.is_some()
 }
 
-/// The media type before any `;` parameter, lowercased.
-fn media_base(ct: &str) -> String {
-    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
-}
-
 /// The longest host warning, in characters, relayed to the model.
 const HOST_WARNING_LIMIT: usize = 512;
 
@@ -709,7 +704,7 @@ fn module_params(
             // Discovery lists the verb's `produces` type first, then its `http_produces`; only the
             // latter is sent back, or the list grows by one on every redeploy and keeps a type the
             // deployer replaced.
-            let own = d.get("produces").and_then(Value::as_str).map(media_base);
+            let own = d.get("produces").and_then(Value::as_str).map(restact::http_verb::media_base);
             for (param, key) in [("request_headers", "requestHeaders"), ("http_produces", "produces")] {
                 let names: Vec<&str> = h
                     .get(key)
@@ -718,7 +713,7 @@ fn module_params(
                     .unwrap_or_default();
                 let names: Vec<&str> = names
                     .into_iter()
-                    .filter(|n| param != "http_produces" || own.as_deref() != Some(media_base(n).as_str()))
+                    .filter(|n| param != "http_produces" || own.as_deref() != Some(restact::http_verb::media_base(n).as_str()))
                     .collect();
                 if !names.is_empty() {
                     p.insert(param, names.join(","));
@@ -3728,7 +3723,7 @@ mod m9_deploy_tests {
             let path = req.path.split('?').next().unwrap_or("");
             match (req.method.as_str(), path) {
                 ("GET", "/.well-known/restact") => json_reply(200, &json!({"service": {"features": ["verb-http-handler"]}, "verbs": []})),
-                ("POST", "/v1/modules") => json_reply(201, &json!({"warnings": ["this deployment removes the http declaration the verb had", 7]})),
+                ("POST", "/v1/modules") => json_reply(201, &json!({"warnings": ["this deployment removes the http declaration the verb had", 7, "line one\nline two", "x".repeat(600)]})),
                 _ => problem_reply(404, "no such route in the mock"),
             }
         })
@@ -3739,5 +3734,22 @@ mod m9_deploy_tests {
         assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.contains("removes the http declaration"))), "{w:?}");
         assert!(all_text(&result).contains("removes the http declaration"), "{}", all_text(&result));
         assert!(w.iter().all(Value::is_string), "strings only: {w:?}");
+        assert!(w.iter().all(|x| !x.as_str().unwrap().contains('\n')), "one line each: {w:?}");
+        assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("line one") && s.contains("line two"))), "{w:?}");
+        assert!(w.iter().all(|x| x.as_str().unwrap().chars().count() <= 512), "bounded: {w:?}");
+        assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("xxx"))), "{w:?}");
+    }
+
+    /// A list that holds only the verb's own `produces` type ends empty, so no key is sent.
+    #[tokio::test]
+    async fn a_carried_list_that_ends_empty_sends_no_http_produces() {
+        let mut d = http_descriptor();
+        d["httpVerb"]["produces"] = json!(["text/plain"]);
+        let host = host_for(http_world(d)).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "description": "Louder."})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert!(!q.contains_key("http_produces"), "{q:?}");
+        assert_eq!(q.get("produces").map(String::as_str), Some("text/plain"), "{q:?}");
     }
 }

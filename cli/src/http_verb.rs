@@ -44,7 +44,8 @@ pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
     )
 }
 
-fn media_base(ct: &str) -> String {
+/// The media type before any `;` parameter, lowercased.
+pub fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
