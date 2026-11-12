@@ -276,15 +276,18 @@ type WriteOutcome = (&'static str, Result<Vec<u8>, InvokeError>, Option<crate::s
 
 /// Deploy a frame that writes a bound property, then drips 400 ms under `wall_ms`; return, per
 /// backend, the result and the object's stored data afterwards.
-fn run_write_drip(what: &'static str, wall_ms: u64) -> Vec<WriteOutcome> {
+fn run_write_drip(what: &'static str, wall_ms: u64, atomic: bool) -> Vec<WriteOutcome> {
     let Some(bin) = crate::tests::delegation_stamp_tests::host_binary() else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
         return Vec::new();
     };
     bounded(what, move |_rt| {
         let dir = tempfile::tempdir().unwrap();
-        let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        let mut mem = WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap();
+        mem.set_atomic_invocation(atomic);
+        let inproc: Arc<dyn Executor> = Arc::new(mem);
+        let mut inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+        inner.set_atomic_invocation(atomic);
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         FsStore::open(dir.path()).unwrap().page_token_key(&[7u8; 32]).unwrap();
         pe.set_exe(bin);
@@ -307,22 +310,26 @@ fn run_write_drip(what: &'static str, wall_ms: u64) -> Vec<WriteOutcome> {
 }
 
 /// A write buffered by a frame that then returns Ok past its wall is discarded with the timeout:
-/// the verdict comes before the commit.
+/// the verdict comes before the commit, at both consistency levels.
 #[test]
 fn a_late_success_discards_the_writes_it_buffered() {
-    for (name, r, stored) in run_write_drip("late write", 200) {
-        assert!(is_timeout(&r), "{name}: want a timeout, got {r:?}");
-        let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
-        assert_eq!(title, Some("old"), "{name}: the timed-out frame's write landed: {stored:?}");
+    for atomic in [false, true] {
+        for (name, r, stored) in run_write_drip("late write", 200, atomic) {
+            assert!(is_timeout(&r), "{name} (atomic={atomic}): want a timeout, got {r:?}");
+            let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
+            assert_eq!(title, Some("old"), "{name} (atomic={atomic}): the timed-out frame's write landed: {stored:?}");
+        }
     }
 }
 
 /// Control: the same frame inside its wall commits the write, so the cell above can fail.
 #[test]
 fn an_in_time_success_commits_the_write() {
-    for (name, r, stored) in run_write_drip("in-time write", 5_000) {
-        assert!(r.is_ok(), "{name}: want Ok, got {r:?}");
-        let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
-        assert_eq!(title, Some("v"), "{name}: the in-time frame's write did not land: {stored:?}");
+    for atomic in [false, true] {
+        for (name, r, stored) in run_write_drip("in-time write", 5_000, atomic) {
+            assert!(r.is_ok(), "{name} (atomic={atomic}): want Ok, got {r:?}");
+            let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
+            assert_eq!(title, Some("v"), "{name} (atomic={atomic}): the in-time frame's write did not land: {stored:?}");
+        }
     }
 }

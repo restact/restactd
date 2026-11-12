@@ -4119,7 +4119,8 @@ fn instantiate_and_call(
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
+/// past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
@@ -5235,6 +5236,13 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// The consistency level the executor was set to; a test-spawned worker is handed it, since its
+    /// inherited environment is scrubbed.
+    #[cfg(test)]
+    pub fn atomic_invocation(&self) -> bool {
+        self.ctx.atomic_invocation
     }
 
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.
