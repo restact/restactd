@@ -1174,7 +1174,8 @@ esac
 """
 
 PF_ENV = {'TAG': '${{ github.ref_name }}', 'DISPATCH_VERSION': '${{ inputs.version }}', 'EVENT': '${{ github.event_name }}',
-          'CHANNEL': '${{ inputs.channel }}', 'REPO_ID': '${{ github.repository_id }}'}
+          'CHANNEL': '${{ inputs.channel }}', 'REPO_ID': '${{ github.repository_id }}',
+          'GH_TOKEN': '${{ github.token }}', 'GH_REPO': '${{ github.repository }}'}
 
 
 def _pf_run(refuse=True, skip=True, ref=True, chan=True, nightly_dispatch=True, skip_dispatch=False, push_dry=False):
@@ -1244,6 +1245,10 @@ def check_nightly_step(d):
     for ctx in ('inputs.channel', 'inputs.version'):
         if ctx not in envs:
             out.append(f'N03-CHANNEL preflight: the step must take {ctx} through env: (never inline in run:)')
+    # --skip-unchanged reads the published releases through gh, with the workflow's read-only token.
+    for k, want in (('GH_TOKEN', '${{ github.token }}'), ('GH_REPO', '${{ github.repository }}')):
+        if (st.get('env') or {}).get(k) != want:
+            out.append(f'N03-GH-ENV preflight: the step env must carry {k}: {want} exactly (preflight.sh --skip-unchanged calls gh), got {(st.get("env") or {}).get(k)!r}')
 
     def tokens(line):
         return line.split()
@@ -1475,6 +1480,11 @@ NIGHTLY_MUTANTS = [
     ('preflight: the condition on the visibility flag', lambda d: d['jobs']['preflight'].__setitem__('if', "${{ github.event_name != 'schedule' || !github.event.repository.private }}"), 'N02-PREFLIGHT-IF'),
     ('preflight: the condition inverted', lambda d: _sub_if(d['jobs']['preflight'], "github.event_name != 'schedule'", "github.event_name == 'schedule'"), 'N02-PREFLIGHT-IF'),
     ('preflight: an id other than the private repository', lambda d: _sub_if(d['jobs']['preflight'], PRIVATE_ID, '42'), 'N02-PREFLIGHT-IF'),
+    ('preflight: GH_TOKEN dropped from the step', lambda d: _pf_step(d['jobs']['preflight'])['env'].pop('GH_TOKEN'), 'N03-GH-ENV'),
+    ('preflight: GH_REPO dropped from the step', lambda d: _pf_step(d['jobs']['preflight'])['env'].pop('GH_REPO'), 'N03-GH-ENV'),
+    ('preflight: GH_TOKEN from a secret', lambda d: _pf_step(d['jobs']['preflight'])['env'].__setitem__('GH_TOKEN', '${{ secrets.NIGHTLY_TOKEN }}'), 'N03-GH-ENV'),
+    ('preflight: GH_REPO from an input', lambda d: _pf_step(d['jobs']['preflight'])['env'].__setitem__('GH_REPO', '${{ inputs.version }}'), 'N03-GH-ENV'),
+    ('preflight: a write permission for the token', lambda d: d['jobs']['preflight'].__setitem__('permissions', {'contents': 'write'}), 'R09-PRIV'),
     ('preflight: the channel output dropped', lambda d: d['jobs']['preflight']['outputs'].pop('channel'), 'N04-OUTPUTS'),
     ('preflight: the tag output dropped', lambda d: d['jobs']['preflight']['outputs'].pop('tag'), 'N04-OUTPUTS'),
     ('preflight: the skip output dropped', lambda d: d['jobs']['preflight']['outputs'].pop('skip'), 'N04-OUTPUTS'),

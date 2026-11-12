@@ -33,11 +33,43 @@ if [ ! -x "$HERE/preflight.sh" ]; then
   printf '\n%d passed, %d failed\n' "$pass" "$fail"; exit 1
 fi
 
-pf() { # pf REPO ARGS... -> OUT ERR RC
+# A stub gh answers `gh release list` from $GHST/list.json (or fails when $GHST/fail exists) and logs every call, so a run can
+# be shown to have called gh, or never to have.
+mkdir -p "$TMP/ghbin" "$TMP/ghst"
+cat > "$TMP/ghbin/gh" <<'GHEOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GHST/calls"
+if [ "${1:-}" = release ] && [ "${2:-}" = list ]; then
+  [ -f "$GHST/fail" ] && { echo 'gh: HTTP 500: Server Error' >&2; exit 1; }
+  jqx=""; for ((i = 1; i <= $#; i++)); do case "${!i}" in --jq|-q) j=$((i + 1)); jqx="${!j}" ;; esac; done
+  if [ -n "$jqx" ]; then jq -r "$jqx" < "$GHST/list.json"; else cat "$GHST/list.json"; fi
+  exit 0
+fi
+echo "stub gh: unexpected call $*" >&2; exit 1
+GHEOF
+chmod +x "$TMP/ghbin/gh"
+command -v jq >/dev/null 2>&1 || { bad "the test needs jq on PATH"; printf '\n%d passed, %d failed\n' "$pass" "$fail"; exit 1; }
+GHST="$TMP/ghst"; export GHST
+ghlist() { # ghlist ITEM... : the repository's releases. ITEM is TAG (a published prerelease), TAG:np (not a prerelease) or TAG:dr (a draft)
+  local out="" sep="" it pre dr
+  rm -f "$GHST/fail" "$GHST/calls"; : > "$GHST/calls"
+  for it in "$@"; do
+    pre=true; dr=false
+    case "$it" in *:np) pre=false ;; *:dr) dr=true ;; esac
+    out="$out$sep{\"tagName\":\"${it%%:*}\",\"isPrerelease\":$pre,\"isDraft\":$dr}"; sep=","
+  done
+  printf '[%s]\n' "$out" > "$GHST/list.json"
+}
+PF_UNSET=NOPE_UNSET
+pf() { # pf REPO ARGS... -> OUT ERR RC ; the stub gh first on PATH, GH_TOKEN and GH_REPO set unless PF_UNSET names one
   local d="$1"; shift
-  OUT="$( cd "$d" && ./scripts/release/preflight.sh "$@" 2>"$TMP/err" )"; RC=$?
+  local e=(PATH="$TMP/ghbin:$PATH")
+  [ "$PF_UNSET" = GH_TOKEN ] || e+=(GH_TOKEN=tok)
+  [ "$PF_UNSET" = GH_REPO ] || e+=(GH_REPO=acme/widgets)
+  OUT="$( cd "$d" && env -u GH_TOKEN -u GH_REPO "${e[@]}" ./scripts/release/preflight.sh "$@" 2>"$TMP/err" )"; RC=$?
   ERR="$(cat "$TMP/err")"
 }
+ghlist
 # expect_ok DESC REPO ARGS... -- VERSION PRERELEASE
 expect_ok() {
   local desc="$1" d="$2"; shift 2
@@ -214,30 +246,70 @@ N="$(fx_repo "$TMP" n-date 0.1.0 rc-empty)"
 t0="$(date -u +%Y%m%d)"; pf "$N" --nightly --ref $MAIN; t1="$(date -u +%Y%m%d)"
 if [ "$RC" -eq 0 ] && { [ "$OUT" = "$(printf 'version=0.1.0-nightly.%s\nprerelease=true\ntag=nightly-%s\nskip=false' "$t0" "$t0")" ] || [ "$OUT" = "$(printf 'version=0.1.0-nightly.%s\nprerelease=true\ntag=nightly-%s\nskip=false' "$t1" "$t1")" ]; }; then ok "nightly: --date defaults to today in UTC"; else bad "nightly: --date defaults to today in UTC" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
 
-# --skip-unchanged: the newest nightly tag (date, then N, bare = 1; never creation order) on HEAD means nothing new.
-N="$(fx_repo "$TMP" s-same 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110"
-expect_skip "skip-unchanged: HEAD at the newest nightly prints exactly skip=true and names the tag" "$N" nightly-20261110 --ref $MAIN --skip-unchanged --date $D
+# --skip-unchanged compares HEAD with the commit of the newest PUBLISHED nightly (a non-draft prerelease named nightly-D[.N], by
+# date, then N, bare = 1; never creation order). A tag without a release, a draft or a non-prerelease never makes a run skip.
+N="$(fx_repo "$TMP" s-same 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110"; ghlist nightly-20261110
+expect_skip "skip-unchanged: HEAD at the newest published nightly prints exactly skip=true and names the tag" "$N" nightly-20261110 --ref $MAIN --skip-unchanged --date $D
+if grep -q 'release list' "$GHST/calls" && grep -q -- '--limit 1000' "$GHST/calls" && grep 'release list' "$GHST/calls" | grep -q 'tagName,isPrerelease,isDraft'; then ok "skip-unchanged asks gh release list --limit 1000 --json tagName,isPrerelease,isDraft"; else bad "skip-unchanged must call gh release list --limit 1000 --json tagName,isPrerelease,isDraft" "calls=[$(cat "$GHST/calls")]"; fi
+ghlist nightly-20261110
 expect_nightly "skip-unchanged absent: a nightly at HEAD still builds (the next number)" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
-advance "$N"
-expect_nightly "skip-unchanged: HEAD moved since the newest nightly, it builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
-N="$(fx_repo "$TMP" s-none 0.1.0 rc-empty)"
-expect_nightly "skip-unchanged: no nightly tag at all builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
-N="$(fx_repo "$TMP" s-annot 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110" HEAD annotated
+if [ ! -s "$GHST/calls" ]; then ok "without --skip-unchanged gh is never called, even with GH_TOKEN set"; else bad "without --skip-unchanged gh must never be called" "calls=[$(cat "$GHST/calls")]"; fi
+ghlist nightly-20261110; advance "$N"
+expect_nightly "skip-unchanged: HEAD moved since the newest published nightly, it builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-none 0.1.0 rc-empty)"; ghlist
+expect_nightly "skip-unchanged: no published nightly at all builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-annot 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110" HEAD annotated; ghlist nightly-20261110
 expect_skip "skip-unchanged: an annotated tag is peeled to its commit" "$N" nightly-20261110 --ref $MAIN --skip-unchanged --date $D
 # Creation order is not recency: the newest by name is on HEAD, an older name was created last on an older commit.
 N="$(fx_repo "$TMP" s-order 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
 tag_at "$N" "nightly-20261112.3" HEAD; tag_at "$N" "nightly-20261112.2" "$A"; tag_at "$N" "nightly-20261111" "$A"
+ghlist nightly-20261111 nightly-20261112.2 nightly-20261112.3
 expect_skip "skip-unchanged: the newest is chosen by date then N, not by when the tag was created" "$N" "nightly-20261112.3" --ref $MAIN --skip-unchanged --date 20261113
+ghlist nightly-20261112.3 nightly-20261111 nightly-20261112.2
+expect_skip "skip-unchanged: the order of the release list does not matter" "$N" "nightly-20261112.3" --ref $MAIN --skip-unchanged --date 20261113
 N="$(fx_repo "$TMP" s-num 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
-tag_at "$N" "nightly-20261112.10" HEAD; tag_at "$N" "nightly-20261112.9" "$A"
+tag_at "$N" "nightly-20261112.10" HEAD; tag_at "$N" "nightly-20261112.9" "$A"; ghlist nightly-20261112.9 nightly-20261112.10
 expect_skip "skip-unchanged: N is compared as a number (.10 is newer than .9)" "$N" "nightly-20261112.10" --ref $MAIN --skip-unchanged --date 20261113
 N="$(fx_repo "$TMP" s-bare 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
-tag_at "$N" "nightly-20261112" HEAD; tag_at "$N" "nightly-20261112.2" "$A"
+tag_at "$N" "nightly-20261112" HEAD; tag_at "$N" "nightly-20261112.2" "$A"; ghlist nightly-20261112 nightly-20261112.2
 expect_nightly "skip-unchanged: the bare tag counts as 1, so .2 on an older commit is newest and it builds" "$N" "0.1.0-nightly.20261113" "nightly-20261113" --ref $MAIN --skip-unchanged --date 20261113
-N="$(fx_repo "$TMP" s-mal 0.1.0 rc-empty)"; tag_at "$N" "nightly-2026111x"; tag_at "$N" "nightly-foo"
-expect_nightly "skip-unchanged: malformed nightly-* tags at HEAD are not nightlies" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
-N="$(fx_repo "$TMP" s-mal2 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"; tag_at "$N" "nightly-2026111x"; tag_at "$N" "nightly-20261110" "$A"
-expect_nightly "skip-unchanged: a malformed tag at HEAD does not hide that the newest real nightly is older" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-mal 0.1.0 rc-empty)"; tag_at "$N" "nightly-2026111x"; tag_at "$N" "nightly-foo"; ghlist nightly-2026111x nightly-foo
+expect_nightly "skip-unchanged: published releases with a malformed nightly-* name at HEAD are not nightlies" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+N="$(fx_repo "$TMP" s-mal2 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"; tag_at "$N" "nightly-2026111x"; tag_at "$N" "nightly-20261110" "$A"; ghlist nightly-2026111x nightly-20261110
+expect_nightly "skip-unchanged: a malformed release at HEAD does not hide that the newest real nightly is older" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+# Orphans: a tag with no release is ignored by the comparison, but numbering still counts it.
+N="$(fx_repo "$TMP" s-orph1 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
+tag_at "$N" "nightly-20261110" HEAD; tag_at "$N" "nightly-20261113" "$A"; ghlist nightly-20261110
+expect_skip "skip-unchanged: an orphan tag (no release) at another commit is ignored, the newest published one is at HEAD" "$N" nightly-20261110 --ref $MAIN --skip-unchanged --date 20261114
+N="$(fx_repo "$TMP" s-orph2 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"
+tag_at "$N" "nightly-$D" HEAD; tag_at "$N" "nightly-20261110" "$A"; ghlist nightly-20261110
+expect_nightly "skip-unchanged: an orphan tag at HEAD does not skip (the newest published one is older) and still counts for numbering" "$N" "0.1.0-nightly.$D.2" "nightly-$D.2" --ref $MAIN --skip-unchanged --date $D
+# A draft, a non-prerelease and a non-matching name at HEAD never skip.
+for kind in dr np; do
+  lbl=draft; [ "$kind" = np ] && lbl=non-prerelease
+  N="$(fx_repo "$TMP" "s-$kind" 0.1.0 rc-empty)"; tag_at "$N" "nightly-20261110"; ghlist "nightly-20261110:$kind"
+  expect_nightly "skip-unchanged: a $lbl release at HEAD never skips" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+  N="$(fx_repo "$TMP" "s-$kind-old" 0.1.0 rc-empty)"; A="$(cd "$N" && git rev-parse HEAD)"; advance "$N"; tag_at "$N" "nightly-20261110" "$A"; tag_at "$N" "nightly-20261111" HEAD
+  ghlist nightly-20261110 "nightly-20261111:$kind"
+  expect_nightly "skip-unchanged: a newer $lbl at HEAD is ignored, the older published nightly is not at HEAD, so it builds" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+done
+N="$(fx_repo "$TMP" s-nm 0.1.0 rc-empty)"; tag_at "$N" "nightly-foo"; ghlist nightly-foo
+expect_nightly "skip-unchanged: a non-matching name (nightly-foo) at HEAD never skips" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --skip-unchanged --date $D
+# The newest published nightly's tag is missing locally: build (the safe direction), with a stderr note naming it.
+N="$(fx_repo "$TMP" s-miss 0.1.0 rc-empty)"; ghlist nightly-20261110
+pf "$N" --nightly --ref $MAIN --skip-unchanged --date $D
+if [ "$RC" -eq 0 ] && [ "$OUT" = "$(printf 'version=0.1.0-nightly.%s\nprerelease=true\ntag=nightly-%s\nskip=false' "$D" "$D")" ] && printf '%s' "$ERR" | grep -q 'nightly-20261110'; then ok "skip-unchanged: a published nightly whose tag is missing locally builds, with a stderr note naming it"
+else bad "skip-unchanged: a published nightly missing locally builds with a note" "rc=$RC stdout=[$OUT] stderr=[$ERR]"; fi
+# gh failures and missing credentials are errors, never "no releases".
+N="$(fx_repo "$TMP" s-fail 0.1.0 rc-empty)"; ghlist; : > "$GHST/fail"
+expect_refused "skip-unchanged: a gh failure is refused (an API error is never read as no releases)" "$N" 'preflight|gh|release' --nightly --ref $MAIN --skip-unchanged --date $D
+if [ -s "$GHST/calls" ]; then ok "the failing gh was actually called"; else bad "the failing gh was never called"; fi
+ghlist
+for v in GH_TOKEN GH_REPO; do
+  PF_UNSET=$v; expect_refused "skip-unchanged: a missing $v is refused, naming it" "$N" "$v" --nightly --ref $MAIN --skip-unchanged --date $D; PF_UNSET=NOPE_UNSET
+done
+# Without --skip-unchanged neither variable is needed.
+PF_UNSET=GH_TOKEN; expect_nightly "nightly without --skip-unchanged needs no GH_TOKEN" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D; PF_UNSET=NOPE_UNSET
 
 # The ref rule: only refs/heads/main publishes, so only it must be an ancestor of origin/main.
 N="$(fx_repo "$TMP" r-main 0.1.0 rc-empty)"

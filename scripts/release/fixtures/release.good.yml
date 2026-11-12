@@ -50,6 +50,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           CHANNEL: ${{ inputs.channel }}
           REPO_ID: ${{ github.repository_id }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -eu
           if [ "$EVENT" = push ]; then

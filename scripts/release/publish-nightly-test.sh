@@ -65,6 +65,7 @@ case "$1" in
       esac
     done
     [ "$method" = GET ] && [ "$fields" = 1 ] && method=POST
+    if [ "$method" = DELETE ] && [ -f "$STATE/ref_delete_fail" ]; then echo 'gh: Reference does not exist (HTTP 422)' >&2; exit 1; fi
     if [ "$method" != GET ]; then
       if [ -f "$STATE/api_write_fail" ]; then echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1; fi
       echo '{"ref":"refs/tags/created"}'; exit 0
@@ -100,7 +101,10 @@ case "$1" in
         for ((i = 0; i < ${#args[@]}; i++)); do
           [ "${args[$i]}" = --notes-file ] && cp "${args[$((i + 1))]}" "$STATE/notes" 2>/dev/null
         done
-        if [ -f "$STATE/create_fail" ]; then echo 'gh: create failed' >&2; exit 1; fi
+        if [ -f "$STATE/create_fail" ]; then
+          [ -f "$STATE/rel_after_failed_create" ] && cp "$STATE/rel_after_failed_create" "$STATE/rel"
+          echo 'gh: create failed' >&2; exit 1
+        fi
         exit 0 ;;
       delete)
         if [ -f "$STATE/delete_fail" ] && grep -qxF "${3:-}" "$STATE/delete_fail"; then echo 'gh: delete failed' >&2; exit 1; fi
@@ -352,6 +356,51 @@ if [ "$RC" -eq 0 ] && [ -z "$CREATE_WHY" ]; then ok "a numbered nightly (.2) pub
 # A --keep-days that date cannot use fails before the first write, not after the release is published.
 newcase; runstd --keep-days 99999999999999
 if [ "$RC" -ne 0 ] && [ "$(nwrites)" -eq 0 ]; then ok "an unusable --keep-days fails with no write call"; else bad "an unusable --keep-days must fail before any write" "rc=$RC stderr=[$ERR] writes=$(nwrites) [$(writes | tr '\n' ';')]"; fi
+
+# ---- a failed create: the tag this run made is removed, nothing else is ---------------------------------
+# DELETE calls aimed at git refs, as the tag names they carry.
+ref_deletes() { grep -E '^api .*(-X DELETE|--method[= ]DELETE)' "$ST/calls" | grep -oE 'git/refs/[^ ]*' ; }
+expect_one_tag_delete() { # expect_one_tag_delete DESC TAG : exactly one DELETE, of refs/tags/TAG, after the failed create, exit 1 naming the create
+  local desc="$1" tag="$2" cn dn nd
+  cn="$(lineno '^release create')"; dn="$(lineno '(-X DELETE|--method[= ]DELETE)')"; nd="$(grep -cE '(-X DELETE|--method[= ]DELETE)' "$ST/calls")"
+  if [ "$RC" -eq 1 ] && [ "$nd" -eq 1 ] && grep -qE "^api -X DELETE repos/acme/widgets/git/refs/tags/$tag\$" "$ST/calls" \
+     && [ -n "$cn" ] && [ -n "$dn" ] && [ "$dn" -gt "$cn" ] && printf '%s' "$ERR" | grep -q '^publish-nightly: ' && printf '%s' "$ERR" | grep -qi 'create' \
+     && ! grep -qE '^release (list|delete)' "$ST/calls"; then ok "$desc"
+  else bad "$desc" "rc=$RC deletes=$nd stderr=[$ERR] calls=[$(tr '\n' ';' < "$ST/calls")]"; fi
+}
+expect_no_tag_delete() { # expect_no_tag_delete DESC : exit 1 naming the create failure, no DELETE, no prune
+  local desc="$1"
+  if [ "$RC" -eq 1 ] && ! grep -qE '(-X DELETE|--method[= ]DELETE)' "$ST/calls" && grep -qE '^release create' "$ST/calls" && printf '%s' "$ERR" | grep -q '^publish-nightly: ' \
+     && printf '%s' "$ERR" | grep -qi 'create' && ! grep -qE '^release (list|delete)' "$ST/calls"; then ok "$desc"
+  else bad "$desc" "rc=$RC stderr=[$ERR] calls=[$(tr '\n' ';' < "$ST/calls")]"; fi
+}
+newcase; touch "$ST/create_fail"; runstd
+expect_one_tag_delete "a failed create after this run made the tag, with no release left, deletes exactly that tag ref" "$TAG"
+grep -qE "^release view $TAG" "$ST/calls" && [ "$(lineno "^release view $TAG")" != "" ] && ok "the release state was read" || bad "the release state was never read"
+vn="$(grep -nE "^release view $TAG" "$ST/calls" | tail -1 | cut -d: -f1)"; cn="$(lineno '^release create')"; dn="$(lineno '(-X DELETE|--method[= ]DELETE)')"
+if [ -n "$vn" ] && [ "$vn" -gt "$cn" ] && [ "$vn" -lt "$dn" ] 2>/dev/null; then ok "the release is looked up again after the failed create and before the tag is deleted"; else bad "the release must be looked up again between the failed create and the tag delete" "view=$vn create=$cn delete=$dn"; fi
+newcase "0.0.0-nightly.$TODAY.2"; touch "$ST/create_fail"
+pn --tag "nightly-$TODAY.2" --version "0.0.0-nightly.$TODAY.2" --sha "$GOODSHA" --assets "$ASSETS" --today "$TODAY"
+expect_one_tag_delete "a numbered tag is deleted the same way" "nightly-$TODAY.2"
+newcase; echo "sha:$GOODSHA" > "$ST/tag"; touch "$ST/create_fail"; runstd
+expect_no_tag_delete "a failed create on a tag that already existed at SHA (reused) never deletes it"
+newcase; touch "$ST/create_fail"; echo draft > "$ST/rel_after_failed_create"; runstd
+expect_no_tag_delete "a failed create that left a draft keeps the tag (the re-run path handles the draft)"
+newcase; touch "$ST/create_fail" "$ST/ref_delete_fail"; runstd
+if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q '^publish-nightly: ' && printf '%s' "$ERR" | grep -qi 'create' && printf '%s' "$ERR" | grep -qiE 'delet|remov|tag' \
+   && [ "$(grep -cE '(-X DELETE|--method[= ]DELETE)' "$ST/calls")" -eq 1 ] && ! grep -qE '^release (list|delete)' "$ST/calls"; then ok "a failed tag removal after a failed create is reported beside the create failure, still exit 1"
+else bad "a failed tag removal is reported beside the create failure" "rc=$RC stderr=[$ERR] calls=[$(tr '\n' ';' < "$ST/calls")]"; fi
+# Whatever the case, no DELETE ever targets another ref.
+for mode in plain reused draft deletefail; do
+  newcase; touch "$ST/create_fail"
+  case "$mode" in reused) echo "sha:$GOODSHA" > "$ST/tag" ;; draft) echo draft > "$ST/rel_after_failed_create" ;; deletefail) touch "$ST/ref_delete_fail" ;; esac
+  runstd
+  other="$(ref_deletes | grep -vxF "git/refs/tags/$TAG" || true)"
+  if [ -z "$other" ]; then ok "[$mode] no ref other than refs/tags/$TAG is ever deleted"; else bad "[$mode] a DELETE targeted another ref" "$other"; fi
+done
+# A successful publish never deletes a tag.
+newcase; runstd
+if ! grep -qE '(-X DELETE|--method[= ]DELETE)' "$ST/calls" && [ "$RC" -eq 0 ]; then ok "a successful publish makes no ref DELETE"; else bad "a successful publish must make no ref DELETE" "rc=$RC calls=[$(tr '\n' ';' < "$ST/calls")]"; fi
 
 # ---- the tag ref -----------------------------------------------------------------------------------
 newcase; echo "sha:$GOODSHA" > "$ST/tag"; runstd
