@@ -385,6 +385,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses" "" "Minor"
         r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_replay_floor = restactd.host.wasm_exec -> restactd.host.replay_floor "uses" "" "Minor"
+        r_wasm_exec_request = restactd.host.wasm_exec -> restactd.host.request "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"

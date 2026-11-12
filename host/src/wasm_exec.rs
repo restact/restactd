@@ -1064,9 +1064,10 @@ struct HostState {
     /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
-    /// This frame's HTTP request and sticky first refusal (ADR-0161 D8, D9). The root frame carries
-    /// the `invoke_http` entry, every other frame the synthetic request of its kind; `None` on a
-    /// native verb's frame, which has no guest to read it.
+    /// This frame's HTTP request, stored response and sticky first refusal (ADR-0161 D8, D9). The
+    /// root frame carries the `invoke_http` entry, every other frame the synthetic request of its
+    /// kind; `None` wherever no request-serving guest runs: a native verb's frame and the
+    /// deploy-time validation frame.
     http: Option<crate::http_verb::frame::HttpFrame>,
 }
 
@@ -3660,23 +3661,41 @@ impl rest_act::plugin::request::Host for HostState {
 }
 
 impl HostState {
-    fn refuse_setter(&mut self, call: &str) -> InvocationError {
-        let detail = format!("{call} is available only to a verb deployed with http=true");
+    fn http_frame(&mut self) -> &mut crate::http_verb::frame::HttpFrame {
         let kind = self.kind;
-        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind, None)).refuse(&detail);
-        ie("invalid-verb-response", detail)
+        self.http.get_or_insert_with(|| crate::http_verb::frame::HttpFrame::synthetic(kind, None))
     }
 }
 
+/// The setters check each call against the deployed record and keep the first refusal for the
+/// frame (ADR-0161 D9, D11); a verb not deployed with `http=true` has no rules, so every call is refused.
 impl rest_act::plugin::response::Host for HostState {
-    fn set_status(&mut self, _status: u16) -> std::result::Result<(), InvocationError> {
-        Err(self.refuse_setter("response.setStatus"))
+    fn set_status(&mut self, status: u16) -> std::result::Result<(), InvocationError> {
+        self.http_frame().call_set_status(status).map_err(|d| ie("invalid-verb-response", d))
     }
-    fn set_header(&mut self, _name: String, _value: String) -> std::result::Result<(), InvocationError> {
-        Err(self.refuse_setter("response.setHeader"))
+    fn set_header(&mut self, name: String, value: String) -> std::result::Result<(), InvocationError> {
+        self.http_frame().call_set_header(&name, &value).map_err(|d| ie("invalid-verb-response", d))
     }
-    fn set_content_type(&mut self, _value: String) -> std::result::Result<(), InvocationError> {
-        Err(self.refuse_setter("response.setContentType"))
+    fn set_content_type(&mut self, value: String) -> std::result::Result<(), InvocationError> {
+        self.http_frame().call_set_content_type(&value).map_err(|d| ie("invalid-verb-response", d))
+    }
+}
+
+/// The response rules a deployed HTTP verb's record fixes (ADR-0161 D11).
+fn frame_rules(dv: &DeployedVerb, h: &crate::http_verb::HttpDecl) -> crate::http_verb::frame::FrameRules {
+    use crate::http_verb::response::RedirectGrant;
+    use crate::http_verb::Redirects;
+    crate::http_verb::frame::FrameRules {
+        kind: dv.kind,
+        // The `:verb` route is never accessor dispatch, so no accessor name narrows the status table.
+        accessor: None,
+        grant: match h.redirects {
+            Redirects::None => RedirectGrant::None,
+            Redirects::SameOrigin => RedirectGrant::SameOrigin,
+            Redirects::ListedOrigins => RedirectGrant::ListedOrigins,
+        },
+        listed_origins: Vec::new(),
+        declared_types: dv.produces.iter().chain(h.produces.iter()).cloned().collect(),
     }
 }
 
@@ -4110,8 +4129,13 @@ fn instantiate_and_call(
     // A guest error after a cut wait needs no conversion: it commits nothing anyway.
     let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
     // A refused setter outlives the verb swallowing it; a trap or a limit still wins (D9).
-    let r = match store.data().http.as_ref() {
-        Some(h) => h.settle(r),
+    let r = match store.data_mut().http.as_mut() {
+        Some(h) => {
+            if let Ok(body) = &r {
+                h.assemble(body.len());
+            }
+            h.settle(r)
+        }
         None => r,
     };
     (r, store)
@@ -4478,7 +4502,8 @@ fn invoke_core_resolved(
     let http_frame = match entry {
         Some(e) if is_root => crate::http_verb::frame::HttpFrame::root(e),
         _ => crate::http_verb::frame::HttpFrame::synthetic(dv.kind, None),
-    };
+    }
+    .with_rules(dv.http.as_ref().map(|h| frame_rules(&dv, h)));
 
     // Function purity (C2, draft §HTTP Method Semantics: "a function MUST NOT
     // invoke an action"): a `function` caller may compose only other functions, so
@@ -4750,7 +4775,7 @@ fn invoke_core_resolved(
                     call_stack.end_frame(&d.blob_holds, &landed);
                 }
                 // The one channel the edge reads for a response content type (D8).
-                if let (Some(h), Some(req)) = (store.data().http.as_ref(), request.as_ref()) {
+                if let (true, Some(h), Some(req)) = (r.is_ok(), store.data().http.as_ref(), request.as_ref()) {
                     h.finish_root(req);
                 }
                 (r, store)
@@ -5427,7 +5452,8 @@ impl WasmtimeExecutor {
         };
         let run = || self.invoke_entered(route, required, principal, input, Some(&entry));
         let body = if own { crate::request::with_request(ctx.clone(), run) } else { run() }?;
-        Ok(crate::http_verb::frame::HttpOutcome { status: 200, headers: Vec::new(), content_type: ctx.response_content_type(), body })
+        let (status, headers) = ctx.http_response().unwrap_or((200, Vec::new()));
+        Ok(crate::http_verb::frame::HttpOutcome { status, headers, content_type: ctx.response_content_type(), body })
     }
 
     fn invoke_entered(

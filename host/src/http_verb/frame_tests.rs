@@ -22,7 +22,7 @@ fn a_root_frame_sees_the_entrys_method_and_no_header_fields() {
     for m in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
         let f = HttpFrame::root(&entry(m));
         assert_eq!(f.method(), m);
-        assert_eq!(f.header("content-type"), None, "{m}: a verb sees header fields only through its declared list (ADR-0161 D6)");
+        assert_eq!(f.header("content-type"), None, "{m}: a verb sees header fields only through its declared list (ADR-0161 D12)");
     }
 }
 

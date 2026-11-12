@@ -183,8 +183,8 @@ pub(crate) trait Executor: Send + Sync {
     /// request and its cost account is the quota key. A verb that is not an HTTP verb answers
     /// `200` and its bytes. Never a second path: each backend runs its `invoke` path. In process the
     /// root sees the entry's method and the outcome carries the frame's content type; under
-    /// `RESTACT_ISOLATION=process` only the cost account crosses (as the parent's quota key), the
-    /// worker's root sees its kind's method and the content type is `None`.
+    /// `RESTACT_ISOLATION=process` the cost account is only the parent's quota key and never reaches
+    /// the worker, whose root sees its kind's method; the content type is `None`.
     // Consumer: the HTTP edge's verb dispatch (ADR-0161 D8).
     #[allow(dead_code)]
     fn invoke_http(

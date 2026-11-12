@@ -43,6 +43,9 @@ use crate::sync::LockExt;
 /// (see `read_set_headers` in `invoke.rs`).
 const MAX_TRACKED_READS: usize = 4096;
 
+/// A status and the header fields to send with it.
+pub(crate) type HttpResponse = (u16, Vec<(String, String)>);
+
 /// The request's negotiation inputs + the verb's response-Content-Type channel +
 /// the ADR-0083 read-set collector.
 pub struct RequestContext {
@@ -54,6 +57,8 @@ pub struct RequestContext {
     /// capability would filter these; native verbs do not need that.)
     headers: Vec<(String, String)>,
     response_content_type: Mutex<Option<String>>,
+    /// The status and header fields an HTTP verb's root frame assembled (ADR-0161 D8).
+    http_response: Mutex<Option<HttpResponse>>,
     /// The `produces` of the definition the request-root invocation RAN: `None` until a root run
     /// records it, then `Some(declared type or None)`. Exactly one root records per request
     /// context (a lifecycle hook runs through `run_tree` and never records); first-record-wins is
@@ -80,6 +85,7 @@ impl RequestContext {
             method: method.into(),
             headers,
             response_content_type: Mutex::new(None),
+            http_response: Mutex::new(None),
             ran_produces: Mutex::new(None),
             read_paths: Mutex::new(HashSet::new()),
             read_paths_capped: Mutex::new(false),
@@ -107,6 +113,15 @@ impl RequestContext {
     /// The Content-Type a verb chose this invocation, if any.
     pub fn response_content_type(&self) -> Option<String> {
         self.response_content_type.lock_safe().clone()
+    }
+
+    pub(crate) fn set_http_response(&self, status: u16, headers: Vec<(String, String)>) {
+        *self.http_response.lock_safe() = Some((status, headers));
+    }
+
+    /// The status and fields the root frame set, if it returned successfully.
+    pub(crate) fn http_response(&self) -> Option<HttpResponse> {
+        self.http_response.lock_safe().clone()
     }
 
     /// Record the `produces` of the definition this request's root run ran. Exactly one root

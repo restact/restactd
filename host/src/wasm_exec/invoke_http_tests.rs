@@ -5,7 +5,7 @@
 //! check and debit.
 //!
 //! The guests that read the request import are installed straight into the registry and the
-//! pre-instantiation cache: deploy refuses that import until the handler feature is on (ADR-0161 D12), and the carrier
+//! pre-instantiation cache: deploy refuses that import until the handler feature is on (ADR-0161 D6), and the carrier
 //! is what is under test here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -209,7 +209,7 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     crate::store::FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     let host_bin = crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary");
-    pe.set_exe(host_bin.clone());
+    pe.set_exe(host_bin);
     let opts = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
     Executor::deploy(&pe, "ih/plainp:run", &guest(false, PLAIN), opts).expect("deploys");
     let via_invoke = Executor::invoke(&pe, "ih/plainp:run", None, &who("alice"), Vec::new()).expect("invoke");
@@ -217,17 +217,18 @@ fn a_plain_verb_answers_200_and_the_bytes_under_process_isolation() {
     assert!(quotas.exceeded("alice").is_some(), "control: plain invoke debited the caller's label");
     assert!(quotas.exceeded("acct-x").is_none(), "control: the account is untouched so far");
 
-    let o = pe.invoke_http("ih/plainp:run", None, &who("alice"), Vec::new(), entry("POST").with_cost_account("acct-x")).expect("invoke_http");
+    // A caller no earlier call debited, so a debit to the caller's own label would show.
+    let o = pe.invoke_http("ih/plainp:run", None, &who("erin"), Vec::new(), entry("POST").with_cost_account("acct-x")).expect("invoke_http");
     assert_eq!((o.status, o.body.as_slice()), (200, &b"plain-bytes"[..]));
     assert!(quotas.exceeded("acct-x").is_some(), "the debit landed on the entry's account");
+    assert!(quotas.exceeded("erin").is_none(), "the caller's own label is not debited at all");
 
     // A worker that cannot start: both calls must fail the same way, so neither ran in the parent.
-    // Distinct callers, because the one-call cap debits each label before the spawn.
+    // Distinct callers, because the one-call cap debits each label after the worker attempt, failed or not.
     pe.set_exe(std::path::PathBuf::from("/nonexistent/restactd-worker"));
     let broken = Executor::invoke(&pe, "ih/plainp:run", None, &who("carol"), Vec::new()).expect_err("control: no worker");
     let got = pe.invoke_http("ih/plainp:run", None, &who("dave"), Vec::new(), entry("POST")).expect_err("no worker");
     assert_eq!(format!("{got:?}"), format!("{broken:?}"));
-    pe.set_exe(host_bin);
 }
 
 /// Same refusals as `invoke`, in the same order: it is `invoke_core` plus the entry, not a parallel path.

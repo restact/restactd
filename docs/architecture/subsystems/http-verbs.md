@@ -5,6 +5,7 @@ sources:
   - path: host/src/http_verb/mod.rs
   - path: host/src/http_verb/response.rs
   - path: host/src/http_verb/frame.rs
+  - path: examples/http-probe/src/lib.rs
   - path: host/src/http_verb/webhook/mod.rs
   - path: host/src/http_verb/webhook/schemes.rs
   - path: host/src/management.rs
@@ -137,13 +138,18 @@ detail names the rule and the field, never the value the verb supplied.
 defaults to the caller's label) and an `HttpOutcome` (status, header fields, content type, body)
 extracted afterwards. It runs the `invoke` path on each backend, so the refusals, the quota check and
 the debit are the ones `invoke` makes; the account only changes the quota key. Under
-`RESTACT_ISOLATION=process` only that account crosses, as the parent's quota key: the worker's root
-sees its kind's method and the outcome's content type is `None`. `frame.rs` holds the frame's state.
+`RESTACT_ISOLATION=process` the account is only the parent's quota key and never reaches the worker:
+the worker's root sees its kind's method and the outcome's content type is `None`. `frame.rs` holds the frame's state.
 In process the root frame's request is the entry, for every verb kind; every other frame, a
 lifecycle hook fired inside the call included, sees the synthetic request of its kind. The
 thread-local request stays only the tree-wide collector. A frame keeps its first refusal, and a trap
-or limit outcome wins over it. A root frame writes its content type through `RequestContext` when it
-returns, the one place the edge reads. A verb that is not an HTTP verb answers `200` and its bytes.
+or limit outcome wins over it. Each `response` setter is checked at the call
+through `response.rs` and stored on the frame (a repeat call replaces by name); a refused call is
+the sticky refusal, and its detail names the call and the rule. When the root returns, the whole
+response is checked once more (`HttpFrame::assemble`) and the stored status, header fields and
+content type reach `RequestContext`, the one place the edge reads; a trap, a guest error or a
+refusal writes nothing. A composed child's setters stay in the child's frame. A setter called by
+a verb deployed without `http=true` is refused naming the call and `http=true`. A verb that is not an HTTP verb answers `200` and its bytes.
 
 ## Webhook schemes and the MAC
 

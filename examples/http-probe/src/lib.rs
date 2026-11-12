@@ -1,0 +1,93 @@
+//! `http-probe`: a test verb for the HTTP verb frame (ADR-0161). Its input is a JSON array of ops,
+//! run in order; the payload it returns is the text the `body` and `compose` ops append.
+//!
+//!   {"op":"set-status","value":<u16>}                  -> response.set-status
+//!   {"op":"set-header","name":..,"value":..}           -> response.set-header
+//!   {"op":"set-content-type","value":..}               -> response.set-content-type
+//!   {"op":"body","value":<string>}                     -> append the text
+//!   {"op":"compose","route":..,"input":<string>}       -> compose.invoke, append the output
+//!   {"op":"set","value":<json>}                        -> object.set("value", ..)
+//!   {"op":"set-at","path":..,"value":<json>}           -> object.set-at(path, "value", ..)
+//!   {"op":"trap"}                                      -> a Wasm trap
+//!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
+//!
+//! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
+//! appended and the run goes on.
+#[allow(warnings)]
+mod bindings;
+
+use bindings::rest_act::plugin::{compose, object, response};
+use bindings::{Guest, InvocationError, Payload};
+use serde_json::Value;
+
+struct Component;
+
+fn err(code: &str, message: &str) -> InvocationError {
+    InvocationError { code: code.to_string(), message: message.to_string() }
+}
+
+fn text<'a>(op: &'a Value, key: &str) -> Result<&'a str, InvocationError> {
+    op.get(key).and_then(Value::as_str).ok_or_else(|| err("invalid-input", &format!("op needs a string `{key}`")))
+}
+
+fn property(v: &Value) -> object::PropertyValue {
+    match v {
+        Value::String(s) => object::PropertyValue::Text(s.clone()),
+        other => object::PropertyValue::Json(other.to_string()),
+    }
+}
+
+fn note(out: &mut Vec<u8>, code: &str, message: &str) {
+    out.extend_from_slice(format!("ERR:{code}:{message};").as_bytes());
+}
+
+impl Guest for Component {
+    fn invoke(input: Payload) -> Result<Payload, InvocationError> {
+        let ops: Vec<Value> = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+        let mut out: Vec<u8> = Vec::new();
+        for op in &ops {
+            match text(op, "op")? {
+                "set-status" => {
+                    let v = op.get("value").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
+                    let v = v.ok_or_else(|| err("invalid-input", "set-status needs a u16 `value`"))?;
+                    if let Err(e) = response::set_status(v) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-header" => {
+                    if let Err(e) = response::set_header(text(op, "name")?, text(op, "value")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-content-type" => {
+                    if let Err(e) = response::set_content_type(text(op, "value")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "body" => out.extend_from_slice(text(op, "value")?.as_bytes()),
+                "compose" => match compose::invoke(text(op, "route")?, text(op, "input")?.as_bytes()) {
+                    Ok(o) => out.extend_from_slice(&o),
+                    Err(e) => note(&mut out, &e.code, &e.message),
+                },
+                "set" => {
+                    let v = op.get("value").ok_or_else(|| err("invalid-input", "set needs a `value`"))?;
+                    if let Err(e) = object::set("value", &property(v)) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-at" => {
+                    let v = op.get("value").ok_or_else(|| err("invalid-input", "set-at needs a `value`"))?;
+                    if let Err(e) = object::set_at(text(op, "path")?, "value", &property(v)) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "trap" => unreachable!("http-probe was asked to trap"),
+                "fail" => return Err(err(text(op, "code")?, text(op, "message")?)),
+                other => return Err(err("invalid-input", &format!("unknown op `{other}`"))),
+            }
+        }
+        Ok(out)
+    }
+}
+
+bindings::export!(Component with_types_in bindings);
