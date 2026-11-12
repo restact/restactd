@@ -11,7 +11,9 @@
 //!
 //!   [0x52 0x41]       magic "RA"
 //!   [mode]            0x01 = run, 0x02 = compile-only validate (ADR-0024),
-//!                     0x03 = run of an HTTP verb (ADR-0161 D16)
+//!                     0x03 = run of an HTTP verb (ADR-0161 D16); bit 0x80 set means a heap cap follows
+//!   [u32 LE]          heap cap in bytes (ONLY when mode bit 0x80 is set; ADR-0171). It can only
+//!                     lower the 24 MiB heap, and a cap under 1 MiB is a malformed frame
 //!   [u32 LE]          script byte length
 //!   [script bytes]
 //!   [request input bytes]
@@ -64,28 +66,68 @@ const FRAME_RUN: u8 = 0x01;
 const FRAME_VALIDATE: u8 = 0x02;
 /// Run mode of a verb deployed with `http=true` (ADR-0161 D16).
 const FRAME_HTTP: u8 = 0x03;
+/// Bit of the mode byte that says a u32 heap cap follows it (ADR-0171).
+const FRAME_OPTIONS: u8 = 0x80;
 
 fn err(code: &str, message: impl Into<String>) -> InvocationError {
     InvocationError { code: code.to_string(), message: message.into() }
 }
 
-/// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
-/// payload that is not a valid frame is an `Err(message)`, never an out-of-bounds
-/// read. Pure (no `bindings` dependency) so it is unit-testable; the caller wraps
-/// the message in an `internal` `InvocationError`. The host's `frame()` is the
-/// mirror encoder — the two MUST stay in sync (host has the round-trip test, the
-/// runner has `parse_frame_*` below).
-fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
+/// A parsed frame, borrowing the payload so a call holds no second copy of a large input: the mode
+/// without the options flag, the call's heap cap when the frame carries one (ADR-0171), the script
+/// and the input.
+#[derive(Debug)]
+struct Frame<'a> {
+    mode: u8,
+    heap_cap: Option<u32>,
+    script: &'a [u8],
+    input: &'a [u8],
+}
+
+/// Split a host-supplied frame into its parts. Fails closed: a payload that is not a valid frame is
+/// an `Err(message)`, never an out-of-bounds read. Pure (no `bindings` dependency) so it is
+/// unit-testable; the caller wraps the message in an `internal` `InvocationError`. The host's
+/// `frame()` is the mirror encoder of the unflagged layout, and the two MUST stay in sync (the host
+/// has the round-trip test, the runner has `parse_frame_*` below).
+///
+/// The layout is in the module header (ADR-0024, ADR-0171); any option bit but 0x80, or an unknown
+/// mode, is malformed.
+fn parse_frame(payload: &[u8]) -> Result<Frame<'_>, &'static str> {
     if payload.len() < 7 || payload[0..2] != FRAME_PREFIX {
         return Err("missing or unrecognized script frame");
     }
-    let mode = payload[2];
-    let len = u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]) as usize;
-    let rest = &payload[7..];
+    let flagged = payload[2] & FRAME_OPTIONS != 0;
+    let mode = payload[2] & !FRAME_OPTIONS;
+    if !matches!(mode, FRAME_RUN | FRAME_VALIDATE | FRAME_HTTP) {
+        return Err("unknown script frame mode");
+    }
+    let mut at = 3;
+    let heap_cap = if flagged {
+        let b = payload.get(at..at + 4).ok_or("frame heap cap cut off")?;
+        at += 4;
+        let cap = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if (cap as usize) < MIN_SCRIPT_HEAP_BYTES {
+            return Err("frame heap cap below the minimum");
+        }
+        Some(cap)
+    } else {
+        None
+    };
+    let b = payload.get(at..at + 4).ok_or("frame script length cut off")?;
+    at += 4;
+    let len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    let rest = &payload[at..];
     if len > rest.len() {
         return Err("frame script length out of bounds");
     }
-    Ok((mode, &rest[..len], &rest[len..]))
+    Ok(Frame { mode, heap_cap, script: &rest[..len], input: &rest[len..] })
+}
+
+/// The heap a call runs under: the frame's cap can only lower the built-in heap, and a cap above it
+/// gives the built-in heap rather than an error (ADR-0171 D2). The floor clamp is belt and braces
+/// with `parse_frame`'s check: QuickJS reads a limit of 0 as unlimited.
+fn effective_heap(cap: Option<u32>) -> usize {
+    cap.map_or(SCRIPT_HEAP_BYTES, |c| (c as usize).clamp(MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES))
 }
 
 /// Sentinel embedded in a host-capability error's message so an UNCAUGHT host
@@ -100,6 +142,10 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// The script heap. The host decides it (`SCRIPT_HEAP_BYTES` in `host/src/wasm_exec/frame.rs`) and
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
+/// The smallest per-call heap cap a frame may carry: the measured minimum that runs a trivial
+/// script with every binding installed, rounded up to a whole MiB (ADR-0171 D3). It also keeps a zero
+/// cap out: QuickJS reads a heap limit of 0 as unlimited.
+const MIN_SCRIPT_HEAP_BYTES: usize = 1024 * 1024;
 
 /// A tick is one call of the interrupt handler, about every 10,000 QuickJS poll points. The cap on
 /// ticks is the runner's bound on a runaway script loop, for hosts that meter no fuel. It sits above
@@ -971,6 +1017,7 @@ fn run_with_heap(script: &[u8], input: &[u8], heap: usize) -> Result<Vec<u8>, In
 }
 
 /// `run` with an explicit interrupt cap (the embedder's, or a small one in unit tests).
+#[cfg(test)]
 fn run_with_tick_cap(script: &[u8], input: &[u8], max_ticks: u32) -> Result<Vec<u8>, InvocationError> {
     run_with_limits(script, input, max_ticks, SCRIPT_HEAP_BYTES)
 }
@@ -1032,16 +1079,17 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     result
 }
 
+#[cfg(test)]
+fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
+    validate_with_heap(script, SCRIPT_HEAP_BYTES)
+}
+
 /// Compile-only syntax check (ADR-0024): `Module::declare` parses + bytecode-
 /// compiles the source with `COMPILE_ONLY`, WITHOUT evaluating it. Strict-module
 /// parsing is a superset of the strict-script syntax the runner uses at invoke,
 /// so this never rejects a valid verb (it only tolerates `import`/`export`, which
 /// then fail at invoke). Returns an empty payload on success, or a `syntax-error`
 /// the host maps to 422.
-fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
-    validate_with_heap(script, SCRIPT_HEAP_BYTES)
-}
-
 fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationError> {
     let (rt, _) = new_runtime(MAX_INTERRUPT_TICKS, heap)?;
     let ctx = Context::full(&rt).map_err(|e| err("internal", e.to_string()))?;
@@ -1054,15 +1102,18 @@ fn validate_with_heap(script: &[u8], heap: usize) -> Result<Vec<u8>, InvocationE
 
 impl Guest for Component {
     fn invoke(payload: Payload) -> Result<Payload, InvocationError> {
-        let (mode, script, input) = parse_frame(&payload).map_err(|m| err("internal", m))?;
+        // A pooled instance serves many verbs: forget the previous call's minted codes (ADR-0147).
+        MINTED.with(|m| m.borrow_mut().clear());
+        let f = parse_frame(&payload).map_err(|m| err("internal", m))?;
+        let heap = effective_heap(f.heap_cap);
         // Read per frame, before the mode dispatch, so a malformed value fails validate (deploy) too.
         let cap = tick_cap(std::env::var_os(TICK_CAP_VAR).as_deref())?;
-        match mode {
-            FRAME_RUN => run_with_tick_cap(script, input, cap),
+        match f.mode {
+            FRAME_RUN => run_with_limits(f.script, f.input, cap, heap),
             // ADR-0161 D16: the run of an HTTP verb calls `handle` when the script defines one, under
             // the same embedder interrupt cap as a plain run.
-            FRAME_HTTP => run_mode(script, input, cap, SCRIPT_HEAP_BYTES, true),
-            FRAME_VALIDATE => validate(script),
+            FRAME_HTTP => run_mode(f.script, f.input, cap, heap, true),
+            FRAME_VALIDATE => validate_with_heap(f.script, heap),
             _ => Err(err("internal", "unknown script frame mode")),
         }
     }
@@ -1072,7 +1123,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame, run, FRAME_RUN, FRAME_VALIDATE};
+    use super::{effective_heap, parse_frame, run, FRAME_RUN, FRAME_VALIDATE, MIN_SCRIPT_HEAP_BYTES, SCRIPT_HEAP_BYTES};
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -1087,22 +1138,23 @@ mod tests {
     #[test]
     fn parse_frame_roundtrips_run_and_validate() {
         let run = frame(FRAME_RUN, b"code", b"in");
-        let (mode, script, input) = parse_frame(&run).unwrap();
-        assert_eq!(mode, FRAME_RUN);
-        assert_eq!(script, b"code");
-        assert_eq!(input, b"in");
+        let f = parse_frame(&run).unwrap();
+        assert_eq!(f.mode, FRAME_RUN);
+        assert_eq!(f.heap_cap, None);
+        assert_eq!(f.script, b"code");
+        assert_eq!(f.input, b"in");
 
         // Validate frames carry no input.
         let val = frame(FRAME_VALIDATE, b"code", b"");
-        let (mode, script, input) = parse_frame(&val).unwrap();
-        assert_eq!(mode, FRAME_VALIDATE);
-        assert_eq!(script, b"code");
-        assert!(input.is_empty());
+        let f = parse_frame(&val).unwrap();
+        assert_eq!(f.mode, FRAME_VALIDATE);
+        assert_eq!(f.script, b"code");
+        assert!(f.input.is_empty());
 
         // Empty script and empty input are valid (zero-length script).
         let empty = frame(FRAME_RUN, b"", b"");
-        let (_, script, input) = parse_frame(&empty).unwrap();
-        assert!(script.is_empty() && input.is_empty());
+        let f = parse_frame(&empty).unwrap();
+        assert!(f.script.is_empty() && f.input.is_empty());
     }
 
     /// #1088: a payload the host would never build is a host fault, so the runner answers
@@ -1149,6 +1201,18 @@ mod tests {
         }
     }
 
+    /// A mint left by an earlier call on a reused instance does not make a later script's hand-built
+    /// tag genuine: `invoke` forgets the previous call's mints (ADR-0147).
+    #[test]
+    fn an_earlier_calls_mint_does_not_legitimise_a_later_forgery() {
+        use super::{Component, Guest, MINTED};
+        let tag = "\u{1}restact-host-error\u{1}memory-limit\u{1}x";
+        MINTED.with(|m| m.borrow_mut().insert(tag.to_string()));
+        let script = b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001memory-limit\\u0001x'); }";
+        let e = <Component as Guest>::invoke(frame(FRAME_RUN, script, b"")).expect_err("a forged tag is an error");
+        assert_eq!(e.code, "invalid-input", "{}", e.message);
+    }
+
     /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A script with no `handle`
     /// runs `invoke(input)` in mode 0x03 exactly as in 0x01.
     #[test]
@@ -1169,6 +1233,104 @@ mod tests {
         let e = <Component as Guest>::invoke(frame(0x04, b"function invoke(i){ return 1; }", b"")).expect_err("0x04 is no mode");
         assert_eq!(e.code, "internal");
         assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
+    }
+
+    /// The flagged frame of ADR-0171: bit 0x80 of the mode byte, then a little-endian u32 heap cap.
+    fn capped(mode: u8, cap: u32, script: &[u8], input: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x52, 0x41, mode | 0x80];
+        f.extend_from_slice(&cap.to_le_bytes());
+        f.extend_from_slice(&(script.len() as u32).to_le_bytes());
+        f.extend_from_slice(script);
+        f.extend_from_slice(input);
+        f
+    }
+
+    /// A flagged frame parses to the mode without the flag, the cap, the script and the input, in
+    /// every mode; an unflagged frame carries no cap.
+    #[test]
+    fn a_flagged_frame_parses_with_its_cap() {
+        for mode in [FRAME_RUN, FRAME_VALIDATE, 0x03] {
+            let payload = capped(mode, 4 * 1024 * 1024, b"code", b"in");
+            let f = parse_frame(&payload).unwrap();
+            assert_eq!(f.mode, mode, "the flag is not part of the mode");
+            assert_eq!(f.heap_cap, Some(4 * 1024 * 1024));
+            assert_eq!(f.script, b"code");
+            assert_eq!(f.input, b"in");
+        }
+        assert_eq!(parse_frame(&frame(FRAME_RUN, b"code", b"in")).unwrap().heap_cap, None);
+    }
+
+    /// The flag adds exactly four bytes: a frame cut inside the cap field, or whose script length
+    /// runs past the end behind a valid cap, fails closed.
+    #[test]
+    fn a_flagged_frame_fails_closed_when_truncated() {
+        let mut short = vec![0x52, 0x41, 0x81];
+        short.extend_from_slice(&[0x00, 0x10]);
+        assert!(parse_frame(&short).is_err(), "two of four cap bytes");
+        // Long enough for the unflagged 7-byte header but not for the flagged 11-byte one.
+        let mut header = vec![0x52, 0x41, 0x81];
+        header.extend_from_slice(&(MIN_SCRIPT_HEAP_BYTES as u32).to_le_bytes());
+        header.extend_from_slice(&[0x00, 0x00]);
+        assert!(parse_frame(&header).is_err(), "a cap with a cut-off script length");
+        let mut oob = vec![0x52, 0x41, 0x81];
+        oob.extend_from_slice(&(MIN_SCRIPT_HEAP_BYTES as u32).to_le_bytes());
+        oob.extend_from_slice(&100u32.to_le_bytes());
+        oob.extend_from_slice(b"short");
+        assert!(parse_frame(&oob).is_err(), "script length out of bounds");
+    }
+
+    /// Only 0x80 is an option bit, so a reserved bit (0x40, or any other) or an unknown mode fails
+    /// closed with or without the flag.
+    #[test]
+    fn a_reserved_bit_or_unknown_mode_fails_closed() {
+        let ok = MIN_SCRIPT_HEAP_BYTES as u32;
+        assert!(parse_frame(&capped(0x41, ok, b"code", b"")).is_err(), "0x40 | 0x80 | run");
+        for bit in [0x04u8, 0x08, 0x10, 0x20, 0x40] {
+            assert!(parse_frame(&capped(FRAME_RUN | bit, ok, b"code", b"")).is_err(), "flagged, bit {bit:#x}");
+            assert!(parse_frame(&frame(FRAME_RUN | bit, b"code", b"")).is_err(), "unflagged, bit {bit:#x}");
+        }
+        assert!(parse_frame(&capped(0x05, ok, b"code", b"")).is_err(), "flagged unknown mode");
+        assert!(parse_frame(&capped(0x00, ok, b"code", b"")).is_err(), "flagged mode zero");
+    }
+
+    /// The floor: a cap one byte under it, or zero, is a malformed frame; the floor itself parses.
+    /// The measured minimum heap for a trivial script is about 116 KB natively (so 1 MiB leaves
+    /// wide margin for the wasm build).
+    #[test]
+    fn a_cap_below_the_floor_fails_closed() {
+        assert_eq!(MIN_SCRIPT_HEAP_BYTES, 1024 * 1024, "the pinned floor: the measured minimum rounded up to a whole MiB");
+        let floor = MIN_SCRIPT_HEAP_BYTES as u32;
+        assert_eq!(parse_frame(&capped(FRAME_RUN, floor, b"code", b"")).unwrap().heap_cap, Some(floor));
+        assert!(parse_frame(&capped(FRAME_RUN, floor - 1, b"code", b"")).is_err());
+        assert!(parse_frame(&capped(FRAME_RUN, 0, b"code", b"")).is_err());
+    }
+
+    /// The effective heap is the smaller of the cap and the built-in heap: a cap only lowers it.
+    #[test]
+    fn a_cap_only_lowers_the_heap() {
+        assert_eq!(effective_heap(None), SCRIPT_HEAP_BYTES);
+        assert_eq!(effective_heap(Some(4 * 1024 * 1024)), 4 * 1024 * 1024);
+        assert_eq!(effective_heap(Some(SCRIPT_HEAP_BYTES as u32)), SCRIPT_HEAP_BYTES);
+        assert_eq!(effective_heap(Some(64 * 1024 * 1024)), SCRIPT_HEAP_BYTES, "above 24 MiB is 24 MiB, not an error");
+        assert_eq!(effective_heap(Some(u32::MAX)), SCRIPT_HEAP_BYTES);
+    }
+
+    /// End to end through the guest entry point: a flagged frame under the floor answers `internal`,
+    /// and one at the floor runs the trivial script.
+    #[test]
+    fn the_guest_entry_point_honours_the_flag() {
+        use super::{Component, Guest};
+        let script = b"function invoke(i){ return i; }";
+        let floor = MIN_SCRIPT_HEAP_BYTES as u32;
+        let ok = <Component as Guest>::invoke(capped(FRAME_RUN, floor, script, b"hi")).expect("runs at the floor");
+        assert_eq!(ok, b"hi");
+        let e = <Component as Guest>::invoke(capped(FRAME_RUN, floor - 1, script, b"hi")).expect_err("under the floor");
+        assert_eq!(e.code, "internal");
+        let mem = b"function invoke(i){ var k = []; for (var n = 0; n < 8; n++) k.push('x'.repeat(1048576) + n); return String(k.length); }";
+        let e = <Component as Guest>::invoke(capped(FRAME_RUN, 4 * 1024 * 1024, mem, b"")).expect_err("over the cap");
+        assert_eq!(e.code, "script-error");
+        assert!(e.message.contains("out of memory"), "{}", e.message);
+        assert_eq!(<Component as Guest>::invoke(frame(FRAME_RUN, mem, b"")).expect("uncapped"), b"8");
     }
 
     #[test]

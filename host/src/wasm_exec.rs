@@ -6981,6 +6981,9 @@ mod http_mcp_tests;
 mod js_tick_env_tests;
 
 #[cfg(test)]
+mod js_heap_cap_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 
