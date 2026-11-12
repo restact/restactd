@@ -300,6 +300,8 @@ pub(crate) struct AppState {
     pub(crate) principal_inflight: std::sync::Arc<crate::principal_inflight::PrincipalInflight>,
     /// The per-node byte budget for buffered request bodies (ADR-0165); `None` is off.
     pub(crate) body_budget: Option<std::sync::Arc<crate::body_budget::BodyBudget>>,
+    /// The per-node byte budget for response bodies held for slow readers (ADR-0169); `None` is off.
+    pub(crate) response_budget: Option<std::sync::Arc<crate::response_budget::ResponseBudget>>,
 }
 
 impl AppState {

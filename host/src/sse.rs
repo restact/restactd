@@ -364,22 +364,30 @@ pub(crate) fn sse_subscribe(
             .event("gap")
             .data(gap_data(if floor_withheld { u64::MAX } else { missed })))
     });
-    let replay_stream = tokio_stream::iter(
-        // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of
-        // an earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already
-        // made the read decision for every other event on this topic, and gating each retained event would
-        // multiply store reads by the ring size.
-        gap_frame
-            .into_iter()
-            .chain(
-                replay
-                    .into_iter()
-                    .skip(start)
-                    .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
-                    .filter_map(event_to_sse),
-            )
-            .collect::<Vec<_>>(),
-    );
+    // The ring's retained events are charged now, with room or not at all (ADR-0169 D6), and each event's
+    // share returns as it is formatted, one per poll, instead of the whole replay being formatted up front.
+    // The replay starts at the object's current incarnation (restact#983), so it holds no `onDelete` of an
+    // earlier owner: the `onDelete` re-gate below is defense in depth. The open check above already made the
+    // read decision for every other event on this topic, and gating each retained event would multiply
+    // store reads by the ring size.
+    let replay: Vec<crate::events::Event> =
+        replay.into_iter().skip(start).filter(|ev| ev.name != "onDelete" || sse_admits(ev)).collect();
+    let mut shares: Vec<Option<crate::response_budget::Charge>> = Vec::new();
+    if let Some(budget) = state.response_budget.as_ref().filter(|_| !replay.is_empty()) {
+        let total: usize = replay.iter().map(|ev| crate::events::event_bytes(ev).next_multiple_of(1024)).sum();
+        match budget.try_charge(total) {
+            Some(mut charge) => shares.extend(replay.iter().map(|ev| charge.take(crate::events::event_bytes(ev)))),
+            None => return crate::http_util::response_budget_full_problem(),
+        }
+    }
+    shares.resize_with(replay.len(), || None);
+    let replay_stream = tokio_stream::iter(gap_frame.into_iter().chain(replay.into_iter().zip(shares).filter_map(
+        |(ev, share)| {
+            let frame = event_to_sse(ev);
+            drop(share);
+            frame
+        },
+    )));
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
     // below already does), so a reader revoked after open stops receiving the topic's
     // events. Host topics have no backing object and were decided at open. A topic's own
@@ -494,6 +502,8 @@ pub(crate) fn sse_subscribe(
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response();
+    // Its replay is charged above and its live frames are bounded by the bus, so the layer passes it.
+    resp.extensions_mut().insert(crate::response_budget::SelfCharged);
     // The stream's content is principal-dependent (read-ACL gated above), so mark
     // it uncacheable-by-identity (spec §HTTP-semantics: `Cache-Control: private` +
     // `Vary: Authorization`) — an intermediary must never serve one subscriber's

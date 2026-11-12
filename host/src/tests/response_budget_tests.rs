@@ -59,7 +59,7 @@ fn sixteen_threads_never_see_more_than_the_cap_and_end_at_zero() {
                     x ^= x << 13;
                     x ^= x >> 7;
                     x ^= x << 17;
-                    if x % 3 == 0 && !held.is_empty() {
+                    if x.is_multiple_of(3) && !held.is_empty() {
                         held.swap_remove((x as usize >> 8) % held.len());
                     } else if let Some(c) = b.try_charge(1 + (x as usize >> 16) % (40 * KIB)) {
                         held.push(c);
@@ -302,7 +302,7 @@ fn every_streamed_body_site_in_production_code_is_classified() {
 fn the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib() {
     // wasm_exec::types::MAX_OBJECT_BYTES (1 MiB), which is private to that module.
     const MAX_OBJECT_BYTES: usize = 1024 * 1024;
-    assert!(DEFAULT_BYTES >= 256 * MAX_OBJECT_BYTES, "the default holds 256 maximum-size objects at once");
+    const { assert!(DEFAULT_BYTES >= 256 * MAX_OBJECT_BYTES, "the default holds 256 maximum-size objects at once") };
     assert_eq!(EXEMPT_BYTES, 65_536);
 }
 

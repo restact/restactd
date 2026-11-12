@@ -23,6 +23,7 @@ sources:
   - path: host/src/http_util.rs
   - path: host/src/principal_inflight.rs
   - path: host/src/body_budget.rs
+  - path: host/src/response_budget.rs
   - path: host/src/site.rs
   - path: docs/http-api.md
   - path: spec/decisions/0001-url-verb-convention.md
@@ -46,6 +47,7 @@ per-node byte budget as the bytes arrive (ADR-0165); the guards above it never r
 (`host/src/app_state.rs`):
 
 - `body_budget.rs` — the per-node byte budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`): a counting body charges each frame before the reader sees it, a bodiless request bypasses it, and a body that does not fit is refused `503` `unavailable` with `Retry-After: 1` before any handler acts. The charge is returned when the response head is produced; an async operation's continuation keeps it until the verb ends.
+- `response_budget.rs` — the per-node byte budget for response bodies held for clients that have not read them (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`): a router-wide layer outside `body_budget`'s charges a body over 64 KiB whole at the head, and each frame carries its share inside its own bytes, so the share returns when hyper drops the written buffer. A `GET` or `OPTIONS` that does not fit is refused `503` `unavailable`; any other method waits first in first out. `HEAD`, `304` and small bodies are never charged. The SSE replay is charged at subscribe and formatted lazily.
 - `principal_inflight.rs` — the per-principal cap on concurrent wasm invocations: a non-waiting slot taken before the global permit at each site that can run guest code and held until the wasm finishes; over the cap the request is refused with `429` `quota`.
 - `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
   operations, per-verb `produces` (the definition that ran, recorded on the request context; a stored idempotent result carries it) + nosniff/strict-CSP hardening on every output type (script-capable non-HTML as attachment).

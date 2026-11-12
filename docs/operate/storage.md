@@ -147,6 +147,7 @@ Details of process isolation:
 | `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the calls and fuel caps into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. Storage bytes and the object count are levels, not rates, and are never windowed. |
 | `RESTACT_MAX_INFLIGHT` | 256 | Concurrent HTTP requests. |
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES` | 268435456 (256 MiB) | Bytes of request bodies buffered at once on one node, not shared across nodes. A body that does not fit gets `503` with `Retry-After: 1` and is not acted on. At least 12582912; `off` or `0` removes it. |
+| `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` | 268435456 (256 MiB) | Bytes of response bodies over 64 KiB held at once on one node for clients that have not read them. A `GET` that does not fit gets `503` with `Retry-After: 1`; a write waits for room. At least 12582912; `off` or `0` removes it. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408` for a body still arriving, `504` otherwise). |
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |

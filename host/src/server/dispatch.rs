@@ -120,7 +120,12 @@ pub(crate) async fn handle_v1(
         .instrument(auth_span)
         .await;
     if is_head {
-        let (parts, _) = resp.into_parts();
+        use http_body::Body as _;
+        let (mut parts, body) = resp.into_parts();
+        // The length the GET would have had (RFC 9110 §9.3.2); axum would otherwise measure the emptied body.
+        if let (Some(n), false) = (body.size_hint().exact(), parts.headers.contains_key(axum::http::header::CONTENT_LENGTH)) {
+            parts.headers.insert(axum::http::header::CONTENT_LENGTH, n.into());
+        }
         Response::from_parts(parts, Body::empty())
     } else {
         resp

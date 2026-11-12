@@ -683,6 +683,19 @@ pub(crate) async fn serve(
             tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_BODY_BYTES is off; buffered request bodies are bounded only by RESTACT_MAX_INFLIGHT and RESTACT_REQUEST_TIMEOUT_MS, and by nothing when either is 0");
         }
     }
+    let response_budget = response_budget::from_env().map_err(boot_fatal)?;
+    match &response_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: {} bytes", b.cap_bytes());
+            if max_inflight == 0 || request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT=0 or RESTACT_REQUEST_TIMEOUT_MS=0 leaves the wait unbounded; an unsafe request whose response does not fit waits without a bound");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_RESPONSE_BYTES is off; response bodies held for slow readers are bounded only by RESTACT_MAX_CONNECTIONS times the largest response");
+        }
+    }
     // restact#1026: junk in either per-principal cap refuses boot.
     let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
     let state = Arc::new(AppState {
@@ -759,6 +772,7 @@ pub(crate) async fn serve(
         secrets_backend: secrets_backend.clone(),
         principal_inflight: Arc::new(principal_inflight),
         body_budget,
+        response_budget,
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -1061,4 +1075,13 @@ async fn shutdown_signal() {
         target: telemetry::facade::TARGET_LIFECYCLE,
         "shutdown signal received; draining in-flight requests"
     );
+}
+
+/// The seam the accept loop's per-socket send buffer will use.
+#[cfg(test)]
+pub(crate) fn apply_send_buffer(stream: &tokio::net::TcpStream, bytes: Option<usize>) -> std::io::Result<()> {
+    match bytes {
+        Some(n) => socket2::SockRef::from(stream).set_send_buffer_size(n),
+        None => Ok(()),
+    }
 }

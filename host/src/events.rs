@@ -329,7 +329,7 @@ const EVENT_OVERHEAD: usize = 64;
 
 /// What an event costs against a byte budget: its data, name and topic plus a fixed charge, measured
 /// without serialising. All of it is immutable once stored, so running totals stay exact.
-fn event_bytes(ev: &Event) -> usize {
+pub(crate) fn event_bytes(ev: &Event) -> usize {
     event_charge(&ev.topic, &ev.name, &ev.data)
 }
 
