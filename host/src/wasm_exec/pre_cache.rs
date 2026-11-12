@@ -7,7 +7,7 @@
 //! O(log n) per victim, since each key keeps its entries in a stamp-ordered map, the cache keeps one
 //! global stamp-ordered map, and the keys over their share sit in a set ordered by their oldest
 //! stamp; so one pick never scans. Recording a weak value at its cap scans the (at most 1,024)
-//! weak map, and only then.
+//! weak map without allocating, and only then; a hit hashes and copies no subject.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -53,17 +53,20 @@ pub(crate) struct Inserted<V> {
 }
 
 struct Entry<V> {
+    sha: Arc<str>,
     value: Arc<V>,
     charge: u64,
-    key: Key,
+    /// Interned: a hit touches the key by `id`, never by hashing or copying a subject.
+    key: Arc<Key>,
+    id: u64,
     stamp: u64,
 }
 
-#[derive(Default)]
 struct KeyState {
+    key: Arc<Key>,
     bytes: u64,
     /// stamp -> sha, oldest first.
-    lru: BTreeMap<u64, String>,
+    lru: BTreeMap<u64, Arc<str>>,
     /// The stamp this key is filed under in `PreCache::over`, while it is over its share.
     over: Option<u64>,
 }
@@ -84,12 +87,14 @@ pub(crate) struct PreCache<V> {
     bound: u64,
     auth: bool,
     clock: u64,
-    entries: HashMap<String, Entry<V>>,
-    keys: HashMap<Key, KeyState>,
+    entries: HashMap<Arc<str>, Entry<V>>,
+    key_ids: HashMap<Arc<Key>, u64>,
+    next_key_id: u64,
+    keys: HashMap<u64, KeyState>,
     /// stamp -> sha over every unpinned entry (step 3 of the order).
-    global: BTreeMap<u64, String>,
-    /// oldest stamp -> key, for each key holding more than its share (step 2).
-    over: BTreeMap<u64, Key>,
+    global: BTreeMap<u64, Arc<str>>,
+    /// oldest stamp -> key id, for each key holding more than its share (step 2).
+    over: BTreeMap<u64, u64>,
     retained: u64,
     pinned: HashMap<String, Pinned<V>>,
     pinned_bytes: u64,
@@ -99,6 +104,15 @@ pub(crate) struct PreCache<V> {
     weak_seq: u64,
     saturated: bool,
     warnings: u32,
+}
+
+/// The key's class for logs: never the subject.
+fn key_class(key: &Key) -> &'static str {
+    match key {
+        Key::Principal(_) => "principal",
+        Key::Anonymous => "anonymous",
+        Key::Host => "host",
+    }
 }
 
 fn share_of(bound: u64, auth: bool, key: &Key) -> u64 {
@@ -117,6 +131,8 @@ impl<V> PreCache<V> {
             auth,
             clock: 0,
             entries: HashMap::new(),
+            key_ids: HashMap::new(),
+            next_key_id: 0,
             keys: HashMap::new(),
             global: BTreeMap::new(),
             over: BTreeMap::new(),
@@ -166,26 +182,27 @@ impl<V> PreCache<V> {
         let old = e.stamp;
         self.clock += 1;
         e.stamp = self.clock;
-        let (new, value, key) = (e.stamp, e.value.clone(), e.key.clone());
+        let (new, value, id, name) = (e.stamp, e.value.clone(), e.id, e.sha.clone());
         self.global.remove(&old);
-        self.global.insert(new, sha.to_string());
-        if let Some(ks) = self.keys.get_mut(&key) {
+        self.global.insert(new, name.clone());
+        if let Some(ks) = self.keys.get_mut(&id) {
             ks.lru.remove(&old);
-            ks.lru.insert(new, sha.to_string());
+            ks.lru.insert(new, name);
         }
-        self.refresh_over(&key);
+        self.refresh_over(id);
         Some(value)
     }
     /// Insert an unpinned entry charged `charge` bytes to `key`, evicting by the fair-share order.
     /// A sha that is already pinned is left unchanged. A sha that is already an entry is a hit.
     pub fn insert(&mut self, sha: &str, value: Arc<V>, charge: u64, key: &Key) -> Inserted<V> {
         let mut out = Inserted { value, kept: true, evicted: Vec::new(), released: Vec::new() };
+        // The caller's copy is handed back, not dropped here: its drop can be a module teardown.
         if let Some(p) = self.pinned.get(sha) {
-            out.value = p.value.clone();
+            out.released.push(std::mem::replace(&mut out.value, p.value.clone()));
             return out;
         }
         if let Some(v) = self.get(sha) {
-            out.value = v;
+            out.released.push(std::mem::replace(&mut out.value, v));
             return out;
         }
         if let Some(rec) = self.weak.remove(sha) {
@@ -198,8 +215,9 @@ impl<V> PreCache<V> {
         while self.retained + charge > self.bound {
             let Some(victim) = self.pick(key) else { break };
             if let Some(e) = self.remove_entry(&victim) {
+                tracing::debug!(sha = %victim, charge = e.charge, key = key_class(&e.key), "loaded-component cache eviction");
                 self.let_go(&victim, e.value, e.charge, &mut out.released);
-                out.evicted.push(victim);
+                out.evicted.push(victim.to_string());
             }
         }
         self.ghosts.remove(sha);
@@ -208,13 +226,19 @@ impl<V> PreCache<V> {
     }
 
     /// Pin `sha` for `lang`: never evicted, dropped or charged, keyless, survives `reset`.
-    pub fn pin(&mut self, sha: &str, value: Arc<V>, charge: u64, lang: &str) {
+    /// What it lets go (a repeat pin's value, an unpinned entry it replaces) comes back to be dropped
+    /// after the caller's lock.
+    pub fn pin(&mut self, sha: &str, value: Arc<V>, charge: u64, lang: &str) -> Vec<Arc<V>> {
+        let mut released = Vec::new();
         if let Some(p) = self.pinned.get_mut(sha) {
             p.langs.insert(lang.to_string());
-            return;
+            released.push(value);
+            return released;
         }
         // A host-only call on a sha that was loaded as an ordinary entry: it moves out of the bound.
-        self.remove_entry(sha);
+        if let Some(e) = self.remove_entry(sha) {
+            released.push(e.value);
+        }
         self.ghosts.remove(sha);
         if let Some(rec) = self.weak.remove(sha) {
             self.weak_order.remove(&rec.seq);
@@ -222,6 +246,7 @@ impl<V> PreCache<V> {
         self.pinned_bytes += charge;
         let langs = HashSet::from([lang.to_string()]);
         self.pinned.insert(sha.to_string(), Pinned { value, charge, langs });
+        released
     }
     /// Remove `lang` from `sha`'s pin. When no language is left the entry is dropped and left as a ghost.
     pub fn unpin(&mut self, sha: &str, lang: &str) -> Vec<Arc<V>> {
@@ -250,6 +275,7 @@ impl<V> PreCache<V> {
     pub fn reset(&mut self) -> Vec<Arc<V>> {
         let released = self.entries.drain().map(|(_, e)| e.value).collect();
         self.keys.clear();
+        self.key_ids.clear();
         self.global.clear();
         self.over.clear();
         self.retained = 0;
@@ -267,7 +293,7 @@ impl<V> PreCache<V> {
         self.pinned.contains_key(sha)
     }
     pub fn key_of(&self, sha: &str) -> Option<Key> {
-        self.entries.get(sha).map(|e| e.key.clone())
+        self.entries.get(sha).map(|e| (*e.key).clone())
     }
     pub fn is_ghost(&self, sha: &str) -> bool {
         self.ghosts.contains(sha)
@@ -280,7 +306,7 @@ impl<V> PreCache<V> {
         self.pinned_bytes
     }
     pub fn key_bytes(&self, key: &Key) -> u64 {
-        self.keys.get(key).map_or(0, |k| k.bytes)
+        self.key_ids.get(key).and_then(|id| self.keys.get(id)).map_or(0, |k| k.bytes)
     }
     /// Unpinned entries.
     pub fn entry_count(&self) -> usize {
@@ -303,16 +329,17 @@ impl<V> PreCache<V> {
 
     /// The next victim for an insert by `key`: its own oldest while it holds at least its share,
     /// else the oldest of a key over its share, else the oldest of all.
-    fn pick(&self, key: &Key) -> Option<String> {
-        if let Some(ks) = self.keys.get(key) {
+    fn pick(&self, key: &Key) -> Option<Arc<str>> {
+        let own = self.key_ids.get(key).and_then(|id| self.keys.get(id));
+        if let Some(ks) = own {
             if ks.bytes >= self.share(key) {
                 if let Some((_, sha)) = ks.lru.iter().next() {
                     return Some(sha.clone());
                 }
             }
         }
-        if let Some((_, k)) = self.over.iter().next() {
-            if let Some((_, sha)) = self.keys.get(k).and_then(|ks| ks.lru.iter().next()) {
+        if let Some((_, id)) = self.over.iter().next() {
+            if let Some((_, sha)) = self.keys.get(id).and_then(|ks| ks.lru.iter().next()) {
                 return Some(sha.clone());
             }
         }
@@ -322,41 +349,54 @@ impl<V> PreCache<V> {
     fn add_entry(&mut self, sha: &str, value: Arc<V>, charge: u64, key: &Key) {
         self.clock += 1;
         let stamp = self.clock;
-        let ks = self.keys.entry(key.clone()).or_default();
+        let id = match self.key_ids.get(key) {
+            Some(id) => *id,
+            None => {
+                self.next_key_id += 1;
+                let (id, k) = (self.next_key_id, Arc::new(key.clone()));
+                self.key_ids.insert(k.clone(), id);
+                self.keys.insert(id, KeyState { key: k, bytes: 0, lru: BTreeMap::new(), over: None });
+                id
+            }
+        };
+        let name: Arc<str> = Arc::from(sha);
+        let Some(ks) = self.keys.get_mut(&id) else { return };
         ks.bytes += charge;
-        ks.lru.insert(stamp, sha.to_string());
-        self.global.insert(stamp, sha.to_string());
+        ks.lru.insert(stamp, name.clone());
+        let k = ks.key.clone();
+        self.global.insert(stamp, name.clone());
         self.retained += charge;
-        self.entries.insert(sha.to_string(), Entry { value, charge, key: key.clone(), stamp });
-        self.refresh_over(key);
+        self.entries.insert(name.clone(), Entry { sha: name, value, charge, key: k, id, stamp });
+        self.refresh_over(id);
     }
 
     fn remove_entry(&mut self, sha: &str) -> Option<Entry<V>> {
         let e = self.entries.remove(sha)?;
         self.global.remove(&e.stamp);
         self.retained -= e.charge;
-        if let Some(ks) = self.keys.get_mut(&e.key) {
+        if let Some(ks) = self.keys.get_mut(&e.id) {
             ks.lru.remove(&e.stamp);
             ks.bytes -= e.charge;
         }
-        self.refresh_over(&e.key);
-        if self.keys.get(&e.key).is_some_and(|ks| ks.lru.is_empty()) {
-            self.keys.remove(&e.key);
+        self.refresh_over(e.id);
+        if self.keys.get(&e.id).is_some_and(|ks| ks.lru.is_empty()) {
+            self.keys.remove(&e.id);
+            self.key_ids.remove(&*e.key);
         }
         Some(e)
     }
 
-    /// Re-file `key` in `over` under its oldest stamp when it holds more than its share.
-    fn refresh_over(&mut self, key: &Key) {
-        let share = share_of(self.bound, self.auth, key);
-        let Some(ks) = self.keys.get_mut(key) else { return };
+    /// Re-file a key in `over` under its oldest stamp when it holds more than its share.
+    fn refresh_over(&mut self, id: u64) {
+        let Some(ks) = self.keys.get_mut(&id) else { return };
+        let share = share_of(self.bound, self.auth, &ks.key);
         if let Some(o) = ks.over.take() {
             self.over.remove(&o);
         }
         if ks.bytes > share {
             if let Some((&s, _)) = ks.lru.iter().next() {
                 ks.over = Some(s);
-                self.over.insert(s, key.clone());
+                self.over.insert(s, id);
             }
         }
     }
@@ -384,13 +424,14 @@ impl<V> PreCache<V> {
             self.weak_order.remove(&old.seq);
         }
         if self.weak.len() >= WEAK_CAP {
-            let dead: Vec<String> =
-                self.weak.iter().filter(|(_, r)| r.weak.strong_count() == 0).map(|(s, _)| s.clone()).collect();
-            for s in dead {
-                if let Some(r) = self.weak.remove(&s) {
-                    self.weak_order.remove(&r.seq);
+            let order = &mut self.weak_order;
+            self.weak.retain(|_, r| {
+                let live = r.weak.strong_count() > 0;
+                if !live {
+                    order.remove(&r.seq);
                 }
-            }
+                live
+            });
             if self.weak.len() >= WEAK_CAP {
                 if let Some((_, oldest)) = self.weak_order.pop_first() {
                     self.weak.remove(&oldest);
@@ -400,5 +441,13 @@ impl<V> PreCache<V> {
         self.weak_seq += 1;
         self.weak_order.insert(self.weak_seq, sha.to_string());
         self.weak.insert(sha.to_string(), WeakRec { weak, charge, seq: self.weak_seq });
+    }
+}
+
+#[cfg(test)]
+impl<V> PreCache<V> {
+    /// How many owners the entry's interned key has, so a test can see that a hit copies none.
+    pub fn key_refs(&self, sha: &str) -> Option<usize> {
+        self.entries.get(sha).map(|e| Arc::strong_count(&e.key))
     }
 }

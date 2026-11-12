@@ -710,3 +710,69 @@ fn u9_an_entry_exactly_the_size_of_the_bound_is_kept_and_takes_everything_else()
     assert_eq!(r.evicted, names(3, "s"));
     assert_eq!(c.retained_bytes(), 1000);
 }
+
+// ---------- values handed back, keys shared ----------
+
+#[test]
+fn an_insert_over_a_cached_or_pinned_sha_hands_the_callers_value_back_unreleased_inside() {
+    let mut c = auth_cache();
+    let cached = v(1);
+    c.insert("x", cached.clone(), 100, &p("alice"));
+    let mine = v(2);
+    let r = c.insert("x", mine.clone(), 100, &p("bob"));
+    assert!(Arc::ptr_eq(&r.value, &cached));
+    assert!(r.released.iter().any(|a| Arc::ptr_eq(a, &mine)), "a hit hands the caller's copy back");
+    c.pin("runner", v(3), 300, "text/javascript");
+    let mine = v(4);
+    let r = c.insert("runner", mine.clone(), 300, &p("bob"));
+    assert!(r.released.iter().any(|a| Arc::ptr_eq(a, &mine)), "a pinned sha hands it back too");
+}
+
+#[test]
+fn a_pin_over_an_existing_sha_hands_back_what_it_lets_go() {
+    let mut c = auth_cache();
+    let first = v(1);
+    c.pin("runner", first.clone(), 300, "text/javascript");
+    let again = v(2);
+    let released = c.pin("runner", again.clone(), 300, "text/x-python");
+    assert!(released.iter().any(|a| Arc::ptr_eq(a, &again)));
+    let entry = v(3);
+    c.insert("e", entry.clone(), 100, &p("alice"));
+    let released = c.pin("e", v(4), 100, "text/javascript");
+    assert!(released.iter().any(|a| Arc::ptr_eq(a, &entry)), "the replaced entry comes back");
+    assert_eq!(c.retained_bytes(), 0);
+}
+
+#[test]
+fn a_hit_shares_the_interned_key_and_copies_none() {
+    let mut c = auth_cache();
+    let long = p(&"s".repeat(300 * 1024));
+    ins(&mut c, "a", 100, &long);
+    ins(&mut c, "b", 100, &long);
+    let before = c.key_refs("a").unwrap();
+    assert_eq!(before, c.key_refs("b").unwrap(), "entries of one key share one allocation");
+    for _ in 0..10 {
+        assert!(c.get("a").is_some());
+        assert!(matches!(c.classify("b", &p("other")), Classified::Hit(_)));
+    }
+    assert_eq!(c.key_refs("a").unwrap(), before);
+}
+
+#[test]
+fn a_pinned_sha_classifies_as_a_hit() {
+    let mut c = auth_cache();
+    c.pin("runner", v(1), 300, "text/javascript");
+    assert!(matches!(c.classify("runner", &p("alice")), Classified::Hit(_)));
+}
+
+#[test]
+fn step_one_is_rechecked_before_each_victim() {
+    let mut c = auth_cache();
+    let (a, b) = (p("alice"), p("bob"));
+    fill(&mut c, "b", 7, 100, &b);
+    fill(&mut c, "a", 3, 100, &a);
+    // Alice holds 300 (over her 250): her first victim is her own; at 200 she is within it, so the
+    // rest come from bob, who holds 700.
+    let r = ins(&mut c, "big", 300, &a);
+    assert_eq!(r.evicted, vec!["a0".to_string(), "b0".to_string(), "b1".to_string()]);
+}
