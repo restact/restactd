@@ -183,3 +183,73 @@ fn release_with_a_genuinely_absent_row_is_ok_and_returns_the_reservation() {
     release(f.exec.ctx(), &f.budget, &r, WALL, 2_000, FOLD_AFTER).expect("an absent row is not an error");
     assert_eq!(reserved_micros(&f), "0", "the reservation was released");
 }
+
+// ---- the other read sites ----
+
+/// `resolve_budget` reads `state` several times (owner, own policy, the config read). Each read's
+/// fault is a 503 or, for the policy lookup that has no error channel, a fail-closed
+/// `budget-ungoverned`; never `budget-unconfigured`, and at least the owner read and the config
+/// read must come back `unavailable`.
+#[test]
+fn resolve_budget_under_a_one_shot_state_read_fault_is_unavailable_never_unconfigured() {
+    let f = fixture();
+    let mut unavailable = 0;
+    for n in 1..=6 {
+        f.store.heal();
+        let before = f.store.injected();
+        f.store.fail_get_attrs_nth(STATE, n);
+        let res = resolve_budget(f.exec.ctx(), Some("ws/b"), "alice");
+        if f.store.injected() > before {
+            let e = res.expect_err("a fault must refuse");
+            match &e {
+                InvokeError::Unavailable(_) => unavailable += 1,
+                InvokeError::Refused { code, .. } if code == "unavailable" => unavailable += 1,
+                InvokeError::Refused { code, .. } if code == "budget-ungoverned" => {}
+                other => panic!("read {n}: {other:?}"),
+            }
+        }
+    }
+    assert!(unavailable >= 2, "expected the owner read and the config read to answer unavailable, got {unavailable}");
+}
+
+/// The fold's row consultation: a fault must refuse the reserve, not bill the estimate over a
+/// row that may already be settled.
+#[test]
+fn reserve_folding_an_expired_entry_under_a_row_read_fault_is_unavailable() {
+    let f = fixture();
+    reserved(&f);
+    f.store.fail_get_attrs(ROW1);
+    let later = 1_000 + FOLD_AFTER + 1;
+    let e = reserve(f.exec.ctx(), &f.budget, req(), WALL, later, FOLD_AFTER).expect_err("a fault must refuse");
+    assert!(f.store.injected() >= 1, "the fault never fired");
+    assert_eq!(code(&e), "unavailable", "got {e:?}");
+    f.store.heal();
+    assert_eq!(reserved_micros(&f), "500", "the entry was not folded");
+}
+
+/// `reconcile`'s upfront row check is its own read: faulting only that one refuses before totals
+/// are touched.
+#[test]
+fn reconcile_under_a_one_shot_upfront_row_read_fault_is_unavailable() {
+    let f = fixture();
+    let r = reserved(&f);
+    f.store.fail_get_attrs_nth(ROW1, 1);
+    let e = reconcile(f.exec.ctx(), &f.budget, r, ReconcileOutcome::Tier1, WALL, 2_000, FOLD_AFTER)
+        .expect_err("the upfront check must refuse");
+    assert!(f.store.injected() >= 1, "the fault never fired");
+    assert_eq!(code(&e), "unavailable", "got {e:?}");
+    assert_eq!(reserved_micros(&f), "500", "totals were not touched");
+}
+
+/// Best-effort by design: the stamp pass skips an unreadable row (it stays non-terminal and the
+/// later reconcile writes its real figure), so a fault there does not fail the reserve.
+#[test]
+fn the_folded_row_stamp_is_best_effort_under_a_row_read_fault() {
+    let f = fixture();
+    reserved(&f);
+    // Read 1 is the fold's row consultation; read 2 is the stamp.
+    f.store.fail_get_attrs_nth(ROW1, 2);
+    let later = 1_000 + FOLD_AFTER + 1;
+    reserve(f.exec.ctx(), &f.budget, req(), WALL, later, FOLD_AFTER).expect("a stamp fault does not fail the reserve");
+    assert!(f.store.injected() >= 1, "the fault never fired");
+}

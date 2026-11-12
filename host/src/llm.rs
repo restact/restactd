@@ -475,7 +475,7 @@ fn dispatch(
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
-    let record = ctx.read_object(&req.connector, principal).ok_or_else(|| {
+    let record = ctx.read_object_checked(&req.connector, principal).map_err(budget_err)?.ok_or_else(|| {
         EgressError::new(
             egress::EGRESS_DENIED,
             format!(
@@ -650,7 +650,8 @@ fn dispatch(
         let values = match egress::resolve_secret_refs(
             ctx.secrets_mount_pattern(),
             ctx.secrets_backend(),
-            |path, princ| ctx.read_object(path, princ),
+            // A secret read fault refuses the splice (fail closed), reported as the same denial as absent.
+            |path, princ| ctx.read_object_checked(path, princ).ok().flatten(),
             &req.connector,
             std::slice::from_ref(&parsed.secret_ref),
             principal,
@@ -1695,6 +1696,31 @@ mod tests {
         assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
         assert!(err.detail.contains("could not be read"), "{}", err.detail);
         assert!(listener.requests().is_empty(), "nothing was sent");
+    }
+
+    /// A store fault on any early read of the connector record is `unavailable`, never the
+    /// "no connector readable" denial that an absent record gets.
+    #[test]
+    fn a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied() {
+        use crate::tests::fault_store_tests::FaultStore;
+        let mut unavailable = 0;
+        for n in 1..=3 {
+            let listener = Listener::start(ok_reply(r#"{}"#));
+            let store = FaultStore::new(Arc::new(MemStore::new()));
+            let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);
+            store.fail_get_attrs_nth(CONN, n);
+            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
+            if store.injected() >= 1 {
+                // The own-policy lookup has no error channel and fails closed as ungoverned.
+                if err.code == "unavailable" {
+                    assert_eq!(err.status(), 503u16, "read {n}: {}", err.detail);
+                    unavailable += 1;
+                } else {
+                    assert_eq!(err.code, "egress-connector-ungoverned", "read {n}: {}", err.detail);
+                }
+            }
+        }
+        assert!(unavailable >= 2, "the record read and the owner read must both answer unavailable, got {unavailable}");
     }
 
     // ---- (1) the happy path: credential spliced, appears nowhere ----------
