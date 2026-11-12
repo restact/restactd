@@ -252,7 +252,7 @@ pub(crate) fn connect_with_bounds(url: &str, bounds: EventLogBounds) -> io::Resu
 }
 
 /// [`connect`] with environment variables set around the connect, restored after it, all under the
-/// environment lock: for tests that check how the connect treats a variable.
+/// environment lock: for tests that set a variable the connect reads.
 pub(crate) fn connect_with_env(url: &str, vars: &[(&str, &str)]) -> io::Result<PgBackends> {
     let budget = backend_budget();
     let env = allow_plaintext();
