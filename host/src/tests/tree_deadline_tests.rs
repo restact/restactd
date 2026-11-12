@@ -18,7 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A verb: sleep `pre_ms`, then (if `child`) compose it and return its result as is.
-fn chain_component(pre_ms: u64, child: Option<&str>) -> Vec<u8> {
+///
+/// The `pre_ms` sleep is repeated `repeat` times as straight-line code (no loop, so no epoch check
+/// between the waits).
+fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>) -> Vec<u8> {
     let compose_import = if child.is_some() {
         r#"(import "rest-act:plugin/compose@0.1.0" (instance $comp
     (type $e (record (field "code" string) (field "message" string)))
@@ -37,7 +40,7 @@ fn chain_component(pre_ms: u64, child: Option<&str>) -> Vec<u8> {
         ),
         None => Default::default(),
     };
-    let sleep = if pre_ms > 0 { format!("i64.const {} call $sub call $block", pre_ms * 1_000_000) } else { String::new() };
+    let sleep = if pre_ms > 0 { format!("i64.const {} call $sub call $block ", pre_ms * 1_000_000).repeat(repeat) } else { String::new() };
     let src = format!(
         r#"(component
   (import "wasi:io/poll@0.2.0" (instance $poll
@@ -106,6 +109,11 @@ fn is_timeout(r: &Result<Vec<u8>, InvokeError>) -> bool {
 type Outcome = (&'static str, Result<Vec<u8>, InvokeError>, Duration);
 
 fn run_tree(what: &'static str, frames: Vec<Frame>) -> Vec<Outcome> {
+    run_tree_n(what, frames, 1)
+}
+
+/// `repeat`: how many times each frame with a pre-sleep repeats it.
+fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outcome> {
     let Some(bin) = crate::tests::delegation_stamp_tests::host_binary() else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
         return Vec::new();
@@ -122,7 +130,7 @@ fn run_tree(what: &'static str, frames: Vec<Frame>) -> Vec<Outcome> {
         let mut res = Vec::new();
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
             for (route, wall, pre, child) in frames.iter().rev() {
-                exec.deploy(route, &chain_component(*pre, *child), opts(*wall, *child)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
+                exec.deploy(route, &chain_component(*pre, repeat, *child), opts(*wall, *child)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
             }
             let t = Instant::now();
             let r = exec.invoke(frames[0].0, Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
@@ -189,5 +197,50 @@ fn a_frame_starting_after_the_tree_deadline_does_not_run() {
     for (name, r, took) in out {
         assert!(is_timeout(&r), "{name}: want a timeout, got {r:?} after {took:?}");
         assert!(took < MARGIN, "{name}: the late child ran ({took:?}; it sleeps 8 s)");
+    }
+}
+
+// A frame's own wall deadline holds when its last host call returns Ok after the deadline and the
+// guest returns at once, so no epoch check follows. The "drip" frame makes 80 straight-line 5 ms
+// monotonic-clock waits (400 ms, no loop and no call into guest code). Each wait is shorter than the
+// slack the clock clamp allows past the deadline, so none is cut and the frame never learns it is late;
+// only the host's own check on return can end it. (A compose.invoke result is lowered through the
+// guest's `realloc`, which is an epoch check, so compose cannot carry this case.)
+
+/// Ok 200 ms past the wall must end a timeout.
+#[test]
+fn a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout() {
+    for (name, r, took) in run_tree_n("drip root", vec![("wl:d", 200, 5, None)], 80) {
+        assert!(took >= Duration::from_millis(350), "{name}: the drip did not run its 400 ms ({took:?}); the cell proves nothing");
+        assert!(is_timeout(&r), "{name}: a frame that returned Ok past its wall must end a timeout, got {r:?} after {took:?}");
+    }
+}
+
+/// The same frame as a composed child under a root whose own wall is far off: the child's own wall
+/// is what ends it, and the request ends a timeout.
+#[test]
+fn a_composed_frame_returning_ok_after_its_own_wall_is_a_timeout() {
+    let tree = vec![("wl:r", 20_000, 0, Some("wl:d")), ("wl:d", 200, 5, None)];
+    for (name, r, took) in run_tree_n("drip child", tree, 80) {
+        assert!(took >= Duration::from_millis(350), "{name}: the drip did not run ({took:?})");
+        assert!(is_timeout(&r), "{name}: want a timeout, got {r:?} after {took:?}");
+    }
+}
+
+/// Control: the same drip inside a wall that holds answers Ok.
+#[test]
+fn a_frame_returning_ok_inside_its_wall_after_the_same_host_calls_answers_ok() {
+    for (name, r, took) in run_tree_n("drip in time", vec![("wl:d", 5_000, 5, None)], 80) {
+        assert!(r.is_ok(), "{name}: a frame inside its wall must answer Ok, got {r:?} after {took:?}");
+        assert!(took >= Duration::from_millis(350), "{name}: the drip did not run ({took:?})");
+    }
+}
+
+/// Control: a composed child inside its wall under a root inside its own answers Ok.
+#[test]
+fn a_composed_frame_returning_ok_inside_every_wall_answers_ok() {
+    let tree = vec![("wl:r", 20_000, 0, Some("wl:d")), ("wl:d", 5_000, 5, None)];
+    for (name, r, took) in run_tree_n("drip child in time", tree, 80) {
+        assert!(r.is_ok(), "{name}: want Ok, got {r:?} after {took:?}");
     }
 }
