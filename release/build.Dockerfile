@@ -32,6 +32,8 @@ COPY examples/js-runner ./examples/js-runner
 COPY examples/py-runner ./examples/py-runner
 # The C compile of QuickJS must not embed the build root, so these bytes match a local scripts/build-js-runner.sh build.
 ENV CFLAGS_wasm32_wasip2="-ffile-prefix-map=/src=."
+# The image's CARGO_HOME, mapped to the same value scripts/build-js-runner.sh uses, so panic paths match a local build.
+ENV RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo"
 RUN cd examples/js-runner && cargo component build --locked --release --target wasm32-wasip2
 RUN cd examples/py-runner && cargo component build --locked --release --target wasm32-wasip2
 RUN mkdir /out \
