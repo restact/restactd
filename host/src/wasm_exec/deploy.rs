@@ -1111,6 +1111,8 @@ impl WasmtimeExecutor {
         wasm: &[u8],
     ) -> std::result::Result<String, DeployError> {
         let sha256 = sha256_hex(wasm);
+        // Pinned before any compile, so the bound never evicts what this call writes (ADR-0172 D5).
+        self.ctx.pin_runner(&sha256);
         // Re-registration of a runner this executor already compiled (the post-`reset`
         // bootstrap, restact#381): the content hash fixes the bytes, so its import list and
         // warm pre-instantiation are still valid and the multi-second load is skipped.

@@ -2862,7 +2862,7 @@ mod needs_wiring {
             let wire = exec.compile_cache_bound_for_worker().expect("a cache");
             assert_eq!(wire.1, vec![sha_hex(&r1)], "the parent hands over its pinned runner");
             let worker = worker_of(&cfg, &engine, wire);
-            load(&worker, &engine, &r1);
+            crate::compile_cache::load_component(Some(&worker), &engine, &r1).expect("a bound never fails the call");
             assert!(entry.is_file(), "a runner's entry is rewritten when it is missing, whatever the cap");
         }
 
@@ -3030,8 +3030,8 @@ mod needs_wiring {
         // A worker built read-only over a directory past its cap writes, refreshes and deletes nothing.
         let planted: Vec<PathBuf> = (1..=4u8).map(|n| plant(&dir, n, e, 100 * u64::from(n))).collect();
         let worker = worker_of(&cfg, &engine, (2 * e, wire.1, true));
-        load(&worker, &engine, &verb(942));
-        load(&worker, &engine, &old);
+        crate::compile_cache::load_component(Some(&worker), &engine, &verb(942)).expect("a bound never fails the call");
+        crate::compile_cache::load_component(Some(&worker), &engine, &old).expect("a bound never fails the call");
         assert!(!present(&dir, &verb(942)), "nothing is written");
         assert_eq!(mtime(&path_of(&dir, &old)), old_time, "nothing is refreshed");
         assert!(planted.iter().all(|p| p.exists()) && present(&dir, &old), "nothing is deleted");

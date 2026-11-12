@@ -59,6 +59,9 @@ pub struct CompileCacheConfig {
     max_entry_bytes: u64,
     /// A worker process: bound skips are debug lines there, one process per request (ADR-0172 D8).
     worker: bool,
+    /// The parent's pinned runners and read-only flag, which a worker enforces as its own (ADR-0172 D5).
+    pins: Vec<String>,
+    read_only: bool,
 }
 
 impl std::fmt::Debug for CompileCacheConfig {
@@ -135,16 +138,31 @@ impl CompileCacheConfig {
             },
         };
         tracing::info!(target: TARGET_BOOT, "compile cache: {}", root.display());
-        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES, worker: false }))
+        Ok(Some(Self { root, key: Arc::new(key), max_bytes, max_entry_bytes: MAX_ENTRY_BYTES, worker: false, pins: Vec::new(), read_only: false }))
     }
 
-    /// The worker's side of the hand-off (D3): the root and key the parent already checked.
-    /// No disk work and no checks; `None` when the parent had no cache or the key is unusable.
-    pub fn from_parent(root: &str, key_b64: &str) -> Option<Self> {
+    /// The worker's side of the hand-off (D3): the root and key the parent already checked, and the
+    /// parent's cap, pinned runners and read-only flag (ADR-0172 D5). No disk work and no checks; `None`
+    /// when the parent had no cache or the key is unusable. An absent cap is the default.
+    pub fn from_parent_with(root: &str, key_b64: &str, max_bytes: Option<u64>, pins: &[String], read_only: bool) -> Option<Self> {
         use base64::Engine as _;
         let bytes = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?);
         let key = CacheKey::from_bytes(&bytes).ok()?;
-        Some(Self { root: PathBuf::from(root), key: Arc::new(key), max_bytes: DEFAULT_MAX_BYTES, max_entry_bytes: MAX_ENTRY_BYTES, worker: true })
+        Some(Self {
+            root: PathBuf::from(root),
+            key: Arc::new(key),
+            max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+            max_entry_bytes: MAX_ENTRY_BYTES,
+            worker: true,
+            pins: pins.to_vec(),
+            read_only,
+        })
+    }
+
+    /// [`Self::from_parent_with`] for a parent that handed over no bound.
+    #[cfg(test)]
+    pub fn from_parent(root: &str, key_b64: &str) -> Option<Self> {
+        Self::from_parent_with(root, key_b64, None, &[], false)
     }
 
     /// The cache root and key for a worker's stdin request.
@@ -163,8 +181,7 @@ impl CompileCacheConfig {
         self
     }
 
-    /// Test seam: a cap for a config built through `from_parent`, which has no cap to take from a
-    /// parent until the worker wire carries one (ADR-0172 D5).
+    /// Test seam: a cap for a config built through `from_parent`, which takes none from a parent.
     #[cfg(test)]
     pub fn with_max_bytes(mut self, n: u64) -> Self {
         self.max_bytes = n;
@@ -181,13 +198,14 @@ impl CompileCacheConfig {
         &self.key
     }
 
-    #[cfg(test)]
+    /// The size cap, which a worker's request carries.
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
     }
 
     /// The boot sweep (D6) with no pins: stale foreign directories, then a pass over the current one.
     /// Server process only, never a worker. Best effort.
+    #[cfg(test)]
     pub fn sweep(&self, current: &Fingerprint) {
         self.sweep_foreign(current);
         CompileCache::with_fp(self.clone(), *current).boot_pass_current();
@@ -435,7 +453,7 @@ impl CompileCache {
     }
 
     fn with_fp(cfg: CompileCacheConfig, fp: Fingerprint) -> Self {
-        Self {
+        let this = Self {
             fp,
             cfg,
             bound: bound::BoundState::new(),
@@ -446,13 +464,21 @@ impl CompileCache {
             warned: Mutex::new(HashSet::new()),
             #[cfg(test)]
             bound_seams: BoundSeams::default(),
+        };
+        for hex in &this.cfg.pins {
+            this.pin(hex);
         }
+        if this.cfg.read_only {
+            this.set_read_only();
+        }
+        this
     }
 
     pub fn config(&self) -> &CompileCacheConfig {
         &self.cfg
     }
 
+    #[cfg(test)]
     pub fn fingerprint(&self) -> &Fingerprint {
         &self.fp
     }
@@ -531,6 +557,24 @@ impl CompileCache {
             return true;
         }
         false
+    }
+}
+
+/// The hold on a cache's eviction, taken by the server before its bootstrap (ADR-0172 D5): the boot
+/// pass consumes it, and dropping it re-arms the cache.
+pub(crate) struct CacheHold {
+    cache: Arc<CompileCache>,
+    guard: bound::HoldGuard,
+}
+
+impl CacheHold {
+    pub(crate) fn new(cache: Arc<CompileCache>) -> Self {
+        let guard = cache.hold();
+        Self { cache, guard }
+    }
+
+    pub(crate) fn boot_pass(self) {
+        self.cache.boot_pass(self.guard);
     }
 }
 
@@ -617,7 +661,6 @@ fn lookup_entry(cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: 
 }
 
 /// A component compiled for a call whose entry is written later, outside any lock the caller holds.
-#[allow(dead_code)] // the executor's lazy load stores it
 pub struct PendingEntry {
     path: PathBuf,
     hex: String,
@@ -625,7 +668,6 @@ pub struct PendingEntry {
     seen: Seen,
 }
 
-#[allow(dead_code)] // the executor's lazy load stores it
 impl PendingEntry {
     /// Write the entry on a call path's wait budget (ADR-0172 D9).
     pub fn store(self, cache: &CompileCache) {
@@ -635,7 +677,6 @@ impl PendingEntry {
 
 /// [`load_component`] for a call: a miss compiles in this process and returns the entry unwritten, so the
 /// executor writes it after dropping its own locks (ADR-0172 B5).
-#[allow(dead_code)] // the executor's lazy load takes this path
 pub fn load_component_deferred(
     cache: Option<&CompileCache>,
     engine: &Engine,

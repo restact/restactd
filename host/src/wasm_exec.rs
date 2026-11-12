@@ -571,16 +571,43 @@ impl ExecCtx {
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
-            return Ok(p.clone());
+            let p = p.clone();
+            drop(cache);
+            self.note_cache_use(sha);
+            return Ok(p);
         }
         let bytes = self.load_blob(sha)?;
-        let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.into()))?;
-        let pre = Arc::new(
-            PluginObjectComposeEventLlmHttpHandlerPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
-        );
-        cache.insert(sha.to_string(), pre.clone());
-        Ok(pre)
+        let (component, pending) = crate::compile_cache::load_component_deferred(self.compile_cache.as_deref(), &self.engine, &bytes)
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let built = match self.linker.instantiate_pre(&component) {
+            Ok(ip) => PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
+                .map(Arc::new)
+                .map_err(|e| PreError::Other(InvokeError::Trap(e.to_string()))),
+            Err(e) => Err(PreError::Link(e.into())),
+        };
+        if let Ok(pre) = &built {
+            cache.insert(sha.to_string(), pre.clone());
+        }
+        // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
+        // never queues behind a cold load (ADR-0172 D9).
+        drop(cache);
+        if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            pending.store(disk);
+        }
+        built
+    }
+
+    /// Keep a script runner's disk entry whatever the bound evicts (ADR-0172 D5).
+    fn pin_runner(&self, sha: &str) {
+        if let Some(disk) = self.compile_cache.as_deref() {
+            disk.pin(sha);
+        }
+    }
+
+    /// A call served from memory is a use of its disk entry; a sha that is not a digest is none.
+    fn note_cache_use(&self, sha: &str) {
+        let (Some(disk), Some(digest)) = (self.compile_cache.as_deref(), digest_of_hex(sha)) else { return };
+        disk.note_use(&digest);
     }
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
@@ -593,6 +620,24 @@ impl ExecCtx {
     fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
         self.script_runners.lock_safe().get(media_type).cloned()
     }
+}
+
+/// A lowercase 64-hex sha as its 32 bytes.
+fn digest_of_hex(sha: &str) -> Option<[u8; 32]> {
+    let b = sha.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = nib(b[2 * i])? << 4 | nib(b[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 /// Why a component's pre-instantiation could not be built.

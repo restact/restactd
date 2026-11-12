@@ -7,7 +7,6 @@
 //!
 //! Every unlink, rename and timestamp change here is descriptor-relative and follows no link.
 //! Nothing is waited on while the bound lock is held: in-flight files' locks are only tried.
-#![allow(dead_code)] // the executor, the worker and the server call the hold, pin and recency entry points
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;

@@ -192,6 +192,8 @@ bb_variant() { # N -> a copy of the demo component with a distinct trailing cust
   python3 -c 'import sys;n=sys.argv[1].encode();name=b"bound";body=bytes([len(name)])+name+n;sys.stdout.buffer.write(bytes([0,len(body)])+body)' "$1-$MODE" >>"$f"
   echo "$f"
 }
+# The earlier sections leave their host up on this port.
+[ -n "$HOST" ] && bb_stop
 for MODE in inproc process; do
   BBCC="$BBBASE/$MODE/cc"; BBDATA="$BBBASE/$MODE/data"; BBLOG="$RUN_DIR/bound-$MODE.log"
   mkdir -p "$BBDATA"

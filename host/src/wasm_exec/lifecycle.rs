@@ -634,6 +634,11 @@ impl WasmtimeExecutor {
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
     /// verb was indexed (for the startup count).
     fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo) -> bool {
+        // A script verb runs on its record's runner, so that runner's entry is pinned even when the
+        // runner is withdrawn or another build is registered now (ADR-0172 D5).
+        if rec.source_sha256.is_some() {
+            self.ctx.pin_runner(&rec.sha256);
+        }
         // ADR-0100 D10: `rec.route` is the
         // DEPLOYER's own route (F-1 proved a `%0A`-bearing one deploys with
         // 201) -- escaped once for all three rehydration warnings below.
@@ -839,11 +844,37 @@ impl WasmtimeExecutor {
         self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
     }
 
-    /// The boot sweep (ADR-0119 D6). Called by the server process only, never a worker.
-    pub fn sweep_compile_cache(&self) {
+    /// What a worker enforces with the parent: the cap, the pinned runners and whether the parent's
+    /// lock probe failed (ADR-0172 D5).
+    pub(crate) fn compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)> {
+        self.ctx.compile_cache.as_ref().map(|c| (c.config().max_bytes(), c.pins(), c.read_only()))
+    }
+
+    /// A worker's wire deadline, so its bound waits stop before the parent's kill (ADR-0172 D2).
+    pub(crate) fn set_compile_cache_deadline(&self, unix_ms: u64) {
         if let Some(c) = &self.ctx.compile_cache {
-            c.config().sweep(c.fingerprint());
+            c.set_deadline(unix_ms);
         }
+    }
+
+    /// Turn eviction off and probe the bound lock, until the boot pass (ADR-0172 D5). The server takes
+    /// it before the bootstrap, which registers runners and seeds examples whose entries must not be
+    /// evicted by their own writes.
+    pub(crate) fn hold_compile_cache(&self) -> Option<crate::compile_cache::CacheHold> {
+        self.ctx.compile_cache.as_ref().map(|c| crate::compile_cache::CacheHold::new(c.clone()))
+    }
+
+    /// The boot pass (ADR-0172 D6), which consumes the hold. Server process only, never a worker.
+    #[cfg(test)]
+    pub(crate) fn boot_compile_cache_pass(&self, hold: Option<crate::compile_cache::CacheHold>) {
+        if let Some(h) = hold {
+            h.boot_pass();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_cache_handle(&self) -> Option<Arc<crate::compile_cache::CompileCache>> {
+        self.ctx.compile_cache.clone()
     }
 
     /// Compile uploaded bytes into a runnable component plus its import display

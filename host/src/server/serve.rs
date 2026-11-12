@@ -294,7 +294,7 @@ pub(crate) async fn serve(
         wasm_exec::policy_inheritance_from_env(),
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
-    wexec.sweep_compile_cache();
+    let compile_hold = wexec.hold_compile_cache();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
@@ -773,6 +773,11 @@ pub(crate) async fn serve(
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state, bootstrap::CompileTurn::Boot);
+    // The runners are registered and pinned: eviction turns on and the cache is brought under its cap
+    // (ADR-0172 D5, D6).
+    if let Some(hold) = compile_hold {
+        hold.boot_pass();
+    }
     // Boot's compiles are done: from here a child compiles on one thread.
     compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 
