@@ -433,6 +433,23 @@ async fn pg_reset_keeps_the_guard() {
     .await;
 }
 
+/// The store's operator wipe truncates data tables only: the guard's row and its answer survive it.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_the_store_wipe_leaves_the_guard_table_alone() {
+    with_scratch("pg_the_store_wipe_leaves_the_guard_table_alone", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        let g = node(&b, 60, 0);
+        let t = won(g.webhook_claim(&id(1), &owner(0), ret(&b)), "claim");
+        assert!(g.webhook_accept(&id(1), &t));
+        let store = crate::pg::store::PgStore::from_backend_with_object_cap(b.clone(), None);
+        crate::store::Store::wipe_all(&store).expect("wipe");
+        g.reset();
+        assert_eq!(row(&b, 1).map(|r| r.0), Some("accepted".to_string()), "the row is still there");
+        assert_eq!(g.webhook_claim(&id(1), &owner(0), ret(&b)), WebhookClaim::Accepted);
+    })
+    .await;
+}
+
 fn exec(b: &Arc<PgBackend>, stmt: &'static str) {
     let pool = b.pool();
     b.block(async move {

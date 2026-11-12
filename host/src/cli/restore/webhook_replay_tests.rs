@@ -80,3 +80,24 @@ fn restoring_a_snapshot_without_a_guard_file_restores_an_empty_guard() {
     restore_locked(&live, &snap, &snap).map_err(|_| "restore failed").unwrap();
     assert!(matches!(answer(&live, &clock, 1), WebhookClaim::Claimed(_)), "the live guard was replaced by the empty one");
 }
+
+/// An operator reset wipes the store, then the data directory is restored; the identity accepted
+/// before either is still refused, so a redeployed route with the same secret rejects the old delivery.
+#[test]
+fn an_accepted_identity_survives_an_operator_reset_and_a_restore() {
+    let t = tempfile::tempdir().unwrap();
+    let (live, snap) = (t.path().join("live"), t.path().join("snap"));
+    let clock = ManualClock::new();
+    store_root(&live);
+    {
+        let g = open_fs(&live, &clock, cfg(100, None));
+        accept(&g, 1);
+    }
+    copy_store_root(&live, &snap).unwrap();
+    let store = crate::store::FsStore::open(&live).unwrap();
+    crate::store::Store::wipe_all(&store).unwrap();
+    drop(store);
+    assert!(matches!(answer(&live, &clock, 1), WebhookClaim::Accepted), "the reset alone keeps the identity");
+    restore_locked(&live, &snap, &snap).map_err(|_| "restore failed").unwrap();
+    assert!(matches!(answer(&live, &clock, 1), WebhookClaim::Accepted), "the reset and the restore keep it");
+}
