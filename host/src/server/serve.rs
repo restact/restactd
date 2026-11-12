@@ -879,7 +879,7 @@ pub(crate) async fn serve(
     };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // applied outside the timeout so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
     let app = if request_timeout_ms > 0 {

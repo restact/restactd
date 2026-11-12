@@ -140,14 +140,17 @@ PY
   esac
 }
 
-# preflight <declared body bytes>: prints the response head of a CORS preflight that declares that many
-# body bytes (never sent), lower-cased.
+# preflight <declared body bytes> [Host]: prints the response head of a CORS preflight (or, with a forged
+# Host, a plain POST) that declares that many body bytes (never sent), lower-cased.
 preflight() {
-  python3 -I - "$PORT" "$1" <<'PY'
+  python3 -I - "$PORT" "$1" "${2:-localhost}" <<'PY'
 import socket, sys
-port, n = int(sys.argv[1]), int(sys.argv[2])
+port, n, host = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 s = socket.create_connection(("127.0.0.1", port)); s.settimeout(5)
-h = "OPTIONS /v1/x HTTP/1.1\r\nHost: localhost\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: PUT\r\n"
+if host == "localhost":
+    h = "OPTIONS /v1/x HTTP/1.1\r\nHost: localhost\r\nOrigin: http://a.example\r\nAccess-Control-Request-Method: PUT\r\n"
+else:  # a forged Host is refused by the guard inside CORS, so it is a plain request
+    h = "POST /v1/x:act HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n" % host
 if n:
     h += "Content-Length: %d\r\n" % n
 s.sendall((h + "\r\n").encode())
@@ -201,6 +204,8 @@ for BE in inproc isolation; do
   h="$(preflight 0)"
   case "$h" in *"access-control-allow-origin"*) ok "[$BE] the control preflight is answered by CORS" ;; *) bad "[$BE] the control preflight was not answered by CORS: $h" ;; esac
   case "$h" in *"connection: close"*) bad "[$BE] a bodiless preflight carries Connection: close" ;; *) ok "[$BE] a bodiless preflight keeps its connection" ;; esac
+  h="$(preflight 7 evil.example)"
+  case "$h" in "http/1.1 403"*"connection: close"*) ok "[$BE] a forged Host with a 7-byte body is refused 403 and announces the close" ;; *) bad "[$BE] forged Host with a body: wanted 403 + Connection: close, got: $h" ;; esac
   stop_host
 done
 
