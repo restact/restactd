@@ -248,7 +248,7 @@ async fn response_to_tool_result(
         .await
         .unwrap_or_default();
     if http_verb {
-        return http_verb_result(status, location, content_type.filter(|_| !undeclared), &bytes);
+        return http_verb_result(status, location, content_type.filter(|_| !undeclared), &bytes, uri);
     }
     if status.is_success() {
         return success_result(&bytes, content_type.as_deref(), undeclared, version, uri);
@@ -273,19 +273,20 @@ fn is_json_essence(essence: &str) -> bool {
 /// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
 /// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
 /// as text.
-fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8]) -> CallToolResult {
+fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8], uri: &str) -> CallToolResult {
     let code = status.as_u16();
     let mut envelope = serde_json::Map::new();
     envelope.insert("status".into(), serde_json::json!(code));
     if let Some(l) = &location {
         envelope.insert("location".into(), serde_json::json!(l));
     }
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    if !bytes.is_empty() {
+    // A body that is not UTF-8 has no `body` member; its bytes ride base64 in a second content item.
+    let utf8 = std::str::from_utf8(bytes).ok();
+    if let (false, Some(text)) = (bytes.is_empty(), utf8) {
         let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
         // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
         let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
-        envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.clone())));
+        envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.to_string())));
     }
     let error = code >= 400;
     let mut lead = format!("the verb answered {code}");
@@ -296,8 +297,10 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
         lead.push_str("; its content follows (the verb's own, not a refusal of the server)");
     }
     let mut content = vec![ContentBlock::text(lead)];
-    if !bytes.is_empty() {
-        content.push(ContentBlock::text(text));
+    match (bytes.is_empty(), utf8) {
+        (true, _) => {}
+        (false, Some(text)) => content.push(ContentBlock::text(text.to_string())),
+        (false, None) => content.push(binary_block(bytes, content_type.as_deref(), uri)),
     }
     let mut result = if error { CallToolResult::error(content) } else { CallToolResult::success(content) };
     result.structured_content = Some(Value::Object(envelope));
@@ -313,6 +316,23 @@ fn http_verb_result(status: StatusCode, location: Option<String>, content_type: 
     m.insert("restact/http-response".into(), Value::Object(meta));
     result.meta = Some(rmcp::model::MetaObject(m));
     result
+}
+
+/// The base64 item for bytes that are not UTF-8, as the bridge's `body_result` builds it: image and audio by
+/// media type, else a blob resource at the route's URI keeping the response's own Content-Type.
+fn binary_block(bytes: &[u8], content_type: Option<&str>, uri: &str) -> ContentBlock {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let mime = essence.as_deref().unwrap_or("application/octet-stream");
+    if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
+        ContentBlock::image(data, mime)
+    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
+        ContentBlock::audio(data, mime)
+    } else {
+        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
+        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
+    }
 }
 
 fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
