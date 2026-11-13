@@ -523,7 +523,9 @@ fn calibrate_translation_cost() {
         let without = r.no_pool_parity.as_ref().map(|c| validate_point(&r.engine, c, name, "real, no pool-parity step", None, &wasm));
         points.push(json!({ "name": name, "with_pool_parity": with, "without_pool_parity": without }));
     }
-    emit("translation_cost", l0, json!({ "variant_dir": std::env::var("CALIBRATION_VARIANT_DIR").ok(), "points": points }));
+    // Describe the variant rather than record its local path, which would leak a checkout path into results.json.
+    let variant = r.no_pool_parity.as_ref().map(|_| "a compiler build with the pool-parity step removed");
+    emit("translation_cost", l0, json!({ "variant_dir": variant, "points": points }));
 }
 
 #[test]
