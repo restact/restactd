@@ -17,7 +17,7 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
 pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -587,8 +587,8 @@ Several of the draft's rules meet the engine as it stands:
       refuses all of that owner's verify-gated routes for up to 72 hours, and GitHub never retries
       such a refusal. So a `github` receiver for a public repository runs under an owner principal
       of its own, and the configuration rows and the webhook guide say so.
-    - A gauge reports each owner's fill, and an audit warning fires once each time an owner crosses
-      80% of its cap. The webhook guide tells receivers to answer `2xx` for events they ignore; a
+    - An audit warning naming the owner fires once each time it crosses 80% of its cap. No metric
+      reports an owner's fill, since a per-owner label would have no bound. The webhook guide tells receivers to answer `2xx` for events they ignore; a
       released `github` delivery has no timestamp, so anyone holding its bytes can replay it until
       the secret rotates.
   - **Lapse.**
