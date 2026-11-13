@@ -1305,6 +1305,19 @@ async fn produces_bound_is_256_bytes() {
     assert_verb_not_deployed(&st, "bad:v").await;
 }
 
+#[test]
+fn parse_max_component_functions_default_and_refusals() {
+    use crate::wasm_exec::parse_max_component_functions as parse;
+    use std::ffi::OsStr;
+    assert_eq!(parse(None), Ok(50_000));
+    assert_eq!(parse(Some(OsStr::new("1"))), Ok(1));
+    assert_eq!(parse(Some(OsStr::new("1000000"))), Ok(1_000_000));
+    for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"] {
+        let e = parse(Some(OsStr::new(bad))).expect_err(bad);
+        assert!(e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{bad:?}: {e}");
+    }
+}
+
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
 #[test]
 fn parse_max_route_bytes_default_and_refusals() {
@@ -10053,10 +10066,16 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 16] = [
+    let probes: [(&str, &str); 17] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
+        ),
+        // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
+        // leaves on unless the pin turns them off, and it brings a GC heap into reach.
+        (
+            "gc-types-externref",
+            "(core module (table 1 externref))",
         ),
         // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
         // unless the engine's GC support is off too, and no component toolchain emits them.
@@ -10257,9 +10276,10 @@ fn assert_no_host_paths(detail: &str, ctx: &str) {
 async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
     let st = fresh_state();
     // (probe, a substring wasmtime's validator chain carries for that proposal)
-    let probes: [(&str, &str, &str); 2] = [
+    let probes: [(&str, &str, &str); 3] = [
         ("exception-handling", "(core module (tag (param i32)))", "exception"),
         ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+        ("externref", "(core module (table 1 externref))", "gc types are disallowed"),
     ];
     let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::tests::link_at_deploy_tests::verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");

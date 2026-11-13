@@ -123,12 +123,20 @@ impl Fingerprint {
         use std::hash::Hash;
         let mut h = Sha256Hasher(Sha256::new());
         engine.precompile_compatibility_hash().hash(&mut h);
+        // Outside wasmtime's hash, yet it changes the artifact.
+        h.0.update(engine.get_memory_guaranteed_dense_image_size().to_le_bytes());
         h.0.update(FORMAT);
         Self(h.0.finalize().into())
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// A fingerprint received as bytes, e.g. a compile child's probe answer. It only names an engine
+    /// configuration; it opens nothing.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     /// The first 8 bytes as 16 lowercase hex characters: the entry directory name.
@@ -166,6 +174,27 @@ pub fn seal(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], component: &Com
     Ok(out)
 }
 
+/// Re-tag an entry a compile child sealed under the per-compile key `from` with the tag under `to`,
+/// in place. The tag is verified first, so only bytes that already carry a valid per-compile tag
+/// (`seal`'s output) can ever carry a `to` tag; nothing is written on a refusal.
+pub fn reseal(
+    from: &CacheKey,
+    to: &CacheKey,
+    fp: &Fingerprint,
+    digest: &[u8; 32],
+    entry: &mut [u8],
+) -> Result<(), Error> {
+    if entry.len() < HEADER.len() + TAG_LEN || &entry[..HEADER.len()] != HEADER {
+        return Err(Error::Header);
+    }
+    let (head, artifact) = entry.split_at_mut(HEADER.len() + TAG_LEN);
+    let tag_at = HEADER.len();
+    mac_for(from, fp, digest, artifact).verify_slice(&head[tag_at..]).map_err(|_| Error::Tag)?;
+    let new = mac_for(to, fp, digest, artifact).finalize().into_bytes();
+    head[tag_at..].copy_from_slice(&new);
+    Ok(())
+}
+
 /// Check `entry` and, only if the tag verifies, load it. Every refusal is an `Err`; nothing is
 /// deserialized unless the tag matched.
 pub fn open(
@@ -191,9 +220,11 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // `Component::serialize`. The only caller is `open`, which reaches this line only after
     // `verify_slice` succeeded: the artifact carries a valid HMAC under the host's key, bound to
     // this engine's fingerprint and to the digest of the component it was compiled from. The
-    // only function here that computes such a tag is `seal`, and it takes a `Component` and
-    // calls `Component::serialize` itself, so no caller can seal other bytes through this crate. A
-    // holder of the raw key can forge a tag by hand and is inside the trust boundary (ADR-0119
-    // Residual risk), and wasmtime's own header check still runs inside `deserialize`.
+    // only functions here that compute such a tag are `seal`, which takes a `Component` and
+    // calls `Component::serialize` itself, and `reseal`, which re-tags only an entry whose tag
+    // already verified under the per-compile key `seal` used, so no caller can tag other bytes
+    // through this crate. A holder of the raw key can forge a tag by hand and is inside the trust
+    // boundary (ADR-0119 Residual risk), and so is the compile child, which holds the per-compile
+    // key and runs this binary (ADR-0164). wasmtime's own header check still runs inside `deserialize`.
     unsafe { Component::deserialize(engine, artifact) }.map_err(|e| Error::Artifact(e.to_string()))
 }

@@ -2315,5 +2315,16 @@ else
 fi
 
 # ============================================================================
+# The deploy path's compile charge is a database write here, and it must land without blocking a runtime worker.
+say "Phase: the compile ceiling's charge rows against this database (compile-ceiling-test.sh)"
+truncate_all
+stop_hosts
+if RESTACT_COMPILE_CEILING_PG_ONLY=1 RESTACT_TEST_PORT="$PORT_A" ./scripts/compile-ceiling-test.sh; then
+  ok "compile-ceiling charge rows on PostgreSQL"
+else
+  bad "compile-ceiling charge rows on PostgreSQL (see its output above)"
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

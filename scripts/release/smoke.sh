@@ -12,9 +12,12 @@
 #   RESTACT_DATABASE_URL: slim refuses naming restactd-full, full tries to connect (the driver is in);
 #   slim on Linux: ldd lists no libpq or ssl; the conformance tarball passes in-process and under
 #   RESTACT_ISOLATION=process.
-# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`.
+# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
+# reports X.Y.Z, the crate version it was stamped with.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
 set -u
+# Resolved before any cd: build-target.sh passes a relative $0.
+src_root="$(cd "$(dirname "$0")/../.." && pwd)"
 
 usage() { echo "usage: smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [<conformance tarball>]" >&2; exit 2; }
 tarball=""; conf=""; flavour=""; want_commit=""
@@ -75,7 +78,9 @@ vline="$("$bin" --version 2>&1)"
 echo "version line: $vline"
 vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
+nightly_re='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
 case "$version" in *-dev) want_tok=dev ;; esac
+if [[ "$version" =~ $nightly_re ]]; then want_tok="${version%%-nightly.*}"; fi
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
 got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
 case "$version" in
@@ -183,7 +188,7 @@ kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
 # ---- the release gate ----------------------------------------------------------------------------
 # A release build refuses an unfinished token's switch (ADR-0161 D2). A token is unfinished while its
 # readiness constant is false; once the constant is deleted with the gate, nothing is checked.
-gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
+gate_src="$src_root/host/src/http_verb/mod.rs"
 for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
   gvar="${pair%%:*}"; gconst="${pair##*:}"
   # Skipped only when the gate is deleted (the constant is gone) or the token is finished; a constant that is present but unreadable fails.
