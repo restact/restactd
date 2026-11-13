@@ -7,10 +7,12 @@
 //! - [`direct`]: a verb run natively in restactd's engine shape, the reference for parity.
 //! - [`pulley`]: native pulley32 cross-compilation, for artifacts the runner did not make.
 //! - [`wasi_fixtures`]: hand-written components that drive WASI imports at and past their caps.
+//! - [`calibration_shapes`]: the generated components `tests/calibrate.rs` measures.
 //! - [`fixtures`]: the verbs and hand-written components the tests feed in.
 
 pub mod artifact;
 pub mod bindings;
+pub mod calibration_shapes;
 // One source for restactd's compiled-unit count, shared with the runner.
 #[path = "../../../../host/src/wasm_exec/component_count.rs"]
 pub mod component_count;

@@ -24,6 +24,10 @@ make clippy-wasm-runner
 `wasm-runner.json` holds the engine settings, limits, frame constants and feature lists. Unit tests
 fail when the code and the file disagree, and the harness reads the same file.
 
+`calibration/` holds the measured compile, run and hash costs (`results.json`) and the Node drivers that
+produce half of them. The native half is the harness's ignored `calibrate_*` tests:
+`cargo test --release --manifest-path harness/Cargo.toml --test calibrate -- --ignored --test-threads=1`.
+
 ## Where the unsafe is
 
 `unsafe_code` is denied crate-wide, with two allows: one statement in `src/artifact.rs` (the one
