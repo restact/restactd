@@ -59,12 +59,14 @@ mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
+mod component_count;
 mod lifecycle;
 pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
 pub use lifecycle::StoreRole;
 pub(crate) use lifecycle::parse_max_component_functions;
 #[allow(unused_imports)] // CompileLimits is read by the boot path in the deploy-path change
-pub(crate) use lifecycle::{check_component_count, engine_config, CompileLimits};
+pub(crate) use component_count::check_component_count;
+pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
