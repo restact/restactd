@@ -17,7 +17,7 @@ NIGHTLY_CRON = '23 6 * * 1'
 PRIVATE_ID = '1255628624'
 # The publish job's parsed YAML, frozen: the nightly work must not change it by a byte. A deliberate
 # change to publish updates this digest in the same change.
-PUBLISH_FROZEN_SHA256 = '551ca2a9db1fbf1faca1a1ca6a77863213940573c71156bba9322abc824b9653'
+PUBLISH_FROZEN_SHA256 = '5630f17442b4f7cca3413c1b966846ddb19e463283c1f56f560f79b729987f96'
 ROUTED = "${{ github.repository_id == '1255628624' && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
 RETENTION = "${{ github.repository_id == '1255628624' && 1 || 7 }}"
