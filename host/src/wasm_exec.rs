@@ -60,8 +60,11 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
-pub(crate) use lifecycle::refresh_failure_detail;
+pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
 pub use lifecycle::StoreRole;
+pub(crate) use lifecycle::parse_max_component_functions;
+#[allow(unused_imports)] // CompileLimits is read by the boot path in the deploy-path change
+pub(crate) use lifecycle::{check_component_count, engine_config, CompileLimits};
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -101,18 +104,17 @@ use frame::{
 pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
-// The host binds the SUPERSET world (host + compose + object + event + llm), so
-// it can instantiate verbs built against any of `plugin`, `plugin-compose`,
+// The host binds the SUPERSET world (host + compose + object + event + llm + request +
+// response), so it can instantiate verbs built against any of `plugin`, `plugin-compose`,
 // `plugin-object`, `plugin-object-compose`, `plugin-object-event`,
-// `plugin-object-compose-event`, `plugin-llm`, or `plugin-object-llm`: Wasmtime
+// `plugin-object-compose-event`, `plugin-llm`, `plugin-object-llm`, or the other `*-http-handler`
+// worlds (ADR-0161): Wasmtime
 // only wires the imports a component actually declares, so a verb that imports
 // neither `compose` nor `object` nor `event` nor `llm` simply never has them
-// linked — deny-by-default falls out for free. ADR-0095 renamed the bound
-// superset world from `plugin-object-compose-event` to
-// `plugin-object-compose-event-llm` — additive, so every
+// linked — deny-by-default falls out for free. Adding an import is additive, so every
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
-    world: "plugin-object-compose-event-llm",
+    world: "plugin-object-compose-event-llm-http-handler",
     path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
     // through a typed host error.
@@ -177,7 +179,7 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
 }
 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
-type VerbPre = Arc<PluginObjectComposeEventLlmPre<HostState>>;
+type VerbPre = Arc<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>;
 
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
@@ -200,8 +202,20 @@ pub(crate) struct ExecCtx {
     engine: Engine,
     /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
     wasi_limits: crate::wasi_limits::WasiLimits,
+    /// The most functions an uploaded component may define in total, checked before it is compiled.
+    max_component_functions: usize,
+    /// Whether `compile_code` compiles here or in a compile child (ADR-0164).
+    compile_mode: crate::compile_child::CompileMode,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
+    /// The deploy scheduler (ADR-0164 D4); `None` leaves a deploy's compile to the closure that prepares it.
+    compile_sched: Option<Arc<crate::compile_cache::sched::Scheduler>>,
+    /// Bytes the host refused to compile, answered again without a child.
+    compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
+    /// Boot's compiles may use the child's compile threads; a request's never do.
+    compile_parallel: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    seams: Arc<crate::compile_cache::TestSeams>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
     /// boot, a worker loads it); the constructor does no key I/O.
     page_token_key: Arc<PageTokenKey>,
@@ -557,16 +571,43 @@ impl ExecCtx {
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
-            return Ok(p.clone());
+            let p = p.clone();
+            drop(cache);
+            self.note_cache_use(sha);
+            return Ok(p);
         }
         let bytes = self.load_blob(sha)?;
-        let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.into()))?;
-        let pre = Arc::new(
-            PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
-        );
-        cache.insert(sha.to_string(), pre.clone());
-        Ok(pre)
+        let (component, pending) = crate::compile_cache::load_component_deferred(self.compile_cache.as_deref(), &self.engine, &bytes)
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let built = match self.linker.instantiate_pre(&component) {
+            Ok(ip) => PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
+                .map(Arc::new)
+                .map_err(|e| PreError::Other(InvokeError::Trap(e.to_string()))),
+            Err(e) => Err(PreError::Link(e.into())),
+        };
+        if let Ok(pre) = &built {
+            cache.insert(sha.to_string(), pre.clone());
+        }
+        // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
+        // never queues behind a cold load (ADR-0172 D9).
+        drop(cache);
+        if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            pending.store(disk);
+        }
+        built
+    }
+
+    /// Keep a script runner's disk entry whatever the bound evicts (ADR-0172 D5).
+    fn pin_runner(&self, sha: &str) {
+        if let Some(disk) = self.compile_cache.as_deref() {
+            disk.pin(sha);
+        }
+    }
+
+    /// A call served from memory is a use of its disk entry; a sha that is not a digest is none.
+    fn note_cache_use(&self, sha: &str) {
+        let (Some(disk), Some(digest)) = (self.compile_cache.as_deref(), digest_of_hex(sha)) else { return };
+        disk.note_use(&digest);
     }
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
@@ -579,6 +620,24 @@ impl ExecCtx {
     fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
         self.script_runners.lock_safe().get(media_type).cloned()
     }
+}
+
+/// A lowercase 64-hex sha as its 32 bytes.
+fn digest_of_hex(sha: &str) -> Option<[u8; 32]> {
+    let b = sha.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = nib(b[2 * i])? << 4 | nib(b[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 /// Why a component's pre-instantiation could not be built.
@@ -1065,6 +1124,9 @@ struct HostState {
     /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
     /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
     script_heap: Option<usize>,
+    /// The first refused `response` setter of this frame, kept so a verb that swallows the error
+    /// still ends in `500 invalid-verb-response` (ADR-0161 D6).
+    setter_refusal: Option<String>,
 }
 
 /// Loaded object-data state for one component invocation (ADR-0023).
@@ -3636,6 +3698,46 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
     None
 }
 
+/// `request` and `response` for a verb that is not an HTTP verb (ADR-0161 D6): `method()` is the
+/// kind's method, `header()` refuses every name, and a setter is refused for the rest of the frame.
+impl rest_act::plugin::request::Host for HostState {
+    fn method(&mut self) -> String {
+        self.kind.method().to_string()
+    }
+    fn header(&mut self, name: String) -> std::result::Result<Option<String>, InvocationError> {
+        // The name is the guest's, so the echo is bounded: the tree keeps each distinct detail.
+        let mut end = name.len().min(64);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let shown = &name[..end];
+        Err(ie(
+            "invalid-input",
+            format!("request.header('{shown}') is available only to a verb that declares the header in request_headers"),
+        ))
+    }
+}
+
+impl HostState {
+    fn refuse_setter(&mut self, call: &str) -> InvocationError {
+        let detail = format!("{call} is available only to a verb deployed with http=true");
+        self.setter_refusal.get_or_insert_with(|| detail.clone());
+        ie("invalid-verb-response", detail)
+    }
+}
+
+impl rest_act::plugin::response::Host for HostState {
+    fn set_status(&mut self, _status: u16) -> std::result::Result<(), InvocationError> {
+        Err(self.refuse_setter("response.setStatus"))
+    }
+    fn set_header(&mut self, _name: String, _value: String) -> std::result::Result<(), InvocationError> {
+        Err(self.refuse_setter("response.setHeader"))
+    }
+    fn set_content_type(&mut self, _value: String) -> std::result::Result<(), InvocationError> {
+        Err(self.refuse_setter("response.setContentType"))
+    }
+}
+
 /// llm.complete — one bounded, synchronous, text-only model completion through a
 // governed connector object (ADR-0095). Linked only for a verb whose world
 // imports `llm`, additionally gated on the EFFECTIVE capability set (attenuated
@@ -3967,6 +4069,8 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     rest_act::plugin::event::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::identity::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     rest_act::plugin::llm::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::request::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
+    rest_act::plugin::response::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |s| s)?;
     linker
         .instance("rest-act:plugin/compose@0.1.0")?
         .func_wrap("invoke", compose_invoke_trampoline)?;
@@ -4059,22 +4163,28 @@ fn instantiate_and_call(
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
-    // restact#976: a guest whose WASI clock wait was cut to the wall limit resumes past its epoch
-    // deadline and may return before the next epoch check. A success past the limit is a timeout.
-    // A guest error after a cut wait needs no conversion: it commits nothing anyway.
-    let r = if r.is_ok() && store.data().wall.expired_in_host_call() { Err(InvokeError::Timeout) } else { r };
+    // Host calls can carry a frame past its wall without reaching a guest epoch check, so a success
+    // returned past this frame's armed deadline is a timeout; an error keeps its own code.
+    let r = if r.is_ok() && store.data().wall.expired() { Err(InvokeError::Timeout) } else { r };
+    // A refused setter outlives the verb swallowing it; a trap or a limit still wins.
+    let r = match (r, store.data().setter_refusal.as_ref()) {
+        (Ok(_) | Err(InvokeError::Guest { .. }), Some(detail)) => {
+            Err(InvokeError::Refused { code: "invalid-verb-response".to_string(), detail: detail.clone() })
+        }
+        (r, _) => r,
+    };
     (r, store)
 }
 
 /// A frame's wall-clock deadline as the WASI clock imports see it (restact#976). Fuel and epoch
 /// interruption only run while guest code does, so a `monotonic-clock` subscription a guest then
 /// blocks on (`pollable.block`, `poll`) is cut to this deadline plus one epoch tick of slack. It
-/// never produces an unbounded wait.
+/// never produces an unbounded wait. `expired()` also decides the at-return verdict: a success returned
+/// past the deadline is a timeout.
 #[derive(Default)]
 struct WallGuard {
     deadline: Option<std::time::Instant>,
     slack: std::time::Duration,
-    clamped: bool,
 }
 
 impl WallGuard {
@@ -4086,19 +4196,14 @@ impl WallGuard {
     }
 
     /// The longest a subscription may wait, from now, given the guest asked for `want`.
-    fn clamp(&mut self, want: std::time::Duration) -> std::time::Duration {
+    fn clamp(&self, want: std::time::Duration) -> std::time::Duration {
         let Some(deadline) = self.deadline else { return want };
         let cap = deadline.saturating_duration_since(std::time::Instant::now()) + self.slack;
-        if want > cap {
-            self.clamped = true;
-            cap
-        } else {
-            want
-        }
+        want.min(cap)
     }
 
-    fn expired_in_host_call(&self) -> bool {
-        self.clamped && self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| std::time::Instant::now() >= d)
     }
 }
 
@@ -4656,6 +4761,7 @@ fn invoke_core_resolved(
                 data,
                 request,
                 script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+                setter_refusal: None,
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -5013,6 +5119,7 @@ fn invoke_native(
         data,
         request,
         script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
+        setter_refusal: None,
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
@@ -5074,6 +5181,32 @@ impl WasmtimeExecutor {
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
         self.ctx.event_bus.clone()
+    }
+
+    /// Both late-delivery terms for topics whose events were produced no earlier than `dated` (a run's reserved
+    /// dispatch value): the deletion term against `deletion_mark` first, so a deleted topic gets no gap, then
+    /// the authorization floor (ADR-0158 D7).
+    pub(crate) fn late_verdicts(
+        &self,
+        topics: &[String],
+        deletion_mark: u64,
+        dated: u64,
+    ) -> std::collections::HashMap<String, crate::replay_floor::LateVerdict> {
+        use crate::replay_floor::{withheld_by_floor, LateVerdict};
+        let deleted = self.ctx.event_bus.topics_deleted_since(topics, deletion_mark);
+        topics
+            .iter()
+            .map(|t| {
+                let v = if deleted.contains(t) {
+                    LateVerdict::Deleted
+                } else if withheld_by_floor(self.ctx.replay_floor_marked(t).map_err(drop), dated) {
+                    LateVerdict::Withheld
+                } else {
+                    LateVerdict::Deliver
+                };
+                (t.clone(), v)
+            })
+            .collect()
     }
 
     /// Replace a worker's `pending` replay-floor mark on `object_path` with a real one (ADR-0158 D11).
@@ -5163,6 +5296,69 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
+    pub fn set_max_component_functions(&mut self, n: usize) {
+        self.ctx.max_component_functions = n;
+    }
+
+    /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
+    pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
+        self.ctx.compile_mode = mode;
+    }
+
+    /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
+    pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
+        self.ctx.compile_sched = Some(sched);
+    }
+    /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
+    pub(crate) fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
+        let sched = self.ctx.compile_sched.clone()?;
+        let c = crate::compile_cache::DeployCompiler::new(
+            cfg.clone().count_limit(Some(self.ctx.max_component_functions)),
+            self.ctx.engine.clone(),
+            self.ctx.compile_cache.clone(),
+            sched,
+            self.ctx.compile_negative.clone(),
+        );
+        #[cfg(test)]
+        let c = c.with_seams(Some(self.ctx.seams.clone()));
+        Some(c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_stage_gate(&mut self, stage: crate::compile_cache::GateStage, gate: Arc<crate::compile_cache::StageGate>) {
+        self.ctx.seams.set_gate(stage, gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_hit_pause(&mut self, pause: Arc<crate::compile_cache::HitPause>) {
+        self.ctx.seams.set_gate(crate::compile_cache::GateStage::HitOpen, pause);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_panic_after_spawn(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.ctx.seams.set_panic_after_spawn(flag);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_spawn_errno(&mut self, errno: i32) {
+        self.ctx.seams.set_spawn_errno(errno);
+    }
+
+    /// [`Self::set_quotas`] over an explicit ledger backend.
+    #[cfg(test)]
+    pub(crate) fn set_quotas_with_backend(&mut self, max_fuel: Option<u64>, backend: Arc<dyn crate::quota::QuotaStore>) {
+        self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test_with_backend(max_fuel, backend));
+    }
+
+    /// The consistency level the executor was set to; a test-spawned worker is handed it, since its
+    /// inherited environment is scrubbed.
+    #[cfg(test)]
+    pub fn atomic_invocation(&self) -> bool {
+        self.ctx.atomic_invocation
     }
 
     /// The per-owner deployed-verb cap (`RESTACT_QUOTA_VERBS`, restactd#988); `None` is no cap.
@@ -6032,6 +6228,7 @@ mod llm_call_site_tests {
             data: None,
             request: None,
             script_heap: None,
+            setter_refusal: None,
         }
     }
 
@@ -6238,6 +6435,7 @@ mod script_blob_read_tests {
             }),
             request: None,
             script_heap,
+            setter_refusal: None,
         }
     }
 
@@ -6576,6 +6774,15 @@ mod script_blob_read_tests {
 
 #[cfg(test)]
 pub(crate) mod store_read_fault_tests;
+
+#[cfg(test)]
+mod set_at_if_non_reader_tests;
+
+#[cfg(test)]
+mod http_world_tests;
+
+#[cfg(test)]
+mod js_tick_env_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {

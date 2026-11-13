@@ -82,6 +82,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`, and `make clippy-guests` for the SDK and both runners), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make check-rust-snippets` | compiles the verb templates and the whole-crate Rust blocks of `docs/guides/rust.md` against the in-tree SDK (needs the `wasm32-wasip2` target). Mark a whole-crate block in that guide with `<!-- verb-crate: FEATURES -->` on the line before its fence |
+| `make host-doc` | `cargo doc` for the restactd library with `postgres`, `otel` and `openbao`: a missing doc comment on a public item or a broken doc link fails, as in CI's lint-test job |
 | `make smoke` / `make conformance` | the headline black-box suites |
 | `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites (the lane manifest, serial) and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
@@ -124,6 +125,7 @@ running instance first.
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
 | `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock. |
+| `./scripts/body-budget-test.sh` | The per-node request-body byte budget and the anonymous shares of it and of the request slots: a full budget answers 503 and a full share 429, each with `Retry-After`, and does nothing, bodiless requests are exempt, async inputs stay charged until the operation ends, `off` restores the earlier bound, and a malformed limit variable refuses boot. |
 | `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408, and a request that outlives the outer deadline answers 504. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path: latency, cold start and memory per tier, with `oha` (see [Performance](operate/performance.md)). **Not** pass/fail. |
@@ -290,6 +292,15 @@ into these docs, and `check-image-pins` (in the static job) requires every copy 
 pin, tag and digest. A Dependabot image PR therefore goes red until you run `make sync-image-pins`
 on its branch and push. The target rewrites every stale copy to the tracked pin, then runs the check.
 A new image pinned outside a Dockerfile or compose file needs a `FROM` line in the tracker first.
+
+The Playwright image (`PLAYWRIGHT_IMAGE` in the Makefile, tracked by its `FROM` line) and the
+`playwright` version in `docs-site/pnpm-lock.yaml` move together, in one PR: after `make sync-image-pins`,
+`check-playwright-image-test` stays red until the lockfile locks the same version (and an npm playwright
+bump needs the tracker's `FROM` line moved to it first, then the sync).
+
+No workflow step may install packages with apt or `playwright install-deps`; the static job enforces it
+(`check-no-apt-test`). The Dockerfile builds still run `apt-get` inside `docker build`, so an image build can still
+depend on a Debian mirror.
 
 ## Conventions & constraints
 

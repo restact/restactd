@@ -122,7 +122,7 @@ pub(crate) fn mk_state_bound(
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -176,6 +176,9 @@ pub(crate) fn mk_state_bound(
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -581,7 +584,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -620,6 +623,9 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -1295,6 +1301,19 @@ async fn produces_bound_is_256_bytes() {
     assert!(body.contains("invalid-input"), "{body}");
     assert!(body.contains("produces exceeds 256 bytes (got 257)"), "{body}");
     assert_verb_not_deployed(&st, "bad:v").await;
+}
+
+#[test]
+fn parse_max_component_functions_default_and_refusals() {
+    use crate::wasm_exec::parse_max_component_functions as parse;
+    use std::ffi::OsStr;
+    assert_eq!(parse(None), Ok(50_000));
+    assert_eq!(parse(Some(OsStr::new("1"))), Ok(1));
+    assert_eq!(parse(Some(OsStr::new("1000000"))), Ok(1_000_000));
+    for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"] {
+        let e = parse(Some(OsStr::new(bad))).expect_err(bad);
+        assert!(e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{bad:?}: {e}");
+    }
 }
 
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
@@ -5848,7 +5867,7 @@ async fn prop_matcher_per_instance_acl() {
 async fn object_policy_read_back_gated_by_manage_authority() {
     // `$policy` is write-only in the representation; the `?meta=policy` channel
     // (ADR-0031, feature object-policy-read) reads it back, gated on MANAGE
-    // authority (the object's `write` policy) — owner + delegated managers may read
+    // authority (the owner alone, as for setting `$policy`) — only the owner may read
     // it; everyone else, and a missing object, get 404 (no oracle). The plain
     // representation never carries `$policy`.
     let st = auth_state();
@@ -5878,9 +5897,9 @@ async fn object_policy_read_back_gated_by_manage_authority() {
         "effective delete: {body}"
     );
 
-    // Delegated manager (in the write set) may also read it.
+    // A delegated writer is not the owner, so cannot read it back.
     let (s, _) = get_as(&st, "/v1/widgets/1?meta=policy", &bob).await;
-    assert_eq!(s, StatusCode::OK);
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // A non-manager principal, and an anonymous caller, get 404 (absent-indistinguishable).
     assert_eq!(
@@ -6529,12 +6548,10 @@ async fn adr64_manage_gates_the_anchors_own_policy_rewrite() {
     );
 }
 
-/// ADR-0064 compatibility pin: with the feature flag OFF, a write-admitted
-/// editor's rewrite of an (inert, never-live) marked record behaves exactly as
-/// at the pre-ADR-0064 rev — allowed, because the manage-tightening gate never
-/// fires when `RESTACT_POLICY_INHERITANCE` is off.
+/// With the feature flag OFF, a write-admitted editor's rewrite of an (inert,
+/// never-live) marked record is refused like any non-owner's `$policy` write.
 #[tokio::test]
-async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
+async fn adr64_flag_off_anchor_policy_rewrite_is_the_owners_alone() {
     let st = auth_state(); // inheritance OFF
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -6556,8 +6573,13 @@ async fn adr64_flag_off_anchor_policy_rewrite_is_byte_identical_to_pre_adr64() {
             br#"{"$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#
         )
         .await,
+        StatusCode::FORBIDDEN,
+        "only the owner sets $policy, even a marked record with the feature off"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws", &alice, br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await,
         StatusCode::NO_CONTENT,
-        "flag off → the tightening never fires; a write-admitted editor may rewrite even a marked record"
+        "control: the owner rewrites it"
     );
 }
 
@@ -10040,10 +10062,22 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 15] = [
+    let probes: [(&str, &str); 17] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
+        ),
+        // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
+        // leaves on unless the pin turns them off, and it brings a GC heap into reach.
+        (
+            "gc-types-externref",
+            "(core module (table 1 externref))",
+        ),
+        // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
+        // unless the engine's GC support is off too, and no component toolchain emits them.
+        (
+            "gc-reference-types",
+            "(core module (func (result externref) unreachable))",
         ),
         (
             "function-references",
@@ -10149,6 +10183,25 @@ async fn wasm_proposal_surface_is_pinned() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "control: a plain verb with no proposal feature must deploy: {body}");
+    // Control: the reference-types shapes toolchains emit (a funcref table, call_indirect,
+    // ref.func, table.get/table.set, ref.null func; the pool allows one table per instance, so a
+    // second table cannot be probed) still deploy, so refusing GC support does not reach funcref
+    // reference types.
+    let (s, body) = upload(
+        &st,
+        "verb=pinprobe:funcref",
+        Some("application/wasm"),
+        &crate::tests::link_at_deploy_tests::verb_component(
+            "(core module (type $t (func)) (table $a 1 funcref) (func $f) \
+             (elem (table $a) (i32.const 0) func $f) \
+             (func (call_indirect $a (type $t) (i32.const 0)) \
+                   (table.set $a (i32.const 0) (ref.func $f)) \
+                   (drop (table.get $a (i32.const 0))) \
+                   (table.set $a (i32.const 0) (ref.null func))))",
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
     for (proposal, extra) in probes {
         let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
         let (s, body) = upload(
@@ -10175,6 +10228,12 @@ async fn wasm_proposal_surface_is_pinned() {
             body.contains("failed to parse") || body.contains("failed to compile"),
             "{proposal} refusal should be a parse/compile failure: {body}"
         );
+        if proposal == "gc-reference-types" {
+            assert!(
+                body.contains("gc types are disallowed"),
+                "{proposal} refusal should name the engine's gc-types check: {body}"
+            );
+        }
     }
 }
 
@@ -10213,9 +10272,10 @@ fn assert_no_host_paths(detail: &str, ctx: &str) {
 async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
     let st = fresh_state();
     // (probe, a substring wasmtime's validator chain carries for that proposal)
-    let probes: [(&str, &str, &str); 2] = [
+    let probes: [(&str, &str, &str); 3] = [
         ("exception-handling", "(core module (tag (param i32)))", "exception"),
         ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+        ("externref", "(core module (table 1 externref))", "gc types are disallowed"),
     ];
     let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::tests::link_at_deploy_tests::verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
@@ -11008,7 +11068,7 @@ async fn js_data_properties_shared_instance_final() {
 // world imports llm" is a per-component, compile-time fact there. For a
 // SOURCE-LANGUAGE (js/py) verb it is NOT: every script verb of a language
 // shares ONE runner, and from this task on that runner's own world is the
-// superset (`plugin-object-compose-event-llm`) for EVERY verb of that
+// superset (`plugin-object-compose-event-llm-http-handler`) for EVERY verb of that
 // language — function, view, and action alike, regardless of what that
 // verb's own source does. `deploy_source`'s own scope note
 // (`host/src/wasm_exec/deploy.rs`, at `validate_function_llm_purity` and
@@ -11844,8 +11904,8 @@ async fn a_verb_on_the_current_runner_has_the_llm_global() {
 ///
 /// Replaced with a POSITIVE pin against files every checkout has, however
 /// shallow: the committed `wit/llm.wit` declares the world that imports
-/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets that
-/// exact world. [`a_verb_on_the_current_runner_has_the_llm_global`] above
+/// `llm`, and the committed `examples/js-runner/Cargo.toml` targets a world
+/// that includes it. [`a_verb_on_the_current_runner_has_the_llm_global`] above
 /// pins the DYNAMIC half (the built artifact actually exposes the
 /// global); this pins the STATIC half (the source declares the import) —
 /// together they cover presence tracking the runner, not the script,
@@ -11867,8 +11927,13 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
     let current_manifest = std::fs::read_to_string(root.join("examples/js-runner/Cargo.toml"))
         .expect("read the current js-runner Cargo.toml");
     assert!(
-        current_manifest.contains(r#"world = "plugin-object-compose-event-llm""#),
-        "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
+        current_manifest.contains(r#"world = "plugin-object-compose-event-llm-http-handler""#),
+        "the CURRENT js-runner manifest must target the superset world that includes the llm-importing one; got:\n{current_manifest}"
+    );
+    let http_wit = std::fs::read_to_string(root.join("wit/http.wit")).expect("read wit/http.wit");
+    assert!(
+        http_wit.contains("include plugin-object-compose-event-llm;"),
+        "wit/http.wit's superset world must include the llm-importing world; got:\n{http_wit}"
     );
 }
 
@@ -12857,7 +12922,7 @@ fn oidc_state() -> Arc<AppState> {
         // Single-node coordinator. Its store is unused by these tests (production
         // shares the executor's store — see `main.rs`); object-write tests use its
         // lock map, schedule tests use the always-wins claim + the live registry.
-        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
+        coordinator: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator")),
         // The readiness/checkpoint-gate store handle (ADR-0050): a MemStore (always
         // ready, supports checkpoint) keeps these in-process tests' behavior unchanged.
         store: Arc::new(MemStore::new()),
@@ -12896,6 +12961,9 @@ fn oidc_state() -> Arc<AppState> {
         http_verbs: None,
         secrets_backend: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
+        ready_ping: Default::default(),
     })
 }
 
@@ -15615,6 +15683,30 @@ impl crate::shared_state::SharedState for ListFailsShared {
     fn reset(&self) {
         self.0.reset()
     }
+    fn webhook_claim(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        owner: &crate::webhook_replay::OwnerTag,
+        retention: crate::webhook_replay::Retention,
+    ) -> crate::webhook_replay::WebhookClaim {
+        self.0.webhook_claim(id, owner, retention)
+    }
+    fn webhook_start(
+        &self,
+        id: &crate::webhook_replay::ReplayId,
+        token: &crate::webhook_replay::HolderToken,
+    ) -> crate::webhook_replay::WebhookStart {
+        self.0.webhook_start(id, token)
+    }
+    fn webhook_accept(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_accept(id, token)
+    }
+    fn webhook_release(&self, id: &crate::webhook_replay::ReplayId, token: &crate::webhook_replay::HolderToken) -> bool {
+        self.0.webhook_release(id, token)
+    }
+    fn webhook_replay_fill(&self, owner: &crate::webhook_replay::OwnerTag) -> crate::webhook_replay::ReplayFill {
+        self.0.webhook_replay_fill(owner)
+    }
 }
 
 /// #1097: a store error while listing is `503 unavailable`, never `200` with an
@@ -16368,6 +16460,40 @@ async fn assert_slot_owner_only_for_editor(
     let (ls, lb) = get_as(st, "/v1", bob).await;
     assert_eq!(ls, StatusCode::OK, "{lb}");
     assert!(!lb.contains(MOUNT_PATH), "{what}: the slot must be absent from the editor's listing: {lb}");
+}
+
+/// A write-only grantee of an ungoverned (self-marked) secrets slot rotates it and writes its members: the
+/// non-reader presentation changes the refusal's shape, never who may write.
+#[tokio::test]
+async fn secret_slot_write_only_grantee_of_an_ungoverned_slot_rotates_and_writes_members() {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_one"}"#).await, StatusCode::CREATED);
+    let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    attrs.insert(
+        "$policy".into(),
+        serde_json::json!(r#"{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+    );
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "vacuity: bob cannot read the slot");
+    let v0 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"note":"n"}"#).await, StatusCode::NO_CONTENT, "member write");
+    assert_eq!(store.get_attrs(MOUNT_PATH).unwrap().get("note"), Some(&serde_json::json!("n")), "the member landed");
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"sk_two"}"#).await, StatusCode::NO_CONTENT, "rotation");
+    assert_ne!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v0, "the rotation reached the backend");
 }
 
 /// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
@@ -19674,7 +19800,7 @@ impl crate::coordinator::Coordinator for ClaimRecorder {
 /// `st` with its coordinator swapped for a fresh [`ClaimRecorder`].
 pub(crate) fn with_claim_recorder(st: Arc<AppState>) -> (Arc<AppState>, Arc<ClaimRecorder>) {
     let rec = Arc::new(ClaimRecorder {
-        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())),
+        inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())).expect("coordinator"),
         claims: Default::default(),
         batches: Default::default(),
         lose: Default::default(),
@@ -20678,10 +20804,11 @@ async fn readers_in_write_policy_gates_verb_replacement_live() {
     assert_eq!(replace(&bob).await, StatusCode::FORBIDDEN, "revoked, live");
 }
 
-/// D7 write site (object DELETE cascade precheck, wasm_exec/data.rs): the
-/// caller must be able to write every verb bound to the object.
+/// The object DELETE cascade precheck asks for `manage` (owner-only), so a `readers:` entry in the
+/// verb's `write` list neither gates nor widens it: the owner cascades even when she cannot read the
+/// list's gate object, and a delete-authorised reader the entry admits to `write` does not.
 #[tokio::test]
-async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
+async fn readers_in_write_policy_do_not_gate_the_object_delete_cascade() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
@@ -20704,17 +20831,24 @@ async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
         serde_json::json!({"read":["owner"],"execute":["owner"],"write":["readers:rdx/gate"]}),
     )
     .await;
+    // Bob may read and delete `rdx`, and `readers:rdx/gate` admits him to the verb's write list.
+    let body = serde_json::json!({
+        "n": "1",
+        "$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner", "sub:bob"]}
+    })
+    .to_string();
+    let s = put_json_as(&st, "/v1/rdx", &alice, body.as_bytes()).await;
+    assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "PUT rdx: {s}");
     assert_eq!(
-        delete_as(&st, "/v1/rdx", &alice).await,
+        delete_as(&st, "/v1/rdx", &bob).await,
         StatusCode::FORBIDDEN,
-        "alice cannot read rdx/gate, so she may not cascade-remove the verb"
+        "bob passes the verb's write list but does not own it, so he may not cascade-remove it"
     );
     assert_eq!(get_as(&st, "/v1/rdx:v/meta", &alice).await.0, StatusCode::OK, "verb survived");
-    rd_put_object(&st, "rdx/gate", &bob, &["owner", "sub:alice"]).await;
     assert_eq!(
         delete_as(&st, "/v1/rdx", &alice).await,
         StatusCode::NO_CONTENT,
-        "granted read on the gate: the cascade is allowed"
+        "alice owns the verb, so she may manage and cascade-remove it whatever its write list says"
     );
 }
 
@@ -22567,7 +22701,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
 
 /// The production server boot: `with_backends(.., StoreRole::Server)` (`server/serve.rs`).
 fn r5_server_exec(store: Arc<dyn crate::store::Store>) -> anyhow::Result<WasmtimeExecutor> {
-    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let quotas = Arc::new(crate::quota::Quotas::from_env());
     WasmtimeExecutor::with_backends(store, coordinator, quotas, crate::wasm_exec::StoreRole::Server)
 }
@@ -26161,12 +26295,10 @@ async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
     }
 }
 
-/// `If-Match: *` means "a current representation exists", the test `If-None-Match: *`
-/// uses. A caller who may write but not read an existing object passes it (2xx), and
-/// learns nothing more than `If-None-Match: *` already tells them. A caller with no
-/// write authority is still refused 403.
+/// A caller who may write but not read an existing object holds no tag, so `If-Match: *`
+/// is 412 for them. A caller with no write authority is still refused 403.
 #[tokio::test]
-async fn if_match_star_works_for_a_write_only_caller() {
+async fn if_match_star_is_412_for_a_write_only_caller() {
     let st = auth_state();
     let (alice, bob) = alice_bob();
     assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::CREATED);
@@ -26176,7 +26308,7 @@ async fn if_match_star_works_for_a_write_only_caller() {
     let inm = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")])).await;
     assert_eq!(status_of(&inm), StatusCode::PRECONDITION_FAILED, "{}", body_str(&inm));
     let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
-    assert!(r.0.is_success(), "write-only caller with If-Match: * on an existing object: {} {}", r.0, body_str(&r));
+    assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "write-only caller with If-Match: *: {}", body_str(&r));
     // Negative: no write authority, no pass.
     assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::CREATED);
     let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
@@ -27417,7 +27549,7 @@ async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Opti
     // The executor and the state share ONE coordinator, as the running host wires them, so a
     // verb-property write and a DELETE of its anchor contend on the same object lock.
     let coord: Arc<dyn crate::coordinator::Coordinator> =
-        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let exec = WasmtimeExecutor::with_backends(
         store,
         coord.clone(),
@@ -27847,7 +27979,7 @@ async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_e
     let AnchorFx { st, alice, url_route, .. } = fx;
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     let store = st.store.clone();
-    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store) });
+    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store).expect("coordinator") });
     let st = Arc::new(st);
     let (s, h, b) = send(
         &st,
@@ -28063,7 +28195,7 @@ mod gap_669 {
         assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
         let _ = sse_drain(&mut alice_stream, 300).await;
         let _ = sse_drain(&mut bob_stream, 300).await;
-        st.event_bus.signal_gap(7);
+        st.event_bus.signal_gap(7, 0);
         let a = read_until(&mut alice_stream, "event: gap").await;
         assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
         let b = sse_drain(&mut bob_stream, 1500).await;
@@ -28086,7 +28218,7 @@ mod gap_669 {
         assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
         let _ = sse_drain(&mut gone, 300).await;
         let _ = sse_drain(&mut ok, 300).await;
-        st.event_bus.signal_gap(4);
+        st.event_bus.signal_gap(4, 0);
         let c = read_until(&mut ok, "event: gap").await;
         assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
         let g = sse_drain(&mut gone, 1500).await;
@@ -28105,7 +28237,7 @@ mod gap_669 {
         tracing::callsite::rebuild_interest_cache();
         let st = fresh_state();
         crate::registrations::spawn_subscription_loop(st.clone());
-        st.event_bus.signal_gap(5);
+        st.event_bus.signal_gap(5, 0);
         let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
             layer.events().into_iter().any(|e| {
                 e.level == "WARN"
@@ -29100,10 +29232,10 @@ async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
     let r = exec.ctx().check_creation_gate("t815i/anc/new", &crate::store::Attrs::new(), &anon, false);
     assert!(r.is_err(), "anonymous creation under a non-string-owner anchor must be refused, got {r:?}");
     // (c) the two manage gates (ADR-0060 D3) deny the same way.
-    let r = exec.ctx().authorize_governed_policy_write("t815i/anc/new", &anon);
+    let r = exec.ctx().authorize_policy_write("t815i/anc/new", &crate::store::Attrs::new(), &anon);
     assert!(r.is_err(), "governed $policy write under a non-string-owner anchor must be refused, got {r:?}");
     let cur = store.get_attrs("t815i/anc").unwrap();
-    let r = exec.ctx().authorize_marked_self_policy_rewrite("t815i/anc", &cur, &anon);
+    let r = exec.ctx().authorize_policy_write("t815i/anc", &cur, &anon);
     assert!(r.is_err(), "self $policy rewrite on a non-string-owner anchor must be refused, got {r:?}");
 }
 
@@ -30779,7 +30911,7 @@ mod issue_999_native_blob_read {
 fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::tests::fault_store_tests::FaultStore>, Arc<crate::tests::test_support::OrderProbe>) {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn crate::store::Store> = fs.clone();
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     let exec = Arc::new(
         WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
             .expect("exec"),
@@ -30917,11 +31049,11 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     let (s, h, b) = adv_deploy(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(adv_warn(&h).as_deref(), Some(ADV_INSTANCE_GET), "born-private get must warn");
-    // The 201 body is unchanged: no new member.
+    // The advisory is a header, not a body member: the body is the deploy's own members.
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["imports", "kind", "sha256", "verb"], "{b}");
+    assert_eq!(keys, ["imports", "kind", "sha256", "verb", "warnings"], "{b}");
     assert!(h.get(header::LOCATION).is_some());
 
     // Control: exec=public admits everyone the object read admits.

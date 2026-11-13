@@ -2,6 +2,21 @@
 
 use crate::*;
 
+/// The probe listener's router (ADR-0166): `/healthz` and `/readyz` only, the same handlers and
+/// method answers as the main router, with a handler deadline since `/readyz` runs a store check.
+pub(crate) fn build_probe_router(state: Arc<AppState>, handler_timeout: std::time::Duration) -> axum::Router {
+    let probe_routes = |h: axum::routing::MethodRouter<Arc<AppState>>| {
+        h.options(|| async { options_response(PROBE_METHODS) }).fallback(|| async { not_allowed(PROBE_METHODS) })
+    };
+    axum::Router::new()
+        .route("/healthz", probe_routes(get(healthz)))
+        .route("/readyz", probe_routes(get(readyz)))
+        .with_state(state)
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, handler_timeout))
+        // ADR-0165 D11: outermost, as in `serve()`.
+        .layer(axum::middleware::from_fn(crate::unread_body::layer))
+}
+
 /// Build the application router and bind the shared state. Extracted from `main`
 /// so the in-crate HTTP tests can drive the exact same route table + dispatch
 /// via `ServiceExt::oneshot` without binding a socket. The outer hardening layers
@@ -11,10 +26,46 @@ use crate::*;
 /// PostgreSQL link is down instead of routing requests it would fail-open. The store ping
 /// is synchronous (it bridges to sqlx), so run it off the reactor.
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || store.ping()).await {
-        Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
-        Ok(Err(e)) => {
+    use futures_util::FutureExt as _;
+    // A probe that arrives while a ping runs awaits it, so a probe flood holds one blocking thread
+    // and one pool connection; the ping outlives any waiter that leaves.
+    let ping = {
+        let mut slot = state.ready_ping.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(running) if !running.done.load(std::sync::atomic::Ordering::SeqCst) => running.result.clone(),
+            _ => {
+                let store = state.store.clone();
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Set on drop, so a ping that panics still frees the slot for the next probe.
+                struct Finished(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Finished {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let flag = Finished(done.clone());
+                let fresh = async move {
+                    let ran = tokio::task::spawn_blocking(move || {
+                        let _finished = flag;
+                        store.ping()
+                    })
+                    .await;
+                    match ran {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(Some(e.to_string())),
+                        Err(_) => Err(None),
+                    }
+                }
+                .boxed()
+                .shared();
+                *slot = Some(crate::app_state::ReadyPing { done, result: fresh.clone() });
+                fresh
+            }
+        }
+    };
+    match ping.await {
+        Ok(()) => (StatusCode::OK, "ready\n").into_response(),
+        Err(Some(e)) => {
             tracing::warn!(
                 target: telemetry::facade::LOG_READYZ,
                 "{} store_unreachable err={e}",
@@ -27,7 +78,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
                 "",
             )
         }
-        Err(_) => problem(
+        Err(None) => problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "readiness check failed".into(),
@@ -304,7 +355,11 @@ pub(crate) fn build_router_rooted(
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
-        // #863: innermost, so the transport guards keep precedence; refused before auth.
+        // ADR-0165 D8: innermost, so the guards below refuse first without touching the budget.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::body_budget::layer))
+        // ADR-0169 D2: directly outside it, so the request charge is back before a response waits for room.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::response_budget::layer))
+        // #863: innermost of the transport guards, so they keep precedence; refused before auth.
         .layer(axum::middleware::from_fn(nul_path_guard))
         // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
         // first, then the cross-origin guard, then the handlers. Neither reads the body.
@@ -333,9 +388,7 @@ pub(crate) fn build_router_rooted(
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
-        .layer(axum::extract::DefaultBodyLimit::max(
-            MAX_MODULE_BYTES + 2 * 1024 * 1024,
-        ))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 

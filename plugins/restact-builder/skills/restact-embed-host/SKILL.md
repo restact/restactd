@@ -36,7 +36,6 @@ substrate for *user-programmable products*.
 ```toml
 [dependencies]
 restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
-anyhow = "1"
 ```
 
 Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,
@@ -60,14 +59,18 @@ route) and `references/hostbuilder.md` for the full distilled API.
 use std::sync::Arc;
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let builder = HostBuilder::new()
         .register_native_verb(
             "feed:candidates",
             NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
             Arc::new(|ctx: &mut NativeCtx| Ok(b"[]".to_vec())),
         );
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; mapping the error keeps the exit status and prints nothing more.
+        Err(e) => e.into(),
+    }
 }
 ```
 
@@ -107,6 +110,9 @@ The host rejects a presented-but-invalid credential with `401` before the handle
   Native verbs must resolve identically in parent and worker. Reading env vars to decide what
   to register is fine (the worker inherits them); registering on a random seed or wall-clock
   is **not** — it would make the worker diverge.
+- **Call `restactd::run` before `main` writes to stdout.** Compiles of uploaded Wasm run in your binary re-executed with
+  `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
+  `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.
 - **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
   loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
   default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are

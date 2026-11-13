@@ -78,6 +78,8 @@ pub struct ExactRegistration {
     /// replacement — granting frame-originator visibility is the reading verb's
     /// OWNER's decision, not a write-grantee's.
     pub invoker_grant: bool,
+    /// The HTTP declaration, which holds the verify gate a deployment keeps or clears (ADR-0161 D4).
+    pub http: Option<crate::http_verb::HttpDecl>,
 }
 
 /// A pluggable execution backend for ACT verbs: the deploy pipeline, invocation
@@ -120,6 +122,33 @@ pub(crate) trait Executor: Send + Sync {
         want_wasm: bool,
         opts: &DeployOptions,
     ) -> Result<PreparedDeploy, DeployError>;
+
+    /// How a deploy gets its component without a wasm permit or a lock (ADR-0164 D4): `Some` when this
+    /// executor compiles uploads in a compile child. The default compiles in the closure that prepares.
+    fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        None
+    }
+
+    /// The cheap, bytes-independent refusals of [`Self::prepare_deploy`] for a component upload, run before
+    /// any compile is paid for. Default: none.
+    fn precheck_deploy(&self, _route: &str, _opts: &DeployOptions) -> Result<(), DeployError> {
+        Ok(())
+    }
+
+    /// [`Self::prepare_deploy`] for a component upload whose compile already ran ([`Self::deploy_compiler`]).
+    fn prepare_deploy_compiled(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        opts: &DeployOptions,
+        _component: wasmtime::component::Component,
+    ) -> Result<PreparedDeploy, DeployError> {
+        self.prepare_deploy(route, bytes, true, opts)
+    }
+
+    /// Test seam: park inside the deploy's blocking closure.
+    #[cfg(test)]
+    fn deploy_closure_gate(&self) {}
 
     /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
     /// validated. `deploy`/`deploy_source` are the two halves back to back.
@@ -271,6 +300,45 @@ pub(crate) trait Executor: Send + Sync {
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
+
+    /// [`Self::set_policy`] with the component the write's plan compiled under the scheduler (ADR-0164 D4).
+    fn set_policy_hinted(
+        &self,
+        route: &str,
+        policy: Policy,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
+    ) -> Option<Result<(), DeployError>> {
+        let _ = hint;
+        self.set_policy(route, policy, deployed_by, via)
+    }
+
+    /// The compile scheduler, when compiles run in a child (ADR-0164). `None` compiles in this process.
+    fn compile_scheduler(&self) -> Option<std::sync::Arc<crate::compile_cache::sched::Scheduler>> {
+        None
+    }
+
+    /// The stored code a policy write would re-validate, by digest, for a write's plan.
+    fn plan_policy_digest(&self, _route: &str) -> Option<crate::compile_cache::StoredDigest> {
+        None
+    }
+
+    /// The Wasm history entry a rollback names, by the entry's own digest, for a write's plan.
+    fn plan_rollback_digest(
+        &self,
+        _route: &str,
+        _target_sha256: &str,
+        _target_source_sha256: Option<&str>,
+        _target_source_media_type: Option<&str>,
+    ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
+        Ok(None)
+    }
+
+    /// The stored blob a plan named, read once its compile slot is held.
+    fn read_stored_blob(&self, _digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
+        None
+    }
 
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>>;
@@ -500,16 +568,15 @@ pub(crate) trait Executor: Send + Sync {
     /// wire tokens, returning `(owner, {read,write,delete})`. This backs the
     /// metadata channel `GET /v1/<obj>?meta=policy` — `$policy` stays out of the
     /// representation (concepts §13), so this is the only way to read it back.
-    /// Gated on **manage authority**: only a principal the object's `write` policy
-    /// admits (the owner, or a delegated `role:`/`scope:`/`sub:` manager who may
-    /// SET `$policy`) may read it. Everyone else — and a non-existent object — get
+    /// Gated on whoever may SET `$policy`: the nearest marked anchor's owner when one
+    /// governs the object (plus the object's own owner when it is itself a marked anchor), else the object's own owner (an ownerless object is owned by
+    /// `anonymous`); no `write` grant admits it. Everyone else — and a non-existent object — get
     /// `None`, which the handler maps to `404` (absent-indistinguishable; no
     /// existence or authorization oracle, like the object read gate).
     /// `raw=true` returns the STORED `$policy` (only explicitly-set dimensions;
     /// unset stay empty — ADR-0034); `false` returns the EFFECTIVE policy (defaults
     /// filled — which under ADR-0062 may come from a governing anchor). The
-    /// manage-authority gate is identical for both, and under inheritance uses the
-    /// effective (possibly inherited) write policy. The third tuple element is the
+    /// gate is identical for both. The third tuple element is the
     /// governance `source` (ADR-0062): `Some("self"|"default"|<anchor-path>)` when
     /// policy inheritance is enabled, `None` when the feature is off (so the handler
     /// omits the field and `?meta=policy` output stays byte-identical).

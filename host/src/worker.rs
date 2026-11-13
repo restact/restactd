@@ -45,7 +45,7 @@ fn build_worker_executor(
         env_wants_cross_process_locks(Some(dir.as_str())),
         true,
         store.clone(),
-    );
+    )?;
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
@@ -63,7 +63,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::anyhow!(m)
+            anyhow::Error::from(crate::BootError::refused(m))
         })?;
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
@@ -71,21 +71,21 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::anyhow!(m)
+            anyhow::Error::from(crate::BootError::refused(m))
         })?;
 
     // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
     let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::anyhow!(m)
+            anyhow::Error::from(crate::BootError::refused(m))
         })?;
 
     // The WASI and table caps come from the parent only, like the object cap: it always hands over all
     // six, so a worker without a usable value is a broken spawn.
     let wasi_limits = wasi_limits::WasiLimits::for_worker().map_err(|m| {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-        anyhow::anyhow!(m)
+        anyhow::Error::from(crate::BootError::refused(m))
     })?;
 
     // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.
@@ -105,7 +105,13 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _worker_root = telemetry::enter_worker_root();
         // ADR-0119 D3: root and key come from the parent's request, never from the environment.
         let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
-            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent_with(
+                root,
+                key.as_str(),
+                req.compile_cache_max_bytes,
+                &req.compile_cache_pins,
+                req.compile_cache_read_only,
+            ),
             _ => None,
         };
         if let Some(ms) = req.deadline_unix_ms {
@@ -116,6 +122,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
+        if let Some(ms) = req.deadline_unix_ms {
+            exec.set_compile_cache_deadline(ms);
+        }
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
         }

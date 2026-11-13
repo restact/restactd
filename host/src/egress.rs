@@ -53,6 +53,7 @@ use base64::Engine as _;
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::store::ObjectPolicyRecord;
+use crate::secrets::SecretValue;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -190,6 +191,9 @@ pub struct MediatedRequest {
 }
 
 impl MediatedRequest {
+    /// A request to `connector` with no headers and an empty body; add them with
+    /// [`with_header`](Self::with_header) and [`with_body`](Self::with_body). The connector's
+    /// configured destination is the origin; the caller supplies only the path.
     pub fn new(
         connector: impl Into<String>,
         method: impl Into<String>,
@@ -233,6 +237,7 @@ pub struct EgressMetering {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct MediatedResponse {
+    /// The origin's HTTP status code.
     pub status: u16,
     /// The D6 allowlisted subset, never `set-cookie` and never auth echoes.
     pub headers: Vec<(String, String)>,
@@ -241,6 +246,7 @@ pub struct MediatedResponse {
     /// True when the body was cut at the response ceiling — never silently
     /// complete.
     pub truncated: bool,
+    /// What the call cost in time and bytes.
     pub metering: EgressMetering,
 }
 
@@ -250,7 +256,9 @@ pub struct MediatedResponse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EgressError {
+    /// A stable `restact_code` naming the rule that refused.
     pub code: &'static str,
+    /// Which rule refused and the connector path; never a resolved secret value.
     pub detail: String,
     /// What the refused call actually COST (D6). A refusal that reached the
     /// network spent time and bytes, and reporting zeros for it made the two
@@ -295,45 +303,6 @@ impl std::fmt::Display for EgressError {
 // enters a caller-visible or persisted string, and the primary guarantee is
 // structural — the host never formats the bytes at all — not the part-4 scrub.
 // ---------------------------------------------------------------------------
-
-/// One resolved secret value, alive only while a request is being built.
-///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor:
-/// [`SecretValue::expose`] is crate-private and has exactly one caller, the
-/// splicer below.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
-
-impl SecretValue {
-    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
-    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
-    pub(crate) fn expose_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
-    /// `None` when the material is not valid UTF-8, which the splicer refuses by
-    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
-    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
-    /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it. Two callers: the
-    /// untyped connector's template substitutor (`substitute`, below) and
-    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
-    /// ONE fixed credential header slot directly (no template — D2 forbids a
-    /// typed connector from carrying `splice` at all).
-    pub(crate) fn expose_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-}
-
-impl std::fmt::Debug for SecretValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the value, never its LENGTH (D9: "never values, never lengths").
-        f.write_str("[redacted:secret]")
-    }
-}
 
 /// The request as it will go on the wire: the caller's data with the
 /// connector's `splice` templates substituted (D4.4/D4.5). Header values and the
@@ -851,13 +820,13 @@ pub(crate) enum EgressBoot {
     /// is configured. No token, no warning, `mediated_call` → `None`.
     Absent,
     /// A misconfiguration that must not boot: the message is printed to
-    /// stderr as one `error:` line and the process exits — **at the default
+    /// stderr as one `error:` line and the host refuses to start — **at the default
     /// `RESTACT_LOG`.** Since ADR-0100 B.6 cluster 4's conversion to a
     /// `tracing::error!(target: TARGET_EGRESS, …)` event (m-1, review
     /// B6-c34.md — this doc previously stated the line unconditionally), an
     /// explicit `RESTACT_LOG` that disables `restact.egress` (e.g. `off`, or
     /// `info,restact.egress=off`) silences this line too, so the process
-    /// still exits 1 but with NO reason on stderr. See ADR-0100 D3 residual
+    /// still refuses to start (exit 1) but with NO reason on stderr. See ADR-0100 D3 residual
     /// (c) for the general operator-silencing posture this falls under.
     Fatal(String),
     /// The feature exists. `warnings` are printed to stderr as `warning:` lines
@@ -1129,11 +1098,11 @@ pub(crate) fn connector_prefix_from_env() -> Option<String> {
 /// boot-verified backend) — the SAME source discovery's `secrets-management`
 /// token reads, so the two halves of this interlock can't disagree.
 ///
-/// FATAL outcomes print one `error:` line to **stderr** and exit, matching the
+/// FATAL outcomes print one `error:` line to **stderr** and return a `BootError`, matching the
 /// `open_backends` / governed-creation / secrets-backend precedents. Called from
 /// `serve()` only — never on the `RESTACT_WORKER` re-exec path, which returns
 /// through `run_worker` before `serve` is ever reached.
-pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig>> {
+pub(crate) fn egress_from_env(mount_in_service: bool) -> Result<Option<Arc<EgressConfig>>, crate::BootError> {
     let allow = std::env::var("RESTACT_EGRESS_ALLOW").ok();
     let prefix = std::env::var("RESTACT_EGRESS_CONNECTOR_PREFIX").ok();
     let ceilings = EgressCeilings {
@@ -1167,7 +1136,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
         Ok(b) => b,
         Err(e) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "error: {e}");
-            std::process::exit(1);
+            return Err(crate::BootError::refused(e));
         }
     };
     match decide_egress_boot(
@@ -1181,11 +1150,11 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             // D8: no token, no warning, no quota dimension, `mediated_call` →
             // `None`. A host with the mount in service and no allowlist boots
             // exactly as it did before this ADR.
-            None
+            Ok(None)
         }
         EgressBoot::Fatal(msg) => {
             tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "{msg}");
-            std::process::exit(1);
+            Err(crate::BootError::refused(msg))
         }
         EgressBoot::On { config, warnings } => {
             for w in warnings {
@@ -1201,7 +1170,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
                     ""
                 }
             );
-            Some(config)
+            Ok(Some(config))
         }
     }
 }
@@ -1251,10 +1220,10 @@ impl crate::RouteContext {
     /// could spend any principal's credential. Neither may this method consult
     /// [`crate::RouteContext::headers`]: that field is `pub` and the context is
     /// owned by the handler, so a handler could append a trusted-identity header
-    /// or swap the bearer and be judged as whoever it named (found by execution
-    /// in fix round 1 — an anonymous request reached the send seam as the
-    /// connector's owner). An anonymous caller is refused `egress-denied`, rule `anonymous`; a
-    /// path-scoped sub-token (ADR-0092) is refused, rule `sub-token`.
+    /// or swap the bearer and be judged as whoever it named (an anonymous request
+    /// would otherwise reach the send seam as the connector's owner). An anonymous caller is
+    /// refused `egress-denied`, rule `anonymous`; a path-scoped sub-token (ADR-0092) is
+    /// refused, rule `sub-token`.
     ///
     /// ```compile_fail
     /// // A1, pinned at COMPILE time: no downstream crate can build a
@@ -1879,8 +1848,8 @@ pub(crate) fn resolve_secret_refs<'a>(
             ));
         }
     }
-    // D4.6: resolve every declared reference, or send nothing. The first and only
-    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    // D4.6: resolve every declared reference, or send nothing. One of the two callers of
+    // `SecretsBackend::resolve()` (the other is the deploy-time verify check, ADR-0161 D22).
     let backend = secrets_backend.ok_or_else(|| {
         EgressError::new(
             SECRET_UNRESOLVABLE,
@@ -1894,7 +1863,7 @@ pub(crate) fn resolve_secret_refs<'a>(
         // the same derivation `secret_mount_put` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
-                let value = SecretValue(bytes);
+                let value = SecretValue::new(bytes);
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
                 // would also redact ordinary text of the same length. Checked
@@ -5116,7 +5085,7 @@ mod tests {
     fn secret_carrying_types_never_print_material() {
         // D7's structural half: nothing that holds a resolved value can format
         // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
-        let v = SecretValue(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+        let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
         let printed = format!("{v:?}");
         assert!(!printed.contains(SENTINEL), "{printed}");
         assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
@@ -5163,20 +5132,6 @@ mod tests {
             Self::build("localhost:0".to_string(), Reply::Whole(reply), serves)
         }
 
-        /// A listener on a SPECIFIC loopback address (127.0.0.1 vs 127.0.0.2),
-        /// for the DNS-pinning proof.
-        fn start_on(bind_ip: &str, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:0"), Reply::Whole(reply), serves)
-        }
-
-        /// A listener on a specific address AND port — so two loopback
-        /// addresses can serve the SAME port, which is what makes "the host
-        /// connected to the pinned address, not the other one" observable
-        /// (a connector declares one port).
-        fn start_on_port(bind_ip: &str, port: u16, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
-        }
-
         /// An origin that echoes the request it received back as its own
         /// response body — D7's laundering attempt.
         fn start_echo(serves: usize) -> Self {
@@ -5197,11 +5152,32 @@ mod tests {
             )
         }
 
+        /// A listener the caller already bound, so the port is held from the moment it was chosen.
+        fn start_bound(listener: std::net::TcpListener, reply: Vec<u8>, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::from_listener(listener, serve),
+                Reply::Whole(reply),
+                serves,
+            )
+        }
+
         fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::start(&bind_spec, serve),
+                reply,
+                serves,
+            )
+        }
+
+        fn serve(
+            launch: impl FnOnce(Box<dyn FnOnce(crate::tests::test_support::Incoming) + Send>) -> crate::tests::test_support::LoopbackServer,
+            reply: Reply,
+            serves: usize,
+        ) -> Self {
             use std::io::{Read, Write};
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let server = crate::tests::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
+            let server = launch(Box::new(move |incoming| {
                 let mut served = 0usize;
                 while served < serves {
                     // `None` once `Drop` has begun: its wake-up connect is never served.
@@ -5260,7 +5236,7 @@ mod tests {
                     }
                     let _ = sock.flush();
                 }
-            });
+            }));
             Self { server, seen }
         }
 
@@ -5627,9 +5603,9 @@ mod tests {
         // connected. `127.0.0.2` is offered first, so it is what gets pinned;
         // `127.0.0.1` is the address a rebinding attacker would swap in at
         // connect time.
-        let pinned = Listener::start_on("127.0.0.2", ok_reply(r#"{"who":"pinned"}"#), 1);
-        let rebind_target =
-            Listener::start_on_port("127.0.0.1", pinned.port, ok_reply(r#"{"who":"rebound"}"#), 1);
+        let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
+        let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
+        let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
         let (st, cfg) = loopback_call(pinned.port);
         set_resolver_override(vec![
             format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),

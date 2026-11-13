@@ -17,6 +17,8 @@ mod response_tests;
 #[cfg(test)]
 mod release_gate_tests;
 
+pub(crate) mod verify_deploy;
+
 // Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
 #[allow(dead_code)]
 pub mod webhook;
@@ -54,7 +56,11 @@ pub(crate) fn release_gate(token: &str, ready: bool, release_build: bool, switch
 
 /// The tokens a record's shape implies; the server stamps them into `requires` (ADR-0161 D4).
 pub(crate) fn implied_tokens(http: Option<&HttpDecl>) -> Vec<&'static str> {
-    http.map(|_| TOKEN_HANDLERS).into_iter().collect()
+    let mut out: Vec<&'static str> = http.map(|_| TOKEN_HANDLERS).into_iter().collect();
+    if http.is_some_and(|h| h.verify.is_some()) {
+        out.push(TOKEN_WEBHOOK);
+    }
+    out
 }
 
 /// `requires` merged with the tokens the shape implies, sorted and without duplicates. The deployer's
@@ -83,8 +89,28 @@ pub(crate) enum Redirects {
     ListedOrigins,
 }
 
-/// What a deployment declares about its HTTP shape (ADR-0161 D4). Webhook verification adds
-/// `verify` later.
+impl Redirects {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Redirects::None => "none",
+            Redirects::SameOrigin => "same-origin",
+            Redirects::ListedOrigins => "listed-origins",
+        }
+    }
+}
+
+/// The signature gate of a webhook receiver (ADR-0161 D4, D22).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VerifyDecl {
+    /// The registry name of the scheme.
+    pub scheme: String,
+    /// The secret reference's concrete path.
+    pub secret: String,
+    /// The subject whose deployment last set or kept `verify`.
+    pub accepted_by: String,
+}
+
+/// What a deployment declares about its HTTP shape (ADR-0161 D4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HttpDecl {
     /// Declared request header names, lowercased, in the order declared.
@@ -95,6 +121,9 @@ pub struct HttpDecl {
     pub produces: Vec<String>,
     #[serde(default)]
     pub(crate) redirects: Redirects,
+    /// Present exactly when the verb is verify-gated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyDecl>,
 }
 
 /// Raw values of the environment variables this module reads, so a parse is a pure function.
@@ -445,5 +474,80 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
     if redirects != Redirects::None && crate::wasm_exec::accessor_required_kind(leaf).is_some() {
         return Err(format!("redirects must be 'none' on the accessor verb '{leaf}'"));
     }
-    Ok(Some(HttpDecl { request_headers, produces, redirects }))
+    Ok(Some(HttpDecl { request_headers, produces, redirects, verify: None }))
+}
+
+/// What the `verify` and `verify_secret` deploy parameters say (ADR-0161 D22).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerifyParam {
+    /// Neither is present: a verify-gated verb keeps its gate.
+    Absent,
+    /// `verify=none`.
+    Clear,
+    Set { scheme: String, secret: String },
+}
+
+/// Parse `verify` and `verify_secret`. `Err` is the `400` detail.
+pub(crate) fn parse_verify(verify: Option<&str>, secret: Option<&str>) -> Result<VerifyParam, String> {
+    match (verify, secret) {
+        (None, None) => Ok(VerifyParam::Absent),
+        (None, Some(_)) => Err("verify_secret is present without verify".into()),
+        (Some("none"), None) => Ok(VerifyParam::Clear),
+        (Some("none"), Some(_)) => Err("verify_secret is present with verify=none".into()),
+        (Some(scheme), secret) => {
+            if webhook::schemes::Scheme::from_name(scheme).is_none() {
+                return Err("verify must be 'github', 'stripe', 'slack', 'standard-webhooks' or 'none'".into());
+            }
+            match secret {
+                Some(s) if !s.is_empty() => Ok(VerifyParam::Set { scheme: scheme.to_string(), secret: s.to_string() }),
+                _ => Err("verify needs verify_secret, the path of the secret reference holding the key".into()),
+            }
+        }
+    }
+}
+
+pub(crate) const LLM_VERIFY_DETAIL: &str = "a verify-gated verb cannot be granted llm in this version; write a work item and drain it from a schedule (see the webhook guide); deploy with llm=deny";
+pub(crate) const CLEAR_OWNER_RUN_DETAIL: &str = "verify=none removes the signature check from a verb that runs as its owner, so anyone could run it as the owner; add runs_as=owner to confirm that, or runs_as=caller to run it as each caller";
+
+/// The invariants of a stored record's HTTP shape, checked on every write of the record
+/// (ADR-0161 D9, D22). `Err` is the `400` detail.
+pub(crate) fn check_record(
+    route: &str,
+    is_action: bool,
+    http: Option<&HttpDecl>,
+    requires: &[String],
+    execute: &[crate::policy::Subject],
+    owner: &str,
+    granted_llm: bool,
+) -> Result<(), String> {
+    let Some(h) = http else { return Ok(()) };
+    if requires.iter().any(|t| t == "object-cas") {
+        return Err("http=true cannot be combined with requires=object-cas: an HTTP verb's writes commit together when it returns, so a compare-and-swap cannot join them".into());
+    }
+    if h.verify.is_none() {
+        return Ok(());
+    }
+    if !is_action {
+        return Err(format!("verify applies to an action; a webhook receiver changes state ('{route}' is a function)"));
+    }
+    if route.contains(['{', '}']) {
+        return Err("verify needs a concrete route; a {id} pattern route cannot be verified".into());
+    }
+    let leaf = route.rsplit(['/', ':']).next().unwrap_or(route);
+    if crate::wasm_exec::accessor_required_kind(leaf).is_some() || crate::wasm_exec::is_lifecycle_hook(leaf) {
+        return Err(format!("verify may not be set on the reserved name '{leaf}'"));
+    }
+    if h.redirects != Redirects::None {
+        return Err("verify needs redirects=none".into());
+    }
+    if !execute.iter().any(|s| matches!(s, crate::policy::Subject::Public)) {
+        return Err("a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)".into());
+    }
+    if owner == "anonymous" {
+        return Err("an anonymous owner may not verify: the webhook account is the owner's, and the subject 'anonymous' has none".into());
+    }
+    if granted_llm {
+        return Err(LLM_VERIFY_DETAIL.into());
+    }
+    Ok(())
 }

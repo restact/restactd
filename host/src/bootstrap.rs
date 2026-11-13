@@ -660,12 +660,43 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// EXACTLY the sequence a process restart would — reseed drift between startup
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
-pub(crate) fn bootstrap_all(state: &AppState) {
+pub(crate) fn bootstrap_all(state: &AppState, turn: CompileTurn) {
+    // A reseed compiles under the lease the reset already holds, at the parallel thread count, and every
+    // compile site in the sequence rides on it: none asks the scheduler (ADR-0164 D3, D4).
+    let _reseed = match turn {
+        CompileTurn::Boot => None,
+        CompileTurn::Reseed(lease) => Some(Reseed::begin(lease)),
+    };
     // Taken first so a hook the seeding writes fire sees the set, and again once the runners
     // have registered, since they change `source-languages`.
     crate::discovery::refresh_advertised_features(state);
     bootstrap_content(state);
     crate::discovery::refresh_advertised_features(state);
+}
+
+/// Whose turn the bootstrap's compiles take. At boot nothing is serving yet, so they run unqueued; a reseed
+/// holds the reset's lease for its whole length.
+pub(crate) enum CompileTurn {
+    Boot,
+    Reseed(crate::compile_cache::sched::Lease),
+}
+
+/// The reseed's hold on the compile slot: the lease, the debug mark that fails a compile site asking the
+/// scheduler for its own turn, and the parallel thread count for this thread's compiles only.
+struct Reseed {
+    _threads: crate::compile_child::ReseedThreads,
+    _mark: crate::compile_cache::sched::ReseedLeaseMark,
+    _lease: crate::compile_cache::sched::Lease,
+}
+
+impl Reseed {
+    fn begin(lease: crate::compile_cache::sched::Lease) -> Self {
+        Reseed {
+            _threads: crate::compile_child::ReseedThreads::set(),
+            _mark: crate::compile_cache::sched::ReseedLeaseMark::set(),
+            _lease: lease,
+        }
+    }
 }
 
 fn bootstrap_content(state: &AppState) {

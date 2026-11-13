@@ -126,21 +126,27 @@ impl NativeCtx {
     pub fn principal(&self) -> &Principal {
         &self.inner.principal
     }
+    /// The caller's subject, or `None` when anonymous.
     pub fn subject(&self) -> Option<String> {
         self.inner.principal.subject.clone()
     }
+    /// True when the caller has no subject.
     pub fn is_anonymous(&self) -> bool {
         self.inner.principal.is_anonymous()
     }
+    /// Roles the caller's credential carries.
     pub fn roles(&self) -> &[String] {
         &self.inner.principal.roles
     }
+    /// Scopes the caller's credential carries.
     pub fn scopes(&self) -> &[String] {
         &self.inner.principal.scopes
     }
+    /// Groups the caller belongs to.
     pub fn groups(&self) -> &[String] {
         &self.inner.principal.groups
     }
+    /// The named claim from the caller's credential, when present.
     pub fn claim(&self, name: &str) -> Option<String> {
         self.inner.principal.claims.get(name).cloned()
     }
@@ -282,22 +288,33 @@ pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Outpu
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct NativeVerbSpec {
+    /// Whether the verb is a safe function or a side-effecting action.
     pub kind: VerbKind,
+    /// Fuel, memory and time limits the verb runs under.
     pub limits: Limits,
     /// Interface ids surfaced in discovery as the verb's capability manifest.
     pub imports: Vec<String>,
+    /// Verbs this one may call through composition.
     pub allowed_calls: std::collections::HashSet<String>,
+    /// Who may read, execute or write the verb.
     pub policy: crate::policy::Policy,
+    /// Whether the verb may compose other verbs.
     pub granted_compose: bool,
+    /// Whether the verb may read and write object data: its bound object, and other objects by
+    /// path under the ACLs of the principal it runs as.
     pub granted_data: bool,
+    /// Whether the verb may publish events.
     pub granted_event: bool,
     /// Whether this native verb is granted the `llm` typed-connector
     /// capability (ADR-0095). Default false — a native verb is host Rust code,
     /// never a wasm import declaration, so this exists only for embedding-API
-    /// symmetry with the other grant flags; nothing in this task sets it true.
+    /// symmetry with the other grant flags.
     pub granted_llm: bool,
+    /// Media type the verb's response carries, advertised in discovery.
     pub produces: Option<String>,
+    /// Data properties the verb declares on its bound object.
     pub data_properties: Vec<crate::policy::PropertyDef>,
+    /// Run under the verb owner's authority instead of the caller's.
     pub runs_as_owner: bool,
     /// The invoker grant (ADR-0084): whether this native verb may read
     /// `identity.invoker()`. Default false (deny-by-default).

@@ -15,12 +15,12 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`boot.rs`** (env helpers, auth-env and OIDC checks, the data-dir lock, coordinator selection,
   `open_backends`, the `fatal_*` boot refusals), **`server/`** (`serve.rs` the `serve()` boot sequence and
   shutdown, `router.rs` the `build_router*` route table and probes, `middleware.rs` the body-limit, span and
-  CORS layers, `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
+  CORS layers, `listen.rs` the owned accept loop (connection cap, header and send deadlines, head limit, open-file plan, probe listener; ADR-0166), `dispatch.rs` the `handle_v1` dispatcher and `GET /v1` listing, `access_log.rs`),
   **`edge_auth.rs`** (the per-request `authenticate_*` chain), **`sse.rs`** (`sse_subscribe` and event
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
-  **`tests.rs`** and live under **`tests/`**. **`main.rs`** is a thin binary that
+  **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
@@ -41,8 +41,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
-  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
-  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  and the host-side splice — one of the two callers of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam; the other is the deploy-time verify check in `http_verb/verify_deploy.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -60,14 +60,14 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
-  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Fuel/epoch/memory
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
   bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
   ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
-  core lives on `ExecCtx` — `read_object`/`write_object_props_as`/`object_shape` — shared by the data plane
+  core lives on `ExecCtx` — `read_object_checked`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
   checks, and ADR-0046's atomic commit (`persist_atomic` in `wasm_exec.rs`: under
@@ -76,7 +76,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
   `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
   `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
-  `$owner` — identical to `read_object`/`write_object_props_as` — so a verb bound to a foreign object can
+  `$owner` — identical to `read_object_checked`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
   `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
@@ -163,4 +163,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
   compile cache's default key and the Fs page-token key (`page-token.key`).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
-  compiled, with the sealed entry format in the `host/cwasm` crate.
+  compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
+  deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in
+  turn; 8 waiting per key and 64 host-wide), the deploy negative cache and the `RequestDeadline` extension the
+  timeout layer sets; `compile_cache/charge.rs` is the one holder-counted charge a deploy debits once, however
+  its request ends (ADR-0164). The server probes the compile child at boot (`serve.rs`, `install_compile_ceiling`).

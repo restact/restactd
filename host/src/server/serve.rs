@@ -1,5 +1,6 @@
 //! The serve loop: boot wiring, listeners, background tasks and graceful shutdown.
 
+use crate::server::listen;
 use crate::*;
 
 /// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
@@ -16,7 +17,7 @@ impl Drop for StopOnDrop {
 pub(crate) async fn serve(
     mut builder: HostBuilder,
     lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
-) -> anyhow::Result<()> {
+) -> Result<(), BootError> {
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
@@ -34,12 +35,12 @@ pub(crate) async fn serve(
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here.)
     if governed_creation_refused() {
-        std::process::exit(1);
+        return Err(BootError::refused("RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"));
     }
     // A custom route under `/v1` would shadow the object plane: refuse to start.
     if let Err(e) = builder.check_routes() {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        std::process::exit(1);
+        return Err(BootError::refused(e));
     }
     // ADR-0117 D1/D2: the Host allowlist and the non-loopback bind interlock. Early
     // (before bootstrap and the runner compile) so a misconfigured host fails fast;
@@ -49,7 +50,7 @@ pub(crate) async fn serve(
         Ok(l) => l,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     if host_allowlist.is_any() {
@@ -61,13 +62,14 @@ pub(crate) async fn serve(
         Ok(b) => b,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
         if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
-            std::process::exit(1);
+            let line = origin_guard::bind_refusal(&bind_setting);
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            return Err(BootError::refused(line));
         }
         // Early, by presence, over the variables the authentication parsers read: with none of them
         // set at all there is no authentication. One set to anything (empty included) is an intent
@@ -75,8 +77,9 @@ pub(crate) async fn serve(
         // check, on the parsed settings, follows the bind.
         let auth_set = AUTH_ENV.iter().any(|k| std::env::var_os(k).is_some());
         if origin_guard::unauthenticated_bind_refused(&sa, auth_set, allow_unauthenticated_bind) {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&bind_setting));
-            std::process::exit(1);
+            let line = origin_guard::unauthenticated_bind_refusal(&bind_setting);
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+            return Err(BootError::refused(line));
         }
     }
     let cors_origins = origin_guard::CorsOrigins::parse(std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok().as_deref());
@@ -88,7 +91,14 @@ pub(crate) async fn serve(
         Ok(n) => n,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
+        }
+    };
+    let max_component_functions = match crate::wasm_exec::parse_max_component_functions(std::env::var_os("RESTACT_MAX_COMPONENT_FUNCTIONS").as_deref()) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e.to_string()));
         }
     };
     // restact#1235: the WASI allocation caps and the table-element cap; a bad value refuses boot.
@@ -96,7 +106,7 @@ pub(crate) async fn serve(
         Ok(l) => l,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
@@ -108,7 +118,7 @@ pub(crate) async fn serve(
         Ok(ms) => ms,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
@@ -119,13 +129,13 @@ pub(crate) async fn serve(
     // discarded, unlike tranche (a)): wired into `wexec` below via
     // `set_secrets_backend`, once the executor exists, so the mediated mount
     // (D4, tranche c) can reach it.
-    let secrets_backend = crate::secrets::open_secrets_backend_from_env();
+    let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
     // The per-owner object cap: a set-but-unusable value refuses boot, before the store opens.
     let object_cap = match quota::object_cap_from_env() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // The per-owner stored-bytes cap (ADR-0152 D5): a set-but-unusable value refuses boot too.
@@ -133,7 +143,7 @@ pub(crate) async fn serve(
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // The per-owner deployed-verb cap: a set-but-unusable value refuses boot too.
@@ -141,7 +151,7 @@ pub(crate) async fn serve(
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     let data_dir = std::env::var("RESTACT_DATA_DIR")
@@ -158,7 +168,7 @@ pub(crate) async fn serve(
         event_transport,
         listeners,
         data_dir_lock,
-    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap, storage_cap);
+    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap, storage_cap)?;
     // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
     // directory locked until the runtime is gone.
     lock_out.clone_from(&data_dir_lock);
@@ -174,7 +184,7 @@ pub(crate) async fn serve(
         Ok(s) => s,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // restact#186: the sub-token mint switch; unset is on, a bad value refuses boot.
@@ -182,19 +192,19 @@ pub(crate) async fn serve(
         Ok(on) => on,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // RESTACT_DISABLE_EVENTS is read through `events_enabled()` everywhere; a value that is
     // not a boolean switch refuses boot, like every other switch.
     if let Err(e) = env_switch("RESTACT_DISABLE_EVENTS") {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        std::process::exit(1);
+        return Err(BootError::refused(e));
     }
     // The event byte bounds: a zero or non-numeric value refuses boot.
     if let Err(e) = events::check_event_bounds_env() {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-        std::process::exit(1);
+        return Err(BootError::refused(e));
     }
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
@@ -208,7 +218,7 @@ pub(crate) async fn serve(
         }
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     // ADR-0109 D12: delegation is live when the switch is not off AND signing is
@@ -235,12 +245,13 @@ pub(crate) async fn serve(
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
-    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
+    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization), except under
+    // RESTACT_ISOLATION=process, where it refuses boot too (ADR-0164).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: compile cache: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(format!("compile cache: {e}")));
         }
     };
     // ADR-0071 A4: the page-token key is created (insert-if-absent) HERE, once, at server boot,
@@ -249,7 +260,7 @@ pub(crate) async fn serve(
         Ok(k) => k,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     let trusted_headers = auth::TrustedHeaders {
@@ -262,7 +273,7 @@ pub(crate) async fn serve(
         Ok(c) => c,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: OIDC configuration: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(format!("OIDC configuration: {e}")));
         }
     };
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
@@ -284,7 +295,9 @@ pub(crate) async fn serve(
         wasm_exec::policy_inheritance_from_env(),
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
-    wexec.sweep_compile_cache();
+    let compile_hold = wexec.hold_compile_cache();
+    let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
+    wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
     wexec.set_verb_cap(verb_cap);
@@ -310,7 +323,7 @@ pub(crate) async fn serve(
     // the SAME boot-verified source discovery's `secrets-management` token
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
-    let egress = crate::egress::egress_from_env(secrets_backend.is_some());
+    let egress = crate::egress::egress_from_env(secrets_backend.is_some())?;
     // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
     let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
         Ok(c) => c,
@@ -318,9 +331,18 @@ pub(crate) async fn serve(
             // The release gate's refusal is already a whole `fatal:` line.
             let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
-            std::process::exit(1);
+            return Err(BootError::refused(line));
         }
     };
+    // ADR-0161 D1: the replay guard must outlive a restart, so verification is offered only on a store that keeps identities.
+    if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) && data_dir.is_none() && !(cfg!(feature = "postgres") && pg_url.is_some()) {
+        let msg = format!(
+            "{} needs a durable store to keep accepted deliveries across restarts: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL), or turn it off",
+            crate::http_verb::ENV_WEBHOOK
+        );
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+        return Err(BootError::refused(msg));
+    }
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -365,21 +387,21 @@ pub(crate) async fn serve(
                 target: telemetry::facade::TARGET_BOOT,
                 "fatal: RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process"
             );
-            std::process::exit(1);
+            return Err(BootError::refused("RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process"));
         }
         Ok(v) => {
             tracing::error!(
                 target: telemetry::facade::TARGET_BOOT,
                 "fatal: RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process"
             );
-            std::process::exit(1);
+            return Err(BootError::refused(format!("RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process")));
         }
         Err(std::env::VarError::NotUnicode(_)) => {
             tracing::error!(
                 target: telemetry::facade::TARGET_BOOT,
                 "fatal: RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process"
             );
-            std::process::exit(1);
+            return Err(BootError::refused("RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process"));
         }
     };
     if isolate && data_dir.is_none() && !pg_active {
@@ -387,7 +409,7 @@ pub(crate) async fn serve(
             target: telemetry::facade::TARGET_BOOT,
             "fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"
         );
-        std::process::exit(1);
+        return Err(BootError::refused("RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"));
     }
     let process_isolation = isolate;
     let exec: Arc<dyn Executor> = if process_isolation {
@@ -478,7 +500,7 @@ pub(crate) async fn serve(
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-                std::process::exit(1);
+                return Err(BootError::refused(e));
             }
         }
     };
@@ -643,8 +665,13 @@ pub(crate) async fn serve(
     // rather than silently ignored or serving a stale/partial document.
     let openapi_base = match env_opt("RESTACT_OPENAPI_SPEC") {
         Some(path) => {
-            let doc = openapi_doc::load_openapi_base(&path)
-                .with_context(|| format!("fatal: cannot load RESTACT_OPENAPI_SPEC={path}"))?;
+            let doc = match openapi_doc::load_openapi_base(&path) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: cannot load RESTACT_OPENAPI_SPEC={path}: {e:#}");
+                    return Err(BootError::refused(format!("cannot load RESTACT_OPENAPI_SPEC={path}: {e:#}")));
+                }
+            };
             println!("openapi: merging operator base spec from {path}");
             Some(doc)
         }
@@ -653,10 +680,54 @@ pub(crate) async fn serve(
     // `egress` was computed earlier (moved up, see the comment there)
     // so it could be wired into `wexec` before the executor moved into the
     // `Executor` arc; used here unchanged for the `AppState` field below.
+    let boot_fatal = |e: String| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        BootError::refused(e)
+    };
+    let boot_u64 = |key: &str, default: u64| env_u64_strict(key, default).map_err(boot_fatal);
+    let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
     // 0 = unbounded — the reset quiesce skips permit acquisition.
-    let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
+    let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
+    let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
+    let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
+    let body_budget = body_budget::from_env().map_err(boot_fatal)?;
+    match &body_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: {} bytes", b.cap());
+            if request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_REQUEST_TIMEOUT_MS=0 turns the body deadline off; a client that stops sending mid-body keeps its share of RESTACT_MAX_INFLIGHT_BODY_BYTES until it disconnects");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "request-body budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_BODY_BYTES is off; buffered request bodies are bounded only by RESTACT_MAX_INFLIGHT and RESTACT_REQUEST_TIMEOUT_MS, and by nothing when either is 0");
+        }
+    }
+    let response_budget = response_budget::from_env().map_err(boot_fatal)?;
+    match &response_budget {
+        Some(b) => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: {} bytes", b.cap_bytes());
+            if max_inflight == 0 || request_timeout_ms == 0 {
+                tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT=0 or RESTACT_REQUEST_TIMEOUT_MS=0 leaves the wait unbounded; an unsafe request whose response does not fit waits without a bound");
+            }
+        }
+        None => {
+            tracing::info!(target: telemetry::facade::TARGET_BOOT, "response budget: off");
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_MAX_INFLIGHT_RESPONSE_BYTES is off; response bodies held for slow readers are bounded only by RESTACT_MAX_CONNECTIONS times the largest response");
+        }
+    }
+    let anonymous_slots = server::inflight::slots_from_env(max_inflight).map_err(boot_fatal)?;
     // restact#1026: junk in either per-principal cap refuses boot.
-    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(|e| anyhow::anyhow!("fatal: {e}"))?;
+    let principal_inflight = principal_inflight::from_env(wasm_permits).map_err(boot_fatal)?;
+    // ADR-0166: the connection cap and deadlines, and the open-file raise that backs the cap; all
+    // before the listener binds.
+    let sse_streams = match env_u64("RESTACT_MAX_SSE_STREAMS", 256) {
+        0 => 0,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
+    let probe_send_buffer = conn_limits.send_buffer;
     let state = Arc::new(AppState {
         max_route_bytes,
         host_allowlist,
@@ -721,7 +792,7 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone())),
+        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64)),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
@@ -730,6 +801,9 @@ pub(crate) async fn serve(
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
         principal_inflight: Arc::new(principal_inflight),
+        body_budget,
+        response_budget,
+        ready_ping: Default::default(),
         // ADR-0094 D8: `None` unless the interlock above admitted the feature.
         // Discovery's token and `RouteContext::mediated_call` both read THIS
         // field, so the advert can never drift from the behavior.
@@ -752,7 +826,14 @@ pub(crate) async fn serve(
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
-    bootstrap_all(&state);
+    bootstrap_all(&state, bootstrap::CompileTurn::Boot);
+    // The runners are registered and pinned: eviction turns on and the cache is brought under its cap
+    // (ADR-0172 D5, D6).
+    if let Some(hold) = compile_hold {
+        hold.boot_pass();
+    }
+    // Boot's compiles are done: from here a child compiles on one thread.
+    compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 
     // The runners are code blobs again now, so every stored blob that no row, deployment or runner
     // names is a leftover (an overwrite or crash before blobs were reclaimed, a snapshot's orphans).
@@ -812,6 +893,12 @@ pub(crate) async fn serve(
     let state_auth_configured = state.auth_configured();
     let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
+    // Both read before `state` moves: the slot step classifies under the router's own delegation
+    // answer, and the shares take the budget the state holds.
+    let grants_live = grants::delegation_live(&state);
+    let slot_state = state.clone();
+    log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
+    let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes, builtin_site);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -824,18 +911,18 @@ pub(crate) async fn serve(
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers) {
+    let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers);
+    let cors_on = cors.is_some();
+    let app = if let Some(cors) = cors {
         app.layer(cors)
     } else {
         app
     };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
-    // applied OUTERMOST so excess requests queue before any work; the timeout
+    // applied outside the timeout so excess requests queue before any work; the timeout
     // bounds total client-visible request time (the in-process backend otherwise
     // relies solely on the per-verb epoch deadline). BP-M1.
-    let request_timeout_ms = env_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000);
-    let max_inflight = env_u64("RESTACT_MAX_INFLIGHT", 256) as usize;
     let app = if request_timeout_ms > 0 {
         // A custom timeout instead of tower_http's blanket one, so a long-lived SSE
         // subscribe (a bare-object GET with Accept: text/event-stream, ADR-0039) is
@@ -875,8 +962,15 @@ pub(crate) async fn serve(
                 });
                 // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
                 // should get the real result; the body deadline above still applies.
+                // The reset waits for its compile lease up to one backstop and then reseeds, so it is exempt
+                // too (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
-                    && req.uri().path() == "/admin/checkpoint";
+                    && matches!(req.uri().path(), "/admin/checkpoint" | "/admin/reset");
+                let mut req = req;
+                if !(exempt_checkpoint || (events_on && is_sse_subscribe(&req))) {
+                    // The deploy sizes its wait for a compile slot and its child to what is left of this.
+                    req.extensions_mut().insert(compile_cache::sched::RequestDeadline(std::time::Instant::now() + dur));
+                }
                 let mut outer_elapsed = false;
                 let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
@@ -920,10 +1014,17 @@ pub(crate) async fn serve(
         app
     };
     let app = if max_inflight > 0 {
-        app.layer(tower::limit::GlobalConcurrencyLimitLayer::new(max_inflight))
+        app.layer(server::inflight::layer(
+            slot_state,
+            server::inflight::InflightLimits { permits: max_inflight, anonymous: anonymous_slots, cors: cors_on },
+            grants_live,
+        ))
     } else {
         app
     };
+    // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
+    // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
+    let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
@@ -935,20 +1036,22 @@ pub(crate) async fn serve(
         Ok(a) => a,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            std::process::exit(1);
+            return Err(BootError::refused(e));
         }
     };
     let listener = tokio::net::TcpListener::bind(bind_to).await?;
     // ADR-0117 D2, authoritative: the address actually bound (covers a name such as
     // `localhost:8080`), before the boot line and before serving.
     if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_host_configured {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
-        std::process::exit(1);
+        let line = origin_guard::bind_refusal(&addr);
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+        return Err(BootError::refused(line));
     }
     // restactd#998, authoritative: the address bound and the authentication the host parsed.
     if origin_guard::unauthenticated_bind_refused(&listener.local_addr()?, state_auth_configured, allow_unauthenticated_bind) {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_refusal(&addr));
-        std::process::exit(1);
+        let line = origin_guard::unauthenticated_bind_refusal(&addr);
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
+        return Err(BootError::refused(line));
     }
     if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_auth_configured {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::unauthenticated_bind_warning(&listener.local_addr()?));
@@ -961,6 +1064,19 @@ pub(crate) async fn serve(
     // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
     // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // A bind failure refuses to start, like the main bind. Bound before serving so a taken port is
+    // found at boot.
+    let probe_listener = match probe_addr {
+        Some(a) => match tokio::net::TcpListener::bind(a).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let line = format!("RESTACT_PROBE_BIND {a} could not be bound: {e}; refusing to start");
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {line}");
+                return Err(BootError::refused(line));
+            }
+        },
+        None => None,
+    };
     // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
     // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
     // (`restactd audit ancestry`) lists the pairs.
@@ -986,25 +1102,116 @@ pub(crate) async fn serve(
     // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
     // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
     let stopping_lock = data_dir_lock.clone();
-    // Connect info: the delegation token endpoints rate-limit per source address
-    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
-    axum::serve(
+    // The loop attaches the peer address as connect info: the delegation token endpoints rate-limit
+    // per source address (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    let (stop_tx, _) = tokio::sync::watch::channel(false);
+    let main_loop = listen::serve_with_limits(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        app,
+        conn_limits,
+        Arc::new(listen::ConnStats::default()),
+        listen::when_stopped(stop_tx.subscribe()),
+    );
+    let probe_loop = match (probe_listener, probe_app) {
+        (Some(l), Some(app)) => Some(listen::serve_with_limits(
+            l,
+            app,
+            listen::probe_limits(probe_send_buffer),
+            Arc::new(listen::ConnStats::default()),
+            listen::when_stopped(stop_tx.subscribe()),
+        )),
+        _ => None,
+    };
+    let ended = listen::serve_listeners(main_loop, probe_loop, stop_tx, shutdown_signal(), move || {
         let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
-        .await?;
+    .await;
     // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
     // wait has no cap: the copy is blocking work the runtime waits for anyway.
     admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
-    Ok(())
+    match ended.faulted {
+        Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
+        None => Ok(()),
+    }
+}
+
+/// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
+/// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
+fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::path::PathBuf>) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
+    use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: TARGET, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    // A named binary is resolved once, so the probe and every spawn run the file the probe checked.
+    let exe = match child_exe {
+        Some(p) => match std::fs::canonicalize(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                let text = format!("HostBuilder::compile_child_exe {}: {e}", p.display());
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
+        None => ChildConfig::current_exe(),
+    };
+    let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
+    let report = loose.clone().ok();
+    let platform = boot::Platform::current();
+    let memory = match boot::decide_compile_probe(loose, tight, limits.allow_unenforced, platform, &wexec.engine_fingerprint()) {
+        boot::ProbeDecision::Refuse { text, .. } => {
+            tracing::error!(target: TARGET, "fatal: {text}");
+            return Err(BootError::refused(text));
+        }
+        boot::ProbeDecision::BootUnenforced { warning, boot_line, .. } => {
+            tracing::error!(target: TARGET, "{warning}");
+            boot_line
+        }
+        boot::ProbeDecision::Boot { note } => {
+            if let Some(n) = &note {
+                tracing::info!(target: TARGET, "compile ceiling: {n}");
+            }
+            if platform == boot::Platform::MacOs { "not enforced on this platform".to_string() } else { "enforced".to_string() }
+        }
+    };
+    let (baseline_mb, oom_applied) = report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
+    tracing::info!(
+        target: TARGET,
+        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={}",
+        limits.memory_mb,
+        limits.cpu_seconds,
+        limits.concurrency,
+        if oom_applied { "applied" } else { "NOT applied" },
+    );
+    if !oom_applied {
+        tracing::warn!(target: TARGET, "warning: the compile child could not lower its oom_score_adj; an out-of-memory kill may pick the host before a compile");
+    }
+    // The strict reader the rest of boot uses, so a malformed value refuses here with the same line.
+    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", 60_000).map_err(|e| {
+        tracing::error!(target: TARGET, "fatal: {e}");
+        BootError::refused(e)
+    })?;
+    if request_timeout_ms > 0 && request_timeout_ms < u64::from(limits.cpu_seconds) * 1000 {
+        tracing::warn!(
+            target: TARGET,
+            "warning: RESTACT_REQUEST_TIMEOUT_MS={request_timeout_ms} is below RESTACT_COMPILE_CPU_SECONDS={}; a compile near its CPU limit is cut by the request deadline first",
+            limits.cpu_seconds
+        );
+    }
+    let cfg = ChildConfig::new(exe).memory_mb(limits.memory_mb).cpu_seconds(limits.cpu_seconds);
+    wexec.set_compile_mode(CompileMode::Child(cfg));
+    wexec.set_compile_scheduler(compile_cache::sched::Scheduler::new(limits.concurrency as usize, limits.cpu_seconds));
+    let parallel = wexec.compile_parallel_flag();
+    parallel.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(parallel)
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /
@@ -1032,4 +1239,29 @@ async fn shutdown_signal() {
         target: telemetry::facade::TARGET_LIFECYCLE,
         "shutdown signal received; draining in-flight requests"
     );
+}
+
+#[cfg(test)]
+pub(crate) use super::listen::apply_send_buffer;
+
+/// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
+fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {
+    let line = if !authenticated {
+        "anonymous shares: inactive (no authentication configured)".to_string()
+    } else {
+        let requests = match (slots, permits) {
+            (_, 0) => "inactive".to_string(),
+            (Some(n), p) => format!("{n} of {p} requests"),
+            (None, _) => "off".to_string(),
+        };
+        let bytes = match budget {
+            None => "inactive".to_string(),
+            Some(b) => match b.share_cap() {
+                Some(n) => format!("{n} of {} request-body bytes", b.cap()),
+                None => "off".to_string(),
+            },
+        };
+        format!("anonymous shares: {requests}; {bytes}")
+    };
+    tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
 }

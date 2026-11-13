@@ -46,7 +46,7 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 
 ## The release workflow
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. The jobs:
+Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies in the private repository; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
 
 1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty and that the commit is on `main`.
 2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.

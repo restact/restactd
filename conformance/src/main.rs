@@ -243,6 +243,19 @@ fn truncate(s: &str) -> String {
     }
 }
 
+/// `path` with a function's input in `?input=`, percent-encoded; `GET` content is only a MAY.
+fn qin(path: &str, input: &str) -> String {
+    let mut out = format!("{path}?input=");
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Load a wasm fixture. A variable that is unset or names an unreadable file makes the checks
 /// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
 /// tier can still be judged on the rest of the suite.
@@ -1250,14 +1263,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
         Ok(())
     });
     r.run("CORE/METH-01", Must, |c| {
-        let r = c.send("GET", "/v1/conf:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/METH-02", Must, |c| {
         status(&c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?, 405)
     });
     r.run("CORE/METH-03", Must, |c| {
-        status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
+        status(&c.send("GET", "/v1/conf:run", &[], None)?, 405)
     });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
@@ -1304,7 +1317,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         status(&dep, 201)?;
         // Deployed: the runtime MUST refuse when the function composes the action.
-        let r = c.send("GET", "/v1/conf:fnpure", &[], Some(b"call conf:other echo z"))?;
+        let r = c.send("GET", &qin("/v1/conf:fnpure", "call conf:other echo z"), &[], None)?;
         status(&r, 403).and_then(|_| contains(&r.body, "forbidden-side-effect"))
     });
     // Function purity, the OTHER half. METH-05 above pins only the composition edge
@@ -1358,12 +1371,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 201,
             )?;
             // Bound-object write.
-            let bound = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"own"))?;
+            let bound = c.send("GET", &qin("/v1/confpure:fnwrite", "own"), &[], None)?;
             status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden-side-effect"))?;
             let after = c.send("GET", "/v1/confpure", &[], None)?;
             status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))?;
             // Foreign-object write.
-            let fgn = c.send("GET", "/v1/confpure:fnwrite", &[], Some(b"at"))?;
+            let fgn = c.send("GET", &qin("/v1/confpure:fnwrite", "at"), &[], None)?;
             status(&fgn, 403).and_then(|_| contains(&fgn.body, "forbidden-side-effect"))?;
             let after_fgn = c.send("GET", "/v1/confpurefgn", &[], None)?;
             status(&after_fgn, 200).and_then(|_| contains(&after_fgn.body, "\"b\":\"1\""))
@@ -1847,7 +1860,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", Optional("object-data-access"), |c| {
-        let r = c.send("GET", "/v1/conf:htmlfn", &[], Some(b"a b c"))?;
+        let r = c.send("GET", &qin("/v1/conf:htmlfn", "a b c"), &[], None)?;
         status(&r, 200)?;
         contains(&r.ctype.clone().unwrap_or_default(), "text/html")?;
         match r.nosniff.as_deref() {
@@ -1915,7 +1928,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/QINPUT-02", Must, |c| {
         // Both `?input=` and content is ambiguous under a URL-keyed cache: refused, verb not run.
-        let r = c.send("GET", "/v1/conf:wc?input=alpha%20beta", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send_get_content("/v1/conf:wc?input=alpha%20beta", &[], b"alpha beta gamma")?;
         status(&r, 400).and_then(|_| contains(&r.body, "invalid-input"))
     });
     // Reserved names (#1092 items 1 and 2): the core reserves the Read-Set response headers and
@@ -1994,7 +2007,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         let q = c.send("GET", "/v1/confqa?input=alpha%20beta%20gamma", &[], None)?;
         status(&q, 200).and_then(|_| contains(&q.body, "3")).map_err(|e| format!("accessor GET with ?input=: {e}"))?;
-        let b = c.send("GET", "/v1/confqa?input=alpha%20beta", &[], Some(b"alpha beta gamma delta"))?;
+        let b = c.send_get_content("/v1/confqa?input=alpha%20beta", &[], b"alpha beta gamma delta")?;
         status(&b, 400)
             .and_then(|_| contains(&b.body, "invalid-input"))
             .map_err(|e| format!("accessor GET with both ?input= and a body: {e}"))
@@ -2729,7 +2742,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let fpath = "/v1/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
             status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?, 201)?;
             stored(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?)?;
-            let f = c.send("GET", "/v1/confrmfn/1:rm", &[], Some(b"rm b"))?;
+            let f = c.send_get_content("/v1/confrmfn/1:rm", &[], b"rm b")?;
             status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
             let keep = c.send("GET", "/v1/confrmfn/1", &[], None)?;
             status(&keep, 200)?;
@@ -3065,7 +3078,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-GET", Optional("bare-path-accessor-dispatch"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:get&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send("GET", "/v1/cacc/1", &[], Some(b"alpha beta gamma"))?;
+            let r = c.send_get_content("/v1/cacc/1", &[], b"alpha beta gamma")?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         r.run("OPT/ACCESSOR-CREATE", Optional("bare-path-accessor-dispatch"), |c| {
@@ -3086,7 +3099,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/ACCESSOR-LIST", Optional("set-list-accessors"), |c| {
             let wc = fixture("RESTACT_FIX_WC")?;
             status(&c.send("POST", "/v1/modules?verb=clst/%7Bid%7D:list&kind=function", &ct_wasm, Some(&wc))?, 201)?;
-            let r = c.send("GET", "/v1/clst/1", &[], Some(b"alpha beta gamma"))?;
+            let r = c.send_get_content("/v1/clst/1", &[], b"alpha beta gamma")?;
             status(&r, 200).and_then(|_| contains(&r.body, "3"))
         });
         // PATCH falls back from `set` to `update`.
@@ -3400,7 +3413,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     r.run("CORE/RES-02", Must, |c| {
         // `conf/{id}:item` matches any concrete entity id.
-        let r = c.send("GET", "/v1/conf/42:item", &[], Some(b"one two"))?;
+        let r = c.send("GET", &qin("/v1/conf/42:item", "one two"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if ROOT_DEPLOY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3421,7 +3434,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let left_wins = |c: &Client, name: &str, when: &str| -> Result<(), String> {
             for i in 0..3 {
                 let body = format!("echo LEFT{i}");
-                let r = c.send("GET", &format!("/v1/conf/1/p:{name}"), &[], Some(body.as_bytes()))?;
+                let r = c.send("GET", &qin(&format!("/v1/conf/1/p:{name}"), &body), &[], None)?;
                 status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
                 contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
             }
@@ -3442,7 +3455,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
             left_wins(c, name, &format!("(after redeploying {route_q})"))?;
         }
         // Each pattern still answers where only it matches.
-        let r = c.send("GET", "/v1/conf/2/p:crossa", &[], Some(b"one two three"))?;
+        let r = c.send("GET", &qin("/v1/conf/2/p:crossa", "one two three"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("CORE/RES-04", Must, |c| {
@@ -3456,12 +3469,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // (word-count would instead return a digit count).
         for i in 0..6 {
             let body = format!("echo OVR{i}");
-            let r = c.send("GET", "/v1/conf/7:item", &[], Some(body.as_bytes()))?;
+            let r = c.send("GET", &qin("/v1/conf/7:item", &body), &[], None)?;
             status(&r, 200)?;
             contains(&r.body, &format!("OVR{i}"))?;
         }
         // A non-overridden id still resolves the wildcard (word-count of 3 → "3").
-        let w = c.send("GET", "/v1/conf/8:item", &[], Some(b"one two three"))?;
+        let w = c.send("GET", &qin("/v1/conf/8:item", "one two three"), &[], None)?;
         status(&w, 200).and_then(|_| contains(&w.body, "3"))
     });
 
@@ -3866,13 +3879,12 @@ fn dot_segments(c: &Client, normalized: bool, raw: &[&str], served: &[&str]) -> 
         }
         return Ok(());
     }
-    let body = Some(&b"alpha beta gamma"[..]);
-    let clean = c.send("GET", "/v1/conf:wc", &[], body)?;
+    let clean = c.send("GET", &qin("/v1/conf:wc", "alpha beta gamma"), &[], None)?;
     if !(200..300).contains(&clean.status) {
         return Err(format!("{UNAVAILABLE}the deployed probe /v1/conf:wc answered {}, so a normalized path cannot be compared", clean.status));
     }
     for path in served {
-        let r = c.send("GET", path, &[], body)?;
+        let r = c.send("GET", &qin(path, "alpha beta gamma"), &[], None)?;
         if r.status == clean.status && r.body == clean.body {
             continue;
         }
@@ -3903,14 +3915,15 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
 
     r.run("OPT/VND-01", vnd, |c| {
         for (method, path) in [("GET", "/v1/vnd1:nosuch"), ("POST", "/v1/vnd1:nosuch"), ("GET", "/v1/vnd1/deep/x:nosuch"), ("POST", "/v1/:vnd1nosuch")] {
-            let r = c.send(method, path, &[], Some(b"x"))?;
+            // A `GET` reads no input; only the `POST` arms carry content.
+            let r = c.send(method, path, &[], (method == "POST").then_some(&b"x"[..]))?;
             vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("{method} {path}: {e}"))?;
         }
         // The same route for an anonymous caller: the answer does not depend on who asks.
         let r = c.anonymous().send("POST", "/v1/vnd1:nosuch", &[], Some(b"x"))?;
         vnd_problem(&r, 404, "verb-not-deployed").map_err(|e| format!("anonymous: {e}"))?;
         // Control: resolution walks up the ancestry, so a deeper route finds `conf:wc`.
-        let r = c.send("GET", "/v1/conf/deep/x:wc", &[], Some(b"alpha beta gamma"))?;
+        let r = c.send("GET", &qin("/v1/conf/deep/x:wc", "alpha beta gamma"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "3"))
     });
     r.run("OPT/VND-02", vnd, |c| {
@@ -3920,7 +3933,7 @@ fn vnd_checks(r: &mut Runner, has_py: bool, has_js: bool) {
         vnd_problem(&r, 405, "method-not-allowed")?;
         // An entity verb resolves for an instance that was never stored.
         status(&c.send("POST", "/v1/modules?verb=vnd2ctr/%7Bid%7D:wc&kind=function", &[("content-type", "application/wasm")], Some(&wc))?, 201)?;
-        let r = c.send("GET", "/v1/vnd2ctr/never-stored:wc", &[], Some(b"a b"))?;
+        let r = c.send("GET", &qin("/v1/vnd2ctr/never-stored:wc", "a b"), &[], None)?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
     if composition {
@@ -4969,8 +4982,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("GET", "/v1/vndpriv", &b, None)?, 404)?;
             let norm = |r: &Resp, o: &str| (r.status, problem_code(r), json_of(r)["detail"].as_str().unwrap_or("").replace(o, "<O>"));
             for (method, tail) in [("POST", "x:nosuch"), ("GET", "x:nosuch")] {
-                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, Some(b"x"))?;
-                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, Some(b"x"))?;
+                let content = (method == "POST").then_some(&b"x"[..]);
+                let hidden = c.send(method, &format!("/v1/vndpriv/{tail}"), &b, content)?;
+                let free = c.send(method, &format!("/v1/vndnever/{tail}"), &b, content)?;
                 if norm(&hidden, "vndpriv") != norm(&free, "vndnever") {
                     return Err(format!("{method} {tail}: an unreadable object and a never-stored path answer differently: {} / {}", hidden.body, free.body));
                 }
@@ -5084,6 +5098,129 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
+    // Writing `$policy` is the owner's alone (core draft, the `$policy` row): a caller the `write`
+    // policy admits still gets `403` on an object it may read and the absent answer (`404`) on one
+    // it may not, and nothing of the write is stored. Controls: that caller's ordinary write and the
+    // owner's `$policy` write land, so a server that refuses everything fails.
+    r.run("AUTHZ/POLICY-OWNER-ONLY", Level::Optional("object-policy"), |c| {
+        let uid = run_uid();
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let a_only = [("authorization", ah.as_str())];
+        let grab = r#""$policy":{"read":["public"],"write":["public"],"delete":["public"]}"#;
+        for (name, policy, want) in [
+            ("readable", r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#, 403u16),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#, 404u16),
+        ] {
+            let path = format!("/v1/confowner{uid}/{name}");
+            stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            stored(&c.send("PUT", &path, &bj, Some(br#"{"k":"bob"}"#))?).map_err(|e| format!("control: the writer's ordinary write on the {name}: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!("{{{grab}}}").as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` alone: {e}"))?;
+            status(&c.send("PUT", &path, &bj, Some(format!(r#"{{"k":"x",{grab}}}"#).as_bytes()))?, want).map_err(|e| format!("{name}, `$policy` beside a member: {e}"))?;
+            let after = c.send("GET", &path, &a_only, None)?;
+            status(&after, 200)?;
+            contains(&after.body, "\"k\":\"bob\"").map_err(|e| format!("{name}: the refused write stored a member: {e}"))?;
+            if status(&c.send("GET", &path, &[("authorization", bh.as_str())], None)?, 200).is_ok() != (name == "readable") {
+                return Err(format!("{name}: the refused `$policy` write changed who may read the object"));
+            }
+            stored(&c.send("PUT", &path, &aj, Some(format!("{{{grab}}}").as_bytes()))?).map_err(|e| format!("control: the owner's `$policy` write on the {name}: {e}"))?;
+        }
+        Ok(())
+    });
+    // The read-back is gated on the same authority (feature `object-policy-read`): the owner reads it,
+    // every other caller, a writer included, gets not-found.
+    r.run("AUTHZ/POLICY-READBACK-OWNER", Level::Optional("object-policy-read"), |c| {
+        let uid = run_uid();
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        for (name, policy) in [
+            ("readable", r#"{"read":["public"],"write":["public"],"delete":["owner"]}"#),
+            ("dropbox", r#"{"read":["owner"],"write":["public"],"delete":["owner"]}"#),
+        ] {
+            let path = format!("/v1/confreadback{uid}/{name}");
+            stored(&c.send("PUT", &path, &aj, Some(format!(r#"{{"k":"v","$policy":{policy}}}"#).as_bytes()))?)?;
+            for q in ["?meta=policy", "?meta=policy&raw=1"] {
+                status(&c.send("GET", &format!("{path}{q}"), &[("authorization", ah.as_str())], None)?, 200)
+                    .map_err(|e| format!("control: the owner's {name}{q}: {e}"))?;
+                status(&c.send("GET", &format!("{path}{q}"), &[("authorization", bh.as_str())], None)?, 404)
+                    .map_err(|e| format!("a writer who is not the owner, {name}{q}: {e}"))?;
+            }
+        }
+        Ok(())
+    });
+    // A caller who may write an object and may not read it has no representation and so no entity tag:
+    // it is sent no `ETag`, its `If-Match` fails `412` whatever it carries (`*` included), and an
+    // `If-None-Match` tag list never matches. Controls: the owner's real tag and `*` match.
+    if gate(r, "AUTHZ/NONREADER-PRECONDITION", "conditional-requests") && gate(r, "AUTHZ/NONREADER-PRECONDITION", "object-policy") {
+        r.run("AUTHZ/NONREADER-PRECONDITION", Level::Optional("conditional-requests"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let path = format!("/v1/confnrpre{uid}/box");
+            stored(&c.send("PUT", &path, &aj, Some(br#"{"k":"v","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            let real = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+            status(&real, 200)?;
+            let tag = real.etag.clone().ok_or("control: the owner's GET carries no ETag")?;
+            let with = |extra: (&'static str, &str), body: &'static [u8]| -> Result<Resp, String> {
+                c.send("PUT", &path, &[("authorization", bh.as_str()), ("content-type", "application/json"), extra], Some(body))
+            };
+            for want in [tag.as_str(), "\"deadbeef\"", "*"] {
+                let got = with(("if-match", want), br#"{"k":"guess"}"#)?;
+                status(&got, 412).map_err(|e| format!("If-Match {want}: {e}"))?;
+                if got.etag.is_some() {
+                    return Err(format!("the 412 to a caller who may not read carried an ETag: {:?}", got.etag));
+                }
+            }
+            contains(&c.send("GET", &path, &[("authorization", ah.as_str())], None)?.body, "\"k\":\"v\"")
+                .map_err(|e| format!("a refused If-Match wrote: {e}"))?;
+            let got = with(("if-none-match", tag.as_str()), br#"{"k":"proceeds"}"#)?;
+            stored(&got).map_err(|e| format!("a listed If-None-Match tag must not stop the write: {e}"))?;
+            if got.etag.is_some() {
+                return Err(format!("the write answer sent a caller who may not read an ETag: {:?}", got.etag));
+            }
+            status(&with(("if-none-match", "*"), br#"{"k":"x"}"#)?, 412).map_err(|e| format!("If-None-Match: * on an existing object: {e}"))?;
+            let fresh = c.send("GET", &path, &[("authorization", ah.as_str())], None)?;
+            let tag = fresh.etag.clone().ok_or("control: no ETag after the write")?;
+            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag.as_str())], Some(br#"{"k":"owner"}"#))?)
+                .map_err(|e| format!("control: the owner's real tag: {e}"))?;
+            stored(&c.send("PUT", &path, &[("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "*")], Some(br#"{"k":"owner2"}"#))?)
+                .map_err(|e| format!("control: the owner's *: {e}"))
+        });
+    }
+    // `set-at-if` by a principal who may write a property and may not read it (objects draft, "Object
+    // Data Access"): `expected` is never compared, so the stored value, a wrong one and none all fail
+    // `precondition-failed` and the stored value stands. Controls: the owner's matching swap lands and
+    // its stale one fails; at a path that holds no object, none creates it and a second call fails.
+    if js_gate(r, has_js, "AUTHZ/CAS-NONREADER", "object-cas") {
+        r.run("AUTHZ/CAS-NONREADER", Level::Optional("object-cas"), |c| {
+            let uid = run_uid();
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_js = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let src = r#"function invoke(i){ var o=JSON.parse(i); try { obj.setAtIf(o.path,o.k,o.v,o.exp); return "swapped"; } catch(e) { return String((e&&e.message)||e).indexOf("precondition-failed")>=0 ? "precondition-failed" : "other:"+String((e&&e.message)||e); } }"#;
+            let path = format!("/v1/confcasnr{uid}:swap");
+            let dep = c.send("POST", &format!("/v1/modules?verb=confcasnr{uid}:swap&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000"), &a_js, Some(src.as_bytes()))?;
+            if !matches!(dep.status, 200 | 201) {
+                return Err(format!("deploying the swap verb: status {}; body={}", dep.status, truncate(&dep.body)));
+            }
+            let call = |who: &str, target: &str, body: &str| -> Result<String, String> {
+                let input = format!(r#"{{"path":"{target}",{body}}}"#);
+                let got = c.send("POST", &path, &[("authorization", who)], Some(input.as_bytes()))?;
+                status(&got, 200).map_err(|e| format!("the swap verb must run: {e}"))?;
+                Ok(got.body)
+            };
+            let boxp = format!("confcasbox{uid}");
+            stored(&c.send("PUT", &format!("/v1/{boxp}"), &aj, Some(br#"{"k":"x","$policy":{"read":["owner"],"write":["public"],"delete":["owner"]}}"#))?)?;
+            for (label, body) in [("the stored value", r#""k":"k","v":"bob","exp":"x""#), ("a wrong value", r#""k":"k","v":"bob","exp":"zzz""#), ("none", r#""k":"k","v":"bob""#)] {
+                let got = call(bh.as_str(), &boxp, body)?;
+                contains(&got, "precondition-failed").map_err(|e| format!("expected = {label}: {e}"))?;
+            }
+            contains(&c.send("GET", &format!("/v1/{boxp}"), &[("authorization", ah.as_str())], None)?.body, "\"k\":\"x\"")
+                .map_err(|e| format!("the refused calls changed the stored value: {e}"))?;
+            contains(&call(ah.as_str(), &boxp, r#""k":"k","v":"alice","exp":"zzz""#)?, "precondition-failed").map_err(|e| format!("control: the owner's stale expected: {e}"))?;
+            contains(&call(ah.as_str(), &boxp, r#""k":"k","v":"alice","exp":"x""#)?, "swapped").map_err(|e| format!("control: the owner's matching swap: {e}"))?;
+            let free = format!("confcasfree{uid}");
+            contains(&call(bh.as_str(), &free, r#""k":"k","v":"first""#)?, "swapped").map_err(|e| format!("control: none creates at a free path: {e}"))?;
+            contains(&call(bh.as_str(), &free, r#""k":"k","v":"second""#)?, "precondition-failed").map_err(|e| format!("a second create-if-absent: {e}"))
+        });
+    }
     // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the
@@ -8054,6 +8191,29 @@ mod profile_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::qin;
+
+    #[test]
+    fn qin_percent_encodes_the_input_bytes() {
+        assert_eq!(qin("/v1/x:f", "a b"), "/v1/x:f?input=a%20b");
+        assert_eq!(qin("/p", "x:y+z"), "/p?input=x%3Ay%2Bz");
+        assert_eq!(qin("/p", "A-z_0.9~"), "/p?input=A-z_0.9~");
+        assert_eq!(qin("/p", "100%"), "/p?input=100%25");
+        assert_eq!(qin("/p", "é"), "/p?input=%C3%A9");
+    }
+
+    #[test]
+    fn send_refuses_get_content_and_send_get_content_allows_it() {
+        // An unreachable base: the refusal comes before any connection, the allowed path reaches transport.
+        let c = crate::client::Client::new("http://127.0.0.1:9".to_string(), None);
+        let e = c.send("GET", "/v1/x:f", &[], Some(b"in")).err().unwrap_or_default();
+        assert!(e.contains("GET with content"), "{e}");
+        let ok = c.send("GET", "/v1/x:f", &[], Some(b"")).err().unwrap_or_default();
+        assert!(!ok.contains("GET with content"), "{ok}");
+        let allowed = c.send_get_content("/v1/x:f", &[], b"in").err().unwrap_or_default();
+        assert!(allowed.starts_with("transport"), "{allowed}");
+    }
+
     use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
 
     /// The default floor must keep the 10 s schedules and the 16 s quiet window the checks always had.

@@ -102,6 +102,32 @@ fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgr
 
 Use the `restactd-full` download or the `-full` image, build with `--features postgres`, or unset the variable.
 
+### Compile ceiling boot refusals
+
+The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Two refusals:
+
+```text
+fatal: compile memory ceiling check failed (not enforced): this kernel does not apply RLIMIT_DATA to the compile child's allocations; set RESTACT_COMPILE_ALLOW_UNENFORCED=1 to boot anyway, at the cost that one compile can then use all of this host's memory
+```
+
+The kernel or container does not limit the child's memory, or the child cannot commit memory at all (`could not commit`). Fix the platform, or set `RESTACT_COMPILE_ALLOW_UNENFORCED=1` to boot with a `NOT ENFORCED` error line and the boot line saying so.
+
+```text
+fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENFORCED does not cover this check
+```
+
+The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
+
+With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because workers load components from the cache.
+
+### Compile cache is read-only
+
+```text
+warning: compile cache: cannot lock <dir>/bound (<error>); the cache is read-only for this process: compiled components still load from it, and none are written
+```
+
+The host keeps the cache bounded with a lock file in the cache directory, and the directory's filesystem would not grant it. Some network and FUSE mounts do not support `flock`. The same warning appears when `bound` or `inflight` in the directory is not a private file or directory owned by the server's user. The host still starts, and entries already in the cache still load, but nothing new is written: each new verb compiles on every load from disk, which under `RESTACT_ISOLATION=process` is every request. Move `RESTACT_COMPILE_CACHE_DIR` to a local filesystem. If the lock is only busy (another process holds it past 10 seconds at boot), the host warns and the cache stays writable.
+
 ### Egress boot refusals
 
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
@@ -124,6 +150,10 @@ error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — th
 
 Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` exists for test harnesses only.
 
+### Refuses to start over a connection setting
+
+`RESTACT_MAX_CONNECTIONS`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off`, and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
+
 ### Export is configured but nothing arrives
 
 The first boot line tells you:
@@ -135,6 +165,30 @@ telemetry: off (otel feature not compiled)
 The binary was built without `--features otel`. See [OpenTelemetry](observability.md#opentelemetry).
 
 ## Requests
+
+### Connections reset under load
+
+Clients see "connection reset" or "connection refused" with no status, and the log carries `connection cap reached`. The node holds `RESTACT_MAX_CONNECTIONS` open connections and resets new ones at accept; the request never reached a handler, so retrying, or letting a proxy retry another upstream, is safe. Count what holds the slots: event streams (`RESTACT_MAX_SSE_STREAMS`), requests in handlers (`RESTACT_MAX_INFLIGHT`), and idle keep-alive connections from a proxy's pool. Raise the cap when those are legitimate (the open-file limit follows it), or lower the proxy's pool. Connections that never finish a request head are closed after `RESTACT_HEADER_READ_TIMEOUT_MS`, and a client that stops reading a response is cut after `RESTACT_SEND_TIMEOUT_MS`. If idle connections close just as a proxy reuses them and it returns `502`, the proxy's idle timeout is above the host's: lower it or raise `RESTACT_HEADER_READ_TIMEOUT_MS`.
+
+### `503` on large reads
+
+A `GET` for a large blob, object or listing answers `503` `unavailable` with `Retry-After: 1`, while small responses keep working. The node's budget for response bodies held for slow readers (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`) is full: clients that read slowly, or never finish a download, hold their share until they read it or disconnect. The refusal changed nothing, so retry. If it recurs, find the slow readers (a proxy that buffers badly, a stalled client, an abandoned download), or raise the budget if the node has the memory. See [Sizing](performance.md#sizing).
+
+### Large downloads are slow from far away
+
+With `RESTACT_SEND_BUFFER_BYTES` at its default of 64 KiB the kernel no longer grows a connection's send buffer, so a client's throughput is capped at about the queued payload per round trip: roughly 9 MiB/s at a 10 ms round trip and 0.9 MiB/s at 100 ms. Put the host behind a proxy on the same host or network, which keeps the cost out of the client's path, or raise the value. `off` restores autotuning and the larger kernel queue per connection. The boot line `send buffer: requested ..., kernel reports ...` shows what the kernel applied.
+
+### Event streams report a `gap`
+
+A subscriber that reads more slowly than events arrive gets a `gap` frame instead of the events it missed. The host holds each event once for all live subscribers, up to the larger of `RESTACT_EVENT_TOTAL_MAX_BYTES` and `RESTACT_EVENT_RING_MAX_BYTES`; a subscriber that falls further behind than that window gets the `gap`, even when the flood is on another topic. Resubscribe with the last event id to resume from the replay ring, or read faster, or raise the two budgets. See [Configuration](../configuration.md).
+
+### `414` on a deploy
+
+The request target (path and query) is over 64 KiB. A deploy carries its metadata in the query string, so long `input_schema`, `output_schema`, `description` or `calls` values add up even when each is within its own limit. Shorten them. Behind a proxy, the proxy's own limit may be the one hit (nginx allows an 8 KiB request line by default, an AWS ALB 16 KiB): see [Running behind a filtering proxy](production.md#running-behind-a-filtering-proxy). The same `414` on a function call means `?input=` is too long; send the input in the body.
+
+### `431` on any request
+
+The request line plus headers are over 128 KiB, or the request has more than 100 header fields. Look for a very large cookie jar or bearer token, or a proxy that adds many headers. Behind a proxy, its own limit may be the one hit.
 
 ### `403` on every request from another machine
 
@@ -280,11 +334,11 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 
 | Status | `restact_code` | Cause |
 |---|---|---|
-| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled`; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-component` | The body is not a WebAssembly component, or uses a WebAssembly feature the host refuses (the detail carries the engine's reason, such as `exceptions proposal not enabled` or `gc types are disallowed`), or declares a component-typed import or an instance-export alias of a component (the detail names the construct), or compiles more functions than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (the detail names which limit fired and both numbers; split the component, raise `RESTACT_MAX_COMPONENT_FUNCTIONS`, or flatten deeply nested instantiation, which a fixed limit of 2048 component instances caps; see [An invalid component](../reference/errors.md#an-invalid-component)), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
-| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list, or an interface the host does not provide (the detail names it). Remove the import. |
+| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list, or an interface the host does not provide (the detail names it, with control characters shown as spaces, invisible formatting characters removed, and a very long name cut with `…`). Remove the import. |
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
 | `413` | `payload-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer; that is the same `413` problem document. |
@@ -305,6 +359,10 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `504` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). Time spent sleeping or waiting on a WASI clock counts. In a call tree the root verb's `wall_ms` bounds the whole tree, so raise the root's. The same status covers `RESTACT_REQUEST_TIMEOUT_MS`. A request body that arrives too slowly is cut with `408`, also `timeout`. |
 | `507` | `memory-limit` | `memory limit exceeded` | The verb's linear memories together needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512). |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
+| `429` | `quota` | `too many requests from unauthenticated callers are in progress; retry later` | Authentication is configured and unauthenticated requests already hold their share of the request slots (`RESTACT_MAX_INFLIGHT_ANONYMOUS`, half of `RESTACT_MAX_INFLIGHT` by default). The request did nothing, so retry after `Retry-After: 1`. A request with a bad or expired token counts as unauthenticated and can get this instead of a `401`. If your real clients are unauthenticated, raise the share or set it to `off`. |
+| `429` | `quota` | `the server's buffer for request bodies from unauthenticated callers is full; retry later` | The same, for the body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`, half of the budget by default). |
+| `503` | `unavailable` | `the server's buffer for request bodies is full; retry later` | The node's budget for buffered request bodies (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, 256 MiB by default) is taken by other uploads. The request did nothing, so retry after `Retry-After: 1`. If it recurs with little traffic, a few large uploads or stalled clients are holding the budget: raise it, or look for clients that send a body slowly. |
+| `503` | `unavailable` | `the server's buffer for responses is full; retry later` | The node's budget for response bodies it holds for slow readers (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, 256 MiB by default) is taken by clients that have not read their large responses. A `GET` or `OPTIONS` that got this changed nothing, so retry after `Retry-After: 1`. A write whose response does not fit waits instead, and a wait past the request deadline is a `504` whose outcome is unknown; retry it with its `Idempotency-Key`. If it recurs, look for clients that read slowly or abandon downloads, or raise the budget. |
 | `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
 
 The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:

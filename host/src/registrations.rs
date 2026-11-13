@@ -25,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
+use crate::coordinator::Claim;
 use crate::http_util::problem;
 use crate::invoke::{random_op_suffix, run_wasm_blocking};
 use crate::store::{now_unix, RegistrationRecord, Store};
@@ -74,8 +75,8 @@ pub(crate) struct RegState {
 
 impl RegState {
     /// Production construction: env-configured bounds, registry reloaded from
-    /// the store.
-    pub(crate) fn from_env(store: Arc<dyn Store>) -> Self {
+    /// the store. `wasm_permits` is the boot-parsed `RESTACT_MAX_WASM_INFLIGHT`.
+    pub(crate) fn from_env(store: Arc<dyn Store>, wasm_permits: u64) -> Self {
         let env_u64 = |k: &str, d: u64| {
             std::env::var(k)
                 .ok()
@@ -100,7 +101,12 @@ impl RegState {
             env_u64("RESTACT_MAX_SUBSCRIPTIONS", 32) as usize,
             env_u64("RESTACT_SUB_MIN_GAP_MS", 1000),
         )
-        .with_firing_slots(firing_slots(env_u64("RESTACT_MAX_WASM_INFLIGHT", 256)))
+        .with_firing_slots(firing_slots(wasm_permits))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn firing_slot_count(&self) -> usize {
+        self.pool.slots
     }
 
     /// Replace the (empty) firing pool with one of `slots` slots.
@@ -1359,6 +1365,10 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
     fired
 }
 
+/// The internal refusal for a late event at or below the authorization floor; a delivery path logs it as
+/// `not-readable`, so ADR-0110 D3's skip set does not grow.
+pub(crate) const LATE_BELOW_FLOOR: &str = "below-floor";
+
 /// ADR-0110 D3: the ONE read gate for an event delivered to a principal, shared
 /// by `deliver_event` (the verb-subscription gate) and the subtree SSE branch so
 /// the two cannot drift. `Ok(())` admits. `Err(reason)` is the closed skip-reason
@@ -1382,11 +1392,19 @@ pub(crate) fn event_read_gate(
             Some(_) => Err("not-readable"),
         };
     }
-    if exec.object_directly_readable(&ev.topic, principal) {
-        Ok(())
-    } else {
-        Err("not-readable")
+    if !exec.object_directly_readable(&ev.topic, principal) {
+        return Err("not-readable");
     }
+    // ADR-0158 D7: an event drained from the shared log may predate an authorization change this node has
+    // since seen; it is read against the topic's floor, which fails closed. The floor is tested after the
+    // read gate, so only a reader is told of it. The floor read is shared by every local subscriber.
+    if let Some(cell) = ev.late.as_ref().filter(|_| ev.seq > 0) {
+        let floor = *cell.get_or_init(|| exec.replay_floor(&ev.topic).ok());
+        if crate::replay_floor::withheld_by_floor(floor.map(Some).ok_or(()), ev.seq) {
+            return Err(LATE_BELOW_FLOOR);
+        }
+    }
+    Ok(())
 }
 
 /// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table). The pre-delete check comes
@@ -1406,7 +1424,7 @@ fn delivery_gate_refusal(
         }
         return None;
     }
-    event_read_gate(&*state.exec, ev, &registrant).err()
+    event_read_gate(&*state.exec, ev, &registrant).err().map(|r| if r == LATE_BELOW_FLOOR { "not-readable" } else { r })
 }
 
 /// Deliver one published event to its matching subscriptions: exact topic match
@@ -1428,13 +1446,6 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             .collect()
     };
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
-    // The shared log's answer, only with a transport (PostgreSQL), where this node's bus may not have seen a
-    // peer's delete yet: one read per event, only when a subscription matches and this node's own floor did
-    // not already decide.
-    let log_pre_delete = ev.seq > 0
-        && !matches.is_empty()
-        && state.event_bus.live_floor_refusal(ev, 0).is_none()
-        && state.event_bus.deleted_after_in_log(&ev.topic, ev.seq);
     // Decide every match first, then claim them in ONE coordinator call per round (restact#691):
     // a claim per subscription cost a database round trip each, so one tenant's many
     // subscriptions on a topic delayed every tenant's deliveries on the node.
@@ -1447,10 +1458,6 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         // cross-node claim, the quota and the payload — against the registrant
         // (attenuated, subject-only) and current store state. A refusal is a
         // final skip: no invocation, no quota, no min-gap trace, no retry.
-        if log_pre_delete {
-            pending.push((rec, Err("pre-delete")));
-            continue;
-        }
         if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
             // The skip takes the same claim a delivery takes, so a pair already
             // decided is never delivered later by a peer.
@@ -1536,16 +1543,20 @@ fn claim_and_submit(
     // nothing (no phantom min-gap memory on a node that did not fire) and drops its
     // reservation.
     let ids: Vec<&str> = pending.iter().map(|(r, _)| r.id.as_str()).collect();
-    let won = state.coordinator.claim_subscription_fires(&ids, ev.seq);
+    let claims = state.coordinator.claim_subscription_fires_on(&ids, ev.seq, &ev.topic);
     let mut fired = 0;
-    for ((rec, decision), won) in pending.into_iter().zip(won) {
-        if !won {
-            continue;
-        }
+    for ((rec, decision), claim) in pending.into_iter().zip(claims) {
+        let decision = match claim {
+            Claim::Lost => continue,
+            // The topic was deleted after the event in the shared log, which this node's own floor had not seen:
+            // the skip is the read gate's, decided by the claim.
+            Claim::Refused => Err("pre-delete"),
+            Claim::Won => decision,
+        };
         let slot = match decision {
             Ok(slot) => slot,
             Err(reason) => {
-                // Only the claim winner logs the skip.
+                // Only the node that advanced the cursor logs the skip.
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                     "[subscription {}] delivery skipped by the read gate: registrant '{}', reason={}, seq={}",
@@ -1634,6 +1645,9 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
         }
     });
 }
+
+#[cfg(all(test, feature = "postgres"))]
+mod claim_race_tests;
 
 #[cfg(test)]
 mod cap_tests;

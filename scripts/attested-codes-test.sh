@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Only the host attests host codes. A verb that returns (Wasm) or forges (JS, Python) a reserved
 # error code must not get the host's status or headers: no 401 + WWW-Authenticate, no 429 +
 # Retry-After, nothing but the verb's own error. Only invalid-input, forbidden, not-found and
@@ -16,8 +17,9 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000
-PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-attested.log"
-HDR="${TMPDIR:-/tmp}/restact-attested.$$.hdr"
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
+PASS=0; FAIL=0; HOST=; DATA=; run_dir_init attested; LOG="$RUN_DIR/host.log"
+HDR="$RUN_DIR/restact-attested.$$.hdr"
 PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
@@ -28,7 +30,6 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
-command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
@@ -37,7 +38,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; rm -f "$HDR"; }
+cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
 trap cleanup EXIT
 
 start_host() { # [KEY=VAL...]
@@ -161,16 +162,37 @@ own_refusals() {
   done
 }
 
+# restactd's own environment never reaches a guest: with RESTACT_JS_MAX_TICKS=1 set on the host, a
+# script of about 200 interrupt ticks still finishes. The host's environment is read back so
+# the cell cannot pass vacuously if the variable stops being passed to the host.
+JS_BUSY='function invoke(i){ var s = 0; for (var k = 0; k < 1000000; k++) s += k; return s; }'
+host_env_cap_cell() {
+  local p="$1/envcap" body st
+  [ -f "$JS_RUNNER" ] || { [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && bad "[$p] $JS_RUNNER missing but the js tier is required"; return; }
+  if [ ! -r "/proc/$HOST/environ" ]; then
+    echo "  note: [$p] /proc/$HOST/environ unreadable here; the host-environment check is skipped"
+  elif tr '\0' '\n' <"/proc/$HOST/environ" 2>/dev/null | grep -qx 'RESTACT_JS_MAX_TICKS=1'; then
+    ok "[$p] the host runs with RESTACT_JS_MAX_TICKS=1 in its environment"
+  else bad "[$p] RESTACT_JS_MAX_TICKS=1 is not in the host's environment"; fi
+  curl -gsf -o /dev/null -H "$AH" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_BUSY" \
+    "$B/v1/modules?verb=$p:busy&kind=action&lang=text/javascript&exec=public&fuel=100000000000&$WALL" || { bad "[$p] busy deploy failed"; return; }
+  body="$(curl -gs -o - -w '\n%{http_code}' -H "$AH" -X POST -d x "$B/v1/$p:busy")"
+  st="${body##*$'\n'}"; body="${body%$'\n'*}"
+  [ "$st" = 200 ] && ok "[$p] a ~200-tick script still answers 200 under the host's tick variable" || bad "[$p] busy wanted 200, got '$st' ($body)"
+  case "$body" in *499999500000*) ok "[$p] ...with its value" ;; *) bad "[$p] busy lost its value ($body)" ;; esac
+}
+
 matrix() {
   wasm_cells "$1"; runner_cells "$1" js; runner_cells "$1" py
   own_refusals "$1/wasm"
+  host_env_cap_cell "$1"
 }
 
 say "In-process"
-start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 || exit 1
 matrix inproc
 say "Under process isolation"
-start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process || exit 1
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_ISOLATION=process || exit 1
 matrix isolation
 
 # A real quota 429 keeps Retry-After, on both backends.

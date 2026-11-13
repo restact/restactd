@@ -80,7 +80,7 @@ object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from ano
 object::shape()                    -> ObjectShape             // { properties, children, verbs }
 object::shape_at("docs/intro")     -> ObjectShape
 object::path()                     -> Option<String>          // the CONCRETE path of this (never the route pattern); None if unbound or no object grant
-object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch
+object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch (always, uncompared, for a caller who may write but not read the property: bound retries)
 object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix: (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
@@ -119,9 +119,12 @@ Plain cargo — no `cargo-component`. The SDK generates its `bindings` module in
 componentizes the cdylib directly.
 
 A deploy refused `400 invalid-component` names the rejected wasm feature in `detail` (for example
-`exceptions proposal not enabled`). The host refuses exception handling, GC, wide arithmetic, threads
-and component-model async; build without them (no `-C target-feature=+exception-handling`,
-`+wide-arithmetic` or `+atomics`).
+`exceptions proposal not enabled`). The host refuses exception handling, GC (including `externref`, which
+wasm-bindgen emits), wide arithmetic, threads and component-model async; build without them (no
+`-C target-feature=+exception-handling`, `+wide-arithmetic` or `+atomics`). It also refuses a component
+that compiles more than `RESTACT_MAX_COMPONENT_FUNCTIONS` functions (default 50,000) or flattens to more than
+2048 component instances, or declares a component-typed import; the detail names which limit fired and both
+numbers, or the construct.
 
 ## Gotchas
 

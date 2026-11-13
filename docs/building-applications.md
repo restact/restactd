@@ -38,7 +38,6 @@ The host is a Rust library, `restactd`, as well as the stock `restactd` binary. 
 # Cargo.toml of your platform crate
 [dependencies]
 restactd = { path = "../restactd/host" }   # or a git dep; the crate is not on crates.io
-anyhow = "1"
 ```
 
 ```rust
@@ -46,7 +45,7 @@ anyhow = "1"
 use std::sync::Arc;
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let builder = HostBuilder::new()
         .register_native_verb(
             "feed:candidates",
@@ -56,7 +55,11 @@ fn main() -> anyhow::Result<()> {
                 Ok(b"[]".to_vec())
             }),
         );
-    restactd::run(builder)
+    match restactd::run(builder) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // The host already logged a refusal; mapping the error keeps the exit status and prints nothing more.
+        Err(e) => e.into(),
+    }
 }
 ```
 
@@ -67,7 +70,11 @@ parses the command line: `--help`, `--version` and the `healthcheck`, `checkpoin
 `audit ancestry` and `token mint` subcommands run to completion without starting a server, and with
 no subcommand it calls `restactd::run_default()`. `cli::main()` returns `anyhow::Result<ExitCode>`.
 `run_default()` is `run(configure_host())` with the default extension set, and both it and `run` return
-`anyhow::Result<()>`.
+`Result<(), restactd::BootError>`. The host never ends the process itself: a boot refusal (a bad
+setting, an unusable store, an interlock) or a runtime failure (a bind that fails) is logged once
+and comes back as the error, whose `exit_code()` is 1. Call `run` once per process: telemetry and the
+isolation label are process-global, so a second call after a failure keeps the first call's. Map the error with `fn main() -> ExitCode`, as above. Returning the `Result` from `main`
+would make Rust print a second `Error:` line after the one the host logged.
 Both print the build line on stdout before the host's own boot output (a process-isolation worker
 never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
 Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
@@ -98,6 +105,12 @@ custom-route territory for your own `register_route` calls.
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
 the same registrations the parent did). Reading env vars to decide what to register is fine (the
 worker inherits them); registering based on a random seed or wall-clock is not.
+
+Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
+`RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that
+cannot do that (a test harness, for example) names one that can with `HostBuilder::compile_child_exe(path)`, such as the
+stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
+answer refuses boot.
 
 ### Native verbs
 
@@ -330,7 +343,7 @@ profile renders) is untrusted, user-uploaded verbs that run as the user and comp
 primitives.
 
 ```rust
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
     let b = HostBuilder::new()
         // ── platform primitives (native, composable, run-as-caller) ──────────────
         // Candidate posts for a timeline: an indexed query over the people the caller
@@ -342,7 +355,10 @@ fn main() -> anyhow::Result<()> {
         .register_route("GET",  "/.well-known/webfinger", Arc::new(webfinger))
         .register_route("GET",  "/users/{id}",            Arc::new(actor_document)) // Accept-negotiated
         .register_route("POST", "/users/{id}/inbox",      Arc::new(inbox));         // verifies HTTP sigs
-    restactd::run(b)
+    match restactd::run(b) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => e.into(),
+    }
 }
 ```
 

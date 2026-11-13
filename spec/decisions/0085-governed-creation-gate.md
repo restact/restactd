@@ -144,7 +144,7 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
 ## Not part of this decision
 
 - **No change to manage-tightening** (ADR-0062 Q3, ADR-0064). A first write under a marked anchor
-  that carries `$policy` stays governed by `authorize_governed_policy_write`; carving creation out
+  that carries `$policy` stays governed by `authorize_policy_write`; carving creation out
   would let a write-admitted editor self-anchor a child inside someone's governed tree and break
   revoke-means-revoke (ADR-0062 DECIDE = alpha).
 - **No principal-class gating.** The branch-3 check never inspects the principal; anonymous and

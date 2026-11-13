@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0047 — Operator clean-reset (`POST /admin/reset`, feature `admin-reset`)
 
+**Amended by [ADR-0164](0164-compile-child-process-ceiling.md) (2026-11-11):** the reset takes a compile slot after its quiesce and before its wipe, answers `503 unavailable` having changed nothing when none comes in time, and is exempt from the request timeout.
+
 ## Context
 
 A long-lived demo or reference host accumulates tenant state across sessions: uploaded verbs and
