@@ -465,3 +465,61 @@ fn a_core_module_is_refused_with_restactds_text() {
         assert_eq!(message, restactd_cleaned(&theirs.1), "{label}");
     }
 }
+
+/// restactd counts compiled units and flattened instances before it compiles (ADR-0082, ADR-0164), so the
+/// runner refuses in the same words at the same default limits.
+mod compile_count {
+    use super::*;
+
+    /// A verb plus a padding module of one function type and `funcs` empty functions.
+    fn padded_verb(funcs: usize) -> Vec<u8> {
+        fixtures::wat(&format!(
+            "(component (core module $pad (type $t (func)){}) {INVOKE_FIELDS})",
+            " (func (type $t))".repeat(funcs)
+        ))
+    }
+
+    /// Both sides give `text` as the refusal, byte for byte.
+    fn both_refuse_with(label: &str, wasm: &[u8], text: &str) {
+        let theirs = restactd(wasm).unwrap_or_else(|| panic!("{label}: restactd accepted it, so this case proves nothing"));
+        assert_eq!((theirs.0.as_str(), theirs.1.as_str()), ("invalid-component", text), "{label}: restactd");
+        assert_eq!(both_refuse(label, wasm, "invalid-component"), text, "{label}: the runner");
+    }
+
+    // 1 pad type + 50,000 pad functions, plus the verb's own units: over 50,000.
+    #[test]
+    fn units_over_the_default_limit_are_refused_like_restactd() {
+        let wasm = padded_verb(50_000);
+        let theirs = restactd(&wasm).unwrap_or_else(|| panic!("restactd accepted it, so this case proves nothing"));
+        assert!(theirs.1.contains("the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)"), "{}", theirs.1);
+        assert_eq!(both_refuse("units", &wasm, "invalid-component"), theirs.1);
+    }
+
+    // The verb is about 6 units and the pad 1 + 49,900, well under 50,000.
+    #[test]
+    fn units_just_under_the_limit_are_accepted_by_both() {
+        both_accept("just under the limit", &padded_verb(49_900));
+    }
+
+    // Depth 10 is 2048 instances; a second instantiation of the leaf is the 2049th.
+    #[test]
+    fn instances_over_the_cap_are_refused_like_restactd() {
+        let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+        let mut w = format!("(component (component $m0 {leaf})");
+        for k in 1..=10 {
+            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+        }
+        w += " (instance (instantiate $m10)) (instance (instantiate $m0)))";
+        both_refuse_with("2049 instances", &fixtures::wat(&w), "component instantiates 2049 nested component instances; the limit is 2048");
+    }
+
+    #[test]
+    fn a_component_typed_import_is_refused_like_restactd() {
+        let wasm = fixtures::wat("(component (import \"c\" (component $c)) (instance (instantiate $c)))");
+        both_refuse_with(
+            "component-typed import",
+            &wasm,
+            "component declares a component-typed import; define nested components inside the component",
+        );
+    }
+}

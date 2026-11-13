@@ -137,6 +137,8 @@ mod tests {
         assert_eq!(l["min_inner_memory"], frame::MIN_INNER_MEMORY);
         assert_eq!(l["max_component_bytes"], frame::MAX_COMPONENT_BYTES);
         assert_eq!(l["max_wasm_stack"], MAX_WASM_STACK);
+        assert_eq!(l["max_component_functions"], 50_000);
+        assert_eq!(l["max_component_instances"], 2048);
         let s = &l["store"];
         assert_eq!(s["table_elements"], limits::TABLE_ELEMENTS);
         assert_eq!(s["total_component_instances"], limits::TOTAL_COMPONENT_INSTANCES);

@@ -59,3 +59,110 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let imports: Vec<String> = walk.imports.into_iter().map(|i| i.name).collect();
     frame::envelope(&sha, &imports, artifact)
 }
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    const UNITS_REFUSAL: &str = "component compiles 50001 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)";
+    const INSTANCES_REFUSAL: &str = "component instantiates 2049 nested component instances; the limit is 2048";
+
+    /// One core module of `funcs` empty functions: one function type plus `funcs` units, nothing imported.
+    fn funcs_component(funcs: usize) -> String {
+        format!("(component (core module (type $t (func)){}))", " (func (type $t))".repeat(funcs))
+    }
+
+    fn refused(code: &str, detail: &str, got: Result<Vec<u8>, Failure>) {
+        let f = got.expect_err("refused");
+        assert_eq!((f.code.as_str(), f.message.as_str()), (code, detail));
+    }
+
+    /// Not refused by the count; a later check may still refuse it.
+    fn not_the_count(got: Result<Vec<u8>, Failure>) {
+        if let Err(f) = got {
+            assert!(!f.message.contains("functions, types and trampolines") && !f.message.contains("nested component instances"), "{}: {}", f.code, f.message);
+        }
+    }
+
+    // 1 type + 50,000 functions = 50,001 units.
+    #[test]
+    fn units_over_the_limit_are_refused_with_both_numbers() {
+        refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(funcs_component(50_000)).expect("wat")));
+    }
+
+    // 1 type + 49,999 functions = 50,000 units, the limit itself.
+    #[test]
+    fn units_at_the_limit_pass_the_count() {
+        not_the_count(validate(&wat::parse_str(funcs_component(49_999)).expect("wat")));
+    }
+
+    /// Every level instantiates the one below twice; the leaf has two canonical entries. Depth 10 is the root
+    /// plus 2^11 - 1 instances, which is 2048.
+    fn chain(depth: usize, extra_root: &str) -> String {
+        let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+        let mut w = format!("(component (component $m0 {leaf})");
+        for k in 1..=depth {
+            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+        }
+        w + &format!(" (instance (instantiate $m{depth})){extra_root})")
+    }
+
+    // One more instantiation of the leaf at the root makes 2049.
+    #[test]
+    fn instances_over_the_cap_are_refused_with_both_numbers() {
+        let wasm = wat::parse_str(chain(10, " (instance (instantiate $m0))")).expect("wat");
+        refused("invalid-component", INSTANCES_REFUSAL, validate(&wasm));
+    }
+
+    #[test]
+    fn instances_at_the_cap_pass_the_count() {
+        not_the_count(validate(&wat::parse_str(chain(10, "")).expect("wat")));
+    }
+
+    #[test]
+    fn a_component_typed_import_is_refused_like_restactd() {
+        let wasm = wat::parse_str("(component (import \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
+        refused("invalid-component", "component declares a component-typed import; define nested components inside the component", validate(&wasm));
+    }
+
+    #[test]
+    fn an_instance_export_alias_of_a_component_is_refused_like_restactd() {
+        let wasm = wat::parse_str("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
+        refused("invalid-component", "component aliases a component out of an instance; define nested components inside the component", validate(&wasm));
+    }
+
+    // The count runs before the import allowlist.
+    #[test]
+    fn the_count_outranks_a_disallowed_import() {
+        let w = funcs_component(50_000).replacen("(component ", "(component (import \"wasi:sockets/tcp@0.2.0\" (instance)) ", 1);
+        refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(w).expect("wat")));
+    }
+
+    // The count runs before Cranelift: this body parses but does not validate.
+    #[test]
+    fn the_count_outranks_a_body_that_fails_validation() {
+        let w = format!("(component (core module (type $t (func)){} (func (type $t) i32.const 1)))", " (func (type $t))".repeat(49_999));
+        let wasm = wat::parse_str(w).expect("wat");
+        refused("invalid-component", UNITS_REFUSAL, validate(&wasm));
+    }
+
+    // Past the byte limit the size refusal still answers first, even for a component over the count too.
+    #[test]
+    fn the_size_refusal_outranks_the_count() {
+        let mut wasm = wat::parse_str(funcs_component(50_000)).expect("wat");
+        let pad = MAX_COMPONENT_BYTES + 1;
+        let mut section = vec![0x01, b'p'];
+        section.resize(pad, 0);
+        wasm.push(0x00);
+        let mut n = section.len();
+        while n >= 0x80 {
+            wasm.push((n & 0x7f) as u8 | 0x80);
+            n >>= 7;
+        }
+        wasm.push(n as u8);
+        wasm.extend_from_slice(&section);
+        let f = validate(&wasm).expect_err("refused");
+        assert_eq!(f.code, "invalid-component");
+        assert!(f.message.starts_with("component is ") && f.message.contains("bytes; limit is"), "{}", f.message);
+    }
+}
