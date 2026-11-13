@@ -1,6 +1,7 @@
 // Joins two measurement runs (runs/run1, runs/run2: the harness's native items and the Node items)
 // into results.json: per-item agreement, the fitted lines, the budget pairs and the 1024 MiB table.
-//   node assemble.mjs [--runs run1,run2]
+//   node assemble.mjs [--runs run1,run2] [--rerun run3] [--workerd w1,w2]
+// --rerun is a third run of the points the first two disagreed on; --workerd are the workerd runs (the second is optional).
 import { execSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -9,11 +10,18 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const runsArg = process.argv.indexOf('--runs');
 const [r1, r2] = runsArg > 0 ? process.argv[runsArg + 1].split(',') : ['run1', 'run2'];
+const flag = (k) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : null; };
+const rerunId = flag('rerun');
+const [w1, w2] = (flag('workerd') ?? '').split(',').filter(Boolean);
 const MIB = 1024 * 1024, PAGE = 65536;
 const readRun = (r) => Object.fromEntries(readdirSync(join(here, 'runs', r)).filter((f) => f.endsWith('.json')).map((f) => [f.replace(/\.json$/, ''), JSON.parse(readFileSync(join(here, 'runs', r, f), 'utf8'))]));
 const A = readRun(r1), B = readRun(r2);
 const sh = (c) => execSync(c, { encoding: 'utf8', cwd: here }).trim();
 
+// A third run and the existing results.json's anchors survive a re-assembly.
+const previous = (() => { try { return JSON.parse(readFileSync(join(here, 'results.json'), 'utf8')); } catch { return {}; } })();
+// Two timings agree within 10 ms when both are under 100 ms, else within 10%.
+const agrees = (a, b) => (Math.max(a, b) < 100 ? Math.abs(a - b) <= 10 : Math.abs(a - b) / Math.min(a, b) <= 0.10);
 // Timings agree within 10% (a floor of 2 ms keeps sub-millisecond jitter from deciding it); peaks to the page.
 const TIME_KEY = /(^|_)time_ms$|(^|_)(cold|warm|hash|skip)_ms$|_arm_ms$|^hash_ms(_per_mib)?$/;
 const PEAK_KEY = /peak_bytes$|^linear_bytes$/;
@@ -28,15 +36,40 @@ function compare(a, b, path, out) {
   else if (TIME_KEY.test(key)) {
     out.times.n++;
     const rel = Math.abs(a - b) / Math.min(a, b);
-    if (rel > 0.10 && Math.abs(a - b) > 2) out.times.bad.push({ path, a, b, rel: +rel.toFixed(3) });
+    // Points to re-run: over 10% apart and over 2 ms; `agrees` is the final judgement.
+    if (rel > 0.10 && Math.abs(a - b) > 2) out.times.bad.push({ path, a, b, rel: +rel.toFixed(3), agrees_by_final_rule: agrees(a, b) });
   }
 }
 const agreement = {};
+const disagree = [];
 for (const item of Object.keys(A)) {
   if (!(item in B)) { agreement[item] = { note: 'missing in second run' }; continue; }
   const out = { times: { n: 0, bad: [] }, peaks: { n: 0, bad: [] } };
   compare(A[item].data, B[item].data, item, out);
+  disagree.push(...out.times.bad);
   agreement[item] = { timings_compared: out.times.n, timings_over_10pct: out.times.bad.length, peaks_compared: out.peaks.n, peaks_off_by_a_page: out.peaks.bad.length, worst_timing_cases: out.times.bad.sort((x, y) => y.rel - x.rel).slice(0, 8), peak_cases: out.peaks.bad.slice(0, 8) };
+}
+
+// Third run of the points that disagreed: the two closest of the three decide agreement, and the lower of that pair
+// replaces both first-two values, so every fit below uses it.
+const walk = (o, parts) => parts.reduce((x, k) => x?.[k], o);
+const setAt = (o, parts, v) => { const last = parts.pop(); walk(o, parts)[last] = v; };
+const reruns = [];
+if (rerunId) {
+  const R3 = readRun(rerunId);
+  for (const d of disagree) {
+    const [item, idx, ...rest] = d.path.split('/');
+    const ent = A[item].data[idx], key = ent.name ?? ent.verb;
+    const e3 = R3[item]?.data.find((x) => (x.name ?? x.verb) === key);
+    const v3 = e3 ? walk(e3, rest) : undefined;
+    if (typeof v3 !== 'number') { reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: null, note: 'not re-run' }); continue; }
+    const vals = [d.a, d.b, v3];
+    const pairs = [[0, 1], [0, 2], [1, 2]].map(([i, j]) => ({ lo: Math.min(vals[i], vals[j]), hi: Math.max(vals[i], vals[j]) })).sort((x, y) => (x.hi - x.lo) / x.lo - (y.hi - y.lo) / y.lo);
+    const best = pairs[0];
+    reruns.push({ path: d.path, point: key, run1: d.a, run2: d.b, run3: v3, closest_pair: [best.lo, best.hi], final: best.lo, agrees: agrees(best.lo, best.hi), run3_load1_start: R3[item].load1_start });
+    setAt(A, [item, 'data', idx, ...rest], best.lo);
+    setAt(B, [item, 'data', idx, ...rest], best.lo);
+  }
 }
 
 // Points of the native VALIDATE items, for the fits and the tables.
@@ -92,6 +125,69 @@ const verdict = {
   refused_by_the_count_before_compiling_no_peak: notCompiled,
 };
 
+// Whether the local and release pairs agree with A and with each other: peaks to the page, times by the 10 ms / 10% rule.
+function anchorsAgreement(anchors) {
+  const { local, release } = anchors;
+  if (!local || !release) return {};
+  const byName = (a) => Object.fromEntries(a.points.map((p) => [p.name, p]));
+  const [l, r] = [byName(local), byName(release)];
+  const rows = Object.keys(l).map((n) => ({ name: n, peaks_equal_to_page: Math.ceil(l[n].peak_bytes / PAGE) === Math.ceil(r[n].peak_bytes / PAGE), times_agree: agrees(l[n].time_ms, r[n].time_ms), local_ms: l[n].time_ms, release_ms: r[n].time_ms }));
+  const vsA = (a) => a.points.every((p) => p.peak_agrees && p.time_agrees);
+  return { agreement: { local_matches_a: vsA(local), release_matches_a: vsA(release), local_vs_release: { all_peaks_equal: rows.every((x) => x.peaks_equal_to_page), all_times_agree: rows.every((x) => x.times_agree), points: rows } } };
+}
+
+function anchorsReference() {
+  const pick = (rows, name) => rows.find((p) => p.name === name);
+  const v = (name, p) => [`VALIDATE ${name}`, { peak_bytes: p.peak_bytes, time_ms: p.time_ms }];
+  const heavy = pts(A, 'validate_code_heavy'), adv = pts(A, 'adversarial_shapes');
+  const d13 = pts(A, 'd13_run')[0];
+  return Object.fromEntries([
+    v('trivial verb', A.baselines.data.validate_trivial),
+    v('code-heavy 10 MiB', pick(heavy, 'code-heavy 10 MiB')),
+    v('nested_br_table_one depth 10000', pick(adv, 'nested_br_table_one depth 10000')),
+    v('nested_br_table_one depth 15000', pick(adv, 'nested_br_table_one depth 15000')),
+    v('js_runner', pick(heavy, 'js_runner')),
+    v('py_runner', pick(heavy, 'py_runner')),
+    ['RUN D13: echo, 32 MiB cap, 12 MiB input', { peak_bytes: d13.peak_bytes, time_ms: d13.time_ms }],
+  ]);
+}
+
+const MIB_ = MIB;
+function workerdSection() {
+  if (!w1) return undefined;
+  const W1 = readRun(w1), W2 = w2 ? readRun(w2) : {};
+  const val = W1['workerd-validate']?.data ?? [];
+  const native = [...pts(A, 'validate_code_heavy'), ...pts(A, 'adversarial_shapes'), ...pts(A, 'per_function')];
+  const compareNative = val.filter((r) => !r.capped && r.linear_bytes).map((r) => {
+    const n = native.find((p) => p.name === r.name || p.name === `${r.name}`);
+    return n ? { name: r.name, workerd_pages: r.linear_pages, native_pages: n.peak_pages, equal: r.linear_pages === n.peak_pages } : { name: r.name, note: 'no native point of that name' };
+  });
+  const done = val.filter((r) => !r.capped && r.linear_bytes);
+  const biggest = done.reduce((m, r) => (r.linear_bytes > (m?.linear_bytes ?? 0) ? r : m), null);
+  const d13 = W1['workerd-d13']?.data?.[0];
+  const mibOf = (n) => +(n / MIB_).toFixed(1);
+  const frameBytes = d13 ? 12 * MIB_ + d13.artifact_bytes + 52 + 7 : null;
+  return {
+    meta: W1['workerd-validate']?.meta ?? W1['workerd-d13']?.meta,
+    runs: { first: w1, second: w2 ?? null },
+    load1_at_start: Object.fromEntries(Object.entries(W1).map(([k, x]) => [k, { first: x.load1_start, second: W2[k]?.load1_start }])),
+    validate: val,
+    validate_vs_native_pages: { compared: compareNative.length, equal: compareNative.filter((c) => c.equal).length, differing: compareNative.filter((c) => c.equal === false), unmatched: compareNative.filter((c) => c.note).length },
+    hash_cost: { first: W1['workerd-hash']?.data.map((x) => ({ artifact_mib: x.artifact_mib, ms_per_mib: x.hash_ms_per_mib })), second: W2['workerd-hash']?.data.map((x) => ({ artifact_mib: x.artifact_mib, ms_per_mib: x.hash_ms_per_mib })), method: 'RUN with a wrong expected hash minus RUN with a bad header version, timed over HTTP, minimum of 9 interleaved each; the frame transfer cancels' },
+    inner_fuel_per_second: { first: W1['workerd-fuel']?.data.map((x) => ({ verb: x.verb, slope: x.fuel_per_second_slope })), second: W2['workerd-fuel']?.data.map((x) => ({ verb: x.verb, slope: x.fuel_per_second_slope })) },
+    d13_case: { first: W1['workerd-d13']?.data, second: W2['workerd-d13']?.data },
+    isolate_memory: {
+      completed_above_128_mib: biggest ? biggest.linear_mib > 128 : null,
+      largest_completed_point: biggest && { name: biggest.name, linear_mib: biggest.linear_mib, rss_peak_delta_mib: biggest.rss_peak_delta_mib },
+      method: "workerd's own process: VmHWM of the workerd process, reset before each call, minus its VmRSS before; and the instance's linear memory reported by the Worker",
+      d13_measured_rss_peak_delta_mib: d13 && mibOf(d13.rss_peak_delta_bytes),
+      d13_estimate_mib: d13 && { label: 'ESTIMATE, not a measurement', linear_peak_a: mibOf(d13.linear_bytes), frame_buffer: mibOf(frameBytes), restact_js_baseline: 13, total: mibOf(d13.linear_bytes + frameBytes + 13 * MIB_), total_with_output_copy: mibOf(d13.linear_bytes + frameBytes + 12 * MIB_ + 13 * MIB_) },
+    },
+    budget_pairs_128_mb_isolate: pairs.validate_accepted_points[0],
+    budget_pairs_128_mb_isolate_count_accepted: pairs.count_accepted_points[0],
+  };
+}
+
 const results = {
   generated: new Date().toISOString().slice(0, 10),
   runs: { first: r1, second: r2 },
@@ -101,7 +197,10 @@ const results = {
     jco: A['node-d13']?.meta.jco, preview2_shim: JSON.parse(readFileSync(join(here, 'node/node_modules/@bytecodealliance/preview2-shim/package.json'), 'utf8')).version,
     cpu: sh("lscpu | sed -n 's/^Model name:[ \\t]*//p'"), rustc: sh('rustc --version'),
   },
-  pair_sha256: A['node-d13']?.meta.sha256,
+  // The release build's pair when its anchors are recorded, else the local build's; the measured pair is the one every figure above was taken on.
+  pair_sha256: previous.anchors?.release ? { compiler: previous.anchors.release.compiler_sha256, runner: previous.anchors.release.runner_sha256 } : previous.pair_sha256,
+  local_build_sha256: previous.anchors?.local ? { compiler: previous.anchors.local.compiler_sha256, runner: previous.anchors.local.runner_sha256 } : previous.local_build_sha256,
+  measured_pair_sha256_ab: previous.measured_pair_sha256_ab ?? A['node-d13']?.meta.sha256,
   load1_at_start: Object.fromEntries(Object.entries(A).map(([k, v]) => [k, { first: v.load1_start, second: B[k]?.load1_start }])),
   agreement,
   items: Object.fromEntries(Object.keys(A).map((k) => [k, { first: A[k].data, second: B[k]?.data }])),
@@ -112,6 +211,10 @@ const results = {
   inner_fuel_per_second: { native: A.inner_fuel_per_second.data.map((x) => ({ verb: x.verb, slope: x.fuel_per_second_slope })), node: A['node-fuel']?.data.map((x) => ({ verb: x.verb, slope: x.fuel_per_second_slope })) },
   budget_pairs: pairs,
   vs_1024_mib: verdict,
+  reruns: { run: rerunId, selection: 'points over 10% and over 2 ms apart in the first two runs', judgement: 'two closest of three; under 100 ms within 10 ms, else within 10%; final is the lower of that pair, and replaces both runs\' value in items.*.first and items.*.second at that point (the three raw values are here)', points: reruns, unresolved: reruns.filter((r) => r.agrees === false).length },
+  anchors_reference: anchorsReference(),
+  anchors: previous.anchors && { ...previous.anchors, ...anchorsAgreement(previous.anchors) },
+  workerd: workerdSection(),
 };
 writeFileSync(join(here, 'results.json'), JSON.stringify(results, null, 1) + '\n');
 console.error(`results.json written: ${Object.keys(results.items).length} items; ${above.length} compiled points above 1024 MiB; agreement: ${Object.entries(agreement).map(([k, v]) => `${k} t${v.timings_over_10pct ?? '?'}/p${v.peaks_off_by_a_page ?? '?'}`).join(' ')}`);

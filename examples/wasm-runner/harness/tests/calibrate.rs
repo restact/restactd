@@ -304,7 +304,7 @@ fn native_compile(shape: &str, wasm: &[u8]) -> Value {
             let _ = std::fs::remove_file(&file);
             return json!({ "ok": false, "peak": ">8 GiB (capped)", "size_bytes": wasm.len() });
         };
-        if best.as_ref().map_or(true, |b| v["time_ms"].as_f64() < b["time_ms"].as_f64()) {
+        if best.as_ref().is_none_or(|b| v["time_ms"].as_f64() < b["time_ms"].as_f64()) {
             best = Some(v);
         }
     }

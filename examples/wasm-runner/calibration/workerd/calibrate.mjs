@@ -41,16 +41,24 @@ async function start() {
   }
   throw new Error('workerd did not answer within 30 s');
 }
-function stop() { if (server && server.exitCode === null) { try { process.kill(server.pid, 'SIGKILL'); } catch {} } server = null; }
-process.on('exit', stop);
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stop(); process.exit(1); });
+/** Kills workerd by PID and waits (at most 10 s) until it is gone, so the next one can bind the port. */
+async function stop() {
+  const s = server;
+  server = null;
+  if (!s || s.exitCode !== null) return;
+  const gone = new Promise((r) => s.once('exit', r));
+  try { process.kill(s.pid, 'SIGKILL'); } catch {}
+  await Promise.race([gone, sleep(10_000)]);
+}
+const stopSync = () => { if (server && server.exitCode === null) { try { process.kill(server.pid, 'SIGKILL'); } catch {} } };
+process.on('exit', stopSync);
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stopSync(); process.exit(1); });
 
 const status = (key) => Number(readFileSync(`/proc/${server.pid}/status`, 'utf8').match(new RegExp(`^${key}:\\s+(\\d+)`, 'm'))[1]) * 1024;
-async function waitMem() { for (let i = 0; i < 720 && memAvailKiB() < 12_000_000; i++) await sleep(5000); }
+async function waitMem() { for (let i = 0; i < 120 && memAvailKiB() < 12_000_000; i++) await sleep(5000); }
 
 /** One frame into a fresh instance in the Worker, timed over HTTP. A dead workerd (the cgroup cap) is a capped point. */
 async function call(which, f) {
-  await waitMem();
   if (!server || server.exitCode !== null) await start();
   try { writeFileSync(`/proc/${server.pid}/clear_refs`, '5'); } catch {}
   const rss0 = status('VmRSS');
@@ -61,7 +69,7 @@ async function call(which, f) {
     body = new Uint8Array(await res.arrayBuffer());
   } catch (e) {
     const wall = performance.now() - t;
-    stop();
+    await stop();
     return { capped: true, wall, error: `workerd died: ${String(e.cause?.code ?? e).slice(0, 60)}` };
   }
   const wall = performance.now() - t;
@@ -71,6 +79,9 @@ async function call(which, f) {
 
 /** The first (cold) call, then warm repeats; a long call gets one repeat. */
 async function timed(which, f, warm = 3) {
+  // V8 keeps a big point's memory until it chooses to collect it; a fresh workerd keeps each point's resident set its own.
+  if (server && server.exitCode === null && status('VmRSS') > 1.5 * 1024 * MIB) await stop();
+  await waitMem();
   const first = await call(which, f);
   if (first.capped) return { first, cold_ms: first.wall, warm_ms: null, times_ms: [first.wall] };
   const times = [first.wall];
@@ -173,4 +184,4 @@ try {
     writeFileSync(join(outDir, `workerd-${name}.json`), JSON.stringify({ item: `workerd-${name}`, load1_start: l0, load1_end: load1(), meta, data }, null, 2));
     console.error(`workerd-${name} written (load ${l0} -> ${load1()})`);
   }
-} finally { stop(); }
+} finally { await stop(); }
