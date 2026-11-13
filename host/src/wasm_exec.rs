@@ -214,6 +214,8 @@ pub(crate) struct ExecCtx {
     compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
     /// Stored components refused at first use, answered again without a child (ADR-0164 D4).
     lazy_negative: Arc<Mutex<crate::compile_cache::sched::LazyNegativeCache>>,
+    /// An isolation worker remembers refusals as files its siblings share (ADR-0164 D4).
+    lazy_markers: Option<crate::compile_cache::markers::Markers>,
     /// First-use compiles in flight, by sha, so concurrent callers share one compile.
     lazy_flights: Arc<crate::compile_cache::lazy::Flights>,
     /// Boot's compiles may use the child's compile threads; a request's never do.
@@ -622,7 +624,10 @@ impl ExecCtx {
             engine: self.engine.clone(),
             cache: self.compile_cache.clone(),
             sched: self.compile_sched.clone()?,
-            negative: self.lazy_negative.clone(),
+            negative: match &self.lazy_markers {
+                Some(m) => crate::compile_cache::lazy::Negative::Files(m.clone()),
+                None => crate::compile_cache::lazy::Negative::Memory(self.lazy_negative.clone()),
+            },
             #[cfg(test)]
             seams: Some(self.seams.clone()),
         })
@@ -5453,6 +5458,11 @@ impl WasmtimeExecutor {
     /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
     pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
         self.ctx.compile_mode = mode;
+    }
+
+    /// Remember a stored component's refusals as marker files instead of in memory (an isolation worker).
+    pub(crate) fn set_lazy_markers(&mut self, markers: crate::compile_cache::markers::Markers) {
+        self.ctx.lazy_markers = Some(markers);
     }
 
     /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).

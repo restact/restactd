@@ -1,7 +1,6 @@
 //! ADR-0164 D4: the compile slots an isolation host's parent and workers share, as lock files under one
 //! instance directory of the compile-cache root. The kernel frees a dead holder's lock, so a killed worker
 //! never strands a slot. std opens files close-on-exec, so a compile child inherits none.
-#![allow(dead_code)] // wired to the isolation parent and workers next
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -31,10 +30,6 @@ impl SlotFiles {
         SlotFiles { dir, slots: slots.max(1) }
     }
 
-    pub fn slots(&self) -> usize {
-        self.slots
-    }
-
     /// Take a free slot now, or `None`.
     pub fn try_acquire(&self) -> Option<SlotGuard> {
         for i in 0..self.slots {
@@ -51,6 +46,7 @@ impl SlotFiles {
     }
 
     /// Poll for a slot until `wait` has passed.
+    #[cfg(test)]
     pub fn acquire(&self, wait: Duration) -> Option<SlotGuard> {
         let end = Instant::now() + wait;
         loop {

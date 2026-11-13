@@ -51,6 +51,33 @@ fn build_worker_executor(
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
 }
 
+/// The monotonic instant of a unix-epoch millisecond time; a past one is now.
+fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
+}
+
+/// The executable a worker runs as its compile child: its own binary. A debug build lets a test name a stand-in.
+fn compile_child_exe() -> std::path::PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("RESTACT_TEST_COMPILE_CHILD_EXE") {
+        return p.into();
+    }
+    compile_child::ChildConfig::current_exe()
+}
+
+/// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
+/// handed over and never the worker's own environment, inside the parent instance's slot files. Without an
+/// instance (a parent with no pool) the worker keeps compiling in process.
+fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile) {
+    let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else { return };
+    let cfg = compile_child::ChildConfig::new(compile_child_exe()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
+    exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
+    let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
+    exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
+    exec.set_lazy_markers(compile_cache::markers::Markers::open(root.join("refused").join(id)));
+}
+
 /// Worker process (ADR-0019): read one request from stdin, run it in this
 /// process against the shared durable store, write the response to stdout
 /// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
@@ -120,7 +147,11 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if !req.blob_scope.is_empty() {
             store::set_worker_blob_scope(&req.blob_scope);
         }
+        let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
+        if let (Some(root), Some(c)) = (&cache_root, &req.compile) {
+            install_worker_compile(&mut exec, root, c);
+        }
         exec.set_ancestry_guard(ancestry_guard);
         if let Some(ms) = req.deadline_unix_ms {
             exec.set_compile_cache_deadline(ms);
@@ -158,8 +189,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
+        let request_deadline = req.compile.as_ref().and_then(|c| c.request_deadline_unix_ms).map(instant_of_unix_ms);
         let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
-            exec.invoke_metered(&req.root, required, &principal, input)
+            wasm_exec::with_request_deadline(request_deadline, || exec.invoke_metered(&req.root, required, &principal, input))
         });
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();

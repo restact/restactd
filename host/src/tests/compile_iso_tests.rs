@@ -185,12 +185,12 @@ impl Host {
     }
 
     fn invoke(&self, route: &str) -> Result<Vec<u8>, crate::wasm_exec::InvokeError> {
-        self.pe.invoke(route, Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+        self.pe.invoke(route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
     }
 
     fn start(&self, route: &str) -> std::thread::JoinHandle<Result<Vec<u8>, crate::wasm_exec::InvokeError>> {
         let (pe, route) = (self.pe.clone(), route.to_string());
-        std::thread::spawn(move || pe.invoke(&route, Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec()))
+        std::thread::spawn(move || pe.invoke(&route, Some(VerbKind::Action), &Principal::anonymous(), Vec::new()))
     }
 
     /// The compile child number `n` was spawned: the cell's proof that the compile left the worker.
@@ -476,4 +476,26 @@ fn a_worker_compiles_under_the_limits_and_pool_it_was_handed_not_its_own_environ
         assert!(t.join().unwrap().is_ok());
     }
     assert_eq!(h.spawned(), 4);
+}
+
+#[test]
+fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
+    // The worker's compile child parks; without the carried deadline the worker waits for the child's own backstop
+    // (2 x 9 s + 1 s here) instead of the request's 1.5 s, and answers as a deadline does (ADR-0164 D4, D6).
+    let (r, b) = verb("a", 171);
+    let seed = Seed::new(&[(&r, b)]);
+    let h = boot(&seed, 1, true);
+    h.flag("gate.1");
+    let t = Instant::now();
+    let out = crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(1500)), || h.invoke(&r));
+    let took = t.elapsed();
+    h.flag("go.1");
+    h.child_spawned(1, "the worker's compile");
+    assert!(took < Duration::from_secs(6), "the compile ran past the request deadline: {took:?}");
+    let timed_out = match &out {
+        Err(crate::wasm_exec::InvokeError::Timeout) => true,
+        Err(crate::wasm_exec::InvokeError::Remote { status, .. }) => *status == 504,
+        _ => false,
+    };
+    assert!(timed_out, "a lazy compile cut at the deadline answers as a deadline does (504): {out:?}");
 }

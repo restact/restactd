@@ -108,7 +108,6 @@ impl Scheduler {
     }
 
     /// A scheduler whose every lease also holds one of `files`' slots (isolation).
-    #[allow(dead_code)] // the isolation parent installs it next
     pub fn with_slot_files(slots: usize, cpu_seconds: u32, files: SlotFiles) -> Arc<Self> {
         Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: Some(files) })
     }

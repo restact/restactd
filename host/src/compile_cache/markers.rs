@@ -1,7 +1,6 @@
 //! ADR-0164 D4: the lazy negative cache an isolation host's workers share, as one small file per tuple under the
 //! instance's `refused/` directory. The file name is the tuple's hex, so no caller text reaches the path. A marker
 //! can only cause a refusal: anything unreadable, oversized or out of range is ignored.
-#![allow(dead_code)] // wired to the isolation parent and workers next
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
