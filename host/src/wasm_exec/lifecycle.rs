@@ -897,7 +897,7 @@ impl WasmtimeExecutor {
         let component = match &self.ctx.compile_mode {
             crate::compile_child::CompileMode::InProcess => {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
-                count_functions_within(bytes, self.ctx.max_component_functions)
+                check_component_count(bytes, self.ctx.max_component_functions).map_err(|(_, e)| e)
                     .map_err(|e| DeployError::invalid_component("", &e))?;
                 self.compile(bytes).map_err(|e| DeployError::invalid_component("", &e))?
             }
@@ -1093,12 +1093,6 @@ pub(crate) fn parse_max_component_functions(v: Option<&std::ffi::OsStr>) -> std:
     }
 }
 
-/// Refuse a component whose flattened instance count passes `MAX_COMPONENT_INSTANCES` or whose
-/// compiled-unit count passes `limit`, naming the whole total.
-fn count_functions_within(bytes: &[u8], limit: usize) -> std::result::Result<(), String> {
-    check_component_count(bytes, limit).map_err(|(_, e)| e)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,8 +1167,19 @@ mod tests {
         assert!(nested.contains("component-typed import"), "{nested}");
         let aliased = refusal("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))");
         assert!(aliased.contains("aliases a component out of an instance"), "{aliased}");
-        let e = count_functions_within(&wat::parse_str("(component (import \"c\" (component)))").expect("wat"), usize::MAX).expect_err("refused");
+        let e = check_component_count(&wat::parse_str("(component (import \"c\" (component)))").expect("wat"), usize::MAX).map_err(|(_, e)| e).expect_err("refused");
         assert!(e.contains("component-typed import"), "{e}");
+    }
+
+    /// An outer alias whose count reaches past the enclosing components resolves to nothing, however large
+    /// the count, so the walk neither wraps nor panics on a 32-bit build.
+    #[test]
+    fn an_outer_alias_past_the_stack_counts_as_nothing() {
+        let plain = count("(component)");
+        for depth in ["1", "7", "4294967295"] {
+            let c = count(&format!("(component (alias outer {depth} 0 (component)) (alias outer {depth} 0 (type)))"));
+            assert_eq!(c, plain, "depth {depth}");
+        }
     }
 
     /// A lift or lower weighs its two functions plus an eighth of its function type's cost: the type's
@@ -1214,20 +1219,20 @@ mod tests {
     fn the_instance_cap_refuses_and_names_both_numbers() {
         let at = wat::parse_str(chain(10)).expect("wat");
         assert_eq!(count_compiled_units(&at).expect("countable").instances, MAX_COMPONENT_INSTANCES);
-        assert!(count_functions_within(&at, usize::MAX).is_ok());
+        assert!(check_component_count(&at, usize::MAX).map_err(|(_, e)| e).is_ok());
         let over = wat::parse_str(chain(11)).expect("wat");
-        let e = count_functions_within(&over, usize::MAX).expect_err("over");
+        let e = check_component_count(&over, usize::MAX).map_err(|(_, e)| e).expect_err("over");
         assert!(e.contains("instantiates 4096 nested component instances") && e.contains(&format!("the limit is {MAX_COMPONENT_INSTANCES}")), "{e}");
         // multiplicity pushes the units over a limit the raw definitions are far under
-        let e = count_functions_within(&wat::parse_str(chain(5)).expect("wat"), 100).expect_err("units");
+        let e = check_component_count(&wat::parse_str(chain(5)).expect("wat"), 100).map_err(|(_, e)| e).expect_err("units");
         assert!(e.contains("compiles 128 functions") && e.contains("limit is 100"), "{e}");
     }
 
     #[test]
     fn the_refusal_names_the_whole_total() {
         let wasm = wat::parse_str("(component (core module (type (func)) (type (func (param i32))) (type (func (param i64)))) (core module (type (func (result i32)))))").expect("wat");
-        assert!(count_functions_within(&wasm, 4).is_ok());
-        let e = count_functions_within(&wasm, 3).expect_err("over");
+        assert!(check_component_count(&wasm, 4).map_err(|(_, e)| e).is_ok());
+        let e = check_component_count(&wasm, 3).map_err(|(_, e)| e).expect_err("over");
         assert!(e.contains("compiles 4 ") && e.contains("limit is 3") && e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{e}");
     }
 
@@ -1288,7 +1293,7 @@ mod tests {
         assert!(wasm.len() > 1_000_000 && wasm.len() < 2_000_000, "the fixture is the 1.5 MB shape: {} bytes", wasm.len());
         let (cpu, _) = within(std::time::Duration::from_secs(30), move || {
             let before = thread_cpu();
-            let _ = count_functions_within(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS);
+            let _ = check_component_count(&wasm, DEFAULT_MAX_COMPONENT_FUNCTIONS).map_err(|(_, e)| e);
             thread_cpu().saturating_sub(before)
         });
         assert!(cpu < WALK_CPU_BOUND, "the counter walked for {cpu:?} of CPU");

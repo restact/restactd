@@ -64,7 +64,6 @@ mod lifecycle;
 pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
 pub use lifecycle::StoreRole;
 pub(crate) use lifecycle::parse_max_component_functions;
-#[allow(unused_imports)] // CompileLimits is read by the boot path in the deploy-path change
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
