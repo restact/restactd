@@ -71,14 +71,23 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 
 ## The wasm-runner calibration
 
-The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run. Any other change to either sha256 needs the full re-run. When the release build's source equals the measured source and only the embedded checkout path differs, the anchor set is the check: seven points (six VALIDATE points and the D13 RUN, about two and a half minutes) re-measured on one pair, written to `examples/wasm-runner/calibration/runs/anchors-<label>.json`, which `assemble.mjs` folds into `results.json` under `anchors` next to the full run's values. It does not time the hash cost or inner fuel per second, and it does not cover the shapes, Node or workerd. Point it at the release pair, from the repository root:
+The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run. Any change to either sha256 needs the full re-run (below). The anchor set is the check only for a release build whose sha256s equal `pair_sha256` in `results.json`: the measured pair is then the published pair, and the check confirms the release build reproduces it. It is seven points (six VALIDATE points and the D13 RUN, about two and a half minutes), and it does not time the hash cost or inner fuel per second, and it does not cover the shapes, Node or workerd. Three steps, from the repository root:
+
+1. Build the pair: `make release-runners`, which writes `dist/runners/wasm-runner/`.
+2. Run the anchors on it, on a quiet machine, reading the load at its start and end:
 
 ```sh
 WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner CALIBRATION_ANCHOR_LABEL=release \
   cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture
 ```
 
-Run it on a quiet machine, and read the load at its start and end. A full re-run is needed when an anchor's peak or time stops agreeing with the full run's. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree.
+3. Fold the result into the tracked file, which needs no raw runs:
+
+```sh
+node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-runner/calibration/runs/anchors-release.json
+```
+
+The fold refuses a release pair whose sha256s differ from `pair_sha256`, and a result with a peak or time that disagrees with the full run's needs the full re-run. A full re-run produces the raw runs in `examples/wasm-runner/calibration/runs/`, which git ignores; `assemble.mjs` regenerates `results.json` from them, and only from them. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree.
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 

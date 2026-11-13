@@ -14,14 +14,73 @@ const flag = (k) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? p
 const rerunId = flag('rerun');
 const [w1, w2] = (flag('workerd') ?? '').split(',').filter(Boolean);
 const MIB = 1024 * 1024, PAGE = 65536;
+
+// Two timings agree within 10 ms when both are under 100 ms, else within 10%.
+const agrees = (a, b) => (Math.max(a, b) < 100 ? Math.abs(a - b) <= 10 : Math.abs(a - b) / Math.min(a, b) <= 0.10);
+const readJson = (f) => JSON.parse(readFileSync(f, 'utf8'));
+const tryJson = (f) => { try { return readJson(f); } catch { return undefined; } };
+
+// results.json carries no machine-identifying path: no string that starts with / or ~, holds a drive letter, or names a scratch directory.
+function refusePaths(o, at = '') {
+  for (const [k, v] of Object.entries(o ?? {})) {
+    if (typeof v === 'string' && (/^[/~]/.test(v) || /[A-Za-z]:\\/.test(v) || /\.superpowers|\.claude\//.test(v))) throw new Error(`results.json would carry a local path at ${at}/${k}`);
+    if (v && typeof v === 'object') refusePaths(v, `${at}/${k}`);
+  }
+}
+const writeResults = (results) => {
+  const scrub = (o) => { for (const [k, v] of Object.entries(o ?? {})) { if (k === 'variant_dir') o[k] = 'a compiler build with the pool-parity step removed'; else if (v && typeof v === 'object') scrub(v); } };
+  scrub(results);
+  refusePaths(results);
+  writeFileSync(join(here, 'results.json'), JSON.stringify(results, null, 1) + '\n');
+};
+
+// The anchors files the harness wrote (runs/anchors-<label>.json), each point compared with the full run's value in `reference`.
+const readAnchorsFiles = () => Object.fromEntries(['local', 'release'].map((l) => [l, tryJson(join(here, 'runs', `anchors-${l}.json`))]).filter(([, f]) => f));
+function foldAnchors(reference, files, fallback = {}) {
+  const out = {};
+  for (const label of ['local', 'release']) {
+    const f = files[label] ?? fallback[label];
+    if (!f) continue;
+    const { pair_dir: _dropped, label: _l, ...rest } = f;
+    out[label] = { ...rest, points: f.points.map((p) => {
+      const r = reference[p.name];
+      return r ? { name: p.name, peak_bytes: p.peak_bytes, peak_pages: p.peak_pages, time_ms: p.time_ms, reference_peak_bytes: r.peak_bytes, reference_time_ms: r.time_ms, peak_agrees: Math.ceil(p.peak_bytes / PAGE) === Math.ceil(r.peak_bytes / PAGE), time_agrees: agrees(p.time_ms, r.time_ms) } : p;
+    }) };
+  }
+  return out;
+}
+
+// Whether the local and release pairs agree with the full run and with each other: peaks to the page, times by the 10 ms / 10% rule.
+function anchorsAgreement({ local, release }) {
+  if (!local || !release) return {};
+  const byName = (a) => Object.fromEntries(a.points.map((p) => [p.name, p]));
+  const [l, r] = [byName(local), byName(release)];
+  const rows = Object.keys(l).map((n) => ({ name: n, peaks_equal_to_page: Math.ceil(l[n].peak_bytes / PAGE) === Math.ceil(r[n].peak_bytes / PAGE), times_agree: agrees(l[n].time_ms, r[n].time_ms), local_ms: l[n].time_ms, release_ms: r[n].time_ms }));
+  const vsA = (a) => a.points.every((p) => p.peak_agrees && p.time_agrees);
+  return { agreement: { local_matches_a: vsA(local), release_matches_a: vsA(release), local_vs_release: { all_peaks_equal: rows.every((x) => x.peaks_equal_to_page), all_times_agree: rows.every((x) => x.times_agree), points: rows } } };
+}
+
+// --fold-anchors runs/anchors-<label>.json: updates `anchors` in the tracked results.json from that file alone.
+const foldArg = flag('fold-anchors');
+if (foldArg) {
+  const file = readJson(foldArg), tracked = readJson(join(here, 'results.json'));
+  if (file.label !== 'local' && file.label !== 'release') throw new Error(`anchors label ${file.label} is not local or release`);
+  if (file.label === 'release' && (file.compiler_sha256 !== tracked.pair_sha256.compiler || file.runner_sha256 !== tracked.pair_sha256.runner)) {
+    throw new Error(`the release pair (${file.compiler_sha256.slice(0, 12)}, ${file.runner_sha256.slice(0, 12)}) is not the measured pair (${tracked.pair_sha256.compiler.slice(0, 12)}, ${tracked.pair_sha256.runner.slice(0, 12)}): a full re-run is needed`);
+  }
+  const { agreement: _a, ...held } = tracked.anchors ?? {};
+  tracked.anchors = foldAnchors(tracked.anchors_reference, { [file.label]: file }, held);
+  Object.assign(tracked.anchors, anchorsAgreement(tracked.anchors));
+  writeResults(tracked);
+  console.error(`anchors folded: ${file.label}`);
+  process.exit(0);
+}
 const readRun = (r) => Object.fromEntries(readdirSync(join(here, 'runs', r)).filter((f) => f.endsWith('.json')).map((f) => [f.replace(/\.json$/, ''), JSON.parse(readFileSync(join(here, 'runs', r, f), 'utf8'))]));
 const A = readRun(r1), B = readRun(r2);
 const sh = (c) => execSync(c, { encoding: 'utf8', cwd: here }).trim();
 
 // The existing results.json is read for the pair hashes when no anchors file is present.
 const previous = (() => { try { return JSON.parse(readFileSync(join(here, 'results.json'), 'utf8')); } catch { return {}; } })();
-// Two timings agree within 10 ms when both are under 100 ms, else within 10%.
-const agrees = (a, b) => (Math.max(a, b) < 100 ? Math.abs(a - b) <= 10 : Math.abs(a - b) / Math.min(a, b) <= 0.10);
 // Timings agree within 10% (a floor of 2 ms keeps sub-millisecond jitter from deciding it); peaks to the page.
 const TIME_KEY = /(^|_)time_ms$|(^|_)(cold|warm|hash|skip)_ms$|_arm_ms$|^hash_ms(_per_mib)?$/;
 const PEAK_KEY = /peak_bytes$|^linear_bytes$/;
@@ -181,33 +240,8 @@ function workerdSection() {
   };
 }
 
-// The anchors files the harness wrote (runs/anchors-<label>.json), each point compared with the full run's value.
 const reference = anchorsReference();
-function foldAnchors() {
-  const out = {};
-  for (const label of ['local', 'release']) {
-    let f;
-    try { f = JSON.parse(readFileSync(join(here, 'runs', `anchors-${label}.json`), 'utf8')); } catch { f = previous.anchors?.[label]; }
-    if (!f) continue;
-    const { pair_dir: _dropped, label: _l, ...rest } = f;
-    out[label] = { ...rest, points: f.points.map((p) => {
-      const r = reference[p.name];
-      return r ? { name: p.name, peak_bytes: p.peak_bytes, peak_pages: p.peak_pages, time_ms: p.time_ms, reference_peak_bytes: r.peak_bytes, reference_time_ms: r.time_ms, peak_agrees: Math.ceil(p.peak_bytes / PAGE) === Math.ceil(r.peak_bytes / PAGE), time_agrees: agrees(p.time_ms, r.time_ms) } : p;
-    }) };
-  }
-  return out;
-}
-const anchors = foldAnchors();
-
-// Whether the local and release pairs agree with A and with each other: peaks to the page, times by the 10 ms / 10% rule.
-function anchorsAgreement({ local, release }) {
-  if (!local || !release) return {};
-  const byName = (a) => Object.fromEntries(a.points.map((p) => [p.name, p]));
-  const [l, r] = [byName(local), byName(release)];
-  const rows = Object.keys(l).map((n) => ({ name: n, peaks_equal_to_page: Math.ceil(l[n].peak_bytes / PAGE) === Math.ceil(r[n].peak_bytes / PAGE), times_agree: agrees(l[n].time_ms, r[n].time_ms), local_ms: l[n].time_ms, release_ms: r[n].time_ms }));
-  const vsA = (a) => a.points.every((p) => p.peak_agrees && p.time_agrees);
-  return { agreement: { local_matches_a: vsA(local), release_matches_a: vsA(release), local_vs_release: { all_peaks_equal: rows.every((x) => x.peaks_equal_to_page), all_times_agree: rows.every((x) => x.times_agree), points: rows } } };
-}
+const anchors = foldAnchors(reference, readAnchorsFiles(), previous.anchors);
 
 const results = {
   generated: new Date().toISOString().slice(0, 10),
@@ -237,10 +271,5 @@ const results = {
   anchors: Object.keys(anchors).length ? { ...anchors, ...anchorsAgreement(anchors) } : undefined,
   workerd: workerdSection(),
 };
-// No machine-identifying path reaches the published file; a driver's variant directory is described instead.
-const scrub = (o) => { for (const [k, v] of Object.entries(o ?? {})) { if (k === 'variant_dir') o[k] = 'a compiler build with the pool-parity step removed'; else if (v && typeof v === 'object') scrub(v); } };
-scrub(results);
-const text = JSON.stringify(results, null, 1) + '\n';
-if (/\/home\/|\.superpowers|\.claude\//.test(text)) throw new Error('results.json would carry a local path');
-writeFileSync(join(here, 'results.json'), text);
+writeResults(results);
 console.error(`results.json written: ${Object.keys(results.items).length} items; ${above.length} compiled points above 1024 MiB; agreement: ${Object.entries(agreement).map(([k, v]) => `${k} t${v.timings_over_10pct ?? '?'}/p${v.peaks_off_by_a_page ?? '?'}`).join(' ')}`);
