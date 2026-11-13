@@ -21,7 +21,7 @@ kinds, the order of extraction, the facet's result, the OpenAPI operation); no b
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
-`verify` from a verb that runs as its owner (D22), on the release gate (D2) and on the board's open
+`verify` from a verb that runs as its owner (D22), on the staged release of the switches (D2) and on the board's open
 questions; the expert board's review of 2026-11-10.
 
 **Amends:** ADR-0024 and ADR-0025 (the runner frame gains a mode), ADR-0036 (an SDK `http`
@@ -41,7 +41,7 @@ edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under 
 stackumi/restact PR #90, names in place of its ten), the names below, replay identities that
 survive a restart (D21), webhook verification only over a durable store (D1, D21), and the
 sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The
-x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on a maintainer, and each readiness flip waits until PR #90 carries its token's sentences (D2).
+x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on a maintainer, and a switch defaults on only once PR #90 carries its token's sentences (D2).
 
 **Names.** The tokens `verb-http-handler` and `webhook-verification`; the draft's variables
 `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`
@@ -97,50 +97,26 @@ Several of the draft's rules meet the engine as it stands:
     webhook verification is not offered`.
   - **Dependent variables.** `RESTACT_VERB_HTTP_REQUEST_HEADERS`, `_REDIRECT_ORIGINS` and the three
     webhook limits are always parsed, and an invalid value refuses boot whatever the switches say,
-    so a typo shows at boot, not on the day the switch goes on. A valid one with no effect logs
-    `warning: <VAR> has no effect while <SWITCH> is off` (under the release gate: `… has no effect:
-    webhook verification is not in this release`), as does `RESTACT_WEBHOOK_VERIFICATION=on` with
+    so a typo shows at boot whichever way the switches are set. A valid one with no effect logs
+    `warning: <VAR> has no effect while <SWITCH> is off`, as does `RESTACT_WEBHOOK_VERIFICATION=on` with
     HTTP verbs off. The three webhook limits log `… while webhook verification is off` instead: they
     go unread whenever the host does not serve verification, which includes the switch on with no
     secrets mount.
-- **D2 — Defaults while the feature is built, and at release.**
-  - Both switches default off until the change that completes their token on both backends. That
-    change turns the default on and documents the variable.
-  - Until then, the variables are undocumented staging controls that the new black-box suites set.
-    A host with the default configuration behaves as the draft requires of a server without the
-    token:
+- **D2 — Both switches default on.**
+  - Both switches default on, and every variable is documented in `docs/configuration.md`. With a
+    switch off, a host behaves as the draft requires of a server without the token:
     - the new parameters are refused as unknown;
     - an import of `request` or `response` is refused at upload, `403 disallowed-import`, as any
       import the host does not grant;
     - a stored HTTP verb answers `501` and is left out of discovery and `/openapi.json`.
-  - **Readiness.** Each token has a readiness constant in the code, and its switch's default follows
-    the constant, so the two can't disagree. The change that completes the token sets it and
-    documents the variable, and a test fails when the variable is documented while the constant is
-    unset, or the reverse.
-    - A constant is set only in or after the change carrying the token's bridge support and guide
-      section; the release check fails while a set token lacks its bridge suite or doc section.
-    - Before a token's constant is set, the draft (stackumi/restact PR #90) carries that token's
-      recommended sentences, merged or approved for merging, and this ADR is `accepted` before the
-      first constant is set, so the host never switches on what the standard has not agreed to.
-    - The release check refuses to tag a commit holding `wit/http.wit` while `verb-http-handler`'s
-      constant is unset, so a release never ships WIT for a feature it refuses to run.
-  - **The release gate.** While a token's constant is unset, a release build refuses to start when
-    that token's switch is on, with a line such as `fatal: RESTACT_WEBHOOK_VERIFICATION=on, but
-    webhook verification is not finished in this release; unset the variable or set it to off`.
-    - A release build is one without `debug_assertions`: the release binaries, the container images
-      and `make build-release`. A debug build, which every black-box suite runs, honours the switch.
-    - So at the public release each token is complete on both backends, on by default and
-      documented, or its switch refuses boot; a staging variable never ships usable.
-    - The gate holds for the artifacts too. A static check fails when a Cargo profile used for
-      release artifacts sets `debug-assertions`; the release workflow runs each binary with each
-      unfinished switch on and expects the refusal; the image boot smoke has a release-build cell.
-      The docs say an embedder whose own profile turns `debug-assertions` on voids the gate.
-    - The change that sets the last constant deletes the gate and its constants.
-  - **Scope fallback.** If time runs short, `verb-http-handler` ships first and
-    `webhook-verification` follows as its own token, its switch refused in release builds until
-    then. The fallback can be taken only once the stamped `requires` (D4) has merged, so a record
-    carrying `verify` fails closed. Under it, the changelog, the release notes and the
-    configuration row say webhook verification is not in this release.
+  - A token's bridge suite and guide section land with the token, and the draft's recommended
+    sentences for it were agreed before its switch defaulted on, so the host never switches on what
+    the standard has not agreed to.
+  - **Staging removed.** The switches were first built default off behind a readiness constant per
+    token and a release-build refusal of an unfinished token. Both tokens are now complete, so the
+    constants and that refusal are deleted, and the one static check that remains fails when a Cargo
+    profile used for release artifacts sets `debug-assertions`, which would ship the host's
+    environment-driven test seams.
 - **D3 — The off switch is complete.**
   - With `verb-http-handler` off, a stored HTTP verb answers `501 unsupported-feature` naming the
     token, before it runs, through every entry: the `:verb` route, composition, a hook, a
@@ -769,8 +745,8 @@ Several of the draft's rules meet the engine as it stands:
   removal buys an operator little now. It needs its own variable, and it can be added later.
 - **Test the webhook cap before buffering.** It would bound memory too, but streaming one route's
   body would change the router for every route.
-- **A Cargo feature for the staging switches.** It would let a release-profile build run an
-  unfinished token on purpose, but every script that builds the host would have to pass it.
+- **A Cargo feature for the switches.** It would let a build offer a token the default build
+  leaves out, but every script that builds the host would have to pass it.
 - **Bill a delivery to the owner's own account,** as `runs_as=owner` bills the caller. The 2026-11-05
   decisions rejected this: a sender could exhaust the quota the owner's own requests draw on.
 - **Stamp `requires` only on deploy, replacement and rollback.** Fewer paths, but a policy write or
@@ -885,16 +861,15 @@ Several of the draft's rules meet the engine as it stands:
   new parameters. The deploy cheat-sheets name the `runs_as` rule for `verify=none`. The webhook
   guide carries a signing recipe per scheme, the receiver pattern (Consequences), what a sender sees
   on a resend (`409` during a run, the `200` replay after a commit, a new run after a release),
-  revoking through `verifiers` or `read` before rotating, and rotation per sender. Each token's
-  section is a release gate for that token (D2).
+  revoking through `verifiers` or `read` before rotating, and rotation per sender.
 - **Downstream.** A stackumi host that moves past the changes that switch the two tokens on gets
   both tokens on by default, and verify-gated routes reachable by anonymous callers on any host
   with a secrets mount, which egress already implies. It also gets a new PostgreSQL migration, the
   CORS exposure of `Content-Disposition` (D14), new runner hashes, and the derived `requires`
   tokens, which appear in stored records and in `requiresFeatures`. stackumi's Rust surface is
   untouched. The bridge work is about 180 turns, in two halves, one per token.
-- **Host-side only.** The key cache, the owner cap, the clock rules, the store artifact and the
-  release gate change nothing a client sends. A client sees them only as the `503` and boot
+- **Host-side only.** The key cache, the owner cap, the clock rules, the store artifact
+  change nothing a client sends. A client sees them only as the `503` and boot
   behaviour described above.
 
 ## Residual risk

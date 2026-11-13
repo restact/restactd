@@ -36,11 +36,13 @@ module `host/src/http_verb/` holds the host's side of that contract.
 
 ## Switches and the ceiling
 
-Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` (default off, a staging control that docs/configuration.md
-does not list yet) and `RESTACT_WEBHOOK_VERIFICATION` (default on, documented there). Boot reads them and the
+Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION`, both default on and both
+documented in docs/configuration.md. Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
-secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
+secrets mount is open (it is built without seeing the store). On the in-memory store `serve.rs` then
+clears `webhooks` with one `warning:` line when the verification switch was left unset, and refuses boot only when
+the operator set it on (ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
 as it was: the parameters are unknown and no config exists.
 
 - **The ceiling** starts as the draft's 14 reference names (the fields a webhook receiver reads:
@@ -99,7 +101,7 @@ record by `management::resolve_verify`, inside the verb's critical section:
 
 The deploy response carries `warnings` (always) and the effective `http`.
 
-## The stamp, the off switch and the release gate
+## The stamp, the off switch and the release profile check
 
 The server stamps the tokens a record's shape implies into `requires`: `http_verb::stamped` merges
 them with the deployer's own, sorted and without duplicates, so a deployer cannot remove one. It
@@ -123,13 +125,10 @@ function, `303` for an action, never for an accessor; `201` only from `create`; 
 and lists each declared request header as an optional header parameter except `Accept`, `Content-Type` and
 `Authorization`, which OpenAPI 3.1 ignores.
 
-Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, false, and
-`WEBHOOK_VERIFICATION_READY`, true), and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
-on, for a token that is not ready, in a release build (no `debug_assertions`); `config_from_env`
-calls it once with `!cfg!(debug_assertions)`. `scripts/check-release-gate.sh` is the static half: no
-release-artifact Cargo profile sets `debug-assertions`, and a tree holding `wit/http.wit` is not
-taggable while the handlers constant is false. The switch variables get a configuration row only when
-their constant is true.
+A release build refuses nothing at boot on account of these switches. The one static check that remains is
+`scripts/check-release-gate.sh`: no release-artifact Cargo profile sets `debug-assertions`, because
+`cfg(debug_assertions)` still gates the host's environment-driven test seams, and a release profile that
+set it would ship them.
 
 The dependent variables are validated whatever the switches say. A valid one with no effect logs
 `warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`; the three webhook limits

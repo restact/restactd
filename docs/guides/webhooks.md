@@ -6,7 +6,7 @@ The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fi
 
 ## Prerequisites
 
-- A restactd with the JavaScript tier and a durable store, `curl` and `openssl`. Webhook verification is on by default but works only with HTTP verbs on (`RESTACT_VERB_HTTP_HANDLERS=1`) and the secrets mount open, and `RESTACT_WEBHOOK_VERIFICATION=off` turns it off. The host refuses to start with verification on and an in-memory store. If you set `RESTACT_WEBHOOK_VERIFICATION` and no mount is configured, the host logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`. At the default it starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`.
+- A restactd with the JavaScript tier, a secrets mount and a durable store, `curl` and `openssl`. HTTP verbs and webhook verification are on by default; `RESTACT_VERB_HTTP_HANDLERS=off` and `RESTACT_WEBHOOK_VERIFICATION=off` turn them off. Verification is offered only with the secrets mount open and a durable store (`RESTACT_DATA_DIR` or PostgreSQL), so the replay guard survives a restart. Without a mount the host starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`. With a mount and an in-memory store, the host starts without the feature and logs `warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. If you set `RESTACT_WEBHOOK_VERIFICATION=on` yourself with an in-memory store, the host refuses to start with `fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)`. With the switch on and no mount, it logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`.
 
 A minimal start, with an empty secrets file the host can use (the egress guide's [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with) explains the mount). Run `restactd` from the release bundle, or `cargo run -p restactd` from a source checkout:
 
@@ -15,7 +15,6 @@ mkdir -p secrets && chmod 700 secrets
 echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
 export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
 RESTACT_DATA_DIR=./data \
-RESTACT_VERB_HTTP_HANDLERS=1 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
 RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 restactd

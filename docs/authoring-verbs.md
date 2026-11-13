@@ -554,7 +554,7 @@ A verb answers `200` with its output as the body unless it says otherwise. A ver
 read the request that started it and shape its own HTTP response: the status, a small set of header fields, a
 `Location` and the content type. Use it when the caller is a browser, a webhook sender or any client that cares
 about `201 Created`, `404`, a redirect or a download name. The host offers this when discovery lists
-`verb-http-handler` in `service.features`; on a host that does not, `http=true` is refused `400` naming it, and a
+`verb-http-handler` in `service.features`, which a default host does and an operator removes with [`RESTACT_VERB_HTTP_HANDLERS=off`](configuration.md); on a host that does not, `http=true` is refused `400` naming it, and a
 component that imports `request` or `response` is refused `403` `disallowed-import`. The HTTP Verbs draft defines the rules; this page is how to meet them.
 
 ### Declare it at deploy
@@ -563,9 +563,9 @@ component that imports `request` or `response` is refused `403` `disallowed-impo
 
 | Parameter | Meaning |
 |---|---|
-| `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery. A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
+| `request_headers` | Request header fields the verb reads: a comma list of at most 16 names, matched case-insensitively. Each must be in the host's ceiling, which is `service.httpVerbs.requestHeaders` in discovery; the operator widens it with [`RESTACT_VERB_HTTP_REQUEST_HEADERS`](configuration.md). A name outside it, or one the host never lets a verb read (credentials, proxy assertions, the headers the host reads identity from), is `400` naming `request_headers`. |
 | `http_produces` | Media types the verb may set as its content type, besides its `produces` type: at most 16, each one type. The types only the server writes (`application/problem+json`, `application/problem+xml`, `text/event-stream`) are refused. |
-| `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed. Accessor verbs take only `none`. |
+| `redirects` | `none` (the default), `same-origin` or `listed-origins`. It grants `302` (a function) or `303` (an action), and with `listed-origins` an absolute `https` `Location` to an origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). Accessor verbs take only `none`. |
 
 ```sh
 restact deploy make.js --verb 'demo:make' --kind action --exec public \
@@ -606,7 +606,7 @@ Whole-response rules:
   has one. (`202` here is the verb's own answer; it is not the asynchronous-operation `202`, and
   `Prefer: respond-async` is ignored for an HTTP verb.)
 - A `Location` is a path (`/v1/notes/7`) or, under `redirects=listed-origins`, an absolute `https` URL whose
-  origin the operator listed (`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`). The host re-parses it, sends the normalized
+  origin the operator listed ([`RESTACT_VERB_HTTP_REDIRECT_ORIGINS`](configuration.md)). The host re-parses it, sends the normalized
   form it checked, never your text. A path that resolves to another host, such as
   `//evil.example`, `/.//evil.example` or `/\evil.example`, is refused under every grant, and a `Location` longer
   than 2048 bytes is too. `same-origin` admits only a path.
