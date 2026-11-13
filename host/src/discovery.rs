@@ -128,12 +128,7 @@ pub(crate) fn advertised_features(state: &AppState) -> std::collections::BTreeSe
 /// Give the executor the set discovery advertises now, so its invocation refusal and the
 /// document cannot disagree. Called after boot and after a reset.
 pub(crate) fn refresh_advertised_features(state: &AppState) {
-    let mut features = advertised_features(state);
-    // The executor runs verify-gated verbs whenever the switch is on and verification is wired, even
-    // while the document does not yet advertise the token (a debug build); discovery's own set stays as is.
-    if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
-        features.insert(crate::http_verb::TOKEN_WEBHOOK.to_string());
-    }
+    let features = advertised_features(state);
     state.exec.set_advertised_features(std::sync::Arc::new(features));
 }
 
@@ -487,6 +482,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.http_verbs.is_some() {
         features.push(crate::http_verb::TOKEN_HANDLERS);
     }
+    // Webhook verification (ADR-0161 D17): on exactly when the verifier is wired, the field the entry gate reads.
+    if state.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) {
+        features.push(crate::http_verb::TOKEN_WEBHOOK);
+    }
     // Typed `llm` connector (ADR-0095 D8): advertised on its OWN condition,
     // independent of `mediated-egress` — a host that links `llm` but
     // registers no embedder route still advertises `llm-connector`, and a
@@ -549,13 +548,17 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         }
     }
     // The header ceiling (ADR-0161 D24), sorted, with any denied name filtered so a header
-    // authentication reads is never advertised. `webhookSchemes` joins with webhook verification.
+    // authentication reads is never advertised.
     if let Some(cfg) = &state.http_verbs {
         let mut ceiling: Vec<&String> = cfg.ceiling.iter().filter(|n| !cfg.deny.contains(n.as_str())).collect();
         ceiling.sort();
         ceiling.dedup();
         if let Some(obj) = doc.as_object_mut() {
-            obj.insert("httpVerbs".to_string(), serde_json::json!({ "requestHeaders": ceiling }));
+            let mut http = serde_json::json!({ "requestHeaders": ceiling });
+            if cfg.webhooks.is_some() {
+                http["webhookSchemes"] = serde_json::json!(crate::http_verb::webhook::schemes::Scheme::NAMES);
+            }
+            obj.insert("httpVerbs".to_string(), http);
         }
     }
     // ADR-0109 D12: `serviceConfig.delegation`, present only with the token.
