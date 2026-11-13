@@ -1,0 +1,562 @@
+//! A stored component's first use compiles in the memory-capped child, outside the `pre_cache` lock (ADR-0164 D3, D4).
+//!
+//! Every cell restarts a host over a store that already holds its verbs (a sync in-process deploy, the way a
+//! boot indexes stored modules without compiling them), so the call under test is the first use of a cold sha.
+//! The executor runs in `CompileMode::Child` with a stub child script that records each spawn (`COUNT`), the
+//! request it was sent (`in.<n>`) and its pid (`PIDS`), then acts as the test files say:
+//! - `gate.<n>` present: park until `go.<n>` appears;
+//! - `mode` or `mode.<n>` (the latter wins): `real` (default; the real child), `busy` (exit 3), `xcpu` (SIGXCPU),
+//!   `abrt` (SIGABRT, the memory class) or `refused` (a refusal frame).
+//! A cell that never sees its child spawned means the parent compiled the bytes itself, which is the gap.
+//!
+//! `LazyNegativeCache` in `compile_cache::sched` is the one seam these cells name that does not exist yet:
+//! `new()`, `record(tuple, Class, now)`, `record_ok(tuple)` and `lookup(tuple, now) -> bool`, a cache apart from the
+//! deploy one. A `cfg(test)` placeholder stands in so the lib still builds.
+//!
+//! Run with `cargo test -p restactd --lib compile_lazy`.
+#![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::http::{header, StatusCode};
+
+use crate::app_state::AppState;
+use crate::compile_cache::sched::{LazyNegativeCache, Scheduler};
+use crate::compile_child::{ChildConfig, Class, CompileMode};
+use crate::store::MemStore;
+use crate::tests::compile_deploy_tests::{call, deploy_at, gone, pids, read_lines, script, until, wat_unique, Reply};
+use crate::tests::grants_tests::uniq;
+use crate::tests::tree_deadline_tests::chain_component;
+use crate::tests::wasi_wall_tests::wait_opts;
+use crate::wasm_exec::{DeployOptions, Limits, WasmtimeExecutor};
+
+const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
+const CPU_SECONDS: u32 = 2;
+
+// ------------------------------------------------------------------------------------------ rig
+
+/// The stub compile child. It reads its whole request first, so the writer never sees EPIPE.
+fn stub_exe(dir: &Path) -> PathBuf {
+    let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
+    let exe = dir.join("stub.sh");
+    let d = dir.display();
+    script(
+        &exe,
+        &format!(
+            r#"#!/bin/sh
+ulimit -c 0
+d={d}
+n=$(( $(wc -l < $d/COUNT 2>/dev/null || echo 0) + 1 ))
+echo s >> $d/COUNT
+cat > $d/in.$n
+echo $$ >> $d/PIDS
+if [ -e $d/gate.$n ]; then while [ ! -e $d/go.$n ]; do sleep 0.02; done; fi
+m=real
+[ -e $d/mode ] && m=$(cat $d/mode)
+[ -e $d/mode.$n ] && m=$(cat $d/mode.$n)
+case $m in
+  busy) exit 3;;
+  xcpu) kill -s XCPU $$; sleep 5;;
+  abrt) kill -s ABRT $$; sleep 5;;
+  refused) printf 'RACR1\n\002\004\003\000bad'; exit 0;;
+  *) exec {r} < $d/in.$n;;
+esac
+"#,
+            r = real.display()
+        ),
+    );
+    exe
+}
+
+fn opts(wall_ms: u64, child: Option<&str>) -> DeployOptions {
+    DeployOptions {
+        limits: Limits { wall_clock_ms: wall_ms, ..Limits::default() },
+        grant_compose: child.is_some(),
+        allowed_calls: child.map(str::to_string).into_iter().collect(),
+        ..wait_opts()
+    }
+}
+
+/// A durable store holding deployed verbs, and the cache directory their deploy wrote.
+struct Seed {
+    store: Arc<dyn crate::store::Store>,
+    home: tempfile::TempDir,
+}
+
+impl Seed {
+    /// Deploy each `(route, bytes, compose child)` in-process, with the disk cache on or off.
+    fn new(cache: bool, verbs: &[(&str, Vec<u8>, Option<&str>)]) -> Seed {
+        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        let home = tempfile::tempdir().unwrap();
+        let cfg = cache.then(|| cache_cfg(home.path()));
+        let exec = WasmtimeExecutor::new_with_compile_cache(store.clone(), cfg).expect("seed executor");
+        for (route, bytes, child) in verbs {
+            exec.deploy(route, bytes, opts(60_000, *child)).unwrap_or_else(|e| panic!("seed deploy {route}: {e:?}"));
+        }
+        Seed { store, home }
+    }
+
+    /// Remove the disk-cache entry for exactly these bytes, so its first use is a miss.
+    fn evict(&self, bytes: &[u8]) {
+        let name = format!("{}.cwasm", crate::store::sha256_hex(bytes));
+        fn walk(p: &Path, name: &str, hit: &mut usize) {
+            for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    walk(&path, name, hit);
+                } else if path.file_name().is_some_and(|f| *f == *name) {
+                    std::fs::remove_file(&path).unwrap();
+                    *hit += 1;
+                }
+            }
+        }
+        let mut hit = 0;
+        walk(&self.home.path().join("cc"), &name, &mut hit);
+        assert_eq!(hit, 1, "the seed's deploy cached exactly one entry for these bytes");
+    }
+
+    fn entry_exists(&self, bytes: &[u8]) -> bool {
+        let name = format!("{}.cwasm", crate::store::sha256_hex(bytes));
+        fn walk(p: &Path, name: &str) -> bool {
+            std::fs::read_dir(p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| if e.path().is_dir() { walk(&e.path(), name) } else { e.file_name() == *name })
+        }
+        walk(&self.home.path().join("cc"), &name)
+    }
+}
+
+fn cache_cfg(home: &Path) -> crate::compile_cache::CompileCacheConfig {
+    let root = home.join("cc");
+    let lookup = move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_string_lossy().into_owned());
+    crate::compile_cache::CompileCacheConfig::resolve(lookup).expect("not fatal").expect("a fresh root enables the cache")
+}
+
+/// A host that has just restarted over a seed: nothing is in `pre_cache`.
+struct Host {
+    st: Arc<AppState>,
+    dir: tempfile::TempDir,
+    sched: Arc<Scheduler>,
+    seed: Seed,
+}
+
+fn restart(seed: Seed, cache: bool) -> Host {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cache.then(|| cache_cfg(seed.home.path()));
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(seed.store.clone(), cfg).expect("executor");
+    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(128).cpu_seconds(CPU_SECONDS).deadline(Duration::from_secs(120));
+    exec.set_compile_mode(CompileMode::Child(child));
+    let sched = Scheduler::new(1, CPU_SECONDS);
+    exec.set_compile_scheduler(sched.clone());
+    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(256));
+    Host { st: Arc::new(st), dir, sched, seed }
+}
+
+impl Host {
+    fn spawned(&self) -> usize {
+        read_lines(&self.dir.path().join("COUNT"))
+    }
+
+    fn flag(&self, name: &str, body: &str) {
+        std::fs::write(self.dir.path().join(name), body).unwrap();
+    }
+
+    /// The request the n-th child was sent.
+    fn request(&self, n: usize) -> Vec<u8> {
+        std::fs::read(self.dir.path().join(format!("in.{n}"))).unwrap_or_default()
+    }
+
+    async fn invoke(&self, route: &str, deadline: Option<Duration>) -> Reply {
+        call(&self.st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline).await
+    }
+
+    fn start(&self, route: &str, deadline: Option<Duration>) -> tokio::task::JoinHandle<(Reply, Duration)> {
+        let (st, route) = (self.st.clone(), route.to_string());
+        tokio::spawn(async move {
+            let t = Instant::now();
+            let r = call(&st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline).await;
+            (r, t.elapsed())
+        })
+    }
+
+    /// Wait for the n-th child to have been spawned; the cell's proof that the compile left the parent.
+    async fn child_spawned(&self, n: usize, what: &str) {
+        let c = self.dir.path().join("COUNT");
+        until(&format!("{what}: the compile child number {n} was never spawned (the parent compiled the stored bytes itself)"), Duration::from_secs(5), || read_lines(&c) >= n)
+            .await;
+    }
+}
+
+fn route(tag: &str) -> String {
+    format!("lz{}{tag}:run", uniq("v").replace('-', ""))
+}
+
+fn ok(r: &Reply) -> bool {
+    r.status.is_success()
+}
+
+// ------------------------------------------------------------------ the compile leaves the parent
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_components_first_use_compiles_in_a_child_once() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(1), None)]);
+    let h = restart(seed, false);
+    let first = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert!(ok(&first), "{} {}", first.status, first.text);
+    assert_eq!(h.spawned(), 1, "the first use compiled in a child, not in the parent");
+    let again = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert!(ok(&again), "{} {}", again.status, again.text);
+    assert_eq!(h.spawned(), 1, "the second use runs from memory and spawns nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_components_first_use_never_falls_back_to_compiling_in_the_parent() {
+    // Every failing child must end the call: a parent that compiled the bytes itself would answer 200.
+    for mode in ["busy", "abrt", "xcpu", "refused"] {
+        let a = route("a");
+        let seed = Seed::new(false, &[(&a, wat_unique(2), None)]);
+        let h = restart(seed, false);
+        h.flag("mode", mode);
+        let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        assert!(!ok(&r), "[{mode}] the parent compiled the stored bytes after the child failed: {} {}", r.status, r.text);
+        assert_eq!(h.spawned(), 1, "[{mode}] one child, no retry in the parent");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_component_the_child_refuses_answers_500_internal_with_the_stored_detail_and_stores_nothing() {
+    let a = route("a");
+    let bytes = wat_unique(3);
+    let seed = Seed::new(true, &[(&a, bytes.clone(), None)]);
+    seed.evict(&bytes);
+    let h = restart(seed, true);
+    h.flag("mode", "refused");
+    let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    assert!(r.text.contains("internal"), "restact_code is internal: {}", r.text);
+    assert!(r.text.contains(STORED_DETAIL), "the fixed stored-component detail: {}", r.text);
+    assert!(!r.headers.contains_key(header::RETRY_AFTER), "a refusal is not retryable");
+    assert!(!h.seed.entry_exists(&bytes), "a refused compile writes no cache entry");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_component_over_the_memory_ceiling_answers_500_internal_with_the_stored_detail() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(4), None)]);
+    let h = restart(seed, false);
+    h.flag("mode", "abrt");
+    let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    assert!(r.text.contains("internal") && r.text.contains(STORED_DETAIL), "{}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retry_after() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(5), None)]);
+    let h = restart(seed, false);
+    h.flag("mode", "xcpu");
+    let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert!(r.text.contains("unavailable"), "restact_code is unavailable: {}", r.text);
+    assert!(r.headers.contains_key(header::RETRY_AFTER), "a cpu refusal tells the caller when to retry");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_again() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(6), None)]);
+    let h = restart(seed, false);
+    h.flag("mode", "busy");
+    let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+    assert!(r.headers.contains_key(header::RETRY_AFTER));
+    h.flag("mode", "real");
+    let later = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert!(ok(&later), "busy is never remembered: {} {}", later.status, later.text);
+    assert_eq!(h.spawned(), 2);
+}
+
+// ------------------------------------------------------------------------------------ the deadline
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_request_deadline_kills_a_stored_components_compile_child() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(7), None)]);
+    let h = restart(seed, false);
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let r = h.invoke(&a, Some(Duration::from_millis(1500))).await;
+    let took = t.elapsed();
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "the compile is cut at the request deadline: {} {}", r.status, r.text);
+    assert!(took < Duration::from_secs(4), "answered at the deadline, not after the compile: {took:?}");
+    assert_eq!(h.spawned(), 1);
+    let pid = pids(h.dir.path())[0];
+    until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
+    let (root, leaf) = (route("root"), route("leaf"));
+    let (root_bytes, leaf_bytes) = (chain_component(0, 1, Some(&leaf), false), chain_component(0, 1, None, false));
+    // Both cached, then the leaf's entry is removed: the root's first use is a hit, the leaf's a compile.
+    let seed = Seed::new(true, &[(&leaf, leaf_bytes.clone(), None), (&root, root_bytes, Some(&leaf))]);
+    seed.evict(&leaf_bytes);
+    let h = restart(seed, true);
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let r = h.invoke(&root, Some(Duration::from_millis(1500))).await;
+    let took = t.elapsed();
+    assert!(!ok(&r), "the leaf's compile was cut at the root's deadline, not compiled by the parent: {} {}", r.status, r.text);
+    assert!(took < Duration::from_secs(4), "the whole call ended at the root's deadline: {took:?}");
+    assert_eq!(h.spawned(), 1, "exactly the leaf was compiled, in a child");
+    let pid = pids(h.dir.path())[0];
+    until("the leaf's child gone after the root's deadline", Duration::from_secs(1), || gone(pid)).await;
+}
+
+// -------------------------------------------------------------------------------- single-flight
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked() {
+    let (a, b) = (route("a"), route("b"));
+    let (a_bytes, b_bytes) = (wat_unique(11), wat_unique(12));
+    let seed = Seed::new(true, &[(&a, a_bytes.clone(), None), (&b, b_bytes, None)]);
+    seed.evict(&a_bytes);
+    let h = restart(seed, true);
+    h.flag("gate.1", "");
+    let blocked = h.start(&a, Some(Duration::from_secs(60)));
+    h.child_spawned(1, "sha A's first use").await;
+    let t = Instant::now();
+    let other = tokio::time::timeout(Duration::from_secs(3), h.invoke(&b, Some(Duration::from_secs(60)))).await.expect("B's first use waited behind A's compile");
+    assert!(ok(&other), "{} {}", other.status, other.text);
+    assert!(t.elapsed() < Duration::from_secs(2), "B answered promptly: {:?}", t.elapsed());
+    assert_eq!(h.spawned(), 1, "B was a cache hit: no second child");
+    assert!(!blocked.is_finished(), "A is still compiling");
+    h.flag("go.1", "");
+    let (a_reply, _) = blocked.await.unwrap();
+    assert!(ok(&a_reply), "{} {}", a_reply.status, a_reply.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_concurrent_first_uses_of_one_sha_run_one_child() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(13), None)]);
+    let h = restart(seed, false);
+    h.flag("gate.1", "");
+    let first = h.start(&a, Some(Duration::from_secs(60)));
+    h.child_spawned(1, "the first use").await;
+    let second = h.start(&a, Some(Duration::from_secs(60)));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.spawned(), 1, "the second use waits for the first's compile");
+    assert!(!second.is_finished());
+    h.flag("go.1", "");
+    for t in [first, second] {
+        let (r, _) = t.await.unwrap();
+        assert!(ok(&r), "{} {}", r.status, r.text);
+    }
+    assert_eq!(h.spawned(), 1, "one child served both");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_shares_a_leaders_refused_memory_or_cpu_outcome() {
+    for (mode, status) in [("refused", 500), ("abrt", 500), ("xcpu", 503)] {
+        let a = route("a");
+        let seed = Seed::new(false, &[(&a, wat_unique(14), None)]);
+        let h = restart(seed, false);
+        h.flag("gate.1", "");
+        h.flag("mode.1", mode);
+        let leader = h.start(&a, Some(Duration::from_secs(60)));
+        h.child_spawned(1, &format!("[{mode}] the leader")).await;
+        let follower = h.start(&a, Some(Duration::from_secs(60)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        h.flag("go.1", "");
+        for (who, t) in [("leader", leader), ("follower", follower)] {
+            let (r, _) = t.await.unwrap();
+            assert_eq!(r.status.as_u16(), status, "[{mode}] the {who} got the shared outcome: {}", r.text);
+        }
+        assert_eq!(h.spawned(), 1, "[{mode}] the follower did not compile it again");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_whose_leader_ended_busy_compiles_for_itself() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(15), None)]);
+    let h = restart(seed, false);
+    h.flag("gate.1", "");
+    h.flag("mode.1", "busy");
+    let leader = h.start(&a, Some(Duration::from_secs(60)));
+    h.child_spawned(1, "the leader").await;
+    let follower = h.start(&a, Some(Duration::from_secs(60)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.flag("go.1", "");
+    let (l, _) = leader.await.unwrap();
+    assert_eq!(l.status, StatusCode::SERVICE_UNAVAILABLE, "the busy leader answers 503: {}", l.text);
+    let (f, _) = follower.await.unwrap();
+    assert!(ok(&f), "busy is not shared: the follower re-elects itself and compiles: {} {}", f.status, f.text);
+    assert_eq!(h.spawned(), 2, "the follower ran its own child");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(16), None)]);
+    let h = restart(seed, false);
+    h.flag("gate.1", "");
+    let leader = h.start(&a, Some(Duration::from_millis(1500)));
+    h.child_spawned(1, "the leader").await;
+    let follower = h.start(&a, Some(Duration::from_secs(30)));
+    let (l, _) = leader.await.unwrap();
+    assert_eq!(l.status, StatusCode::GATEWAY_TIMEOUT, "the leader is cut at its own deadline: {}", l.text);
+    let (f, took) = follower.await.unwrap();
+    assert!(ok(&f), "the leader's deadline is not the follower's: {} {}", f.status, f.text);
+    assert!(took < Duration::from_secs(25), "inside its own deadline: {took:?}");
+    assert_eq!(h.spawned(), 2, "the follower ran its own child");
+}
+
+// ----------------------------------------------------------------------- the lazy negative cache
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_are_unaffected() {
+    for mode in ["refused", "abrt"] {
+        let (a, b) = (route("a"), route("b"));
+        let seed = Seed::new(false, &[(&a, wat_unique(21), None), (&b, wat_unique(22), None)]);
+        let h = restart(seed, false);
+        h.flag("mode", mode);
+        for i in 0..3 {
+            let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+            assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{mode}] use {i}: {}", r.text);
+            assert!(r.text.contains(STORED_DETAIL), "[{mode}] use {i}: {}", r.text);
+        }
+        assert_eq!(h.spawned(), 1, "[{mode}] the refusal is remembered: later uses spawn nothing");
+        h.flag("mode", "real");
+        let other = h.invoke(&b, Some(Duration::from_secs(60))).await;
+        assert!(ok(&other), "[{mode}] the memory is per sha: {} {}", other.status, other.text);
+        assert_eq!(h.spawned(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_most_a_minute() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(23), None)]);
+    let h = restart(seed, false);
+    h.flag("mode", "xcpu");
+    for want in [1, 2] {
+        let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+        assert_eq!(h.spawned(), want, "the first two cpu refusals each compile (load may pass)");
+    }
+    let third = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(third.status, StatusCode::SERVICE_UNAVAILABLE, "{}", third.text);
+    assert_eq!(h.spawned(), 2, "two in a row are remembered: no third child");
+    let secs: u64 = third.headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).expect("Retry-After in seconds");
+    assert!((1..=60).contains(&secs), "Retry-After is the entry's remaining life, at most 60 s: {secs}");
+}
+
+#[test]
+fn lazy_negative_cache_keeps_refused_and_memory_ten_minutes() {
+    let t0 = Instant::now();
+    for class in [Class::Refused, Class::Memory] {
+        let mut c = LazyNegativeCache::new();
+        let k = [7u8; 32];
+        c.record(k, class, t0);
+        assert!(c.lookup(k, t0), "{class:?} is stored at once");
+        assert!(c.lookup(k, t0 + Duration::from_secs(599)), "{class:?} lives ten minutes");
+        assert!(!c.lookup(k, t0 + Duration::from_secs(601)), "{class:?} expires after ten minutes (a lazy refusal is not for ever)");
+    }
+}
+
+#[test]
+fn lazy_negative_cache_stores_cpu_only_after_two_in_a_row_for_a_minute() {
+    let t0 = Instant::now();
+    let k = [9u8; 32];
+    let mut c = LazyNegativeCache::new();
+    c.record(k, Class::Cpu, t0);
+    assert!(!c.lookup(k, t0), "one cpu refusal is not stored");
+    let t1 = t0 + Duration::from_secs(5);
+    c.record(k, Class::Cpu, t1);
+    assert!(c.lookup(k, t1), "the second in a row is stored");
+    assert!(c.lookup(k, t1 + Duration::from_secs(59)), "for 60 s");
+    assert!(!c.lookup(k, t1 + Duration::from_secs(61)), "and no longer");
+}
+
+#[test]
+fn lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple() {
+    let t0 = Instant::now();
+    let (x, y) = ([1u8; 32], [2u8; 32]);
+    let mut c = LazyNegativeCache::new();
+    c.record(x, Class::Cpu, t0);
+    c.record_ok(x);
+    c.record(x, Class::Cpu, t0);
+    assert!(!c.lookup(x, t0), "a success between two refusals breaks the streak");
+    c.record(x, Class::Cpu, t0);
+    c.record(y, Class::Cpu, t0);
+    assert!(!c.lookup(y, t0), "another tuple's refusal does not extend x's streak");
+}
+
+#[test]
+fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
+    let t0 = Instant::now();
+    let mut c = LazyNegativeCache::new();
+    for (i, class) in [Class::Busy, Class::Deadline, Class::OomKilled, Class::Crash].into_iter().enumerate() {
+        let k = [i as u8; 32];
+        c.record(k, class, t0);
+        c.record(k, class, t0);
+        assert!(!c.lookup(k, t0), "{class:?} depends on load or is not about the bytes, so it is never remembered");
+    }
+}
+
+// ---------------------------------------------------------------------------------- the priority
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
+    let lazy = route("lazy");
+    let (lazy_bytes, deploy_bytes, blocker_bytes) = (wat_unique(31), wat_unique(33), wat_unique(32));
+    let seed = Seed::new(false, &[(&lazy, lazy_bytes.clone(), None)]);
+    let h = restart(seed, false);
+    // A deploy holds the one slot; a second deploy queues behind it; then a lazy first use queues.
+    h.flag("gate.1", "");
+    let st = h.st.clone();
+    let holder = tokio::spawn(async move { deploy_at(&st, "alice", &route("hold"), &blocker_bytes, Some(Duration::from_secs(60))).await });
+    h.child_spawned(1, "the deploy holding the slot").await;
+    let st = h.st.clone();
+    let queued = tokio::spawn(async move { deploy_at(&st, "bob", &route("queued"), &deploy_bytes, Some(Duration::from_secs(60))).await });
+    until("the second deploy waits in the deploy queue", Duration::from_secs(5), || h.sched.waiting() == 1).await;
+    let lazy_call = h.start(&lazy, Some(Duration::from_secs(60)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.spawned(), 1, "both wait for the slot");
+    h.flag("go.1", "");
+    h.child_spawned(2, "the next compile after the slot freed").await;
+    let next = h.request(2);
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert!(has(&next, &lazy_bytes), "the slot went to the lazy compile first");
+    assert!(!has(&next, &wat_unique(33)), "not to the deploy that queued earlier");
+    for r in [holder.await.unwrap(), queued.await.unwrap()] {
+        assert!(r.status.is_success() || r.status.is_client_error(), "{} {}", r.status, r.text);
+    }
+    let (l, _) = lazy_call.await.unwrap();
+    assert!(ok(&l), "{} {}", l.status, l.text);
+}
+
+// ------------------------------------------------------------------------------ the stub itself
+
+/// The deploy path already compiles in the child, so it shows the stub's modes mean what the cells above assume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stub_child_modes_classify_as_the_cells_expect() {
+    let h = restart(Seed::new(false, &[]), false);
+    for (i, (mode, status)) in [("real", 201), ("refused", 400), ("abrt", 400), ("xcpu", 400), ("busy", 503)].into_iter().enumerate() {
+        h.flag("mode", mode);
+        let r = deploy_at(&h.st, "alice", &route("d"), &wat_unique(900 + i), Some(Duration::from_secs(60))).await;
+        assert_eq!(r.status.as_u16(), status, "[{mode}] {}", r.text);
+    }
+    assert_eq!(h.spawned(), 5);
+}

@@ -400,6 +400,26 @@ impl NegativeCache {
     }
 }
 
+/// Stands in for the lazy negative cache (ADR-0164 D4) so the lazy cells build. It remembers nothing; the real
+/// type replaces it and this is deleted.
+#[cfg(test)]
+pub struct LazyNegativeCache;
+
+#[cfg(test)]
+impl LazyNegativeCache {
+    pub fn new() -> Self {
+        LazyNegativeCache
+    }
+
+    pub fn record(&mut self, _tuple: [u8; 32], _class: Class, _now: Instant) {}
+
+    pub fn record_ok(&mut self, _tuple: [u8; 32]) {}
+
+    pub fn lookup(&mut self, _tuple: [u8; 32], _now: Instant) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 ///
 /// The `pre_ms` sleep is repeated `repeat` times as straight-line code (no loop, so no epoch check
 /// between the waits).
-fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>, write: bool) -> Vec<u8> {
+pub(crate) fn chain_component(pre_ms: u64, repeat: usize, child: Option<&str>, write: bool) -> Vec<u8> {
     let compose_import = if child.is_some() {
         r#"(import "rest-act:plugin/compose@0.1.0" (instance $comp
     (type $e (record (field "code" string) (field "message" string)))

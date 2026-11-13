@@ -70,6 +70,8 @@ pub(crate) mod compile_child_tests;
 #[cfg(test)]
 pub(crate) mod compile_deploy_tests;
 #[cfg(test)]
+pub(crate) mod compile_lazy_tests;
+#[cfg(test)]
 pub(crate) mod compile_child_calibration;
 #[cfg(test)]
 pub(crate) mod budget_read_fault_tests;
