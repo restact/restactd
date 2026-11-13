@@ -268,9 +268,12 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
         1,
         "exactly one telemetry: boot line expected; full stderr:\n{stderr}"
     );
-    // ADR-0119: exactly one compile-cache boot line, of the boot shape. A request-path line such
+    // ADR-0119: exactly one compile-cache root line, of the boot shape. A request-path line such
     // as `compile cache: could not serialize a component: ..` must not pass for it.
-    let cache_lines = lines_starting_with(&stderr, "compile cache: ");
+    // ADR-0172 D8: with the cache on, the boot pass adds its one info line beside it.
+    let all_cache_lines = lines_starting_with(&stderr, "compile cache: ");
+    let (pass_lines, cache_lines): (Vec<&str>, Vec<&str>) =
+        all_cache_lines.iter().copied().partition(|l| l.contains(" entries, ") && l.contains(" bytes of a "));
     assert_eq!(
         cache_lines.len(),
         1,
@@ -283,6 +286,22 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
          got {:?}\nfull stderr:\n{stderr}",
         cache_lines[0]
     );
+    if rest.starts_with("off") {
+        assert!(pass_lines.is_empty(), "no boot pass line with the cache off: {pass_lines:?}");
+    } else {
+        assert_eq!(pass_lines.len(), 1, "exactly one boot pass line expected; full stderr:\n{stderr}");
+        let shape = pass_lines[0].strip_prefix("compile cache: ").unwrap_or_default();
+        let ok = shape.split_once(" entries, ").is_some_and(|(n, r)| {
+            n.parse::<u64>().is_ok()
+                && r.split_once(" bytes of a ").is_some_and(|(b, r)| {
+                    b.parse::<u64>().is_ok()
+                        && r.split_once("-byte cap (").is_some_and(|(c, r)| {
+                            c.parse::<u64>().is_ok() && r.strip_suffix(" bytes pinned)").is_some_and(|p| p.parse::<u64>().is_ok())
+                        })
+                })
+        });
+        assert!(ok, "the boot pass line is `N entries, B bytes of a C-byte cap (P bytes pinned)`: {:?}", pass_lines[0]);
+    }
     let guest_lines = lines_starting_with(&stderr, "[guest stderr:logger log");
     assert_eq!(
         guest_lines.len(),

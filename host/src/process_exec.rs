@@ -56,6 +56,15 @@ pub struct WireRequest {
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// ADR-0172 D5: the parent's cache cap, so the worker enforces the same bound. Absent: the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_cache_max_bytes: Option<u64>,
+    /// ADR-0172 D5: the parent's pinned runner shas (a malformed one names nothing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compile_cache_pins: Vec<String>,
+    /// ADR-0172 D2: the parent's lock probe failed, so the worker writes nothing either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compile_cache_read_only: bool,
     /// What each lifecycle-hook registrant may still spend under the parent's caps. The worker
     /// holds no caps, so it refuses a registrant's hook once that registrant's usage in this
     /// invocation reaches the remainder. Absent when no fuel or calls cap is configured.
@@ -479,6 +488,7 @@ impl ProcessExecutor {
     ) {
         use crate::telemetry::facade::WorkerExit;
         let cache_wire = self.inner.compile_cache_for_worker();
+        let bound_wire = self.inner.compile_cache_bound_for_worker();
         let hook_allowance = self.inner.hook_allowances();
         let hook_allowance_present = hook_allowance.is_some();
         let spawn_owners: std::collections::HashSet<String> = hook_allowance
@@ -504,6 +514,9 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+            compile_cache_max_bytes: bound_wire.as_ref().map(|b| b.0),
+            compile_cache_pins: bound_wire.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+            compile_cache_read_only: bound_wire.is_some_and(|b| b.2),
             hook_allowance,
             deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
@@ -1577,6 +1590,9 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
+            compile_cache_max_bytes: None,
+            compile_cache_pins: Vec::new(),
+            compile_cache_read_only: false,
             hook_allowance: None,
             deadline_unix_ms: None,
             advertised_features: None,
@@ -1760,6 +1776,36 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert!(v.get("compile_cache_root").is_none_or(|x| x.is_null()));
         assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
+    }
+
+    #[test]
+    fn the_worker_request_carries_the_cache_bound() {
+        // ADR-0172 D5: a worker enforces the parent's cap and keeps the parent's runners, so the
+        // request carries both, and whether the parent's lock probe failed. Built from JSON so this
+        // pins the wire names.
+        let pin = "ab".repeat(32);
+        let json = format!(
+            r#"{{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{{}},
+            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz",
+            "compile_cache_max_bytes":123456,"compile_cache_pins":["{pin}","not-a-sha"],"compile_cache_read_only":true}}"#
+        );
+        let req: WireRequest = serde_json::from_str(&json).unwrap();
+        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(again["compile_cache_max_bytes"], 123456, "the cap survives a round trip: {again}");
+        assert_eq!(again["compile_cache_pins"], serde_json::json!([pin, "not-a-sha"]), "the pin set survives, undecided");
+        assert_eq!(again["compile_cache_read_only"], true, "the read-only flag survives");
+        let back: WireRequest = serde_json::from_value(again).unwrap();
+        let twice = serde_json::to_value(&back).unwrap();
+        assert_eq!(twice["compile_cache_max_bytes"], 123456);
+        assert_eq!(twice["compile_cache_read_only"], true);
+
+        // A payload without them is the default cap, no pins and a writable cache.
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
+            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
+        assert!(v.get("compile_cache_max_bytes").is_none_or(|x| x.is_null()), "no cap on the wire means the default: {v}");
+        assert!(v.get("compile_cache_pins").is_none_or(|x| x.is_null() || x == &serde_json::json!([])), "no pins: {v}");
+        assert!(v.get("compile_cache_read_only").is_none_or(|x| x == &serde_json::json!(false)), "writable: {v}");
     }
 
     /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
