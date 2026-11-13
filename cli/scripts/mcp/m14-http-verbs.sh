@@ -446,15 +446,10 @@ run_webhook_round() {
   printf '%s' "$BODY" | jq -e --arg r "$D22_RULE" '.result.tools[] | select(.name=="deploy_verb") | .description | contains($r)' >/dev/null 2>&1 \
     && ok "deploy_verb's description names the D22 rule" || bad "deploy_verb's description lacks: $D22_RULE"
 
-  # The rest needs a host that advertises webhook-verification: a gated verb's `requires` names that
-  # token, so a host without it hides the verb from discovery. The round runs in full once it does.
-  if ! curl -fsS "$BASE/.well-known/restact" | jq -e '.service.features | index("webhook-verification") != null' >/dev/null 2>&1; then
-    run_webhook_unadvertised
-    mcp_stop
-    stop_host
-    rm -rf "$sec"
-    return
-  fi
+  # A gated verb's `requires` names webhook-verification, so a host that stops advertising it hides the
+  # verb from discovery; that is a setup failure here, not a skip.
+  curl -fsS "$BASE/.well-known/restact" | jq -e '.service.features | index("webhook-verification") != null' >/dev/null 2>&1 \
+    || bad "setup: the host does not advertise webhook-verification"
 
   call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/hook-key"}')"
   if is_ok && sc_created_with_reachable; then
@@ -523,26 +518,6 @@ run_webhook_round() {
   mcp_stop
   stop_host
   rm -rf "$sec"
-}
-
-# On a host that runs the webhook switch but doesn't advertise webhook-verification.
-run_webhook_unadvertised() {
-  dep hv:hook action "http=true&verify=github&verify_secret=ws/1/secrets/hook-key" "$HOOK_SRC" "$ALICE"
-  [ "$RC" = 201 ] || [ "$RC" = 200 ] || bad "setup: deploy hv:hook straight to the host (RC=$RC)"
-  dep hv:open action "http=true" "$HOOK_SRC" "$ALICE"
-  [ "$RC" = 201 ] || [ "$RC" = 200 ] || bad "setup: deploy the plain HTTP verb hv:open (RC=$RC)"
-  mcp_req tools/list '{}'
-  printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("hv__hook") == null) and (index("hv__open") != null)' >/dev/null 2>&1 \
-    && ok "a verify-gated verb is not a tool on a host that doesn't advertise webhook-verification, and a plain HTTP verb beside it is" \
-    || bad "tools/list lists hv:hook: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name | select(startswith("hv__"))]')"
-  call deploy_verb "$(jq -nc --arg s "$HOOK_SRC" '{object:"hv",verb:"hook2",kind:"action",source:$s,http:true,verify:"github",verify_secret:"ws/1/secrets/hook-key"}')"
-  if { is_err || [ -n "$MCP_ERR" ]; } && { texts | grep -q 'webhook-verification' || printf '%s' "$MCP_ERR" | grep -q 'webhook-verification'; } \
-    && curl -gs -o /dev/null -w '%{http_code}' -H "authorization: Bearer $ALICE" "$BASE/v1/hv:hook2/meta" | grep -q 404; then
-    ok "deploy_verb refuses verify naming webhook-verification and deploys nothing"
-  else
-    bad "deploy_verb with verify on a host without webhook-verification: $BODY $MCP_ERR"
-  fi
-  printf '  SKIP : the rest of the webhook round: the host does not advertise webhook-verification\n'
 }
 
 sc_created_with_reachable() {

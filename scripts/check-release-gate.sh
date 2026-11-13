@@ -5,7 +5,7 @@
 #         without it, so a profile that sets it would switch the gate off. Every profile except dev,
 #         test and bench is checked, in every Cargo.toml under the root, package overrides included;
 #     (c) a readiness constant set to true needs its token's bridge suite
-#         (cli/scripts/mcp/m13-http-verbs.sh) and its guide section (an HTTP section in
+#         (cli/scripts/mcp/m14-http-verbs.sh) and its guide section (an HTTP section in
 #         docs/authoring-verbs.md; a docs/guides/*webhook*.md guide). Nothing to check while both
 #         constants are false.
 #   check-release-gate.sh --tag    the same, plus what only a tag must hold (run by preflight.sh):
@@ -92,8 +92,8 @@ def guide_ok(token):
 for flag, name, const_name in ((handlers, "handlers", "VERB_HTTP_HANDLER_READY"), (webhook, "webhook", "WEBHOOK_VERIFICATION_READY")):
     if flag is not True:
         continue
-    if not os.path.exists(os.path.join(root, "cli", "scripts", "mcp", "m13-http-verbs.sh")):
-        bad.append(f"{const_name} is true but cli/scripts/mcp/m13-http-verbs.sh does not exist")
+    if not os.path.exists(os.path.join(root, "cli", "scripts", "mcp", "m14-http-verbs.sh")):
+        bad.append(f"{const_name} is true but cli/scripts/mcp/m14-http-verbs.sh does not exist")
     if not guide_ok(name):
         want = "an HTTP section in docs/authoring-verbs.md" if name == "handlers" else "a webhook guide under docs/guides/"
         bad.append(f"{const_name} is true but {want} does not exist")

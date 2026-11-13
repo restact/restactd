@@ -21,6 +21,7 @@ mod bound_port;
 const SWITCH: &str = "RESTACT_WEBHOOK_VERIFICATION";
 const HOST_CAP: &str = "RESTACT_WEBHOOK_MAX_REPLAY_IDS";
 const OWNER_CAP: &str = "RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER";
+const BODY_CAP: &str = "RESTACT_WEBHOOK_MAX_BODY_BYTES";
 
 const SCRUB: &[&str] = &[
     "RESTACT_DATA_DIR",
@@ -37,6 +38,7 @@ const SCRUB: &[&str] = &[
     SWITCH,
     HOST_CAP,
     OWNER_CAP,
+    BODY_CAP,
 ];
 
 fn drain(mut s: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
@@ -231,9 +233,39 @@ fn a_bad_cap_refuses_boot_with_the_switch_off() {
 
 #[test]
 fn a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect() {
-    let err = serving(&[(HOST_CAP, "1000"), (OWNER_CAP, "100")]);
+    let err = serving(&[(SWITCH, "off"), (HOST_CAP, "1000"), (OWNER_CAP, "100")]);
     for var in [HOST_CAP, OWNER_CAP] {
-        let want = format!("warning: {var} has no effect while {SWITCH} is off");
+        let want = format!("warning: {var} has no effect while webhook verification is off");
         assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
     }
+}
+
+/// The switch on is not verification live: with no secrets mount the host offers none, so every sizing variable is
+/// inert and says so. Holds whatever the readiness constant is.
+#[test]
+fn caps_warn_when_the_switch_is_on_but_verification_is_not_offered() {
+    let err = serving(&[
+        ("RESTACT_VERB_HTTP_HANDLERS", "1"),
+        (SWITCH, "1"),
+        (HOST_CAP, "1000"),
+        (OWNER_CAP, "100"),
+        (BODY_CAP, "4096"),
+    ]);
+    for var in [HOST_CAP, OWNER_CAP, BODY_CAP] {
+        let want = format!("warning: {var} has no effect while webhook verification is off");
+        assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
+    }
+}
+
+#[test]
+fn the_body_cap_with_verification_live_draws_no_warning() {
+    let dir = private_tempdir::private_tempdir();
+    let sec = secrets(dir.path());
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let err = serving(&with(
+        &sec,
+        &[("RESTACT_DATA_DIR", data.to_str().unwrap()), ("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1"), (BODY_CAP, "4096")],
+    ));
+    assert!(!err.contains("has no effect"), "a cap that is read draws no warning; stderr: {err}");
 }

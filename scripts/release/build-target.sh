@@ -6,7 +6,8 @@
 #   build-target.sh --check TARGET VERSION  validate the arguments only, then exit 0
 #
 # TARGET must be this machine's own target: release binaries are built natively, never cross.
-# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it) or a
+# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it), a
+# `<crate>-nightly.YYYYMMDD[.N]` label (stamped with the crate version; the tarballs carry the full label) or a
 # `*-dev` label (built without it, so the version token is `dev`).
 # Inputs, from the environment:
 #   RUNNERS_DIR   js_runner.wasm py_runner.wasm SHA256SUMS            (default dist/runners)
@@ -44,6 +45,8 @@ relver=""
 case "$V" in
   *-dev) ;;
   "$crate") relver="$V" ;;
+  # A nightly is the crate version it was built from, so the binaries print the crate version.
+  "$crate"-nightly.*) [[ "$V" =~ ^"$crate"-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$ ]] || die "VERSION $V is not <crate>-nightly.YYYYMMDD[.N]"; relver="$crate" ;;
   *) die "VERSION $V is neither the crate version ($crate) nor a *-dev label" ;;
 esac
 [ -z "$CHECK" ] || exit 0

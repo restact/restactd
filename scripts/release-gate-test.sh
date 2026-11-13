@@ -8,8 +8,9 @@
 # Cells:
 #   (1) the debug host boots with each unfinished switch on (the control: the refusal below is the
 #       build profile's, not a bad variable);
-#   (2) the release host refuses RESTACT_VERB_HTTP_HANDLERS=on and RESTACT_WEBHOOK_VERIFICATION=on
-#       with the exact `fatal:` line, exit 1, and never listens;
+#   (2) the release host refuses RESTACT_VERB_HTTP_HANDLERS=on, and RESTACT_WEBHOOK_VERIFICATION=on while
+#       its readiness constant is false, with the exact `fatal:` line, exit 1, and never listens; once
+#       that constant is true the release host boots with the webhook switch on instead;
 #   (3) the release host boots with each switch off or unset, and `=off` is not refused;
 #   (4) a bad value still names its variable (the refusal is not the gate's).
 # RESTACT_RELEASE_BIN points at an already built release restactd (CI's built artifacts); unset, the
@@ -79,6 +80,18 @@ else bad "RESTACT_VERB_HTTP_HANDLERS=on: wanted exit 1 and '$HANDLERS_FATAL...';
 printf '%s\n' "$OUT" | grep -F 'fatal:' | grep -qF 'not finished in this release; unset the variable or set it to off' \
   && ok "the handlers line says what to do" || bad "the handlers line lacks the remedy: $(printf '%s' "$OUT" | grep 'fatal:' | head -1)"
 
+# The webhook token's refusal exists only while its readiness constant is false.
+WEBHOOK_READY="$(grep -E 'const[[:space:]]+WEBHOOK_VERIFICATION_READY[[:space:]]*:[[:space:]]*bool' "$ROOT/host/src/http_verb/mod.rs" | grep -oE '(true|false)' | head -1)"
+case "$WEBHOOK_READY" in true|false) ;; *) bad "cannot read WEBHOOK_VERIFICATION_READY from host/src/http_verb/mod.rs" ;; esac
+if [ "$WEBHOOK_READY" = true ]; then
+  fresh; stop_host
+  env RESTACT_DATA_DIR="$DATA/d" RESTACT_WEBHOOK_VERIFICATION=on "$REL_BIN" >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 300); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 && ok "release boots with RESTACT_WEBHOOK_VERIFICATION=on" || bad "release did not boot with RESTACT_WEBHOOK_VERIFICATION=on: $(tail -2 "$LOG")"
+  grep -q 'fatal:' "$LOG" && bad "unexpected fatal with the webhook switch on: $(grep 'fatal:' "$LOG" | head -1)"
+  stop_host
+else
 fresh; run_to_exit "$REL_BIN" RESTACT_WEBHOOK_VERIFICATION=on
 if [ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qF "$WEBHOOK_FATAL"; then ok "release refuses RESTACT_WEBHOOK_VERIFICATION=on with the exact line, exit 1"
 else bad "RESTACT_WEBHOOK_VERIFICATION=on: wanted exit 1 and the exact line; rc=$RC out: $(printf '%s' "$OUT" | tail -3)"; fi
@@ -86,6 +99,7 @@ else bad "RESTACT_WEBHOOK_VERIFICATION=on: wanted exit 1 and the exact line; rc=
 # The webhook switch is refused on its own, even when the first one is off or on.
 fresh; run_to_exit "$REL_BIN" RESTACT_VERB_HTTP_HANDLERS=off RESTACT_WEBHOOK_VERIFICATION=on
 [ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qF "$WEBHOOK_FATAL" && ok "webhook on with handlers off is refused too" || bad "webhook on, handlers off: rc=$RC: $(printf '%s' "$OUT" | tail -2)"
+fi
 
 for form in 1 true yes On; do
   fresh; run_to_exit "$REL_BIN" "RESTACT_VERB_HTTP_HANDLERS=$form"

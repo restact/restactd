@@ -689,6 +689,17 @@ fn a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exac
     assert!(has_warning(&lines, want), "{lines:?}");
 }
 
+/// The webhook switch's default is not an operator's setting, so nothing names it whatever the constant says.
+#[test]
+fn an_unset_webhook_switch_draws_no_warning_that_names_it() {
+    for handlers in [None, Some("1")] {
+        for secrets_mount in [false, true] {
+            let (_, lines) = logged(|| config_from_values(&EnvValues { handlers, secrets_mount, ..Default::default() }).expect("boots"));
+            assert!(!lines.iter().any(|(_, m)| m.contains("RESTACT_WEBHOOK_VERIFICATION")), "handlers={handlers:?} mount={secrets_mount}: {lines:?}");
+        }
+    }
+}
+
 #[test]
 fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refuses_boot_whatever_the_switch_says() {
     // Valid values with the first switch off: no effect, said once each.

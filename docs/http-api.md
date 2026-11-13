@@ -629,7 +629,7 @@ ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreow
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
 code bytes); it needs `write` on the verb. `POST …:verb/rollback`, naming a history entry by its full
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
-kept). It is gated like `PUT …/code`.
+kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
 † **Conditional management (feature `verb-conditional-requests`).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
@@ -754,7 +754,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export, or it compiles more functions, types and trampolines than `RESTACT_MAX_COMPONENT_FUNCTIONS` allows (`detail` names which limit fired and both numbers; refused before compiling), declares a component-typed import or an instance-export alias of a component, or uses GC types (nothing is stored) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and `not-declared` for a call edge the verb did not declare) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
@@ -1036,8 +1036,15 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 `POST` is `401` (the anonymous-mutation rule) and a non-matching principal `403`.
 
 ```sh
-POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs
+POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs; 503 `unavailable` (`Retry-After: 1`) when the host is busy compiling and the reset changed nothing
 ```
+
+The reset takes the compile scheduler's priority lease after it has drained running invocations and before it wipes
+anything. It waits for a running compile at most one compile backstop (`2 x` the CPU limit `+ 1` s); past that it
+releases everything, wipes nothing and answers `503` "the host is busy compiling; the reset changed nothing; run it
+again". Once it holds the lease it keeps it through the reseed. The reset is exempt from `RESTACT_REQUEST_TIMEOUT_MS`,
+like a checkpoint. Its full bound is the drain (10 s), plus the lease wait, plus the wipe, plus the reseed, in which
+each built-in compile is cut at one backstop.
 
 Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_ADMIN_REOWN`, below),
 one that is used for nothing else. The gate matches the caller's subject, so any full bearer minted

@@ -94,6 +94,13 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
+    let max_component_functions = match crate::wasm_exec::parse_max_component_functions(std::env::var_os("RESTACT_MAX_COMPONENT_FUNCTIONS").as_deref()) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e.to_string()));
+        }
+    };
     // restact#1235: the WASI allocation caps and the table-element cap; a bad value refuses boot.
     let wasi_limits = match wasi_limits::WasiLimits::from_env() {
         Ok(l) => l,
@@ -252,7 +259,8 @@ pub(crate) async fn serve(
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
     // HTTP-layer only and lives in AppState.
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
-    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
+    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization), except under
+    // RESTACT_ISOLATION=process, where it refuses boot too (ADR-0164).
     let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
         Ok(c) => c,
         Err(e) => {
@@ -301,7 +309,9 @@ pub(crate) async fn serve(
         wasm_exec::policy_inheritance_from_env(),
     );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
-    wexec.sweep_compile_cache();
+    let compile_hold = wexec.hold_compile_cache();
+    let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
+    wexec.set_max_component_functions(max_component_functions);
     wexec.set_delegation_enabled(delegation_enabled);
     wexec.set_ancestry_guard(ancestry_guard);
     wexec.set_verb_cap(verb_cap);
@@ -347,6 +357,7 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
         return Err(BootError::refused(msg));
     }
+    crate::webhook_replay::warn_inert_caps(http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
     // One startup line echoing the resolved quota posture + a warning on an
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
@@ -836,10 +847,17 @@ pub(crate) async fn serve(
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
-    bootstrap_all(&state);
+    bootstrap_all(&state, bootstrap::CompileTurn::Boot);
     if let Some(cfg) = &state.http_verbs {
         crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
     }
+    // The runners are registered and pinned: eviction turns on and the cache is brought under its cap
+    // (ADR-0172 D5, D6).
+    if let Some(hold) = compile_hold {
+        hold.boot_pass();
+    }
+    // Boot's compiles are done: from here a child compiles on one thread.
+    compile_parallel.store(false, std::sync::atomic::Ordering::Relaxed);
 
     // The runners are code blobs again now, so every stored blob that no row, deployment or runner
     // names is a leftover (an overwrite or crash before blobs were reclaimed, a snapshot's orphans).
@@ -968,8 +986,15 @@ pub(crate) async fn serve(
                 });
                 // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
                 // should get the real result; the body deadline above still applies.
+                // The reset waits for its compile lease up to one backstop and then reseeds, so it is exempt
+                // too (ADR-0164 D4); a refused or timed-out wait answers 503 itself.
                 let exempt_checkpoint = req.method() == axum::http::Method::POST
-                    && req.uri().path() == "/admin/checkpoint";
+                    && matches!(req.uri().path(), "/admin/checkpoint" | "/admin/reset");
+                let mut req = req;
+                if !(exempt_checkpoint || (events_on && is_sse_subscribe(&req))) {
+                    // The deploy sizes its wait for a compile slot and its child to what is left of this.
+                    req.extensions_mut().insert(compile_cache::sched::RequestDeadline(std::time::Instant::now() + dur));
+                }
                 let mut outer_elapsed = false;
                 let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
@@ -1136,6 +1161,81 @@ pub(crate) async fn serve(
         Some(which) => Err(BootError::refused(format!("the {which} accept loop ended before shutdown"))),
         None => Ok(()),
     }
+}
+
+/// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
+/// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
+fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::path::PathBuf>) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
+    use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
+    const TARGET: &str = telemetry::facade::TARGET_BOOT;
+    let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: TARGET, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
+    // A named binary is resolved once, so the probe and every spawn run the file the probe checked.
+    let exe = match child_exe {
+        Some(p) => match std::fs::canonicalize(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                let text = format!("HostBuilder::compile_child_exe {}: {e}", p.display());
+                tracing::error!(target: TARGET, "fatal: {text}");
+                return Err(BootError::refused(text));
+            }
+        },
+        None => ChildConfig::current_exe(),
+    };
+    let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
+    let report = loose.clone().ok();
+    let platform = boot::Platform::current();
+    let memory = match boot::decide_compile_probe(loose, tight, limits.allow_unenforced, platform, &wexec.engine_fingerprint()) {
+        boot::ProbeDecision::Refuse { text, .. } => {
+            tracing::error!(target: TARGET, "fatal: {text}");
+            return Err(BootError::refused(text));
+        }
+        boot::ProbeDecision::BootUnenforced { warning, boot_line, .. } => {
+            tracing::error!(target: TARGET, "{warning}");
+            boot_line
+        }
+        boot::ProbeDecision::Boot { note } => {
+            if let Some(n) = &note {
+                tracing::info!(target: TARGET, "compile ceiling: {n}");
+            }
+            if platform == boot::Platform::MacOs { "not enforced on this platform".to_string() } else { "enforced".to_string() }
+        }
+    };
+    let (baseline_mb, oom_applied) = report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
+    tracing::info!(
+        target: TARGET,
+        "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={}",
+        limits.memory_mb,
+        limits.cpu_seconds,
+        limits.concurrency,
+        if oom_applied { "applied" } else { "NOT applied" },
+    );
+    if !oom_applied {
+        tracing::warn!(target: TARGET, "warning: the compile child could not lower its oom_score_adj; an out-of-memory kill may pick the host before a compile");
+    }
+    // The strict reader the rest of boot uses, so a malformed value refuses here with the same line.
+    let request_timeout_ms = env_u64_strict("RESTACT_REQUEST_TIMEOUT_MS", 60_000).map_err(|e| {
+        tracing::error!(target: TARGET, "fatal: {e}");
+        BootError::refused(e)
+    })?;
+    if request_timeout_ms > 0 && request_timeout_ms < u64::from(limits.cpu_seconds) * 1000 {
+        tracing::warn!(
+            target: TARGET,
+            "warning: RESTACT_REQUEST_TIMEOUT_MS={request_timeout_ms} is below RESTACT_COMPILE_CPU_SECONDS={}; a compile near its CPU limit is cut by the request deadline first",
+            limits.cpu_seconds
+        );
+    }
+    let cfg = ChildConfig::new(exe).memory_mb(limits.memory_mb).cpu_seconds(limits.cpu_seconds);
+    wexec.set_compile_mode(CompileMode::Child(cfg));
+    wexec.set_compile_scheduler(compile_cache::sched::Scheduler::new(limits.concurrency as usize, limits.cpu_seconds));
+    let parallel = wexec.compile_parallel_flag();
+    parallel.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(parallel)
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /

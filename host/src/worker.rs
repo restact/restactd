@@ -113,7 +113,13 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _worker_root = telemetry::enter_worker_root();
         // ADR-0119 D3: root and key come from the parent's request, never from the environment.
         let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
-            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent_with(
+                root,
+                key.as_str(),
+                req.compile_cache_max_bytes,
+                &req.compile_cache_pins,
+                req.compile_cache_read_only,
+            ),
             _ => None,
         };
         if let Some(ms) = req.deadline_unix_ms {
@@ -124,6 +130,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
+        if let Some(ms) = req.deadline_unix_ms {
+            exec.set_compile_cache_deadline(ms);
+        }
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
         }

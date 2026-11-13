@@ -118,24 +118,26 @@ pub(crate) struct ReplayConfig {
     pub count_refresh_secs: u64,
 }
 
+/// The webhook sizing variables that are set while nothing reads them.
+pub(crate) fn inert_webhook_vars(is_set: impl Fn(&str) -> bool, verifying: bool) -> Vec<&'static str> {
+    if verifying {
+        return Vec::new();
+    }
+    [HOST_CAP_VAR, OWNER_CAP_VAR, crate::http_verb::ENV_WEBHOOK_MAX_BODY].into_iter().filter(|v| is_set(v)).collect()
+}
+
+/// A valid value nothing reads says so. `verifying` is whether the host serves webhook verification, as boot resolved it.
+pub(crate) fn warn_inert_caps(verifying: bool) {
+    for var in inert_webhook_vars(|v| std::env::var(v).is_ok(), verifying) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while webhook verification is off");
+    }
+}
+
 impl ReplayConfig {
     /// The boot configuration from the environment. An error names the bad variable and refuses boot.
     pub(crate) fn from_env() -> Result<Self, String> {
         let get = |k: &str| std::env::var(k).ok();
         let caps = ReplayCaps::parse(get(HOST_CAP_VAR).as_deref(), get(OWNER_CAP_VAR).as_deref())?;
-        // A valid cap that nothing reads says so, rather than passing silently.
-        let verifying = get(crate::http_verb::ENV_WEBHOOK).is_some_and(|v| crate::parse_switch(crate::http_verb::ENV_WEBHOOK, &v) == Ok(true));
-        if !verifying {
-            for var in [HOST_CAP_VAR, OWNER_CAP_VAR] {
-                if get(var).is_some() {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_BOOT,
-                        "warning: {var} has no effect while {} is off",
-                        crate::http_verb::ENV_WEBHOOK
-                    );
-                }
-            }
-        }
         let pg_op_ms = crate::pg_op_timeout_ms_from_env();
         let lease_secs = lease_secs(
             crate::env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
@@ -193,6 +195,8 @@ struct Entry {
     state: EntryState,
     /// Absolute unix second after which an accepted identity is forgotten. A pending claim ignores it.
     retain_until: u64,
+    /// Set for a `Retention::For` claim: accepting restamps `retain_until` so the span runs from acceptance.
+    retain_for: Option<u64>,
 }
 
 /// The in-memory claim table: exact counts, total and per owner, under whatever lock the caller holds.
@@ -280,11 +284,11 @@ impl ReplayTable {
             tracing::error!(target: crate::telemetry::facade::TARGET_STORE, "webhook replay guard: the system random source failed; refusing the claim");
             return (WebhookClaim::Full(FullScope::Host), None);
         };
-        let retain_until = match retention {
-            Retention::Until(t) => t,
-            Retention::For(s) => now.saturating_add(s),
+        let (retain_until, retain_for) = match retention {
+            Retention::Until(t) => (t, None),
+            Retention::For(s) => (now.saturating_add(s), Some(s)),
         };
-        self.entries.insert(*id, Entry { owner: *owner, state: EntryState::Pending(token.clone()), retain_until });
+        self.entries.insert(*id, Entry { owner: *owner, state: EntryState::Pending(token.clone()), retain_until, retain_for });
         *self.per_owner.entry(*owner).or_insert(0) += 1;
         let warn = self.recheck(owner);
         (WebhookClaim::Claimed(token), warn)
@@ -299,10 +303,14 @@ impl ReplayTable {
         })
     }
 
-    pub(crate) fn accept(&mut self, id: &ReplayId, token: &HolderToken) -> bool {
+    pub(crate) fn accept(&mut self, now: u64, id: &ReplayId, token: &HolderToken) -> bool {
         match self.entries.get_mut(id) {
             Some(e) if matches!(&e.state, EntryState::Pending(t) if t == token) => {
                 e.state = EntryState::Accepted;
+                // A relative retention runs from acceptance (the draft), not from the claim.
+                if let Some(s) = e.retain_for {
+                    e.retain_until = now.saturating_add(s);
+                }
                 self.expiry.insert((e.retain_until, *id));
                 true
             }
@@ -328,7 +336,7 @@ impl ReplayTable {
         if self.entries.contains_key(&id) {
             return;
         }
-        self.entries.insert(id, Entry { owner, state: EntryState::Accepted, retain_until });
+        self.entries.insert(id, Entry { owner, state: EntryState::Accepted, retain_until, retain_for: None });
         self.expiry.insert((retain_until, id));
         *self.per_owner.entry(owner).or_insert(0) += 1;
         self.recheck(&owner);
@@ -337,7 +345,7 @@ impl ReplayTable {
     /// The owner and expiry of an accepted identity, for the Fs log's record.
     pub(crate) fn accepted_record(&self, id: &ReplayId) -> Option<(OwnerTag, u64)> {
         match self.entries.get(id) {
-            Some(Entry { owner, state: EntryState::Accepted, retain_until }) => Some((*owner, *retain_until)),
+            Some(Entry { owner, state: EntryState::Accepted, retain_until, .. }) => Some((*owner, *retain_until)),
             _ => None,
         }
     }

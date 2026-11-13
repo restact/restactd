@@ -134,11 +134,13 @@ struct Opts {
     fault: bool,
     /// Commit a plain (non-HTTP) verb's writes at the end of the invocation too.
     atomic: bool,
+    /// Register a native verb that composes the route its input names, for the native-compose entry-gate cell.
+    native_caller: bool,
 }
 
 impl Opts {
     fn new(be: Be) -> Self {
-        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false }
+        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false, native_caller: false }
     }
 }
 
@@ -189,6 +191,22 @@ impl Rig {
         let mut inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         inner.set_quotas(o.quotas.0, o.quotas.1);
         inner.set_atomic_invocation(o.atomic);
+        if o.native_caller {
+            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Action,
+                crate::policy::Policy { owner: "alice".into(), read: vec![crate::policy::Subject::Public], execute: vec![crate::policy::Subject::Public], write: vec![crate::policy::Subject::Owner] },
+            );
+            spec.granted_compose = true;
+            spec.allowed_calls = ["*:recv".to_string()].into_iter().collect();
+            let h: crate::wasm_exec::NativeHandler = Arc::new(|ctx| {
+                let route = String::from_utf8_lossy(ctx.input()).into_owned();
+                Ok(match ctx.compose(&route, b"{}".to_vec()) {
+                    Ok(_) => b"ran".to_vec(),
+                    Err(e) => format!("refused:{}", e.message).into_bytes(),
+                })
+            });
+            inner.register_native_verb("t22nv:caller", spec, h);
+        }
         inner.set_egress_config(egress.clone());
         let quotas = inner.ctx().quotas().clone();
         inner.set_secrets_mount_pattern(Some(MOUNT.to_string()));
@@ -221,11 +239,6 @@ impl Rig {
         assert!(st.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()), "setup: webhook verification is offered");
         let st = Arc::new(st);
         crate::discovery::refresh_advertised_features(&st);
-        // The release gate keeps discovery from advertising the token while verification is unfinished; the
-        // executor's invocation refusal would answer 501 before any step runs, so the rig advertises it.
-        let mut feats = crate::discovery::advertised_features(&st);
-        feats.insert(crate::http_verb::TOKEN_WEBHOOK.to_string());
-        st.exec.set_advertised_features(Arc::new(feats));
         Rig { st, backend, quotas, dir, fault: None, _keep: keep }
     }
 
@@ -513,8 +526,8 @@ async fn each_step_4_reason_is_a_403_and_never_reaches_the_backend() {
             ("github with a repeated signature field", &gh, two_sigs, "malformed-header"),
             ("github without the sha256= prefix", &gh, vec![("x-hub-signature-256".into(), mac(KEY.as_bytes(), body))], "malformed-header"),
             ("slack with a non-numeric timestamp", &sl, vec![("x-slack-request-timestamp".into(), "soon".into()), ("x-slack-signature".into(), "v0=00".into())], "malformed-header"),
-            ("slack signed 301 s ago", &sl, slack(KEY, now - 301, body), "stale-timestamp"),
-            ("slack signed 301 s ahead", &sl, slack(KEY, now + 301, body), "future-timestamp"),
+            ("slack signed 360 s ago", &sl, slack(KEY, now - 360, body), "stale-timestamp"),
+            ("slack signed 360 s ahead", &sl, slack(KEY, now + 360, body), "future-timestamp"),
         ];
         for (label, g, headers, reason) in cases {
             let r = deliver(&rig.st, &g.route, body, &headers).await;
@@ -1069,6 +1082,20 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
         assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] the verify-gated verb never ran");
         assert_eq!(rig.held("alice"), 0, "[{be:?}] no claim was taken");
     }
+}
+
+/// The same refusal when the composing verb is native: it reaches the entry gate through `invoke_core` too,
+/// the callee does not run and no claim is taken. In-process only: the isolation worker is the restactd binary, which
+/// does not carry this test's native verb.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_compose_to_a_verify_gated_verb_is_refused() {
+    let Some(rig) = Rig::open(Opts { native_caller: true, ..Opts::new(Be::InProc) }) else { return };
+    let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
+    let r = send(&rig.st, "POST", "/v1/t22nv:caller", Some(&token("alice")), "application/json", g.route.clone().into_bytes(), &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.text.contains("refused:") && r.text.contains(OWN_ROUTE), "the native compose was refused with the entry gate's detail: {}", r.text);
+    assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "the verify-gated verb never ran");
+    assert_eq!(rig.held("alice"), 0, "no claim was taken");
 }
 
 /// The MCP facet answers a verify-gated verb `403 signature-invalid`, reason `missing-header`, and takes no claim

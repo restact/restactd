@@ -944,7 +944,8 @@ async fn webhook_pipeline(
     v::check_size(body.len(), cfg.max_body_bytes).map_err(refuse)?;
     let defining = state.exec.resolve_defining_route(route);
     v::check_route(route, defining.as_deref()).map_err(refuse)?;
-    // Step 3: the real caller's execute check; the verb itself then runs as anonymous.
+    // Step 3: the real caller's execute check; the verb itself then runs as anonymous. `ExecutorReaders` is the
+    // ReadersResolver, so a `readers:` matcher resolves here as at every other execute gate.
     let readers = crate::executors::ExecutorReaders(state.exec.as_ref());
     if let Some(policy) = state.exec.verb_policy(route) {
         if !policy.allows(crate::policy::Action::Execute, principal, &readers) {

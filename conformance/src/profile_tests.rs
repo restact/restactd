@@ -162,6 +162,7 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Which rules are fixed",
         "Discovery",
         "Codes",
+        "Scheme rules",
         "Security Considerations",
         "IANA Considerations",
         "Reference-host defaults (informative)",
@@ -405,6 +406,10 @@ const LEGACY_IDS: &[&str] = &[
     "OPT/HTTPV-SETTER-STICKY",
     "OPT/HTTPV-STATUS-BASELINE",
     "OPT/HTTPV-STATUS-REFUSED",
+    "OPT/WEBHOOK-GITHUB",
+    "OPT/WEBHOOK-SLACK",
+    "OPT/WEBHOOK-STANDARD",
+    "OPT/WEBHOOK-STRIPE",
     "OPT/JS-COMPOSE-DENY",
     "OPT/JS-OBJECT-DENY",
     "OPT/LIM-03",
@@ -904,7 +909,10 @@ fn the_http_verb_checks_are_registered_and_outside_the_core_profile() {
     }
     let rows: Vec<_> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::HttpVerbs).map(|r| r.id).collect();
     for id in &rows {
-        assert!(HTTP_VERB_ROWS.iter().any(|(i, _)| i == id), "{id} is a Doc::HttpVerbs row that this list does not pin");
+        assert!(
+            HTTP_VERB_ROWS.iter().any(|(i, _)| i == id) || WEBHOOK_ROWS.iter().any(|(i, _)| i == id),
+            "{id} is a Doc::HttpVerbs row that this list does not pin"
+        );
     }
 }
 
@@ -934,4 +942,37 @@ fn a_gated_http_verb_check_skips_when_the_token_is_not_advertised() {
     let none: HashSet<String> = HashSet::new();
     assert!(skips_for_token(Profile::Full, "verb-http-handler", &none));
     assert!(!skips_for_token(Profile::Full, "verb-http-handler", &feats(&["verb-http-handler"])));
+}
+
+/// The webhook verification checks, each with the section of the HTTP Verbs draft that states the scheme's rule.
+const WEBHOOK_ROWS: [(&str, &str); 4] = [
+    ("OPT/WEBHOOK-GITHUB", "Scheme rules"),
+    ("OPT/WEBHOOK-SLACK", "Scheme rules"),
+    ("OPT/WEBHOOK-STANDARD", "Scheme rules"),
+    ("OPT/WEBHOOK-STRIPE", "Scheme rules"),
+];
+
+#[test]
+fn the_webhook_checks_map_to_the_http_verbs_draft_and_stay_outside_the_core_profile() {
+    let registered = registered_ids();
+    for (id, section) in WEBHOOK_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::HttpVerbs, section), "{id}");
+        assert!(registered.contains(id), "{id} is in the table but no check registers it");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+    }
+}
+
+/// Each webhook check runs under `webhook-verification`, never under the HTTP-verb token alone, so a server
+/// without webhook support skips it (or fails it when the harness requires the token).
+#[test]
+fn the_webhook_checks_are_gated_on_the_webhook_token() {
+    let src = runner_source();
+    assert!(src.contains("const WEBHOOK_TOKEN: &str = \"webhook-verification\";"));
+    for (id, _) in WEBHOOK_ROWS {
+        let at = src.find(&format!("r.run(\"{id}\"")).unwrap_or_else(|| panic!("no run site for {id}"));
+        let site = &src[at..at + 120];
+        assert!(site.contains("wtok,"), "{id} is not gated on the webhook token: {site}");
+    }
+    assert!(src.contains("let wtok = Level::Optional(WEBHOOK_TOKEN);"));
 }

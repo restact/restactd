@@ -361,6 +361,16 @@ printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbwMCAQAKBQEDAAALAVoAYXNtAQAAAAEPAmA
 check_code "externref upload rejected (ADR-0082)" 400 -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
 check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
 check_body "externref rejection names the gc-types check" "gc types are disallowed" -X POST --data-binary @"$EXTERNREF_PROBE" "$B/v1/modules?verb=evil:externref&$WALL"
+# GC reference types are pinned off too: `externref` needs no proposal beyond them and would bring
+# a GC heap into reach. The probe is the demo verb with one extra core module appended (a module
+# section holding `(table 1 externref)`), so it is a deployable verb apart from the type and a refusal
+# cannot be the missing verb export.
+EXTREF_PROBE="$(mktemp "${TMPDIR:-/tmp}/spike-smoke.XXXXXX")"
+{ cat "$DEMO"; printf '\x01\x0e\x00asm\x01\x00\x00\x00\x04\x04\x01\x6f\x00\x01'; } > "$EXTREF_PROBE"
+check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
+check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
+check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
+rm -f "$EXTREF_PROBE"
 # A component's import name is attacker text and reaches the refusal detail: the detail a client
 # decodes must hold no control, format or line-separator character, and the visible word stays.
 # Fixture: the wasm-tools parse of

@@ -19,6 +19,9 @@ pub enum Scheme {
 }
 
 impl Scheme {
+    /// Every scheme name this host implements, as discovery's `webhookSchemes` lists them.
+    pub const NAMES: [&'static str; 4] = ["github", "stripe", "slack", "standard-webhooks"];
+
     /// The registry name; `None` for a name this host does not implement.
     pub fn from_name(name: &str) -> Option<Scheme> {
         match name {

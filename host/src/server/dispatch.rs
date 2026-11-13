@@ -105,6 +105,7 @@ pub(crate) async fn handle_v1(
     path: Path<String>,
     params: Query<HashMap<String, String>>,
     headers: HeaderMap,
+    deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
@@ -116,7 +117,7 @@ pub(crate) async fn handle_v1(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp = handle_v1_inner(eff_method, is_head, state, path, params, headers, body)
+    let resp = handle_v1_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), body)
         .instrument(auth_span)
         .await;
     if is_head {
@@ -135,6 +136,7 @@ pub(crate) async fn handle_v1(
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
+#[allow(clippy::too_many_arguments)]
 async fn handle_v1_inner(
     method: Method,
     is_head: bool,
@@ -142,6 +144,7 @@ async fn handle_v1_inner(
     Path(path): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     body: Bytes,
 ) -> Response {
     // An object path with a `.` or `..` segment is not addressable: refused before any other
@@ -607,6 +610,17 @@ async fn handle_v1_inner(
             } else {
                 None
             };
+            // ADR-0164 D4: a code replace, rollback or policy write on a component compiles under the
+            // scheduler here, before the permit and any lock; the commit below carries the result.
+            let charge = {
+                let (exec, tenant) = (state.exec.clone(), principal.label().to_string());
+                crate::compile_cache::ChargeHandle::new(move |fuel| exec.quota_debit(&tenant, fuel))
+            };
+            let planned = if validates {
+                management::plan_property_write(&state, &route, &prop, &method, &principal, &deleg, &headers, &body, deadline, &charge).await
+            } else {
+                None
+            };
             let permit = if validates {
                 match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
                     Some(p) => Some(p),
@@ -617,9 +631,11 @@ async fn handle_v1_inner(
             };
             let run = move || {
                 let _slot = slot;
+                let mut charge = charge;
+                charge.mark_inline();
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
-                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
+                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
                 })
             };
             let joined = match permit {

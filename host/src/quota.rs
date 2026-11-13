@@ -649,6 +649,12 @@ impl Quotas {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_with_backend(max_fuel: Option<u64>, backend: Arc<dyn QuotaStore>) -> Self {
+        // A backend is a ledger to write to, so metering is on even with no cap.
+        Self { backend: Some(backend), ..Self::for_test(max_fuel.or(Some(u64::MAX)), None) }
+    }
+
     fn enabled(&self) -> bool {
         self.max_fuel.is_some() || self.max_calls.is_some()
     }

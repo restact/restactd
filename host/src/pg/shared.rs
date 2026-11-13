@@ -159,12 +159,12 @@ impl PgSharedState {
 const CLAIM_SQL: &str = "\
     WITH t AS (SELECT extract(epoch FROM now())::bigint AS secs), \
     ins AS ( \
-        INSERT INTO webhook_replay (id, owner, holder, state, retain_until, claimed_at, lapse_at) \
-        SELECT $1, $2, $3, 'pending', COALESCE($4::bigint, t.secs + $5::bigint), t.secs, \
+        INSERT INTO webhook_replay (id, owner, holder, state, retain_until, retain_for, claimed_at, lapse_at) \
+        SELECT $1, $2, $3, 'pending', COALESCE($4::bigint, t.secs + $5::bigint), CASE WHEN $4::bigint IS NULL THEN $5::bigint END, t.secs, \
                now() + make_interval(secs => $6::bigint::float8) \
         FROM t WHERE NOT $7 \
         ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, holder = EXCLUDED.holder, state = 'pending', \
-            retain_until = EXCLUDED.retain_until, claimed_at = EXCLUDED.claimed_at, lapse_at = EXCLUDED.lapse_at \
+            retain_until = EXCLUDED.retain_until, retain_for = EXCLUDED.retain_for, claimed_at = EXCLUDED.claimed_at, lapse_at = EXCLUDED.lapse_at \
         WHERE (webhook_replay.state = 'accepted' AND webhook_replay.retain_until < (SELECT secs FROM t)) \
            OR (webhook_replay.state = 'pending' AND COALESCE(webhook_replay.lapse_at < now(), false)) \
         RETURNING 1 \
@@ -639,7 +639,9 @@ impl SharedState for PgSharedState {
         let (pool, id_b, holder_b) = (self.backend.pool(), id.to_vec(), token.as_bytes().to_vec());
         let r = self.backend.block(async move {
             sqlx::query(
-                "UPDATE webhook_replay SET state = 'accepted', lapse_at = NULL \
+                "UPDATE webhook_replay SET state = 'accepted', lapse_at = NULL, \
+                 retain_until = CASE WHEN retain_for IS NULL THEN retain_until \
+                                     ELSE extract(epoch FROM now())::bigint + retain_for END \
                  WHERE id = $1 AND holder = $2 AND state = 'pending'",
             )
             .bind(id_b)

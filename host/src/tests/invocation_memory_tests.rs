@@ -26,6 +26,10 @@ const MIB: usize = 1024 * 1024;
 /// A verb component with `n` memory-owning core instances (each starting at `init_pages`) and a driver
 /// (one more memory, one page) whose `invoke` grows each of the `n` by `grow_pages`, trapping on refusal.
 fn verb(n: usize, init_pages: usize, grow_pages: usize) -> Vec<u8> {
+    wat::parse_str(verb_wat(n, init_pages, grow_pages)).expect("fixture is valid WAT")
+}
+
+pub(crate) fn verb_wat(n: usize, init_pages: usize, grow_pages: usize) -> String {
     let mut wat = format!(
         r#"(component
   (core module $mem
@@ -59,7 +63,7 @@ fn verb(n: usize, init_pages: usize, grow_pages: usize) -> Vec<u8> {
   (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
   (func (export "invoke") (type $f)
     (canon lift (core func $d "invoke") (memory (core memory $d "memory")) (realloc (core func $d "realloc")))))"#;
-    wat::parse_str(&wat).expect("fixture is valid WAT")
+    wat
 }
 
 fn opts(memory_bytes: usize) -> DeployOptions {

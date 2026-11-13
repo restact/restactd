@@ -413,11 +413,12 @@ impl SharedState for InProcessSharedState {
         let ok = {
             let mut g = self.replay.lock_safe();
             let g = &mut *g;
-            let ok = g.table.accept(id, token);
+            let now = self.replay_clock.now_secs();
+            let ok = g.table.accept(now, id, token);
             if ok {
                 if let Some(log) = g.log.as_mut() {
                     // The identity stays accepted in memory; the log then blocks new claims until it is writable again.
-                    if let Err(e) = log.append_accepted(&mut g.table, self.replay_clock.now_secs(), id) {
+                    if let Err(e) = log.append_accepted(&mut g.table, now, id) {
                         tracing::error!(
                             target: crate::telemetry::facade::TARGET_STORE,
                             "webhook replay guard: cannot persist an accepted identity: {e}; new deliveries are refused until the log can be written"
