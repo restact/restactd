@@ -104,6 +104,8 @@ The verb inside the runner sees an inert WASI. It has no environment, no argumen
 6. It links the component against the runtime build's world. A member or version the world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`.
 7. It serializes the artifact, hashes it and returns the envelope.
 
+The runner serves only the `invoke` verb worlds: a component that imports `rest-act:plugin/request` or `rest-act:plugin/response` (an HTTP-shaped verb) is refused `disallowed-import`.
+
 The refusals and their wording are restactd's. A host makes the checks that depend on its own state from the returned import list: an `llm` import with no connector, `llm` purity, and the grants.
 
 A test vector of import names, `examples/wasm-runner/tests/import-policy.json`, is shared by the runner's tests and a restactd unit test. It fails if the runner accepts an import restactd refuses, or if a host interface has no entry.
