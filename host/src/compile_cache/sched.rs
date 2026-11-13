@@ -449,11 +449,15 @@ impl LazyNegativeCache {
         LazyNegativeCache { entries: HashMap::new(), streaks: HashMap::new() }
     }
 
-    /// Note a refusal. Any outcome but a CPU refusal ends a CPU streak, and a stored CPU entry starts the
-    /// next streak from zero, so each stored minute follows two fresh refusals in a row.
+    /// Note a refusal. A refused or memory entry or a success ends a CPU streak, and a stored CPU entry starts the
+    /// next one from zero, so each stored minute follows two fresh refusals in a row. Busy, deadline, oom-kill and
+    /// crash say nothing about the bytes: they are neither stored nor counted, and leave the streak as it is.
     pub(crate) fn record(&mut self, tuple: [u8; 32], class: Class, now: Instant) {
         let ttl = match class {
-            Class::Refused | Class::Memory => LAZY_TTL,
+            Class::Refused | Class::Memory => {
+                self.streaks.remove(&tuple);
+                LAZY_TTL
+            }
             Class::Cpu => {
                 let n = self.streaks.entry(tuple).or_insert(0);
                 *n += 1;
@@ -464,10 +468,7 @@ impl LazyNegativeCache {
                 self.streaks.remove(&tuple);
                 LAZY_CPU_TTL
             }
-            _ => {
-                self.streaks.remove(&tuple);
-                return;
-            }
+            _ => return,
         };
         self.trim(now);
         self.entries.insert(tuple, (class, now + ttl));

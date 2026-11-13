@@ -536,15 +536,31 @@ fn lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple() {
 }
 
 #[test]
-fn lazy_negative_cache_cpu_streak_resets_on_any_non_cpu_outcome() {
+fn lazy_negative_cache_cpu_streak_survives_load_outcomes() {
     let t0 = Instant::now();
-    for between in [Class::Busy, Class::Deadline, Class::OomKilled, Class::Crash, Class::Refused] {
+    for between in [Class::Busy, Class::Deadline, Class::OomKilled, Class::Crash] {
         let k = [3u8; 32];
         let mut c = LazyNegativeCache::new();
         c.record(k, Class::Cpu, t0);
         c.record(k, between, t0);
+        assert!(!c.lookup(k, t0), "{between:?} stores nothing");
         c.record(k, Class::Cpu, t0);
-        assert!(!c.lookup(k, t0) || between == Class::Refused, "{between:?} between two cpu refusals breaks the streak");
+        assert!(c.lookup(k, t0), "{between:?} between two cpu refusals neither extends nor breaks the streak");
+    }
+}
+
+#[test]
+fn lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry() {
+    let t0 = Instant::now();
+    for between in [Class::Refused, Class::Memory] {
+        let k = [5u8; 32];
+        let mut c = LazyNegativeCache::new();
+        c.record(k, Class::Cpu, t0);
+        c.record(k, between, t0);
+        assert!(c.lookup(k, t0));
+        let later = t0 + Duration::from_secs(700);
+        c.record(k, Class::Cpu, later);
+        assert!(!c.lookup(k, later), "{between:?} ended the streak, so one cpu refusal after it is not stored");
     }
 }
 
@@ -576,7 +592,7 @@ fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
     }
 }
 
-// ------------------------------------------------------------------------ the review's fixes
+// ------------------------------------------------------------------------ deadlines, the log line, the negative cache's edges
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline() {
