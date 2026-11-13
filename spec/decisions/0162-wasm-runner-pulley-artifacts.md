@@ -15,8 +15,9 @@ restactd#1257; stackumi/restact-js#27, which runs uploaded components through th
 Chris Byrd's ruling of 2026-11-10 that this ships before the public release and that the `unsafe`
 deserialize gets a security review. **Amends:** none. It applies the order of ADR-0119 (verify, then
 deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
-without changing them. **Amended** 2026-11-13, TODO(approver): D3, D12, D13 and the host contract's H6,
-H12 and H14, for the compiler build's declared maximum.
+without changing them. **Amended** on 2026-11-13 by Christopher Byrd: D3, D12, D13 and the host
+contract's H6, H12 and H14, for the compiler build's declared maximum, with the sentences in D1, D11,
+D13, the Alternatives and Residual risk that depend on them.
 
 ## Context
 
@@ -40,8 +41,9 @@ workerd's, can stop a runaway instance.
 
 **D1 — What ships.**
 
-- One crate, `examples/wasm-runner`, outside the workspace with its own lock, built twice with plain
-  `cargo build --locked --release --target wasm32-wasip2`:
+- One crate, `examples/wasm-runner`, outside the workspace with its own lock, built twice with
+  `cargo rustc --locked --release --target wasm32-wasip2`, each passing its declared maximum linear
+  memory to the linker (D12):
   - `wasm_compiler.wasm` (feature `compiler`: Cranelift and Pulley) handles only mode `0x02`. Its
     world is the minimal `plugin` world.
   - `wasm_runner.wasm` (no default features: runtime and Pulley) handles only mode `0x01`. Its world
@@ -209,7 +211,8 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
 - The draft requires a server to execute the WebAssembly form of a verb, and
   `restact-conformance --profile core` deploys `demo.wasm` in its setup. Waiting for Tier 1, which
   has no date, or shipping the tier off by default would leave restact-js unable to pass it.
-- The acceptance rests on H6 as worded. The security boundary is the outer component, held by H4 to
+- The acceptance rests on H6: a host that cannot preempt caps both instances' memory. The security
+  boundary is the outer component, held by H4 to
   H6, and not the inner sandbox.
 - restact-js states the tier and the boundary in its runner README and SECURITY.md.
 - We follow Pulley's tier and its fixes at each Wasmtime bump.
@@ -240,7 +243,7 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
   runner's linear memory (was 576 MiB). The 4x peak applies at every header cap: at workerd's 32 MiB
   default, a verb restactd serves can need more than 128 MiB of the runner's linear memory before the
   JS heap is counted, which is over workerd's 128 MiB isolate limit.
-- The compiler build declares a maximum linear memory of 1024 MiB (amended 2026-11-13, TODO(approver)).
+- The compiler build declares a maximum linear memory of 1024 MiB (amended on 2026-11-13 by Christopher Byrd).
   That is restactd's default compile ceiling, so a compile restactd's default refuses for memory is
   refused here near the same point (D3). Its peak does not follow the component's size: nested
   `br_table`s that the count accepts reach 1,297 MiB at 75,216 bytes and 3,593 MiB at 133,834 bytes,
@@ -253,7 +256,7 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
 publishes them, re-measured whenever the pair's sha256s change:
 
 - compile time and peak memory against component size, at enough sizes to fit a line, so a host can
-  set its size cap from a memory budget
+  choose a size cap and a deadline for ordinary code, and see the shapes no size cap bounds
 - the in-runner hash cost in ms per MiB of artifact, on Node 22 and on workerd
 - inner fuel per second on native Wasmtime, Node 22 and workerd
 - a workerd RUN at 32 MiB inner memory with a 12 MiB input and a 1 MiB component
@@ -265,7 +268,7 @@ says so.
 
 ## Questions decided
 
-- **M1, Pulley:** accepted (D11), on the condition of H6's wording.
+- **M1, Pulley:** accepted (D11), on the condition of H6.
 - **Q1, the import list:** the runner returns it, as full names with versions as declared (D2).
 - **Q2, the memory ceiling:** 32 MiB by default, as on restactd (H13); the ceiling is the host's
   (D12).
@@ -282,8 +285,8 @@ says so.
 - **Ship the tier off by default, or marked experimental.** Lost: a default deployment fails the same
   profile, and the boundary is the same either way.
 - **A host memory cap on both instances** (the proposed H6). Lost: a JavaScript host cannot cap a
-  wasm instance's linear memory from outside. The runner's declared maximum, the size cap and the
-  platform's limit take its place.
+  wasm instance's linear memory from outside. The two builds' declared maximums
+  (D12) and the platform's limit take its place, and H6 requires them where a host cannot preempt.
 - **An HMAC-sealed artifact with a host key in the frame.** Self-authenticating in a cache, and it
   needs no record rewrite at re-pin. Lost: it brings a secret into a guest, Workers would need key
   management, and determinism already makes re-pin rewrites cheap and idempotent.
@@ -346,9 +349,9 @@ Host-side and channel-neutral for restactd:
   that escapes the inner sandbox controls one runner instance, bounded by H4 to H6. We follow
   Pulley's tier and its fixes at each Wasmtime bump.
 - **A host that cannot preempt.** An escaped verb runs until the platform stops it: workerd's CPU
-  limit, or nothing on an in-process driver (Deno, Bun, or Node without a worker pool). The size cap
-  bounds the compile, not an escaped run. That is why untrusted Wasm verbs belong on a host that can
-  preempt.
+  limit, or nothing on an in-process driver (Deno, Bun, or Node without a worker pool). The declared
+  maximums bound the memory of a compile and a run (D12), but nothing bounds an escaped run's time. That
+  is why untrusted Wasm verbs belong on a host that can preempt.
 - **No outside memory cap on a JavaScript host.** The runner's declared maximum bounds an escaped
   verb, and on workerd the isolate's own limit is lower and stops it first.
 - **The custom platform's memory functions.** They must use matching layouts. They are reviewed and
