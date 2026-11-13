@@ -97,11 +97,12 @@ The verb inside the runner sees an inert WASI. It has no environment, no argumen
 ## VALIDATE in order
 
 1. A component over 10 MiB is refused `invalid-component`.
-2. The runner reads the component's top-level sections and checks every import against restactd's allowlist, before it compiles anything. A refused import answers `disallowed-import`.
-3. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`.
-4. It applies the limits restactd's pooling allocator would apply at compile time, which the runner has no pool to enforce. A component over them answers `invalid-component`.
-5. It links the component against the runtime build's world. A member or version the world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`.
-6. It serializes the artifact, hashes it and returns the envelope.
+2. The runner counts what the component will cost to compile: defined functions, function types and canonical entries (trampolines), at every nesting level, and the component instances the component flattens to, the root counting one. More than 50,000 units, or more than 2048 instances, is refused `invalid-component` with both numbers. So is a component-typed import, or an alias of a component out of an instance. The runner's unit limit is fixed at restactd's default; a restactd that raised `RESTACT_MAX_COMPONENT_FUNCTIONS` accepts larger components than the runner does. The limits are recorded in `wasm-runner.json` as `max_component_functions` and `max_component_instances`.
+3. The runner reads the component's top-level sections and checks every import against restactd's allowlist, before it compiles anything. A refused import answers `disallowed-import`.
+4. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`.
+5. It applies the limits restactd's pooling allocator would apply at compile time, which the runner has no pool to enforce. A component over them answers `invalid-component`.
+6. It links the component against the runtime build's world. A member or version the world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`.
+7. It serializes the artifact, hashes it and returns the envelope.
 
 The refusals and their wording are restactd's. A host makes the checks that depend on its own state from the returned import list: an `llm` import with no connector, `llm` purity, and the grants.
 
@@ -125,7 +126,7 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 | Code | Raised when |
 |---|---|
 | `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. |
-| `invalid-component` | The component is over 10 MiB, is not a valid component, exceeds restactd's pool limits, or does not implement the verb world. |
+| `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, or does not implement the verb world. |
 | `disallowed-import` | The component imports an interface restactd refuses, or one the runtime build's world does not provide. The message is `module imports forbidden interface '<name>'`. |
 | `cpu-budget` | The inner verb ran out of fuel. |
 | `memory-limit` | The inner verb's memory or table growth was refused, or the wasm stack overflowed. A refused growth outranks fuel, so a verb that exceeds its memory and then loops answers `memory-limit`. |

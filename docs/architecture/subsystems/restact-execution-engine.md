@@ -6,6 +6,7 @@ sources:
   - path: host/src/wasm_exec/executor_impl.rs
   - path: host/src/wasm_exec/deploy.rs
   - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/wasm_exec/component_count.rs
   - path: host/src/wasm_exec/manage.rs
   - path: host/src/wasm_exec/frame.rs
   - path: host/src/wasm_exec/types.rs

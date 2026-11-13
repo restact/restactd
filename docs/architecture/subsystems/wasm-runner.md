@@ -9,6 +9,7 @@ sources:
   - path: examples/wasm-runner/src/artifact.rs
   - path: examples/wasm-runner/src/config.rs
   - path: examples/wasm-runner/src/policy.rs
+  - path: host/src/wasm_exec/component_count.rs
   - path: examples/wasm-runner/src/limits.rs
   - path: examples/wasm-runner/src/forward.rs
   - path: examples/wasm-runner/src/codes.rs
@@ -32,7 +33,7 @@ sources:
 
 ## VALIDATE
 
-`compile.rs` runs the checks in a fixed order: size cap, a walk of the component's top-level sections, restactd's import allowlist (`policy.rs`) before any compile, the compile, the pool-limit parity check, a link against the runtime world's stub host, then serialize and hash. The envelope (version, sha256, import names, artifact) is built in `frame.rs`. The refusal codes and their wording follow restactd's, and a shared vector of import names keeps the runner and restactd's allowlist from drifting.
+`compile.rs` runs the checks in a fixed order: size cap, restactd's compiled-unit count and instance cap, a walk of the component's top-level sections, restactd's import allowlist (`policy.rs`) before any compile, the compile, the pool-limit parity check, a link against the runtime world's stub host, then serialize and hash. The count is restactd's own source file, `host/src/wasm_exec/component_count.rs`, included by path, so the runner and restactd cannot count differently; the runner applies restactd's default limit. The envelope (version, sha256, import names, artifact) is built in `frame.rs`. The refusal codes and their wording follow restactd's, and a shared vector of import names keeps the runner and restactd's allowlist from drifting.
 
 ## RUN
 

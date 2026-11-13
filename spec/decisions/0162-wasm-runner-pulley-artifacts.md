@@ -78,6 +78,9 @@ workerd's, can stop a runaway instance.
   (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), applied before any compile; a compile; a typed world
   check against the superset world; serialize; hash.
 - The refusals are restactd's: `invalid-component` and `disallowed-import`.
+- VALIDATE refuses restactd's compiled-unit count at its default (50,000) and the 2048 flattened-instance cap,
+  after the size cap and before compiling, from the same source file as restactd, by the maintainers' ruling
+  (Chris Byrd, 2026-11-11).
 - The host makes the checks that depend on its own state from the returned import list: an `llm`
   import with no connector, llm purity, and the grants.
 - A vector of import names, shared by the runner's tests and a restactd unit test, fails when the
