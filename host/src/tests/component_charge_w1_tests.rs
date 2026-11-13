@@ -499,13 +499,15 @@ fn w1_child_cell() {
     let engine = engine();
     let key = CacheKey::from_bytes(&KEY).expect("key");
     let fp = Fingerprint::of(&engine);
-    let linker: Linker<()> = Linker::new(&engine);
+    let mut linker: Linker<()> = Linker::new(&engine);
     // The buffer stays alive across the measurement, and the baseline comes after the read, so the load cannot
     // reuse pages freed before the baseline.
     let entry = std::fs::read(&sealed_path).expect("read sealed artifact");
     let before = rss_fields_bytes();
     let (component, _): (Component, _) = open(&engine, &key, &fp, &digest, &entry, |_, _| Ok::<_, String>(())).expect("open");
-    let pre = linker.instantiate_pre(&component).expect("instantiate_pre with an empty linker");
+    // A real artifact imports host interfaces; trapping stubs satisfy them, since only the loaded size is measured.
+    linker.define_unknown_imports_as_traps(&component).expect("stub the imports");
+    let pre = linker.instantiate_pre(&component).expect("instantiate_pre with the imports stubbed");
     component.initialize_copy_on_write_image().expect("memory images");
     let code = {
         let r = component.image_range();

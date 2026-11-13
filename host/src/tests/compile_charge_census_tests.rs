@@ -30,7 +30,7 @@ use crate::auth::Principal;
 use crate::compile_cache::{load_component, load_component_deferred, load_component_with, CompileCache};
 use crate::compile_child::{ChildConfig, Class, CompileMode, Refusal};
 use crate::store::{FsStore, MemStore};
-use crate::tests::compile_charge_ceiling_tests::{cache_in, cwasm_files, d8_detail, deploy, deploy_opts, padded_verb, real_exe, rig_with, PAD_UNDER};
+use crate::tests::compile_charge_ceiling_tests::{cache_in, cwasm_files, d8_detail, deploy, deploy_opts, padded_verb, real_exe, rig_with, write_script, PAD_UNDER};
 use crate::tests::component_charge_w1_tests::{run_cell, Outcome, Shape};
 use crate::tests::require_artifact::{missing, Artifact};
 use crate::wasm_exec::component_charge::{census_of, component_charge, Census, CEILING};
@@ -76,11 +76,9 @@ async fn k1_a_census_that_cannot_be_decoded_refuses_the_deploy_like_a_charge_ove
 
 #[test]
 fn k1_a_charge_frame_is_the_refused_class_with_the_charge_reason() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let exe = tmp.path().join("frame.sh");
-    std::fs::write(&exe, "#!/bin/sh\nprintf 'RACR1\\n\\002\\006\\001\\000x'\n").unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&exe, "#!/bin/sh\nprintf 'RACR1\\n\\002\\006\\001\\000x'\n");
     let engine = parent_engine();
     let f = load_component_with(&CompileMode::Child(ChildConfig::new(exe)), None, &engine, &tiny()).expect_err("refused");
     assert_eq!((f.class, f.reason), (Class::Refused, Some(Refusal::Charge)), "{f:?}");

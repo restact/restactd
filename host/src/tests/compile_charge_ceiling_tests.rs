@@ -209,13 +209,26 @@ async fn k1_a_shape_charged_over_the_ceiling_is_refused_in_process_and_one_just_
 // ------------------------------------- K1: a child frame of the refused class with reason byte 6
 
 /// A child that ignores its input and answers one refused frame: reason byte 6, with `message`.
-fn charge_frame_exe(dir: &Path, message: &str) -> PathBuf {
+/// Writes an executable script and returns once it can be exec'd. A fork in another test thread can hold the
+/// just-written file's descriptor open until its own exec, and exec of a file open for writing is ETXTBSY.
+pub(crate) fn write_script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..500 {
+        match std::process::Command::new(path).arg("-").stdin(std::process::Stdio::null()).output() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
+            _ => return,
+        }
+    }
+    panic!("{} stayed busy for exec", path.display());
+}
+
+fn charge_frame_exe(dir: &Path, message: &str) -> PathBuf {
     assert!(message.len() < 256 && message.is_ascii() && !message.contains('\''));
     let exe = dir.join("charge-frame.sh");
     let len = format!("\\{:03o}\\000", message.len());
-    std::fs::write(&exe, format!("#!/bin/sh\nprintf 'RACR1\\n\\002\\006{len}{message}'\n")).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&exe, &format!("#!/bin/sh\nprintf 'RACR1\\n\\002\\006{len}{message}'\n"));
     exe
 }
 
