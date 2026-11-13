@@ -167,8 +167,10 @@ fn c3_an_entry_with_the_old_header_is_refused_as_a_header() {
     assert_eq!(open(&f.engine, &f.key, &f.fp, &DIGEST, &old, accept).err(), Some(Error::Header));
 }
 
+// An inserted length and census change the tag's input on their own, so this cell does not prove the header is
+// tagged; `c3_a_v1_entry_with_only_its_version_byte_rewritten_fails_the_tag_and_never_reaches_admit` does.
 #[test]
-fn c3_an_old_entry_with_only_its_header_rewritten_and_a_length_inserted_fails_the_tag() {
+fn c3_an_old_entry_with_a_length_and_census_inserted_fails_the_tag() {
     let f = fixture();
     let artifact = f.comp.serialize().unwrap();
     let old = old_entry(&f.key, &f.fp, &artifact);
@@ -180,6 +182,62 @@ fn c3_an_old_entry_with_only_its_header_rewritten_and_a_length_inserted_fails_th
         forged.extend_from_slice(&artifact);
         assert_eq!(open(&f.engine, &f.key, &f.fp, &DIGEST, &forged, accept).err(), Some(Error::Tag), "census of {} bytes", census.len());
     }
+}
+
+#[test]
+fn c3_a_v1_entry_with_only_its_version_byte_rewritten_fails_the_tag_and_never_reaches_admit() {
+    let f = fixture();
+    // The artifact's first two bytes read as the length 0x457f = 17,791, so the old tag's input and the
+    // new format's input are the same bytes unless the header and a new label are under the tag.
+    let mut artifact = vec![0x7f, 0x45];
+    artifact.resize(20_000, 0xAB);
+    assert!(artifact.len() > 17_793);
+    let mut forged = old_entry(&f.key, &f.fp, &artifact);
+    assert_eq!(forged[6], b'1');
+    forged[6] = b'2';
+    let mut ran = false;
+    let r = open(&f.engine, &f.key, &f.fp, &DIGEST, &forged, |_, _| {
+        ran = true;
+        Ok::<_, String>(())
+    });
+    assert_eq!(r.err(), Some(Error::Tag));
+    assert!(!ran, "admit never runs on a forged entry");
+}
+
+/// An entry tagged the way the current format tags it, with any census length, for cells that need a valid tag.
+fn tagged_entry(key: &CacheKey, fp: &Fingerprint, census: &[u8], artifact: &[u8]) -> Vec<u8> {
+    let len = (census.len() as u16).to_le_bytes();
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_bytes()).expect("key");
+    mac.update(b"RACWCC2\n");
+    mac.update(b"restact-compile-cache-v2");
+    mac.update(fp.as_bytes());
+    mac.update(&DIGEST);
+    mac.update(&len);
+    mac.update(census);
+    mac.update(artifact);
+    [b"RACWCC2\n".as_slice(), &mac.finalize().into_bytes(), &len, census, artifact].concat()
+}
+
+#[test]
+fn c3_a_census_over_the_bound_is_refused_by_open_even_under_a_valid_tag_and_a_permissive_admit() {
+    let f = fixture();
+    let artifact = f.comp.serialize().unwrap();
+    // The helper's tag is the real one: a census at the bound reaches admit.
+    let mut ran = false;
+    let at_bound = tagged_entry(&f.key, &f.fp, &[7u8; 1024], &artifact);
+    let r = open(&f.engine, &f.key, &f.fp, &DIGEST, &at_bound, |_, _| {
+        ran = true;
+        Ok::<_, String>(())
+    });
+    assert!(r.is_ok() && ran, "a census of exactly 1,024 bytes is admitted: {:?}", r.err());
+    let mut ran = false;
+    let over = tagged_entry(&f.key, &f.fp, &[7u8; 1025], &artifact);
+    let r = open(&f.engine, &f.key, &f.fp, &DIGEST, &over, |_, _| {
+        ran = true;
+        Ok::<_, String>(())
+    });
+    assert!(r.is_err());
+    assert!(!ran, "a census over the bound never reaches admit");
 }
 
 // --------------------------------------------------------------------------------- C5
