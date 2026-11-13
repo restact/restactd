@@ -100,7 +100,9 @@ Several of the draft's rules meet the engine as it stands:
     so a typo shows at boot, not on the day the switch goes on. A valid one with no effect logs
     `warning: <VAR> has no effect while <SWITCH> is off` (under the release gate: `… has no effect:
     webhook verification is not in this release`), as does `RESTACT_WEBHOOK_VERIFICATION=on` with
-    HTTP verbs off.
+    HTTP verbs off. The three webhook limits log `… while webhook verification is off` instead: they
+    go unread whenever the host does not serve verification, which includes the switch on with no
+    secrets mount.
 - **D2 — Defaults while the feature is built, and at release.**
   - Both switches default off until the change that completes their token on both backends. That
     change turns the default on and documents the variable.
