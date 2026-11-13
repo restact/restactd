@@ -1,7 +1,8 @@
 //! The census sealed into the entry under the tag, and the two closures.
 //!
 //! An entry is `RACWCC2\n || TAG || LEN (2, little endian) || CENSUS || ARTIFACT`; the tag covers the header, the
-//! length, the census and the artifact. The API these tests name:
+//! versioned label, the engine fingerprint, the component digest, the length, the census and the artifact, as the
+//! crate's module doc states. The API these tests name:
 //!
 //! - `seal(key, fp, digest, &Component, census: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>) -> Result<Vec<u8>, Error>`
 //!   with `E: Display`: the crate serializes the component, hands its own artifact to the closure, and tags what
