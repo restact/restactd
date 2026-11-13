@@ -164,24 +164,24 @@ fn parse_reads_the_documented_shape() {
 }
 
 /// The runner words a disallowed import as restactd's deploy refusal does; the vector carries the
-/// template and every site in the management plane must still produce it.
+/// template, `forbidden_interface_detail` is the one place restactd builds it, and every management
+/// site must go through it.
 #[test]
 fn the_vectors_refusal_text_is_the_one_every_management_site_sends() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/tests/import-policy.json");
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let template = doc["refusal_text"].as_str().expect("refusal_text");
-    let (head, tail) = template.split_once("{import}").expect("the template names the import");
+    let (head, _) = template.split_once("{import}").expect("the template names the import");
+    let sample = "wasi:sockets/tcp@0.2.6";
+    assert_eq!(
+        crate::wasm_exec::forbidden_interface_detail(sample),
+        template.replace("{import}", sample),
+        "restactd's refusal wording differs from the vector's refusal_text"
+    );
     let source = include_str!("../management.rs");
-    let needle = format!("format!(\"{head}{{");
-    let mut sites = 0;
-    for (at, _) in source.match_indices(&needle) {
-        sites += 1;
-        let rest = &source[at + needle.len()..];
-        let (ident, after) = rest.split_once('}').expect("a closing brace");
-        assert!(ident.chars().all(|c| c.is_alphanumeric() || c == '_'), "'{ident}' is not a plain variable");
-        assert!(after.starts_with(&format!("{tail}\")")), "a management.rs site words the refusal differently from '{template}'");
-    }
-    assert!(sites >= 3, "found {sites} management.rs sites for '{template}', there were three");
+    let sites = source.matches("forbidden_interface_detail(").count();
+    assert!(sites >= 3, "found {sites} management.rs calls to forbidden_interface_detail, there were three");
+    assert!(!source.contains(head), "a management.rs site words the refusal by hand instead of through forbidden_interface_detail");
 }
 
 /// restactd's allowlist refuses a marked name too, so the marker never hides an accept; at deploy,
