@@ -446,7 +446,10 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   capability surface is enforced by the host's runtime gates (`allowed_calls`, property ACLs, grants,
   policy), not by a per-verb WIT world. The runner is built from a network-fetched WASI SDK; its
   content hash is reproducible only when the build is pinned (the runner's `Cargo.lock` is committed
-  and `rquickjs` is pinned to an exact version).
+  and `rquickjs` is pinned to an exact version). The build maps its checkout path and `CARGO_HOME`
+  out of the artifact, so the same pinned toolchain produces the same runner bytes from any checkout
+  path, and a local build reproduces the release runner. A checkout path containing whitespace can't
+  be mapped; the script warns.
 
 ## Python (server-side, no toolchain)
 
