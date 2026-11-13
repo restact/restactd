@@ -118,15 +118,18 @@ pub(crate) struct ReplayConfig {
     pub count_refresh_secs: u64,
 }
 
-/// A valid cap that nothing reads says so. `verifying` is whether the host serves webhook verification, as boot resolved it.
-pub(crate) fn warn_inert_caps(verifying: bool) {
+/// The webhook sizing variables that are set while nothing reads them.
+pub(crate) fn inert_webhook_vars(is_set: impl Fn(&str) -> bool, verifying: bool) -> Vec<&'static str> {
     if verifying {
-        return;
+        return Vec::new();
     }
-    for var in [HOST_CAP_VAR, OWNER_CAP_VAR] {
-        if std::env::var(var).is_ok() {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while webhook verification is off");
-        }
+    [HOST_CAP_VAR, OWNER_CAP_VAR, crate::http_verb::ENV_WEBHOOK_MAX_BODY].into_iter().filter(|v| is_set(v)).collect()
+}
+
+/// A valid value nothing reads says so. `verifying` is whether the host serves webhook verification, as boot resolved it.
+pub(crate) fn warn_inert_caps(verifying: bool) {
+    for var in inert_webhook_vars(|v| std::env::var(v).is_ok(), verifying) {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while webhook verification is off");
     }
 }
 

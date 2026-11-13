@@ -88,19 +88,17 @@ fn a_bad_body_cap_is_refused_naming_the_variable_whatever_the_switches() {
     }
 }
 
-/// A valid value nothing reads says so at boot, naming the switch that is off.
+/// A valid value nothing reads says so, from what the host resolved: the config parse itself stays silent.
 #[test]
-fn a_valid_body_cap_nothing_reads_warns() {
-    let (cfg, lines) = warnings(|| config_from_values(&env("1", "0", Some("4096"))).unwrap());
-    assert!(cfg.is_some());
-    let want = "warning: RESTACT_WEBHOOK_MAX_BODY_BYTES has no effect while RESTACT_WEBHOOK_VERIFICATION is off";
-    assert!(lines.iter().any(|l| l == want), "{lines:?}");
-    let (cfg, lines) = warnings(|| config_from_values(&env("0", "0", Some("4096"))).unwrap());
-    assert!(cfg.is_none());
-    let want = "warning: RESTACT_WEBHOOK_MAX_BODY_BYTES has no effect while RESTACT_VERB_HTTP_HANDLERS is off";
-    assert!(lines.iter().any(|l| l == want), "{lines:?}");
-    let (_, lines) = warnings(|| config_from_values(&env("1", "1", Some("4096"))).unwrap());
-    assert!(!lines.iter().any(|l| l.contains("RESTACT_WEBHOOK_MAX_BODY_BYTES")), "silent when read: {lines:?}");
+fn a_valid_body_cap_nothing_reads_is_named_by_the_resolved_state() {
+    use crate::webhook_replay::inert_webhook_vars;
+    for (h, w) in [("1", "0"), ("0", "0"), ("1", "1")] {
+        let (_, lines) = warnings(|| config_from_values(&env(h, w, Some("4096"))).unwrap());
+        assert!(!lines.iter().any(|l| l.contains("RESTACT_WEBHOOK_MAX_BODY_BYTES")), "handlers={h} webhook={w}: {lines:?}");
+    }
+    let set = |v: &str| v == "RESTACT_WEBHOOK_MAX_BODY_BYTES";
+    assert_eq!(inert_webhook_vars(set, false), vec!["RESTACT_WEBHOOK_MAX_BODY_BYTES"]);
+    assert!(inert_webhook_vars(set, true).is_empty(), "silent when read");
 }
 
 // ---- audit and counter, which `telemetry::add_counter` makes real only with the otel feature -----------

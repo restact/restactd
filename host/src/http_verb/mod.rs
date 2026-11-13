@@ -350,8 +350,7 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
             .into_iter()
             .filter(|(_, raw)| raw.is_some_and(|r| !r.trim().is_empty()))
             .map(|(var, _)| var)
-            .chain((webhook && v.webhook.is_some()).then_some(ENV_WEBHOOK))
-            .chain(max_body.map(|_| ENV_WEBHOOK_MAX_BODY));
+            .chain((webhook && v.webhook.is_some()).then_some(ENV_WEBHOOK));
         for var in inert {
             tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while {ENV_HANDLERS} is off");
         }
@@ -364,9 +363,6 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
             target: crate::telemetry::facade::TARGET_BOOT,
             "warning: {ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
         );
-    }
-    if max_body.is_some() && !webhook {
-        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {ENV_WEBHOOK_MAX_BODY} has no effect while {ENV_WEBHOOK} is off");
     }
     Ok(Some(HttpVerbsConfig {
         ceiling: std::sync::Arc::new(ceiling),
