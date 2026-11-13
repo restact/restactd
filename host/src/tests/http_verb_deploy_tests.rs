@@ -95,7 +95,9 @@ fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
     // No mount is not an error: the token is just not advertised.
     assert!(got(mk(Some("1"), Some("1"), false)).expect("on").webhooks.is_none());
     assert!(got(mk(Some("1"), Some("0"), true)).expect("on").webhooks.is_none());
-    assert!(got(mk(Some("1"), None, true)).expect("on").webhooks.is_none());
+    // Unset follows the readiness constant.
+    assert_eq!(got(mk(Some("1"), None, true)).expect("on").webhooks.is_some(), crate::http_verb::WEBHOOK_VERIFICATION_READY);
+    assert!(got(mk(Some("1"), None, false)).expect("on").webhooks.is_none());
     // Webhooks without the first switch leave no configuration at all.
     assert!(got(mk(Some("0"), Some("1"), true)).is_none());
     assert!(got(mk(None, Some("1"), true)).is_none());

@@ -233,6 +233,8 @@ RESTACT_CHECKPOINT_KEEP=24 \
 
 Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A stopping host finishes a checkpoint that is already copying, with no cap; see [Containers and Kubernetes](#containers-and-kubernetes) for the grace period. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots, and each prunes the other's snapshots.
 
+A snapshot carries `webhook-replay.log`, the webhook replay guard, so a delivery accepted before the checkpoint is still a replay after a restore. A restore of a snapshot without the file starts an empty guard. `POST /admin/reset` leaves the file in place.
+
 #### Copy by hand
 
 With the host stopped, copying the data directory (or the store files in it: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json`, `webhook-replay.log` and `format.json`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
