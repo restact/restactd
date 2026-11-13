@@ -36,8 +36,8 @@ module `host/src/http_verb/` holds the host's side of that contract.
 
 ## Switches and the ceiling
 
-Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` and `RESTACT_WEBHOOK_VERIFICATION`, default off.
-They are staging controls, so docs/configuration.md does not list them yet. Boot reads them and the
+Two strict booleans, `RESTACT_VERB_HTTP_HANDLERS` (default off, a staging control that docs/configuration.md
+does not list yet) and `RESTACT_WEBHOOK_VERIFICATION` (default on, documented there). Boot reads them and the
 lists below into `EnvValues`, and the pure `config_from_values` returns `AppState.http_verbs`, which
 is `Some` exactly when the first switch is on; its `webhooks` member is `Some` when both are on and a
 secrets mount is open (it is built without seeing the store; on the in-memory store `serve.rs` then refuses boot, ADR-0161 D1). A bad value refuses boot and names the variable. The off state is the host
@@ -123,8 +123,8 @@ function, `303` for an action, never for an accessor; `201` only from `create`; 
 and lists each declared request header as an optional header parameter except `Accept`, `Content-Type` and
 `Authorization`, which OpenAPI 3.1 ignores.
 
-Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, `WEBHOOK_VERIFICATION_READY`), both
-false, and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
+Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, false, and
+`WEBHOOK_VERIFICATION_READY`, true), and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
 on, for a token that is not ready, in a release build (no `debug_assertions`); `config_from_env`
 calls it once with `!cfg!(debug_assertions)`. `scripts/check-release-gate.sh` is the static half: no
 release-artifact Cargo profile sets `debug-assertions`, and a tree holding `wit/http.wit` is not
@@ -132,7 +132,9 @@ taggable while the handlers constant is false. The switch variables get a config
 their constant is true.
 
 The dependent variables are validated whatever the switches say. A valid one with no effect logs
-`warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`.
+`warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`; the three webhook limits
+(`RESTACT_WEBHOOK_MAX_BODY_BYTES` and the two replay caps) decide from whether the host resolved
+webhook verification on, and log `warning: <VAR> has no effect while webhook verification is off`.
 
 ## Response rules
 

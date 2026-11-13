@@ -50,7 +50,7 @@ pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
 /// switch's documentation row exists exactly when it is true (ADR-0161 D2).
 pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;
 /// The same for `webhook-verification`.
-pub(crate) const WEBHOOK_VERIFICATION_READY: bool = false;
+pub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;
 
 /// The release gate (ADR-0161 D2): a release build refuses a switch that is on while its token is
 /// unfinished, so a staging variable never reaches a release in a usable state. `Err` is the whole

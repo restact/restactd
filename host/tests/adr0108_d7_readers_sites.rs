@@ -23,7 +23,7 @@
 //!    evaluation path to wire, not several.
 //!
 //! The verified inventory (13 sites), by `git grep -n 'allows(' -- host/src`:
-//!   invoke.rs            x1  webhook delivery's entry gate: the real caller's `execute` check before the verb runs as anonymous
+//!   invoke.rs            x1  HTTP-verb route selection (webhook step 3): the real caller's `execute` check before the verb runs as anonymous
 //!   management.rs        x4  verb-replacement `write` gate (and its pre-validation 401 shortcut) x3; `deny()` (every management read/write gate) x1
 //!   process_exec.rs      x2  observability pre-check (real enforcement runs in the worker's wasm_exec.rs); the HTTP-verb header-selection gate (`HttpRun::new`)
 //!   registrations.rs     x1  `validate_target` (registrant's attenuated authority, create time)
