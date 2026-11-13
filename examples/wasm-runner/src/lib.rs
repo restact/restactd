@@ -13,6 +13,10 @@
 
 #[cfg(feature = "compiler")]
 mod compile;
+// One source for restactd's compiled-unit count, so the runner refuses what restactd refuses.
+#[cfg(feature = "compiler")]
+#[path = "../../../host/src/wasm_exec/component_count.rs"]
+mod component_count;
 mod codes;
 mod config;
 mod frame;

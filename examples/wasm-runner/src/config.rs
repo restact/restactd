@@ -139,6 +139,12 @@ mod tests {
         assert_eq!(l["max_wasm_stack"], MAX_WASM_STACK);
         assert_eq!(l["max_component_functions"], 50_000);
         assert_eq!(l["max_component_instances"], 2048);
+        #[cfg(feature = "compiler")]
+        {
+            use crate::component_count::{DEFAULT_MAX_COMPONENT_FUNCTIONS, MAX_COMPONENT_INSTANCES};
+            assert_eq!(l["max_component_functions"], DEFAULT_MAX_COMPONENT_FUNCTIONS);
+            assert_eq!(l["max_component_instances"], MAX_COMPONENT_INSTANCES);
+        }
         let s = &l["store"];
         assert_eq!(s["table_elements"], limits::TABLE_ELEMENTS);
         assert_eq!(s["total_component_instances"], limits::TOTAL_COMPONENT_INSTANCES);

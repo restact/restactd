@@ -47,11 +47,13 @@ impl Direct {
         })
     }
 
-    /// restactd's deploy checks, in its order: size, compile, import allowlist.
+    /// restactd's deploy checks, in its order: size, count, compile, import allowlist.
     pub fn precheck(&self, wasm: &[u8]) -> Result<Component, Inv> {
         if wasm.len() > MAX_COMPONENT_BYTES {
             return Err(Inv::new("invalid-component", "component too large"));
         }
+        crate::component_count::check_component_count(wasm, crate::component_count::DEFAULT_MAX_COMPONENT_FUNCTIONS)
+            .map_err(|(_, e)| Inv::new("invalid-component", &e))?;
         let component = Component::new(&self.engine, wasm)
             .map_err(|e| Inv::new("invalid-component", &format!("{e:#}")))?;
         for (name, _) in component.component_type().imports(&self.engine) {

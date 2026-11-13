@@ -1,8 +1,9 @@
-//! `FRAME_VALIDATE`, in order: size, section walk, import allowlist (before any compile), compile,
-//! restactd's pool limits (`pool_parity.rs`), world check, then serialize and hash.
+//! `FRAME_VALIDATE`, in order: size, restactd's compiled-unit count and instance cap, section walk, import
+//! allowlist (before any compile), compile, restactd's pool limits (`pool_parity.rs`), world check, then serialize and hash.
 use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 
+use crate::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
 use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, INVALID_COMPONENT};
 use crate::config;
 use crate::frame::{self, MAX_COMPONENT_BYTES};
@@ -30,6 +31,8 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     if bytes.len() > MAX_COMPONENT_BYTES {
         return Err(err(INVALID_COMPONENT, format!("component is {} bytes; limit is {MAX_COMPONENT_BYTES}", bytes.len())));
     }
+    // The count runs before anything else reads the upload, as restactd's deploy does.
+    check_component_count(bytes, DEFAULT_MAX_COMPONENT_FUNCTIONS).map_err(|(_, e)| invalid(e))?;
     let walk = policy::walk(bytes)?;
     // restactd validates extern names (by compiling) before its allowlist quotes one. A name the
     // cleaner would change is validated first, so an invalid one is refused in restactd's words and

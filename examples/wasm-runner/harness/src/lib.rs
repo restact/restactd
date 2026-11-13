@@ -11,6 +11,9 @@
 
 pub mod artifact;
 pub mod bindings;
+// One source for restactd's compiled-unit count, shared with the runner.
+#[path = "../../../../host/src/wasm_exec/component_count.rs"]
+pub mod component_count;
 pub mod direct;
 pub mod doubles;
 pub mod engine;

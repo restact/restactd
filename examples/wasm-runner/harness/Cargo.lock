@@ -1262,6 +1262,7 @@ dependencies = [
  "rand",
  "serde_json",
  "sha2",
+ "wasmparser 0.261.0",
  "wasmtime",
  "wasmtime-wasi",
  "wat",

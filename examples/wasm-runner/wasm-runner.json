@@ -39,6 +39,8 @@
     "max_inner_memory": 536870912,
     "min_inner_memory": 65536,
     "max_component_bytes": 10485760,
+    "max_component_functions": 50000,
+    "max_component_instances": 2048,
     "max_wasm_stack": 1048576,
     "store": {
       "table_elements": 100000,
