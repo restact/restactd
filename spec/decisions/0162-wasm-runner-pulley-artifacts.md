@@ -15,7 +15,8 @@ restactd#1257; stackumi/restact-js#27, which runs uploaded components through th
 Chris Byrd's ruling of 2026-11-10 that this ships before the public release and that the `unsafe`
 deserialize gets a security review. **Amends:** none. It applies the order of ADR-0119 (verify, then
 deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
-without changing them.
+without changing them. **Amended** 2026-11-13, TODO(approver): D3, D12, D13 and the host contract's H6,
+H12 and H14, for the compiler build's declared maximum.
 
 ## Context
 
@@ -81,6 +82,23 @@ workerd's, can stop a runaway instance.
 - VALIDATE refuses restactd's compiled-unit count at its default (50,000) and the 2048 flattened-instance cap,
   after the size cap and before compiling, from the same source file as restactd, by the maintainers' ruling
   (Chris Byrd, 2026-11-11).
+- A compile that outgrows the compiler build's declared maximum (D12) is refused `invalid-component` with
+  restactd's text at its default ceiling (H14). The two ceilings agree only away from the ceiling, because
+  they bound different memory: restactd its compile child's data segment, the compiler its own linear
+  memory. Over the calibration's shape families, at peaks of 32 MiB and above, restactd's memory growth
+  divided by the compiler's peak is:
+  - about 1.0 on nested `br_table`s (0.999 to 1.02). restactd's fixed overhead is the larger, so it
+    refuses a little sooner, and just under the ceiling the runner accepts components restactd refuses.
+  - 1.3 to 1.7 on adapters (1.30 to 1.72) and on function-dense shapes (1.30 to 1.40). restactd refuses
+    first: from a compiler peak of about 600 to 790 MiB, by family, the runner accepts components restactd
+    refuses.
+  - below 1 on shapes refused for a per-module limit after the compile: hostile tables 0.70 to 0.81,
+    nested globals about 0.40, many memories 0.02 to 0.37. The compiler reaches its maximum first, so near
+    the ceiling the runner answers the memory refusal where restactd names the limit. Both refuse with
+    `invalid-component`.
+
+  restactd's figure is resident growth, which its data-segment limit does not count the same way, so the
+  width of each band near the ceiling is estimated, not measured.
 - The host makes the checks that depend on its own state from the returned import list: an `llm`
   import with no connector, llm purity, and the grants.
 - A vector of import names, shared by the runner's tests and a restactd unit test, fails when the
@@ -145,9 +163,11 @@ workerd's, can stop a runaway instance.
 - H5 MUST bind the runner's imports by the verb's recorded grants, run every forwarded call as the
   caller, and deny a withheld capability at its own boundary, as for an interpreted verb.
 - H6 MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its
-  own deadline or the platform's CPU limit), and with a component size cap taken from the published
-  calibration where it cannot. It SHOULD set inner fuel below its CPU deadline, using the published
-  calibration. Untrusted Wasm verbs belong on a host that can preempt.
+  own deadline or the platform's CPU limit). Where it cannot, it MUST also cap both instances' memory,
+  through the builds' declared maximums (1024 MiB for the compiler, 2112 MiB for the runner, D12) or a
+  lower platform limit, and SHOULD refuse components above a size cap, for time (H12). A size cap alone
+  does not bound VALIDATE's memory. The host SHOULD set inner fuel below its CPU deadline, using the
+  published calibration. Untrusted Wasm verbs belong on a host that can preempt.
 - H7 SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame
   as attested by the runner, and pass every other code through its own reserved-code gate.
 - H8 MUST derive grants from the VALIDATE import list after its own state checks.
@@ -157,9 +177,23 @@ workerd's, can stop a runaway instance.
   that is conditional on the component hash is idempotent, because compiles are deterministic.
 - H11 MUST build the header only from its configuration and the verb record.
 - H12 SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the
-  published compile peaks and its own memory budget.
+  published compile times and its own deadline. The size cap does not bound VALIDATE's memory (D12). A
+  host whose memory budget is below the compiler's declared maximum also sets the cap from the published
+  peaks, so that ordinary components are refused at the cap and not stopped by the platform's limit.
 - H13 SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves
   the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
+- H14 SHOULD capture the compiler instance's `wasi:cli/stderr` for each VALIDATE, keeping at least the
+  first 4 KiB and never failing a write. When the instance traps, it answers:
+  - `invalid-component` with restactd's text at its default ceiling, "compiling the component needs more
+    memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)", when the capture holds one of
+    the out-of-memory markers that `wasm-runner.json` lists;
+  - `internal` with "the host could not compile the component" for any other trap, and for every trap
+    when it captures nothing;
+  - `internal` for either, when it is recompiling a stored component (H10).
+
+  A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the
+  compiler's own code writes a marker, since VALIDATE never runs the component, and either answer
+  refuses it.
 
 **D9 — Version policy.** The wasm-runner's Wasmtime moves in lockstep with the host's. A static
 release test fails when they differ. A Wasmtime bump re-releases both files, which invalidates every
@@ -206,8 +240,13 @@ clocks must give identical bytes. Cross-host checks belong to consumers.
   runner's linear memory (was 576 MiB). The 4x peak applies at every header cap: at workerd's 32 MiB
   default, a verb restactd serves can need more than 128 MiB of the runner's linear memory before the
   JS heap is counted, which is over workerd's 128 MiB isolate limit.
-- The compiler build declares no maximum. Its peak grows with the component's size, so a host bounds
-  it with the size cap (H6, H12).
+- The compiler build declares a maximum linear memory of 1024 MiB (amended 2026-11-13, TODO(approver)).
+  That is restactd's default compile ceiling, so a compile restactd's default refuses for memory is
+  refused here near the same point (D3). Its peak does not follow the component's size: nested
+  `br_table`s that the count accepts reach 1,297 MiB at 75,216 bytes and 3,593 MiB at 133,834 bytes,
+  and without a maximum only the 4 GiB wasm32 address space or the platform's limit stops them.
+  A size cap does not bound it (H6, H12). A compile that reaches the maximum fails an allocation and the
+  instance traps, so the host classifies the trap (H14).
 - restact-js plans 32 MiB on workerd and 512 MiB on Node, with 32 MiB as the default (H13).
 
 **D13 — The published calibration.** H6 and H12 depend on numbers. `docs/reference/wasm-runner.md`
@@ -219,7 +258,8 @@ publishes them, re-measured whenever the pair's sha256s change:
 - inner fuel per second on native Wasmtime, Node 22 and workerd
 - a workerd RUN at 32 MiB inner memory with a 12 MiB input and a 1 MiB component
 
-The linear-memory peaks do not depend on the engine that runs the components. Peak isolate memory on
+The compiler's linear-memory peaks equal native Wasmtime's on workerd at all 66 points compared, and on
+Node 22 lie between 0.8 MiB below and 6.8 MiB above them, at 15 points. Peak isolate memory on
 Cloudflare's own platform can only be measured there; where it comes from elsewhere, the reference
 says so.
 
