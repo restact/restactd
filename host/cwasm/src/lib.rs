@@ -2,7 +2,7 @@
 //!
 //! An entry is `HEADER || TAG || LEN || CENSUS || ARTIFACT`, where `ARTIFACT` is a
 //! `Component::serialize` output, `CENSUS` is the host's cost census of it (`LEN` is its length, two bytes
-//! little endian) and `TAG` is HMAC-SHA256 under the cache key over the label, the engine fingerprint, the
+//! little endian) and `TAG` is HMAC-SHA256 under the cache key over `HEADER`, a versioned label, the engine fingerprint, the
 //! SHA-256 of the component bytes, `LEN`, the census and the artifact (ADR-0168). [`open`] checks the whole
 //! entry in memory, in constant time, lets the host admit the census, and only then hands those SAME artifact
 //! bytes to wasmtime's deserializer. The crate does no file

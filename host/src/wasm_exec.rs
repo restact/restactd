@@ -597,13 +597,7 @@ impl ExecCtx {
                             self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
                         }
                     }
-                    // An invoker gets the compile's top-level message only, not the cause chain a deploy shows its uploader.
-                    let detail = if f.reason == Some(crate::compile_child::Refusal::Engine) {
-                        f.detail.split(": ").next().unwrap_or_default().to_string()
-                    } else {
-                        f.detail
-                    };
-                    return Err(InvokeError::Trap(detail).into());
+                    return Err(InvokeError::Trap(f.detail).into());
                 }
             };
         let built = match self.linker.instantiate_pre(&component) {

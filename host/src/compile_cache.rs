@@ -1,7 +1,8 @@
 //! ADR-0119: the host-owned, HMAC-verified compile cache.
 //!
-//! wasmtime's own cache is never configured (D1). Every component compile goes through
-//! [`load_component_under`], the only place in the host crate that calls `Component::from_binary`.
+//! wasmtime's own cache is never configured (D1). Every component compile goes through [`compile`], the only place
+//! in the host crate that calls `Component::from_binary`, reached by [`load_component_under`] and
+//! [`load_component_deferred_under`].
 //! With a disk cache configured it first looks for a sealed entry at
 //! `<root>/v1/<fingerprint prefix>/<component sha256>.cwasm`, checks it in memory through
 //! `restact-cwasm` and loads those same bytes; an entry that fails any check is recompiled,
@@ -657,9 +658,11 @@ fn compile_censused(
     cache: Option<(&CompileCache, &[u8; 32])>,
     engine: &Engine,
     bytes: &[u8],
+    top_level_only: bool,
 ) -> Result<(Component, Census, Option<Vec<u8>>), CompileFailure> {
     policy.note_compile();
-    let component = compile(engine, bytes).map_err(|e| CompileFailure::in_process(&e))?;
+    // A deploy shows its uploader the whole cause chain; a lazy load's invoker gets the top-level message only.
+    let component = compile(engine, bytes).map_err(|e| if top_level_only { CompileFailure::in_process(&e.to_string()) } else { CompileFailure::in_process(&e) })?;
     match cache {
         None => {
             let artifact = component.serialize().map_err(|e| host_failure(&format!("could not serialize a component: {e}")))?;
@@ -696,7 +699,7 @@ pub(crate) fn load_component_under(
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     let Some(cache) = cache else {
         return match mode {
-            CompileMode::InProcess => compile_censused(policy, None, engine, bytes).map(|(c, n, _)| (c, n)),
+            CompileMode::InProcess => compile_censused(policy, None, engine, bytes, false).map(|(c, n, _)| (c, n)),
             CompileMode::Child(cfg) => child_compile(policy, cfg, None, &Fingerprint::of(engine), engine, &digest, bytes, cfg.drive_options(), None),
         };
     };
@@ -710,7 +713,7 @@ pub(crate) fn load_component_under(
     let cfg = match mode {
         CompileMode::Child(cfg) => cfg,
         CompileMode::InProcess => {
-            let (component, census, sealed) = compile_censused(policy, Some((cache, &digest)), engine, bytes)?;
+            let (component, census, sealed) = compile_censused(policy, Some((cache, &digest)), engine, bytes, false)?;
             if let Some(sealed) = sealed {
                 cache.store(&path, &hex, &sealed, &StoreCtx::deploy(seen));
             }
@@ -790,7 +793,7 @@ pub(crate) fn load_component_deferred_under(
     bytes: &[u8],
 ) -> Result<(Component, Census, Option<PendingEntry>), CompileFailure> {
     let Some(cache) = cache else {
-        let (component, census, _) = compile_censused(policy, None, engine, bytes)?;
+        let (component, census, _) = compile_censused(policy, None, engine, bytes, true)?;
         return Ok((component, census, None));
     };
     let digest: [u8; 32] = Sha256::digest(bytes).into();
@@ -800,7 +803,7 @@ pub(crate) fn load_component_deferred_under(
         Ok((c, census)) => return Ok((c, census, None)),
         Err(seen) => seen,
     };
-    let (component, census, sealed) = compile_censused(policy, Some((cache, &digest)), engine, bytes)?;
+    let (component, census, sealed) = compile_censused(policy, Some((cache, &digest)), engine, bytes, true)?;
     let pending = sealed.map(|sealed| PendingEntry { path, hex, sealed, seen });
     Ok((component, census, pending))
 }
