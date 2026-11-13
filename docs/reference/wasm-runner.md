@@ -175,7 +175,7 @@ Linear memory never shrinks, so an instance's peak is the sum of what was live a
 
 The runtime build declares a maximum linear memory of 2112 MiB. Inner memory doubles its capacity and copies on growth, so the last doubling holds the old and the new capacity, and every earlier one, at once. That is under four times the header's cap: 2048 MiB at the 512 MiB maximum, and in the worst case, growth by `memory.size + 1` from one page, 2,046.9 MiB, plus the runner's own 64 MiB. The factor of four applies at every cap. At a 32 MiB cap, a verb that restactd serves can need more than 128 MiB of the runner's linear memory before a JavaScript heap is counted.
 
-A JavaScript host cannot cap an instance's memory from outside, so the declared maximum and the platform's own limit are what bound an escaped verb. The compiler build declares no maximum. For ordinary code its peak grows with the component's size; deeply nested blocks grow with the square of their depth, so a size cap bounds them only that loosely, and some shapes the compiler refuses only after compiling cost far more than their size, so no size cap bounds them (see [Calibration](#calibration)).
+A JavaScript host cannot cap an instance's memory from outside, so the declared maximum and the platform's own limit are what bound an escaped verb. The compiler build declares no maximum. For ordinary code its peak grows with the component's size; deeply nested blocks grow with the square of their depth, so a size cap holds them only on the sizes measured, and a component of a few kilobytes that declares many tables costs gigabytes, so no practical size cap bounds it (see [Calibration](#calibration)).
 
 The default for a verb that requests no memory is 32 MiB (H13). The ceiling a host allows is its choice, up to 512 MiB.
 
@@ -255,11 +255,32 @@ c = 1.5 ms
 d = 0.0023 ms per byte       (fits.time_ms.d_bound_ms_per_byte; 0.0019 over the code-heavy points alone), 0.10 ms per plain function, 0.20 ms per escaped function
 ```
 
-For ordinary code `b` already includes the functions that come with the bytes, so use one of `b` and `f` for a component, not both. `b` and `d` are the largest of (value minus `a` or `c`) divided by bytes over the ten ordinary-code points above, so the line lies at or above each of them: `js_runner` sets both. It is an upper bound over those points only. At 10 MiB the line gives about 359 MiB against the measured 159 MiB, and it does not bound the function-dense or nesting shapes. For a component like the code-heavy ones alone, 23.2 bytes per byte is the bound.
+For ordinary code `b` already includes the functions that come with the bytes, so use one of `b` and `f` for a component, not both. `b` and `d` are the largest of (value minus `a` or `c`) divided by bytes over the ten ordinary-code points above, so the line lies at or above each of them: `js_runner` sets both. It bounds those ten points, the code-heavy ones and the two runners, and nothing else: at 10 MiB it gives about 359 MiB against the measured 159 MiB. Every other measured shape that the compiler accepts goes past it. The worst rate of each family, as (peak minus `a`) divided by bytes (`items.adversarial_shapes`, `items.pool_parity_shapes`, `items.per_function`):
 
-### Shapes where size does not bound the compile peak
+| Shape | Bytes per byte | At |
+|---|---:|---|
+| `tables_hostile` | 782,450 | 2,337 bytes, 1,746 MiB |
+| `nested_br_table_one` | 28,136 | depth 25,000, 133,834 bytes, 3,593 MiB |
+| `nested_br_table` | 15,736 | 64 KiB, 985 MiB |
+| data segments | 3,904 | 30,000 segments, 180,331 bytes, 673 MiB |
+| `memories_one_module` | 2,913 | 64 KiB, 182 MiB |
+| `table_filled` | 1,628 | 2 MiB, 3,257 MiB |
+| escaped functions | 1,568 | 98,519 bytes, 149 MiB |
+| empty functions | 1,159 | 65,869 bytes, 74.5 MiB |
+| `instance_tree` | 807 | depth 10, 975 bytes, 2.4 MiB |
+| `adapters_opaque_alias` | 718 | 64 KiB, 46 MiB |
+| `live_values` | 480 | 8 KiB, 5.4 MiB |
+| `adapters_latin1_wide` | 314 | 64 KiB, 21 MiB |
+| `memories_many_modules` | 149 | 256 KiB, 39 MiB |
+| `adapters_utf16_to_utf8` | 132 | 64 KiB, 9.9 MiB |
+| `many_locals` | 111 | 64 KiB, 8.6 MiB |
+| `import_list`, `nested_globals`, `nested`, `globals` | 43 to 52 | |
 
-Some components cost far more than their size. The peak of a function with deeply nested blocks grows with the square of the nesting depth, about 6 bytes times depth squared, read from the points below, so a size cap bounds it, quadratically. `nested_br_table_one` is one function whose blocks nest to a given depth around a `br_table` (`items.adversarial_shapes`):
+A host that sets a size cap for untrusted uploads takes it from the pairs below, not from this line.
+
+### Shapes where size bounds the compile peak poorly
+
+Some components cost far more than their size. The peak of a function with deeply nested blocks grows with the square of the nesting depth, about 6 bytes times depth squared, read from the points below, so a size cap holds it only on the sizes measured, and none is established beyond them. `nested_br_table_one` is one function whose blocks nest to a given depth around a `br_table` (`items.adversarial_shapes`):
 
 | Depth | Bytes | Peak | Native time |
 |---:|---:|---:|---:|
@@ -272,9 +293,9 @@ Some components cost far more than their size. The peak of a function with deepl
 
 Across a few functions the same shape peaks near 2.3 GiB and stays there as the component grows: `nested_br_table` at 256 KiB (5 functions) to 2 MiB (23 functions) peaks between 2,339 and 2,343 MiB. A 64 KiB one peaks at 985 MiB.
 
-The compiler accepts all of these: it produces an artifact, and the compiled-unit count (50,000) does not refuse them. Other shapes that the count accepts cost more than their size too, and no size cap bounds these, because they are refused only after compiling: a 2,337-byte component declaring 100 tables peaks at 1,746 MiB, and one declaring 100 memories in one module at 1,420 MiB at 512 KiB (`vs_1024_mib`). The largest count-accepted peak measured is a 2 MiB `table_filled`, 3,256.8 MiB; it trapped on its next growth at the 4 GiB limit of a wasm32 memory, so that figure is a lower bound. That 4 GiB limit is the one bound a host that can neither preempt nor cap memory has. On workerd the 25,000-deep point completed with no limit applied: local workerd has no isolate limit, so only a platform-side limit bounds it there (`workerd.isolate_memory`).
+The compiler accepts all of these: it produces an artifact, and the compiled-unit count (50,000) does not refuse them. Other shapes that the count accepts cost more than their size too, and VALIDATE refuses them only after compiling. A 2,337-byte component declaring 100 tables peaks at 1,746 MiB, because each table costs about 17 MiB for a few bytes of declaration: no practical size cap bounds it. One declaring 100 memories in one module grows linearly, at about 2,900 bytes per byte (182, 715 and 1,420 MiB at 64, 256 and 512 KiB), so a cap computed from that rate does bound it (`vs_1024_mib`). The largest need measured is a 2 MiB `table_filled`: it reached 3,256.8 MiB and was refused its next growth at the 4 GiB limit of a wasm32 memory. That 4 GiB limit is the one bound a host that can neither preempt nor cap memory has. On workerd the 25,000-deep point completed with no limit applied: local workerd has no isolate limit, so only a platform-side limit bounds it there (`workerd.isolate_memory`).
 
-A native compile on the same Wasmtime with restactd's engine configuration (a harness child process, not the compile-child binary) spends the same memory on these shapes: its resident-set growth is within 2% of the figures above at every nesting point that has one, 1.96% at most (`items.adversarial_shapes`, each point's `native.rss_growth_bytes`). Its compile memory ceiling, `RESTACT_COMPILE_MAX_MEMORY_MB` (1024 by default, see [Configuration](../configuration.md)), refuses a compile that needs more. Ten measured points peak above 1024 MiB, seven of which the compiler accepts (`vs_1024_mib.compiled_peaks_above_limit`): `nested_br_table` at 256 KiB to 2 MiB, and `nested_br_table_one` at depths 15,000, 20,000 and 25,000.
+A native compile on the same Wasmtime with restactd's engine configuration (a harness child process, not the compile-child binary) spends the same memory on these shapes: its resident-set growth is within 2% of the figures above at every nesting point that has one, 1.96% at most (`items.adversarial_shapes`, each point's `native.rss_growth_bytes`). restactd's compile memory ceiling, `RESTACT_COMPILE_MAX_MEMORY_MB` (1024 by default, see [Configuration](../configuration.md)), refuses a compile that needs more. Ten measured points peak above 1024 MiB, seven of which the compiler accepts (`vs_1024_mib.compiled_peaks_above_limit`): `nested_br_table` at 256 KiB to 2 MiB, and `nested_br_table_one` at depths 15,000, 20,000 and 25,000.
 
 ### The cost of a RUN
 
@@ -317,7 +338,7 @@ A `(size cap, function cap)` pair for a memory budget is the largest component s
 | Node 1024 MiB | 64 KiB | 985 MiB | none binds |
 | Node 2048 MiB | 64 KiB | 985 MiB | none binds |
 
-The worst peak behind each pair is the nesting shape, at the size cap. The 13 MiB baseline is the restact-js runner's and leaves out the compiler's own compiled code in the isolate. The pairs do not hold for the shapes refused after compiling, the tables and memories above: over every shape the compiled-unit count accepts, including those refused after compiling, no size cap fits 109, 512 or 1024 MiB (`budget_pairs.count_accepted_points`), and at 2048 MiB the cap is 64 KiB with a worst peak of 1,746 MiB. A host that can neither preempt nor cap memory is therefore not protected by a size cap alone.
+The worst peak behind each pair is the nesting shape, at the size cap. The 13 MiB baseline is the restact-js runner's and leaves out the compiler's own compiled code in the isolate. The pairs are computed over the points VALIDATE accepts, so they leave out the shapes it refuses after compiling, the tables and memories above: over every shape the compiled-unit count accepts, including those refused after compiling, no size cap fits 109, 512 or 1024 MiB (`budget_pairs.count_accepted_points`), and at 2048 MiB the cap is 64 KiB with a worst peak of 1,746 MiB. A host that can neither preempt nor cap memory is therefore not protected by a size cap alone.
 
 ## Determinism
 
