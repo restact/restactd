@@ -241,6 +241,8 @@ deadline) and `server/serve.rs` (the hold before the bootstrap, the boot pass af
 entry is stored must go through `store`, keep the reservation before the file, and keep nothing from `seal`, `open` or a
 census closure under the bound lock.
 
+Amended 2026-11-13 (#1386): with a compile child installed, a lazy miss compiles outside the guard, single-flight per sha, through the compile child (ADR-0164); it inserts under the guard and then stores. `load_component_deferred` serves an executor that compiles in-process.
+
 ## Amendments to ADR-0119
 
 | ADR-0119 | Change |
