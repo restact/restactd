@@ -661,13 +661,13 @@ async fn t1b_u16_the_debit_never_runs_on_a_runtime_worker() {
         debited: Arc<AtomicBool>,
     }
     impl QuotaStore for Blocking {
-        fn usage(&self, _: &str) -> (u64, u64) {
+        fn usage(&self, _: &str, _: Option<u64>) -> (u64, u64) {
             (0, 0)
         }
-        fn usage_many(&self, _: &[String]) -> std::collections::HashMap<String, (u64, u64)> {
+        fn usage_many(&self, _: &[String], _: Option<u64>) -> std::collections::HashMap<String, (u64, u64)> {
             Default::default()
         }
-        fn debit(&self, _: &str, _: u64) {
+        fn debit(&self, _: &str, _: u64, _: Option<u64>) {
             let end = Instant::now() + Duration::from_secs(10);
             while !self.signal.load(Ordering::SeqCst) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
