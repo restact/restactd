@@ -275,7 +275,7 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 
 | Reason | Status | Cause and fix |
 |---|---|---|
-| `too-large` | `413` | The body is over `RESTACT_WEBHOOK_MAX_BODY_BYTES`. |
+| `too-large` | `413` | The body is over [`RESTACT_WEBHOOK_MAX_BODY_BYTES`](../configuration.md#quotas--rate-limiting). |
 | `wrong-route` | `403` | The request reached the verb by inheritance and not at its own route. Point the sender at the route's own URL. |
 | `missing-header` | `403` | A header field the scheme signs with is absent. A proxy that strips it, or Svix without its `webhook-` white label, are the usual causes. |
 | `malformed-header` | `403` | The field does not have the scheme's shape. Check the scheme name in `verify` against the sender. |

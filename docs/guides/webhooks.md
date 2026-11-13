@@ -7,7 +7,7 @@ The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fi
 ## Prerequisites
 
 - A restactd with the JavaScript tier, authentication, a secrets mount and a durable store (a filesystem data directory or PostgreSQL). Start from [Outbound calls and secrets](egress.md#3-start-the-host) for the mount and from [Add authentication](authentication.md) for tokens. Discovery lists `verb-http-handler`, `secrets-management` and `webhook-verification` in `service.features`.
-- Webhook verification is on by default, and it needs HTTP verbs (`RESTACT_VERB_HTTP_HANDLERS`) and the secrets mount. `RESTACT_WEBHOOK_VERIFICATION=off` turns it off. Without a mount the host logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered` and starts without it, and a host with an in-memory store refuses to start with it on. `service.httpVerbs.webhookSchemes` in discovery lists the schemes the host implements.
+- A host with HTTP verbs on (`RESTACT_VERB_HTTP_HANDLERS`), the secrets mount open and a durable store. Webhook verification is on once those are met; `RESTACT_WEBHOOK_VERIFICATION=off` turns it off. Without a mount the host logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered` and starts without it, and a host with an in-memory store refuses to start with it on. Discovery then lists `webhook-verification`, and `service.httpVerbs.webhookSchemes` names the schemes.
 - `curl` and `openssl`. The examples use `http://localhost:8080` and a token for `alice` in `$TOKEN`.
 
 The examples store secrets under `ws/1/secrets/`, which is the mount pattern `ws/{ws}/secrets/{name}` from the egress guide. Use your own mount.
