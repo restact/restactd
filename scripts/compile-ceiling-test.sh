@@ -727,11 +727,15 @@ iso_compile_rows() {
     ok "the hook fired: the worker's first use compiles in a compile child, parked in its hand-off"
     worker_grandchild && ok "the compile child is a child of a worker, not of the host" || bad "no compile child under any worker while the hook held the hand-off"
     [ "$(children)" -ge 1 ] && ok "the host's own children are its workers (no compile child beside them)" || bad "no worker process while the invocation waits"
-    local inst; inst=$(ls "$CACHE/slots" 2>/dev/null | head -1)
-    [ -n "$inst" ] && [ -f "$CACHE/slots/$inst/alive" ] && ok "the host made its instance directory under the cache root's slots/" || bad "no $CACHE/slots/<instance>/alive"
-    [ -d "$CACHE/refused/$inst" ] && ok "and its marker directory under refused/" || bad "no $CACHE/refused/$inst"
+    # The restart reuses the cache root, so the first boot's instance is still there: exited, but under the
+    # sweep's 60 s age, so kept. Pick the instance whose alive lock the live host holds.
+    local inst="" d
+    for d in "$CACHE"/slots/*/; do
+      d=${d%/}; [ -f "$d/alive" ] && ! flock -n "$d/alive" true 2>/dev/null && { inst=${d##*/}; break; }
+    done
+    [ -n "$inst" ] && ok "the host made its instance directory under the cache root's slots/ and holds its alive lock" || bad "no $CACHE/slots/<instance>/alive is locked by the live host"
+    [ -n "$inst" ] && [ -d "$CACHE/refused/$inst" ] && ok "and its marker directory under refused/" || bad "no $CACHE/refused/<instance> for the live host"
     slot_locked && ok "a compile slot file is locked while the child compiles" || bad "no slot file under $CACHE/slots is locked while a worker's compile child runs"
-    ! flock -n "$CACHE/slots/$inst/alive" true 2>/dev/null && ok "the host holds its alive lock" || bad "the alive file is not locked"
   else
     bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired under isolation: the worker compiled the stored component in its own process"
   fi
