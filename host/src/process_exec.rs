@@ -86,6 +86,26 @@ pub struct WireRequest {
     /// The parent's event epoch, which the worker's `pending` replay-floor marks carry (ADR-0158 D11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_epoch: Option<String>,
+    /// ADR-0164 D5: the parent's resolved compile limits and pool, so a worker's cache-miss compile runs under
+    /// them and never under its own environment. Absent when the parent compiles in process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile: Option<WireCompile>,
+}
+
+/// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WireCompile {
+    pub memory_mb: u64,
+    pub cpu_seconds: u32,
+    pub artifact_cap: u64,
+    /// The pool's slot count.
+    pub slots: usize,
+    /// The parent's instance id (128 random bits, lowercase hex): the worker's slot and marker directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Unix-epoch milliseconds at which the request that caused this run ends, so a lazy compile stops by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_deadline_unix_ms: Option<u64>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -213,6 +233,12 @@ fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     now.saturating_add(timeout_ms - wasm_deadline_margin_ms(timeout_ms))
+}
+
+/// The unix-epoch milliseconds at which the monotonic `at` falls.
+fn unix_ms_of(at: std::time::Instant) -> u64 {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    now_ms.saturating_add(at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64)
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -445,6 +471,12 @@ impl ProcessExecutor {
             .env_remove("RESTACT_COMPILE_CACHE_DIR")
             .env_remove("RESTACT_COMPILE_CACHE_KEY_FILE")
             .env_remove("RESTACT_COMPILE_CACHE_MAX_BYTES")
+            // ADR-0164 D5: the compile limits travel in the hand-off too, so an environment the parent did not
+            // scrub cannot loosen a worker's compile.
+            .env_remove("RESTACT_COMPILE_MAX_MEMORY_MB")
+            .env_remove("RESTACT_COMPILE_CPU_SECONDS")
+            .env_remove("RESTACT_COMPILE_CONCURRENCY")
+            .env_remove("RESTACT_COMPILE_ALLOW_UNENFORCED")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -522,6 +554,14 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
+            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots)| WireCompile {
+                memory_mb,
+                cpu_seconds,
+                artifact_cap,
+                slots,
+                instance: None,
+                request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
+            }),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -1598,6 +1638,7 @@ mod tests {
             advertised_features: None,
             blob_scope: String::new(),
             replay_epoch: None,
+            compile: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();

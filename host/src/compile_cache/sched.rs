@@ -123,6 +123,10 @@ impl Scheduler {
         Some(lease)
     }
 
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+
     #[cfg(test)]
     pub fn running(&self) -> usize {
         self.state.lock_safe().running

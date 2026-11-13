@@ -742,6 +742,11 @@ pub(crate) fn with_request_deadline<R>(deadline: Option<std::time::Instant>, f: 
     f()
 }
 
+/// When the request on this thread ends, if the timeout layer set one.
+pub(crate) fn request_deadline() -> Option<std::time::Instant> {
+    REQUEST_DEADLINE.with(std::cell::Cell::get)
+}
+
 /// The earlier of the request's deadline and the running tree's, if either is known. A composed call's
 /// compile ends at the root's; a hook or schedule firing has only its tree's.
 fn lazy_deadline() -> Option<std::time::Instant> {
@@ -5454,6 +5459,14 @@ impl WasmtimeExecutor {
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
+    /// The limits and pool an isolation parent hands its workers: memory MiB, CPU seconds, artifact cap and slots.
+    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize)> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
+        let slots = self.ctx.compile_sched.as_ref()?.slots();
+        let (mem, cpu, cap) = cfg.limits();
+        Some((mem, cpu, cap, slots))
+    }
+
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
     pub(crate) fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
