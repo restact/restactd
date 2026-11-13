@@ -238,7 +238,7 @@ fn k1_the_parent_writes_the_detail_from_its_own_ceiling_whatever_the_frame_says(
     let tmp = tempfile::tempdir().unwrap();
     let mode = CompileMode::Child(ChildConfig::new(charge_frame_exe(tmp.path(), "the childs own words")));
     let engine = WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap().compile(&padded_verb(0)).unwrap().engine().clone();
-    let f = crate::compile_cache::load_component_with(&mode, None, &engine, &padded_verb(0)).err().expect("a refused frame refuses the compile");
+    let f = crate::compile_cache::load_component_with(&mode, None, &engine, &padded_verb(0)).expect_err("a refused frame refuses the compile");
     assert_eq!(f.class, Class::Refused, "{f:?}");
     assert_eq!(f.detail, d8_detail(), "the parent's sentence, not the frame's message");
     assert!(!f.detail.contains("childs"), "{f:?}");
@@ -300,7 +300,7 @@ fn c4_an_artifact_of_exactly_the_cap_is_compiled_stored_and_opened_and_one_byte_
 
     let tmp2 = tempfile::tempdir().unwrap();
     let over = crate::compile_cache::load_component_with(&mode(len - 1), None, &engine, &wasm);
-    let f = over.err().expect("one byte past the cap is refused");
+    let f = over.expect_err("one byte past the cap is refused");
     assert_eq!((f.class, f.detail.contains("larger than this host allows")), (Class::Refused, true), "{f:?}");
     assert!(cwasm_files(&tmp2.path().join("cc")).is_empty());
 }

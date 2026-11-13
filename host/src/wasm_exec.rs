@@ -215,6 +215,8 @@ pub(crate) struct ExecCtx {
     compile_sched: Option<Arc<crate::compile_cache::sched::Scheduler>>,
     /// Bytes the host refused to compile, answered again without a child.
     compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
+    /// The charge ceiling every compile and cache open is held to (ADR-0168).
+    census: component_charge::CensusPolicy,
     /// Boot's compiles may use the child's compile threads; a request's never do.
     compile_parallel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -579,9 +581,24 @@ impl ExecCtx {
             self.note_cache_use(sha);
             return Ok(p);
         }
+        // A component refused for its charge is remembered, so a repeat call neither reads nor compiles it again.
+        let refused = digest_of_hex(sha).map(|d| self.census_tuple(&d));
+        if let Some(detail) = refused.and_then(|t| self.compile_negative.lock_safe().get(t, std::time::Instant::now())) {
+            return Err(InvokeError::Trap(detail).into());
+        }
         let bytes = self.load_blob(sha)?;
-        let (component, pending) = crate::compile_cache::load_component_deferred(self.compile_cache.as_deref(), &self.engine, &bytes)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let (component, _census, pending) =
+            match crate::compile_cache::load_component_deferred_under(&self.census, self.compile_cache.as_deref(), &self.engine, &bytes) {
+                Ok(loaded) => loaded,
+                Err(f) => {
+                    if f.reason == Some(crate::compile_child::Refusal::Charge) {
+                        if let Some(t) = refused {
+                            self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
+                        }
+                    }
+                    return Err(InvokeError::Trap(f.detail).into());
+                }
+            };
         let built = match self.linker.instantiate_pre(&component) {
             Ok(ip) => PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
                 .map(Arc::new)
@@ -600,6 +617,17 @@ impl ExecCtx {
         built
     }
 
+    /// The negative-cache key of a lazy load of the component `digest` under this ceiling and engine.
+    fn census_tuple(&self, digest: &[u8; 32]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"lazy-load");
+        h.update(digest);
+        h.update(self.census.ceiling.to_le_bytes());
+        h.update(restact_cwasm::Fingerprint::of(&self.engine).as_bytes());
+        h.finalize().into()
+    }
+
     /// Keep a script runner's disk entry whatever the bound evicts (ADR-0172 D5).
     fn pin_runner(&self, sha: &str) {
         if let Some(disk) = self.compile_cache.as_deref() {
@@ -616,7 +644,9 @@ impl ExecCtx {
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
     /// The only way a component is compiled (D1).
     fn load_component(&self, bytes: &[u8]) -> anyhow::Result<Component> {
-        crate::compile_cache::load_component(self.compile_cache.as_deref(), &self.engine, bytes)
+        crate::compile_cache::load_component_under(&self.census, &crate::compile_child::CompileMode::InProcess, self.compile_cache.as_deref(), &self.engine, bytes)
+            .map(|(component, _census)| component)
+            .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// The registered runtime for a source media type (ADR-0024), if any.
@@ -5306,6 +5336,24 @@ impl WasmtimeExecutor {
         self.ctx.max_component_functions = n;
     }
 
+    /// The ceiling this executor compiles and opens under.
+    #[cfg(test)]
+    pub(crate) fn set_charge_ceiling(&mut self, ceiling: u64) {
+        self.ctx.census.ceiling = ceiling;
+    }
+
+    /// Make the census decode fail in this executor's in-process compiles.
+    #[cfg(test)]
+    pub(crate) fn set_census_decode_fault(&mut self, on: bool) {
+        self.ctx.census.decode_fault = on;
+    }
+
+    /// Loads that began a compile, in this process or a child.
+    #[cfg(test)]
+    pub(crate) fn compiles_started(&self) -> u64 {
+        self.ctx.census.compiles.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
     pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
         self.ctx.compile_mode = mode;
@@ -5325,6 +5373,7 @@ impl WasmtimeExecutor {
             self.ctx.compile_cache.clone(),
             sched,
             self.ctx.compile_negative.clone(),
+            self.ctx.census.clone(),
         );
         #[cfg(test)]
         let c = c.with_seams(Some(self.ctx.seams.clone()));

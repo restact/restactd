@@ -255,7 +255,7 @@ fn engine() -> Engine {
 
 fn artifact_of(wat: &str) -> Vec<u8> {
     let wasm = wat::parse_str(wat).unwrap_or_else(|e| panic!("fixture is valid WAT: {e}"));
-    let component = crate::compile_cache::load_component(None, &engine(), &wasm).expect("compile");
+    let (component, _) = crate::compile_cache::load_component(None, &engine(), &wasm).expect("compile");
     component.serialize().expect("serialize")
 }
 
@@ -522,7 +522,7 @@ fn a_component_importing_a_core_module_is_counted_but_can_never_be_kept() {
     let c = census_of(&artifact).expect("the census counts the Import arguments");
     assert!(c.instantiation_args >= 1, "{c:?}");
     let engine = engine();
-    let component = crate::compile_cache::load_component(None, &engine, &wat::parse_str(wat).expect("wat")).expect("compile");
+    let (component, _) = crate::compile_cache::load_component(None, &engine, &wat::parse_str(wat).expect("wat")).expect("compile");
     let linker: Linker<()> = Linker::new(&engine);
     let kept: Result<_, _> = linker.instantiate_pre(&component);
     assert!(kept.is_err(), "an empty linker cannot satisfy an imported core module");

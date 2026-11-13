@@ -228,6 +228,7 @@ impl WasmtimeExecutor {
             compile_cache,
             compile_sched: None,
             compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
+            census: Default::default(),
             compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             seams: Arc::new(crate::compile_cache::TestSeams::default()),
@@ -818,9 +819,14 @@ impl WasmtimeExecutor {
         Ok(())
     }
 
-    /// Compile (and validate) component bytes — the AOT step run once at upload.
+    /// Compile component bytes without the charge ceiling, for tests and probes that measure what the ceiling
+    /// would refuse. The upload path is [`Self::compile_code`], which holds the compile to it.
+    #[cfg(test)]
     pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
-        self.ctx.load_component(bytes)
+        let unbounded = crate::wasm_exec::component_charge::CensusPolicy { ceiling: u64::MAX, ..self.ctx.census.clone() };
+        crate::compile_cache::load_component_under(&unbounded, &crate::compile_child::CompileMode::InProcess, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+            .map(|(component, _census)| component)
+            .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
     /// This executor's compile-cache counters (ADR-0119); all zero with the disk cache off.
@@ -896,7 +902,7 @@ impl WasmtimeExecutor {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
                 count_functions_within(bytes, self.ctx.max_component_functions)
                     .map_err(|e| DeployError::invalid_component("", &e))?;
-                self.compile(bytes).map_err(|e| DeployError::invalid_component("", &e))?
+                self.ctx.load_component(bytes).map_err(|e| DeployError::invalid_component("", &e))?
             }
             // The child counts and compiles, so this process parses none of the upload.
             mode @ crate::compile_child::CompileMode::Child(_) => {
@@ -905,7 +911,8 @@ impl WasmtimeExecutor {
                     .with_parallel(
                         self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
                     );
-                crate::compile_cache::load_component_with(&mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+                crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
+                    .map(|(component, _census)| component)
                     .map_err(deploy_error_of)?
             }
         };

@@ -721,6 +721,71 @@ pub(crate) fn exceeds_ceiling(image_len: u64, census: &Census) -> bool {
     charge(image_len, census) > CEILING
 }
 
+/// The fixed `invalid-component` detail for a component charged above `ceiling`; the parent writes it from its own
+/// ceiling, whatever a compile child said (ADR-0168 D8).
+pub(crate) fn ceiling_detail(ceiling: u64) -> String {
+    format!("the compiled component needs more memory to keep loaded than this host allows ({ceiling} bytes)")
+}
+
+/// What a compile or an open of a cached entry holds a component to. One policy serves the in-process compile, the
+/// compile child and the cache open, so a census is decoded and charged by the same two functions everywhere.
+#[derive(Clone)]
+pub(crate) struct CensusPolicy {
+    pub ceiling: u64,
+    /// Test hook, in-process compiles only: the census decode fails.
+    #[cfg(test)]
+    pub decode_fault: bool,
+    /// Test counter: loads that began a compile, in this process or a child.
+    #[cfg(test)]
+    pub compiles: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for CensusPolicy {
+    fn default() -> Self {
+        CensusPolicy {
+            ceiling: CEILING,
+            #[cfg(test)]
+            decode_fault: false,
+            #[cfg(test)]
+            compiles: Default::default(),
+        }
+    }
+}
+
+impl CensusPolicy {
+    /// The census of a freshly serialized `artifact`, refused when it cannot be read or when its charge, with the
+    /// artifact's length as the image, is over the ceiling. The compile's side of [`Self::admit`].
+    pub(crate) fn check_artifact(&self, artifact: &[u8]) -> Result<Census, String> {
+        #[cfg(test)]
+        if self.decode_fault {
+            return Err("census decode fault injected".to_string());
+        }
+        let census = census_of(artifact)?;
+        self.within(artifact.len() as u64, census)
+    }
+
+    /// The census sealed beside an artifact of `artifact_len` bytes, decoded strictly and charged as
+    /// [`Self::check_artifact`] does. The open's side: only the sealed census is read, never the artifact's metadata.
+    pub(crate) fn admit(&self, sealed: &[u8], artifact_len: usize) -> Result<Census, String> {
+        let census = Census::decode(sealed)?;
+        self.within(artifact_len as u64, census)
+    }
+
+    fn within(&self, image_len: u64, census: Census) -> Result<Census, String> {
+        let charged = charge(image_len, &census);
+        if charged > self.ceiling {
+            return Err(format!("charged {charged} bytes, over the ceiling of {}", self.ceiling));
+        }
+        Ok(census)
+    }
+
+    /// Count a compile that is about to begin.
+    pub(crate) fn note_compile(&self) {
+        #[cfg(test)]
+        self.compiles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The smallest accepted bound: the ceiling.
 pub(crate) fn floor() -> u64 {
     CEILING

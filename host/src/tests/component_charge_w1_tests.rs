@@ -504,7 +504,7 @@ fn w1_child_cell() {
     // reuse pages freed before the baseline.
     let entry = std::fs::read(&sealed_path).expect("read sealed artifact");
     let before = rss_fields_bytes();
-    let component: Component = open(&engine, &key, &fp, &digest, &entry).expect("open");
+    let (component, _): (Component, _) = open(&engine, &key, &fp, &digest, &entry, |_, _| Ok::<_, String>(())).expect("open");
     let pre = linker.instantiate_pre(&component).expect("instantiate_pre with an empty linker");
     component.initialize_copy_on_write_image().expect("memory images");
     let code = {
@@ -537,7 +537,7 @@ fn parse_figure(out: &str, tag: &str, field: &str) -> Option<u64> {
 /// Returns the measured heap and the census's component type bytes.
 pub(crate) fn run_cell(s: &Shape, dir: &Path) -> Option<(u64, u64)> {
     let engine = engine();
-    let component = crate::compile_cache::load_component(None, &engine, &s.wasm)
+    let (component, _) = crate::compile_cache::load_component(None, &engine, &s.wasm)
         .unwrap_or_else(|e| panic!("cell {}: compile failed: {e:#}", s.name));
     let image_len = {
         let r = component.image_range();
@@ -556,7 +556,7 @@ pub(crate) fn run_cell(s: &Shape, dir: &Path) -> Option<(u64, u64)> {
     }
     let digest: [u8; 32] = Sha256::digest(&s.wasm).into();
     let key = CacheKey::from_bytes(&KEY).expect("key");
-    let sealed = seal(&key, &Fingerprint::of(&engine), &digest, &component).expect("seal");
+    let sealed = seal(&key, &Fingerprint::of(&engine), &digest, &component, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).expect("seal");
     drop(component);
     let file: PathBuf = dir.join("cell.cwasm");
     std::fs::write(&file, sealed).expect("write sealed artifact");

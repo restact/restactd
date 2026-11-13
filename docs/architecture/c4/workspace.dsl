@@ -226,6 +226,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_compile_cache_compile_child = restactd.host.compile_cache -> restactd.host.compile_child "uses"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
+        r_compile_cache_wasm_exec = restactd.host.compile_cache -> restactd.host.wasm_exec "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
         r_coordinator_sync = restactd.host.coordinator -> restactd.host.sync "uses" "" "Minor"
         r_coordinator_wasm_exec = restactd.host.coordinator -> restactd.host.wasm_exec "uses" "" "Minor"
@@ -582,6 +583,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.store
             include restactd.host.unread_body
             include restactd.host.wasm_exec
+            exclude r_compile_cache_wasm_exec
             exclude r_lib_app_state
             exclude r_lib_store
             exclude r_lib_wasm_exec
@@ -700,6 +702,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
+            exclude r_compile_cache_wasm_exec
             exclude r_wasm_exec_management
             autoLayout tb
         }

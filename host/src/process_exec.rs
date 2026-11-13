@@ -1998,7 +1998,7 @@ mod tests {
             use sha2::{Digest, Sha256};
             Sha256::digest(&demo).into()
         };
-        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp).unwrap();
+        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
         std::fs::write(&path, &planted).unwrap();
         let out = pe
             .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())

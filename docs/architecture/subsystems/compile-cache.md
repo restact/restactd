@@ -20,8 +20,12 @@ sources:
 (`Component::from_binary`, ADR-0119). Around it are two layers.
 
 **The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
-only after the tag verifies; it holds the workspace's one `unsafe` call. The tag covers the label, an engine
-fingerprint, the SHA-256 of the component bytes and the artifact. The fingerprint is Wasmtime's compatibility
+only after the tag verifies; it holds the workspace's one `unsafe` call. An entry is `RACWCC2\n`, the tag, a
+two-byte census length, the census (at most 1,024 bytes) and the artifact. The tag covers the label, an engine
+fingerprint, the SHA-256 of the component bytes, the length, the census and the artifact. `seal` hands its own
+serialization to a census closure and refuses the entry when the closure refuses; `open` runs an admit closure on the
+verified census before it deserializes anything. An entry in the old format has another header and is rejected, so it
+recompiles. The fingerprint is Wasmtime's compatibility
 hash plus the dense-image guarantee, which changes the artifact but sits outside that hash. `reseal` re-tags an
 entry under a second key in place, and only after the first tag verified.
 
@@ -29,7 +33,9 @@ entry under a second key in place, and only after the first tag verified.
 names with `HostBuilder::compile_child_exe`; `compile_child.rs`, entered first in `run()` when `RESTACT_COMPILE_CHILD` is set). The child sets its own limits
 before it reads the module: parent-death signal, first place for the OOM killer, `RLIMIT_DATA` as the memory
 ceiling, `RLIMIT_CPU`, no core dump, not dumpable. It runs the function count, compiles, refuses an artifact over
-the 64 MiB entry cap, seals under a key made for that one compile and writes one frame. The parent reads the
+the 64 MiB artifact cap, takes the census of its artifact and refuses a component charged above the ceiling (reason
+byte 6, `charge`; ADR-0168), seals under a key made for that one compile and writes one frame. A sealed entry may be
+1,066 bytes longer than the artifact cap, and every length check of one adds that. The parent reads the
 frame length-first, reseals it under the cache key, opens it and writes the entry only if it opens, so the parent parses none of
 the upload. The driver holds the child in a guard that kills and reaps it on any unwind, before the slot lease
 is released. A breach ends the child and the deploy answers `400 invalid-component` naming the limit.
