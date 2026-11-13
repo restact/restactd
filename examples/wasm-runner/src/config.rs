@@ -154,6 +154,42 @@ mod tests {
     }
 
     #[test]
+    fn each_build_declares_its_memory_maximum_in_wasm_runner_json() {
+        let l = &json()["limits"];
+        assert_eq!(l["compiler_max_memory"], 1_073_741_824u64, "the compiler build's maximum is restactd's compile ceiling");
+        assert_eq!(l["runner_max_memory"], 2_214_592_512u64);
+    }
+
+    /// A trapped VALIDATE has no frame to carry a code, so the host maps it by the compiler's stderr; this
+    /// block is the consumer's machine-readable form of that mapping, and its text is restactd's own.
+    #[test]
+    fn the_validate_trap_mapping_is_recorded_in_wasm_runner_json() {
+        let j = json();
+        let t = j["validate_trap"].as_object().expect("wasm-runner.json has a validate_trap object");
+        let mut keys: Vec<&str> = t.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["markers", "other", "out_of_memory", "recompile", "stderr_capture_bytes"]);
+        assert_eq!(t["stderr_capture_bytes"], 4096);
+        assert_eq!(t["markers"], serde_json::json!(["memory allocation of ", "out of memory", "capacity overflow"]));
+        let mib = j["limits"]["compiler_max_memory"].as_u64().expect("compiler_max_memory") / (1024 * 1024);
+        let oom = &t["out_of_memory"];
+        let text = format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mib})");
+        assert_eq!(oom["code"], "invalid-component");
+        assert_eq!(oom["status"], 400);
+        assert_eq!(oom["message"], text.as_str());
+        for k in ["other", "recompile"] {
+            assert_eq!(t[k]["code"], "internal", "{k}");
+            assert_eq!(t[k]["status"], 500, "{k}");
+            assert_eq!(t[k]["message"], "the host could not compile the component", "{k}");
+        }
+        for k in ["out_of_memory", "other", "recompile"] {
+            let mut inner: Vec<&str> = t[k].as_object().expect("an object").keys().map(String::as_str).collect();
+            inner.sort_unstable();
+            assert_eq!(inner, ["code", "message", "status"], "{k}");
+        }
+    }
+
+    #[test]
     fn the_frame_section_equals_the_frame_constants() {
         let f = &json()["frame"];
         assert_eq!(f["magic"], serde_json::json!(frame::MAGIC));

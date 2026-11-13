@@ -86,6 +86,46 @@ else
   [ "$(printf '%s\n' "$cargo_lines" | grep -c -- '--target wasm32-wasip2')" = 2 ] && ok "inner script: both builds target wasm32-wasip2" || bad "inner script: both builds must target wasm32-wasip2"
 fi
 
+# ---- the declared linear-memory maxima: one flag per build, equal to wasm-runner.json ----------------------
+# The compiler build's 1024 MiB is restactd's compile ceiling and the runtime build's 2112 MiB is inner memory's
+# growth peak; with no outside cap the declared maximum is the only memory bound a host gets (ADR-0162 D12).
+json_max() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["limits"][sys.argv[2]])' "$CRATE/wasm-runner.json" "$1" 2>/dev/null; }
+WANT_COMPILER_MAX="$(json_max compiler_max_memory)"; WANT_RUNNER_MAX="$(json_max runner_max_memory)"
+[ "$WANT_COMPILER_MAX" = 1073741824 ] && [ "$WANT_RUNNER_MAX" = 2214592512 ] && ok "wasm-runner.json declares 1073741824 (compiler) and 2214592512 (runtime)" || bad "wasm-runner.json limits.compiler_max_memory / runner_max_memory are 1073741824 / 2214592512 (got '$WANT_COMPILER_MAX' / '$WANT_RUNNER_MAX')"
+# check_max_flags COMPILER_MAX RUNNER_MAX: the script text on stdin. Two cargo build/rustc lines; each carries exactly one --max-memory=;
+# the line without --no-default-features (the compiler) carries the compiler's value, the other the runtime's.
+check_max_flags() {
+  local cmax="$1" rmax="$2" lines compiler runner
+  lines="$(grep -E '(^|[^[:alnum:]_.-])cargo[[:space:]]+(build|rustc)' | grep -v '^[[:space:]]*#')"
+  [ "$(printf '%s\n' "$lines" | grep -c .)" = 2 ] || return 1
+  compiler="$(printf '%s\n' "$lines" | grep -v -- '--no-default-features')"; runner="$(printf '%s\n' "$lines" | grep -- '--no-default-features')"
+  [ "$(printf '%s\n' "$compiler" | grep -c .)" = 1 ] && [ "$(printf '%s\n' "$runner" | grep -c .)" = 1 ] || return 1
+  [ "$(printf '%s' "$compiler" | grep -o -- '--max-memory=' | wc -l | tr -d ' ')" = 1 ] || return 1
+  [ "$(printf '%s' "$runner" | grep -o -- '--max-memory=' | wc -l | tr -d ' ')" = 1 ] || return 1
+  [ -n "$cmax" ] && [ -n "$rmax" ] || return 1
+  printf '%s' "$compiler" | grep -qE -- "--max-memory=$cmax([^0-9]|\$)" || return 1
+  printf '%s' "$runner" | grep -qE -- "--max-memory=$rmax([^0-9]|\$)"
+}
+DEV="$R/scripts/build-wasm-runner.sh"
+[ -f "$INNER" ] && chk "inner script: each build declares its maximum, equal to wasm-runner.json" check_max_flags "$WANT_COMPILER_MAX" "$WANT_RUNNER_MAX" <"$INNER" || bad "inner script: each build declares its maximum, equal to wasm-runner.json"
+chk "dev build script: each build declares its maximum, equal to wasm-runner.json" check_max_flags "$WANT_COMPILER_MAX" "$WANT_RUNNER_MAX" <"$DEV"
+# Mutants of a known-good copy of the inner script (the compiler line given the flag): each must fail the
+# check, or the check is vacuous. The control proves the copy itself passes.
+if [ -f "$INNER" ]; then
+  GOOD_INNER="$tmp/inner-good.sh"
+  sed -E 's#^(cargo )build( --locked --release --target wasm32-wasip2 --manifest-path "\$MANIFEST")$#\1rustc\2 -- -C link-arg=--max-memory=1073741824#' "$INNER" >"$GOOD_INNER"
+  chk "max-flag checker: accepts a copy of the inner script whose compiler line carries 1073741824" check_max_flags 1073741824 2214592512 <"$GOOD_INNER"
+  max_mut() { # label, sed program
+    if sed -E "$2" "$GOOD_INNER" | check_max_flags 1073741824 2214592512; then bad "max-flag checker rejects: $1"; else ok "max-flag checker rejects: $1"; fi
+  }
+  max_mut "the two values swapped" 's/--max-memory=1073741824/--max-memory=@@/; s/--max-memory=2214592512/--max-memory=1073741824/; s/@@/2214592512/'
+  max_mut "the compiler's flag dropped" 's# -- -C link-arg=--max-memory=1073741824##'
+  max_mut "the compiler build back to cargo build without the flag" 's/cargo rustc( --locked --release --target wasm32-wasip2 --manifest-path "\$MANIFEST")( -- -C link-arg=--max-memory=1073741824)/cargo build\1/'
+  max_mut "the runtime's flag duplicated" 's/(link-arg=--max-memory=2214592512)/\1 -C link-arg=--max-memory=2214592512/'
+  max_mut "the compiler's flag duplicated" 's/(link-arg=--max-memory=1073741824)/\1 -C link-arg=--max-memory=1073741824/'
+  max_mut "the runtime's value changed" 's/2214592512/2214592513/'
+fi
+
 # ---- SHA256SUMS: the format checker, then the inner script's output against it ----------------------------
 # check_wasm_sums DIR: 0 when DIR holds exactly the pair's four files and a SHA256SUMS in the pinned format.
 check_wasm_sums() {
@@ -140,7 +180,8 @@ if [ -f "$INNER" ]; then
 case "$1" in build|rustc) ;; *) exit 0 ;; esac
 variant=compiler; for a in "$@"; do [ "$a" = --no-default-features ] && variant=runtime; done
 out=examples/wasm-runner/target/wasm32-wasip2/release; [ -d examples/wasm-runner ] || out=target/wasm32-wasip2/release
-mkdir -p "$out"; printf 'fake %s build\n' "$variant" >"$out/wasm_runner.wasm"
+max=none; for a in "$@"; do case "$a" in -C) ;; link-arg=--max-memory=*) max="${a#link-arg=--max-memory=}" ;; esac; done
+mkdir -p "$out"; printf 'fake %s build max=%s\n' "$variant" "$max" >"$out/wasm_runner.wasm"
 echo "$*" >>"$FAKE_CARGO_LOG"
 FAKE
   chmod +x "$tmp/bin/cargo"
@@ -153,6 +194,9 @@ FAKE
       && ok "inner output: wasm_compiler.wasm is the default-features build, wasm_runner.wasm the --no-default-features build" \
       || bad "inner output: the two builds are mixed up or not renamed (compiler=$(cat "$o/wasm_compiler.wasm") runner=$(cat "$o/wasm_runner.wasm"))"
   else bad "inner output: wasm_compiler.wasm and wasm_runner.wasm exist"; fi
+  grep -q "max=$WANT_COMPILER_MAX\$" "$o/wasm_compiler.wasm" 2>/dev/null && grep -q "max=$WANT_RUNNER_MAX\$" "$o/wasm_runner.wasm" 2>/dev/null \
+    && ok "inner output: the compiler build was asked for the 1024 MiB maximum and the runtime build for 2112 MiB" \
+    || bad "inner output: the builds' --max-memory values (compiler=$(cat "$o/wasm_compiler.wasm" 2>/dev/null) runner=$(cat "$o/wasm_runner.wasm" 2>/dev/null))"
   [ -f "$o/wasm-runner.json" ] && cmp -s "$o/wasm-runner.json" "$CRATE/wasm-runner.json" && ok "inner output: wasm-runner.json is the committed file, verbatim" || bad "inner output: wasm-runner.json is the committed file, verbatim"
   # The inner script must not depend on the checkout's own bytes: two runs give the same SHA256SUMS.
   o2="$tmp/inner-out2"
