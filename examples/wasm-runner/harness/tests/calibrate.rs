@@ -116,7 +116,7 @@ fn rig() -> &'static Rig {
     static RIG: OnceLock<Rig> = OnceLock::new();
     RIG.get_or_init(|| {
         let engine = outer_engine();
-        let dir = artifact::dir();
+        let dir = pair_dir();
         let no_pool_parity = std::env::var_os("CALIBRATION_VARIANT_DIR").map(|d| load(&engine, &PathBuf::from(d).join(artifact::COMPILER_FILE)));
         Rig { compiler: load(&engine, &dir.join(artifact::COMPILER_FILE)), runner: load(&engine, &dir.join(artifact::RUNNER_FILE)), no_pool_parity, engine }
     })
@@ -204,7 +204,8 @@ fn out_dir() -> PathBuf {
 fn emit(item: &str, start_load: f64, body: Value) {
     let dir = out_dir();
     std::fs::create_dir_all(&dir).expect("runs dir");
-    let doc = json!({ "item": item, "load1_start": start_load, "load1_end": load1(), "data": body });
+    // The pair's hashes go with every item so assemble.mjs can refuse runs that measured different pairs.
+    let doc = json!({ "item": item, "pair": pair_sha256(), "load1_start": start_load, "load1_end": load1(), "data": body });
     std::fs::write(dir.join(format!("{item}.json")), serde_json::to_string_pretty(&doc).expect("json")).expect("write");
     eprintln!("calibrate: {item} written (load {start_load} -> {})", load1());
 }
@@ -634,13 +635,18 @@ fn calibrate_baselines() {
     emit("baselines", l0, json!({ "validate_trivial": v, "run_trivial": { "peak_bytes": m.peak, "peak_pages": pages(m.peak), "time_ms": min(&times), "times_ms": times, "artifact_bytes": env.artifact.len() } }));
 }
 
-/// The pair `calibrate_anchors` measures: `WASM_RUNNER_PAIR_DIR` (a release build's output), else the local build.
-fn anchor_pair_dir() -> PathBuf {
+/// The pair every calibration test measures: `WASM_RUNNER_PAIR_DIR` (a release build's output), else the local build.
+fn pair_dir() -> PathBuf {
     match std::env::var_os("WASM_RUNNER_PAIR_DIR") {
         // Cargo runs a test from the package directory; a relative path is the repository's.
         Some(d) if !d.is_empty() => fixtures::repo_root().join(d),
         _ => artifact::dir(),
     }
+}
+
+fn pair_sha256() -> Value {
+    let read = |f: &str| std::fs::read(pair_dir().join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+    json!({ "compiler": sha256_hex(&read(artifact::COMPILER_FILE)), "runner": sha256_hex(&read(artifact::RUNNER_FILE)) })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -655,7 +661,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[test]
 #[ignore = "measurement"]
 fn calibrate_anchors() {
-    let dir = anchor_pair_dir();
+    let dir = pair_dir();
     let engine = outer_engine();
     let comp_bytes = std::fs::read(dir.join(artifact::COMPILER_FILE)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let run_bytes = std::fs::read(dir.join(artifact::RUNNER_FILE)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));

@@ -77,6 +77,27 @@ if (foldArg) {
 }
 const readRun = (r) => Object.fromEntries(readdirSync(join(here, 'runs', r)).filter((f) => f.endsWith('.json')).map((f) => [f.replace(/\.json$/, ''), JSON.parse(readFileSync(join(here, 'runs', r, f), 'utf8'))]));
 const A = readRun(r1), B = readRun(r2);
+
+// Every run must have measured one pair: a native item records it as `pair`, a Node or workerd item as `meta.sha256`.
+// --allow-mixed-pairs lets a set of runs that predate that record be re-assembled; the result says so.
+function checkPairs() {
+  const byPair = new Map(), unrecorded = [];
+  for (const r of [r1, r2, rerunId, w1, w2].filter(Boolean)) {
+    for (const [item, x] of Object.entries(readRun(r))) {
+      const sha = x.pair ?? x.meta?.sha256;
+      if (!sha) { unrecorded.push(`${r}/${item}`); continue; }
+      const k = `${sha.compiler.slice(0, 8)}/${sha.runner.slice(0, 8)}`;
+      byPair.set(k, new Set([...(byPair.get(k) ?? []), r]));
+    }
+  }
+  const described = [...byPair].map(([k, runs]) => `${[...runs].join(',')} on ${k}`);
+  const clean = byPair.size === 1 && !unrecorded.length;
+  if (!clean && !process.argv.includes('--allow-mixed-pairs')) {
+    throw new Error(`the runs did not all measure one pair: ${described.join('; ')}${unrecorded.length ? `; no pair recorded in ${unrecorded.slice(0, 4).join(', ')}${unrecorded.length > 4 ? ' ...' : ''}` : ''}`);
+  }
+  return { one_pair: clean, pairs: described, unrecorded: unrecorded.length };
+}
+const pairCheck = checkPairs();
 const sh = (c) => execSync(c, { encoding: 'utf8', cwd: here }).trim();
 
 // The existing results.json is read for the pair hashes when no anchors file is present.
@@ -243,6 +264,47 @@ function workerdSection() {
 const reference = anchorsReference();
 const anchors = foldAnchors(reference, readAnchorsFiles(), previous.anchors);
 
+
+// The published value of every figure the page shows, chosen by the selection rule: the lower of two agreeing
+// runs; where the first two disagree, the re-run's lower of the closest two (already folded into both runs
+// above). A workerd run counts only if it started below a 1-minute load of 4. `from` says which runs fed it.
+const LOAD_BAR = 4;
+const fedByRerun = (item, name, key) => reruns.some((r) => r.path.startsWith(`${item}/`) && r.point === name && r.path.endsWith(key));
+function lower(item, name, key, a, b) {
+  if (typeof a !== 'number' || typeof b !== 'number') return { value: a ?? b, from: a == null ? 'second' : 'first' };
+  const third = fedByRerun(item, name, key);
+  return { value: Math.min(a, b), from: third ? 'third (closest pair)' : a <= b ? 'first' : 'second', agrees: third || agrees(a, b) };
+}
+const named = (R, item) => Object.fromEntries(pts(R, item).map((p) => [p.name ?? p.verb, p]));
+function publishedNative(item, key = 'time_ms', ctx = (p) => p) {
+  const [fa, fb] = [named(A, item), named(B, item)];
+  return Object.fromEntries(Object.keys(fa).map((n) => [n, lower(item, n, key, ctx(fa[n])?.[key], ctx(fb[n] ?? {})?.[key])]));
+}
+const counted = (W, item) => (W[item] && W[item].load1_start < LOAD_BAR ? W[item].data : null);
+function published() {
+  const W1 = w1 ? readRun(w1) : {}, W2 = w2 ? readRun(w2) : {};
+  const wd = (item) => [counted(W1, item), counted(W2, item)];
+  const nativeT = publishedNative('validate_code_heavy'), nodeT = publishedNative('node-validate', 'warm_ms');
+  const [wv] = wd('workerd-validate');
+  const rows = pts(A, 'validate_code_heavy').map((p) => ({ name: p.name, bytes: p.bytes, functions: p.functions, peak_bytes: merged.find((m) => m.name === p.name).peak_bytes, native: nativeT[p.name], node: nodeT[p.name], workerd: wv?.find((x) => x.name === p.name) && { value: wv.find((x) => x.name === p.name).warm_ms, from: 'workerd run ' + w1 } }));
+  const hashOf = (item, key) => Object.fromEntries(pts(A, item).map((x, i) => [x.artifact_mib, lower(item, x.name ?? `${x.artifact_mib}`, key, x[key], pts(B, item)[i][key])]));
+  const wHash = wd('workerd-hash').filter(Boolean);
+  const wFuel = wd('workerd-fuel').filter(Boolean);
+  const wD13 = wd('workerd-d13').filter(Boolean);
+  const d13Of = (R, key) => lower('d13', 'D13', key, pts(A, R)[0][key], pts(B, R)[0][key]);
+  return {
+    rule: 'lower of two agreeing runs; a third run only where the first two disagree; workerd runs count only below a 1-minute load of 4',
+    validate_code_heavy: rows,
+    hash_ms_per_mib: { native: hashOf('hash_cost', 'hash_ms_per_mib'), node: hashOf('node-hash', 'hash_ms_per_mib'), workerd: wHash.length ? Object.fromEntries(wHash[0].map((x, i) => [x.artifact_mib, { value: Math.min(...wHash.map((d) => d[i].hash_ms_per_mib)), runs_counted: wHash.length }])) : null },
+    fuel_per_second: { native: pts(A, 'inner_fuel_per_second').map((x, i) => ({ verb: x.verb, value: Math.min(x.fuel_per_second_slope, pts(B, 'inner_fuel_per_second')[i].fuel_per_second_slope) })), node: pts(A, 'node-fuel').map((x, i) => ({ verb: x.verb, value: Math.min(x.fuel_per_second_slope, pts(B, 'node-fuel')[i].fuel_per_second_slope) })), workerd: wFuel.length ? wFuel[0].map((x, i) => ({ verb: x.verb, value: Math.min(...wFuel.map((d) => d[i].fuel_per_second_slope)), runs_counted: wFuel.length })) : null },
+    d13_time_ms: { native: d13Of('d13_run', 'time_ms'), node: d13Of('node-d13', 'warm_ms'), workerd: wD13.length ? { value: Math.min(...wD13.map((d) => d[0].warm_ms)), runs_counted: wD13.length } : null },
+    adversarial_time_ms: publishedNative('adversarial_shapes'),
+    per_function_time_ms: publishedNative('per_function'),
+  };
+}
+const publishedValues = published();
+const unresolvedPublished = Object.entries(publishedValues).flatMap(([k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.entries(v) : []).filter(([, x]) => x && x.agrees === false).map(([n]) => `${k}/${n}`));
+
 const results = {
   generated: new Date().toISOString().slice(0, 10),
   runs: { first: r1, second: r2 },
@@ -255,6 +317,7 @@ const results = {
   // The release build's pair when its anchors are recorded, else the local build's; the measured pair is the one every figure above was taken on.
   pair_sha256: anchors.release ? { compiler: anchors.release.compiler_sha256, runner: anchors.release.runner_sha256 } : previous.pair_sha256,
   local_build_sha256: anchors.local ? { compiler: anchors.local.compiler_sha256, runner: anchors.local.runner_sha256 } : previous.local_build_sha256,
+  pair_check: pairCheck,
   measured_pair_sha256_ab: previous.measured_pair_sha256_ab ?? A['node-d13']?.meta.sha256,
   load1_at_start: Object.fromEntries(Object.entries(A).map(([k, v]) => [k, { first: v.load1_start, second: B[k]?.load1_start }])),
   agreement,
@@ -270,6 +333,8 @@ const results = {
   anchors_reference: reference,
   anchors: Object.keys(anchors).length ? { ...anchors, ...anchorsAgreement(anchors) } : undefined,
   workerd: workerdSection(),
+  published: publishedValues,
+  published_unresolved: unresolvedPublished,
 };
 writeResults(results);
 console.error(`results.json written: ${Object.keys(results.items).length} items; ${above.length} compiled points above 1024 MiB; agreement: ${Object.entries(agreement).map(([k, v]) => `${k} t${v.timings_over_10pct ?? '?'}/p${v.peaks_off_by_a_page ?? '?'}`).join(' ')}`);

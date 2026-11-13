@@ -175,7 +175,7 @@ const items = {
 await start();
 const rss_idle = status('VmRSS');
 const meta = { workerd: JSON.parse(readFileSync(join(here, 'node_modules/workerd/package.json'), 'utf8')).version, compat_date: '2026-11-01', node: process.version, cpu: cpus()[0].model, rss_idle_bytes: rss_idle,
-  sha256: { compiler: createHash('sha256').update(readFileSync(join(here, '../../target/wasm-runner/wasm_compiler.wasm'))).digest('hex'), runner: createHash('sha256').update(readFileSync(join(here, '../../target/wasm-runner/wasm_runner.wasm'))).digest('hex') } };
+  sha256: JSON.parse(readFileSync(join(here, '../node/gen/PAIR.json'), 'utf8')) };
 try {
   for (const [name, fn] of Object.entries(items)) {
     if (only.length && !only.includes(name)) continue;

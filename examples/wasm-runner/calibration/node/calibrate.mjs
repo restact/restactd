@@ -126,7 +126,7 @@ const items = {
 
 const meta = { node: process.version, v8: process.versions.v8, cpu: cpus()[0].model, jco: JSON.parse(readFileSync(join(here, 'node_modules/@bytecodealliance/jco/package.json'), 'utf8')).version,
   module_compile_ms: { compiler: compiler.compileMs, runner: runner.compileMs },
-  sha256: { compiler: createHash('sha256').update(readFileSync(join(here, '../../target/wasm-runner/wasm_compiler.wasm'))).digest('hex'), runner: createHash('sha256').update(readFileSync(join(here, '../../target/wasm-runner/wasm_runner.wasm'))).digest('hex') } };
+  sha256: JSON.parse(readFileSync(join(here, 'gen/PAIR.json'), 'utf8')) };
 for (const [name, fn] of Object.entries(items)) {
   if (only.length && !only.includes(name)) continue;
   const l0 = load1();

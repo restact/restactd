@@ -12,6 +12,32 @@ The measured costs behind H6 and H12 of [the reference page](../../../docs/refer
 
 The raw runs are in `runs/`, which git ignores.
 
+## One pair for every figure
+
+Every leg measures the pair in `WASM_RUNNER_PAIR_DIR` when it is set (a path relative to the repository root, or absolute), else the local build in `examples/wasm-runner/target/wasm-runner`. Each native item records the sha256s of the pair it loaded (`pair`); `node/transpile.mjs` records the pair it transpiled in `node/gen/PAIR.json`, which the Node and workerd drivers report as `meta.sha256`. `assemble.mjs` refuses runs that measured different pairs, naming the runs and sha256 prefixes. For the published figures, point every leg at the release pair, so that the measured pair is the published pair.
+
+## A full re-run
+
+From the repository root, with a quiet machine (1-minute load below 4) and each step on its own:
+
+```sh
+make release-runners
+export WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner
+cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_export_inputs
+cd examples/wasm-runner/calibration/node
+mise exec node@22 -- npm ci
+mise exec node@22 -- npm run transpile
+cd ../../../..
+for run in run1 run2 run3; do
+  CALIBRATION_RUN=$run cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --test-threads=1 --nocapture
+  (cd examples/wasm-runner/calibration/node && mise exec node@22 -- node --expose-gc calibrate.mjs --run $run)
+done
+(cd examples/wasm-runner/calibration/workerd && mise exec node@22 -- npm ci && for run in w1 w2; do mise exec node@22 -- node calibrate.mjs --run $run; done)
+node examples/wasm-runner/calibration/assemble.mjs --runs run1,run2 --rerun run3 --workerd w1,w2
+```
+
+`run3` is the third run of the points the first two disagree on: run only those points: assemble once without `--rerun`, read the disagreeing points from `agreement.*.worst_timing_cases`, then set `CALIBRATION_POINTS=name|name` for the native tests and `--filter` for the Node driver. A workerd run that starts above a load of 4 does not count.
+
 ## Memory cap
 
 Each native compile runs in a child process under
