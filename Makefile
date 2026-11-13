@@ -458,6 +458,14 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one
 	./scripts/quota-deploy-test.sh
 
+.PHONY: component-limits-test
+component-limits-test: ## Deploy refuses a component over the function cap before compiling, and GC types (externref), both backends
+	./scripts/component-limits-test.sh
+
+.PHONY: compile-ceiling-test
+compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and CPU limit: scheduler, charge, deadline, abandoned requests, boot probe, both backends
+	./scripts/compile-ceiling-test.sh
+
 .PHONY: isolation-test
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
@@ -544,6 +552,10 @@ connection-limit-test: build ## Connection bounds: open-connection cap (reset at
 .PHONY: body-budget-test
 body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
 	./scripts/body-budget-test.sh
+
+.PHONY: response-budget-test
+response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
+	./scripts/response-budget-test.sh
 
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)

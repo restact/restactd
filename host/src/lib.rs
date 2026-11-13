@@ -52,6 +52,8 @@ mod strict_json;
 mod app_state;
 mod auth;
 mod body_budget;
+mod response_budget;
+mod unread_body;
 mod boot_error;
 mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
@@ -66,6 +68,9 @@ mod cron;
 mod verb_schema;
 mod checkpoint;
 mod compile_cache;
+// The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
+#[allow(dead_code)]
+mod compile_child;
 mod coordinator;
 mod data_plane;
 mod datadir_lock;
@@ -271,6 +276,8 @@ pub struct HostBuilder {
     // Subject prefixes the embedder reserves against external identity sources
     // (restact#325); validated and merged with the environment's in `serve()`.
     reserved_prefixes: Vec<String>,
+    // The binary re-executed as the compile child (ADR-0164 D1); `None` is the running binary.
+    compile_child_exe: Option<std::path::PathBuf>,
 }
 
 impl HostBuilder {
@@ -296,6 +303,17 @@ impl HostBuilder {
     /// End the prefix with its separator (`agent:`, not `agent`).
     pub fn reserve_subject_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.reserved_prefixes.push(prefix.into());
+        self
+    }
+
+    /// The binary restactd re-executes for its compile child, by default the running binary. An embedder
+    /// whose binary cannot enter [`run`] before anything else names one that can, for example a test harness
+    /// naming the stock `restactd`. The boot probe and every compile use it, and the probe checks it exactly as
+    /// it checks the default (ADR-0164 D1). The path is resolved once at boot and a path that does not resolve refuses
+    /// boot. The file must not be replaced while the host runs: a replaced binary fails closed, since its engine
+    /// fingerprint no longer matches.
+    pub fn compile_child_exe(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.compile_child_exe = Some(path.into());
         self
     }
 
@@ -449,6 +467,11 @@ pub fn run_default() -> Result<(), BootError> {
 /// };
 /// ```
 pub fn run(builder: HostBuilder) -> Result<(), BootError> {
+    // The compile child (ADR-0164) is this binary re-executed with the marker: it sets its limits
+    // before it reads the module, so nothing else may run first.
+    if std::env::var_os(crate::compile_child::CHILD_MARKER).is_some() {
+        crate::compile_child::child_main();
+    }
     // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
     // deleted or replaced later cannot flip an installed host to a checkout.
     let _ = install_layout::layout();

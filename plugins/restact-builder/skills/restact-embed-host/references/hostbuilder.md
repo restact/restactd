@@ -36,6 +36,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
   .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
+  .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
 ```
 
 - `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
@@ -45,6 +46,10 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/v1` would
   shadow an object, so the host refuses to start and names it. A request carrying a credential that
   fails verification gets `401` before the handler runs.
+- `compile_child_exe(path)`: uploaded Wasm is compiled in a child that is your binary re-executed (default: the running
+  binary), so `main` must call `restactd::run` before it writes anything to stdout. A binary that cannot (a test
+  harness) names one that can, such as the stock `restactd`. The path is resolved once at boot, an unresolvable path
+  refuses boot, and a binary that gives no probe answer refuses boot.
 - `reserve_subject_prefix("agent:")` makes an OIDC or trusted-header subject that starts with the prefix
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
@@ -112,7 +117,7 @@ RouteContext {              // #[non_exhaustive]
     method: String, path: String, query: String,
     headers: Vec<(String, String)>,   // names lowercased; use rc.header("user-agent")
     body: Vec<u8>,
-}                           // the body counts against the host's request-body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES`) while the handler runs; a full budget → `503` before it is called
+}                           // the body counts against the host's request-body budget (`RESTACT_MAX_INFLIGHT_BODY_BYTES`, and for an anonymous caller under authentication the anonymous share, `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS`) while the handler runs; a full budget → `503`, a full share → `429`, before it is called; a response body over 64 KiB is charged to the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`) until the client has read it, a `GET`/`OPTIONS` that does not fit gets `503` and other methods wait
 rc.caller() -> &Principal           // the host-verified caller (anonymous with no credential)
 RouteResponse::ok(content_type, body) / ::json(body) / ::status(code, msg)
              .with_header(name, value)                          // builder style

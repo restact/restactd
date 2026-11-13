@@ -9,7 +9,8 @@
 //!
 //! **No guest verb, and no method on this module's own trait reachable from a
 //! verb or an HTTP response, ever resolves a value.** `resolve()` exists for the
-//! the mediated-egress splice's point-of-use resolution (ADR-0094), its sole caller.
+//! the mediated-egress splice's point-of-use resolution (ADR-0094) and for the deploy-time
+//! length check of a verify secret (ADR-0161 D22); both hold the value in a `SecretValue`.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
 //! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
 //! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
@@ -36,6 +37,48 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::now_unix;
 
+/// One resolved secret value, alive only while a request is being built.
+///
+/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
+/// `{:?}` on any structure that transitively holds one — a tracing span, a
+/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
+/// There is deliberately NO `Display`, no `Serialize`, and no public accessor: the
+/// accessors are crate-private and borrow, so a value is never copied out.
+pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
+
+impl SecretValue {
+    pub(crate) fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
+        Self(bytes)
+    }
+
+    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
+    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
+    pub(crate) fn expose_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
+    /// `None` when the material is not valid UTF-8, which the splicer refuses by
+    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
+    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
+    /// credential byte, and `from_utf8_lossy` would additionally allocate a
+    /// non-zeroized copy of the material to do it. Callers: the
+    /// untyped connector's template substitutor (`substitute`, in `egress.rs`) and
+    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
+    /// ONE fixed credential header slot directly (no template — D2 forbids a
+    /// typed connector from carrying `splice` at all).
+    pub(crate) fn expose_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the value, never its LENGTH (D9: "never values, never lengths").
+        f.write_str("[redacted:secret]")
+    }
+}
+
 /// Metadata about a stored secret — **never a value, never a value length**
 /// (ADR-0087 D1). `version` is monotonic, bumped on every `put` (create counts as
 /// version 1).
@@ -52,7 +95,8 @@ pub struct SecretMeta {
 /// tranche's job; this trait just takes the derived `key` as a string).
 ///
 /// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only, called by the mediated-egress splice (ADR-0094).
+/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094) and the
+/// deploy-time check of a verify secret (ADR-0161 D22) call it.
 pub trait SecretsBackend: Send + Sync {
     /// Create or rotate `key` to `value`: every put bumps the version. Returns
     /// metadata only — never echoes the value back.
@@ -62,9 +106,9 @@ pub trait SecretsBackend: Send + Sync {
     /// Purge `key`. Idempotent: deleting an absent key is not an error (a crashed
     /// half-delete can complete on retry — the R5 posture this trait supports).
     fn delete(&self, key: &str) -> io::Result<()>;
-    /// Resolve `key`'s current value. **Host-internal only** — its only
-    /// caller is the mediated-egress splice (ADR-0094). The returned
-    /// buffer zeroizes on drop.
+    /// Resolve `key`'s current value. **Host-internal only** — its callers are
+    /// the mediated-egress splice (ADR-0094) and the deploy-time check of a
+    /// verify secret (ADR-0161 D22). The returned buffer zeroizes on drop.
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file
     /// backend) or an authenticated round-trip (OpenBao, tranche b).

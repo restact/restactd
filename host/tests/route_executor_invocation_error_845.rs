@@ -59,7 +59,7 @@ fn host_child_845() {
     if std::env::var("ROUTE_EMBED_845_CHILD").as_deref() != Ok("1") {
         return;
     }
-    restactd::run(HostBuilder::new().register_route("GET", "/embed845/probe", handler())).expect("host run");
+    restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_route("GET", "/embed845/probe", handler())).expect("host run");
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;

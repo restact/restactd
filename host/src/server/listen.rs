@@ -3,6 +3,7 @@
 //! open-file plan that backs the cap, and the two-loop shutdown contract. axum's own loop reaches
 //! none of hyper's connection options, so this one builds the HTTP/1 connection itself (ADR-0166).
 
+use crate::response_budget::SEND_BUFFER_VAR;
 use crate::telemetry::facade::TARGET_BOOT;
 use axum::Router;
 use hyper::server::conn::http1;
@@ -213,6 +214,8 @@ pub(crate) struct ConnLimits {
     pub header_read: Option<Duration>,
     pub send_stall: Option<Duration>,
     pub head_bytes: usize,
+    /// The `SO_SNDBUF` set on each accepted socket; `None` leaves the kernel to autotune (ADR-0169).
+    pub send_buffer: Option<usize>,
 }
 
 fn raw_env(key: &str) -> Option<String> {
@@ -235,6 +238,7 @@ pub(crate) fn limits_from_env(
     let configured = parse_max_connections(raw_env(MAX_CONNECTIONS_VAR).as_deref())?;
     let header_read = parse_deadline_ms(HEADER_VAR, raw_env(HEADER_VAR).as_deref(), DEFAULT_HEADER_READ_TIMEOUT_MS)?;
     let send_stall = parse_deadline_ms(SEND_VAR, raw_env(SEND_VAR).as_deref(), DEFAULT_SEND_TIMEOUT_MS)?;
+    let send_buffer = crate::response_budget::parse_send_buffer(raw_env(SEND_BUFFER_VAR).as_deref())?;
 
     let mut infos = Vec::new();
     let mut warnings = Vec::new();
@@ -272,6 +276,19 @@ pub(crate) fn limits_from_env(
             "warning: {SEND_VAR} is off; a client that stops reading a response holds its connection and the response body until it disconnects"
         ));
     }
+    match send_buffer {
+        Some(want) => {
+            let (got, warning) = probe_send_buffer(want)?;
+            infos.push(format!("send buffer: requested {want} bytes, kernel reports {got}"));
+            warnings.extend(warning);
+        }
+        None => {
+            infos.push("send buffer: kernel default (autotuning)".to_string());
+            warnings.push(format!(
+                "warning: {SEND_BUFFER_VAR} is off; each connection's kernel send queue is bounded only by net.ipv4.tcp_wmem"
+            ));
+        }
+    }
     let cap_text = match (configured, max_connections) {
         (Some(c), Some(e)) if c != e => format!("{e} (effective; configured {c})"),
         (_, Some(e)) => e.to_string(),
@@ -291,13 +308,38 @@ pub(crate) fn limits_from_env(
     for line in warnings {
         tracing::warn!(target: TARGET_BOOT, "{line}");
     }
-    Ok(ConnLimits { max_connections, header_read, send_stall, head_bytes: MAX_REQUEST_HEAD_BYTES })
+    Ok(ConnLimits { max_connections, header_read, send_stall, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer })
+}
+
+/// Sets `SO_SNDBUF` on an unconnected socket and reads it back, so a platform that cannot set it fails once at
+/// boot. Returns the kernel's value and a warning when it is below what the request should give: the request
+/// itself, or on Linux twice it (the kernel doubles it, silently capped by `net.core.wmem_max`).
+pub(crate) fn probe_send_buffer(want: usize) -> Result<(usize, Option<String>), String> {
+    let fatal = |e: io::Error| format!("{SEND_BUFFER_VAR}={want}: the kernel refused the send buffer on a test socket ({e}); refusing to start");
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).map_err(fatal)?;
+    sock.set_send_buffer_size(want).map_err(fatal)?;
+    let got = sock.send_buffer_size().map_err(fatal)?;
+    // Linux doubles the request but clamps the stored value to i32::MAX / 2 before doubling (ADR-0169).
+    let expect = if cfg!(target_os = "linux") { want.min(i32::MAX as usize / 2) * 2 } else { want };
+    let warning = (got < expect).then(|| {
+        format!("warning: the kernel reports a send buffer of {got} bytes for {SEND_BUFFER_VAR}={want}, below the {expect} expected; net.core.wmem_max may cap it")
+    });
+    Ok((got, warning))
+}
+
+/// Applies the configured send buffer to an accepted socket (ADR-0169). Set per socket rather than relying on
+/// the listener's value being inherited.
+pub(crate) fn apply_send_buffer(stream: &TcpStream, bytes: Option<usize>) -> io::Result<()> {
+    match bytes {
+        Some(n) => socket2::SockRef::from(stream).set_send_buffer_size(n),
+        None => Ok(()),
+    }
 }
 
 /// The probe listener's fixed bounds: its own 8 connections, never counted in the main cap.
-pub(crate) fn probe_limits() -> ConnLimits {
+pub(crate) fn probe_limits(send_buffer: Option<usize>) -> ConnLimits {
     let five = Some(Duration::from_secs(5));
-    ConnLimits { max_connections: Some(8), header_read: five, send_stall: five, head_bytes: 16 * 1024 }
+    ConnLimits { max_connections: Some(8), header_read: five, send_stall: five, head_bytes: 16 * 1024, send_buffer }
 }
 
 /// The probe listener's address from the environment, or `None` when it is off.
@@ -343,6 +385,8 @@ pub(crate) struct ConnStats {
     refused: AtomicUsize,
     finished: AtomicBool,
     refusals: RefusalLog,
+    /// Connections reset because the send buffer could not be set, throttled apart from the cap's refusals.
+    send_buffer_refusals: RefusalLog,
 }
 
 impl ConnStats {
@@ -494,6 +538,9 @@ pub(crate) async fn serve_with_limits(
     let mut builder = http1::Builder::new();
     // `off` passes `None` on purpose: with a timer set, hyper's default is 30 s.
     builder.timer(TokioTimer::new()).header_read_timeout(limits.header_read).max_buf_size(limits.head_bytes);
+    // hyper copies each response frame into its own buffer unless its writes are vectored, which would hold a
+    // second copy of every body the response budget already charges (ADR-0169).
+    builder.writev(true);
     let permits = limits.max_connections.map(|n| Arc::new(Semaphore::new(n)));
     let mut make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
     let graceful = GracefulShutdown::new();
@@ -536,6 +583,17 @@ pub(crate) async fn serve_with_limits(
                 }
             },
         };
+        if let Err(e) = apply_send_buffer(&stream, limits.send_buffer) {
+            let _ = stream.set_zero_linger();
+            drop(stream);
+            if let Some(n) = stats.send_buffer_refusals.note_now() {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_CONNECTIONS,
+                    "warning: could not set {SEND_BUFFER_VAR} on an accepted connection ({e}): refused {n} connection(s) since the last report"
+                );
+            }
+            continue;
+        }
         let open = OpenGuard::new(&stats);
         // axum's per-connection service is always ready; the call only attaches the peer address.
         let Ok(()) = std::future::poll_fn(|cx| tower::Service::<SocketAddr>::poll_ready(&mut make_svc, cx)).await;

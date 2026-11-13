@@ -638,6 +638,157 @@ pub(crate) fn secure_jwks_url(raw: &str) -> Option<String> {
     secure.then(|| parsed.as_str().to_string())
 }
 
+/// The platform the compile probe's enforcement checks apply to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Platform {
+    Linux,
+    MacOs,
+}
+
+impl Platform {
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else {
+            Platform::MacOs
+        }
+    }
+}
+
+/// Which boot probe check failed (ADR-0164 D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeCheck {
+    NotEnforced,
+    CouldNotCommit,
+    Fingerprint,
+    NoAnswer,
+}
+
+impl std::fmt::Display for ProbeCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ProbeCheck::NotEnforced => "not enforced",
+            ProbeCheck::CouldNotCommit => "could not commit",
+            ProbeCheck::Fingerprint => "fingerprint",
+            ProbeCheck::NoAnswer => "no answer",
+        })
+    }
+}
+
+const ALLOW_UNENFORCED: &str = "RESTACT_COMPILE_ALLOW_UNENFORCED";
+
+/// What boot does with the two probe answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeDecision {
+    /// Boot; `note` is one line for the boot log.
+    Boot { note: Option<String> },
+    /// Boot on the operator's override: `warning` goes out at error level, and `boot_line` is the
+    /// parenthesis of the boot line's memory figure.
+    BootUnenforced { check: ProbeCheck, warning: String, boot_line: String },
+    /// Refuse to start; `text` is the fatal refusal.
+    Refuse { check: ProbeCheck, text: String },
+}
+
+/// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
+/// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch
+/// or no answer no compile can succeed, and the cause is the build, not the platform.
+pub(crate) fn decide_compile_probe(
+    loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
+    tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
+    allow_unenforced: bool,
+    platform: Platform,
+    parent: &restact_cwasm::Fingerprint,
+) -> ProbeDecision {
+    let no_cover = if allow_unenforced { format!("; {ALLOW_UNENFORCED} does not cover this check") } else { String::new() };
+    let refuse = |check: ProbeCheck, why: String| ProbeDecision::Refuse {
+        text: format!("compile child probe failed ({check}): {why}{no_cover}"),
+        check,
+    };
+    let (loose, tight) = match (loose, tight) {
+        (Ok(l), Ok(t)) => (l, t),
+        (Err(crate::compile_child::ProbeError::NoAnswer(e)), _) | (_, Err(crate::compile_child::ProbeError::NoAnswer(e))) => {
+            return refuse(
+                ProbeCheck::NoAnswer,
+                format!("a probe child gave no answer ({e}); this binary cannot be re-executed as the compile child"),
+            );
+        }
+    };
+    if loose.fingerprint.as_ref() != Some(parent) {
+        return refuse(
+            ProbeCheck::Fingerprint,
+            "the compile child's engine does not match this host's, so no artifact it makes would open".to_string(),
+        );
+    }
+    if platform == Platform::MacOs {
+        return ProbeDecision::Boot { note: Some("compile memory ceiling is not enforced on this platform".to_string()) };
+    }
+    let failed = if !(loose.reserve_ok && loose.main_thread_ok && loose.second_thread_ok) {
+        Some((
+            ProbeCheck::CouldNotCommit,
+            "the compile child could not commit 512 MiB beyond its baseline; check the overcommit settings and memory pressure",
+        ))
+    } else if tight.reserve_ok || tight.main_thread_ok || tight.second_thread_ok {
+        Some((ProbeCheck::NotEnforced, "this kernel does not apply RLIMIT_DATA to the compile child's allocations"))
+    } else {
+        None
+    };
+    match failed {
+        None => ProbeDecision::Boot {
+            note: allow_unenforced.then(|| format!("{ALLOW_UNENFORCED} is set but unused: the compile memory ceiling is enforced")),
+        },
+        Some((check, why)) if allow_unenforced => ProbeDecision::BootUnenforced {
+            warning: format!(
+                "compile memory ceiling NOT ENFORCED ({check}): {why}; booting because {ALLOW_UNENFORCED} is set; one compile can use all of this host's memory"
+            ),
+            boot_line: format!("NOT ENFORCED: {check}; override set"),
+            check,
+        },
+        Some((check, why)) => ProbeDecision::Refuse {
+            text: format!(
+                "compile memory ceiling check failed ({check}): {why}; set {ALLOW_UNENFORCED}=1 to boot anyway, at the cost that one compile can then use all of this host's memory"
+            ),
+            check,
+        },
+    }
+}
+
+type ProbeResult = Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>;
+
+/// Debug builds only: `RESTACT_TEST_COMPILE_PROBE_FAIL` bends the probe answers, so a black-box suite can reach
+/// each refusal on a machine whose ceiling works. Absent from a release build.
+#[cfg(debug_assertions)]
+pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
+    let Ok(which) = std::env::var("RESTACT_TEST_COMPILE_PROBE_FAIL") else { return (loose, tight) };
+    let (mut loose, mut tight) = (loose, tight);
+    match which.as_str() {
+        "not-enforced" => {
+            if let Ok(t) = tight.as_mut() {
+                t.reserve_ok = true;
+                t.main_thread_ok = true;
+                t.second_thread_ok = true;
+            }
+        }
+        "could-not-commit" => {
+            if let Ok(l) = loose.as_mut() {
+                l.reserve_ok = false;
+            }
+        }
+        "fingerprint" => {
+            if let Ok(l) = loose.as_mut() {
+                l.fingerprint = Some(restact_cwasm::Fingerprint::from_bytes([0xAA; 32]));
+            }
+        }
+        "no-answer" => loose = Err(crate::compile_child::ProbeError::NoAnswer("injected".to_string())),
+        _ => {}
+    }
+    (loose, tight)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResult, ProbeResult) {
+    (loose, tight)
+}
+
 #[cfg(test)]
 pub(crate) fn jwks_url_is_secure(url: &str) -> bool {
     secure_jwks_url(url).is_some()

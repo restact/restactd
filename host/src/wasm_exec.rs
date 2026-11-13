@@ -63,8 +63,11 @@ pub use deploy::{PreparedDeploy, PreparedReplace};
 pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
-pub(crate) use lifecycle::refresh_failure_detail;
+pub(crate) use lifecycle::{deploy_error_of, refresh_failure_detail};
 pub use lifecycle::StoreRole;
+pub(crate) use lifecycle::parse_max_component_functions;
+#[allow(unused_imports)] // CompileLimits is read by the boot path in the deploy-path change
+pub(crate) use lifecycle::{check_component_count, engine_config, CompileLimits};
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -202,8 +205,20 @@ pub(crate) struct ExecCtx {
     engine: Engine,
     /// The guest-driven allocation caps and the table-element cap (restact#1235), fixed at construction.
     wasi_limits: crate::wasi_limits::WasiLimits,
+    /// The most functions an uploaded component may define in total, checked before it is compiled.
+    max_component_functions: usize,
+    /// Whether `compile_code` compiles here or in a compile child (ADR-0164).
+    compile_mode: crate::compile_child::CompileMode,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
+    /// The deploy scheduler (ADR-0164 D4); `None` leaves a deploy's compile to the closure that prepares it.
+    compile_sched: Option<Arc<crate::compile_cache::sched::Scheduler>>,
+    /// Bytes the host refused to compile, answered again without a child.
+    compile_negative: Arc<Mutex<crate::compile_cache::sched::NegativeCache>>,
+    /// Boot's compiles may use the child's compile threads; a request's never do.
+    compile_parallel: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    seams: Arc<crate::compile_cache::TestSeams>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
     /// boot, a worker loads it); the constructor does no key I/O.
     page_token_key: Arc<PageTokenKey>,
@@ -559,16 +574,43 @@ impl ExecCtx {
     fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
-            return Ok(p.clone());
+            let p = p.clone();
+            drop(cache);
+            self.note_cache_use(sha);
+            return Ok(p);
         }
         let bytes = self.load_blob(sha)?;
-        let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.into()))?;
-        let pre = Arc::new(
-            PluginObjectComposeEventLlmHttpHandlerPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
-        );
-        cache.insert(sha.to_string(), pre.clone());
-        Ok(pre)
+        let (component, pending) = crate::compile_cache::load_component_deferred(self.compile_cache.as_deref(), &self.engine, &bytes)
+            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let built = match self.linker.instantiate_pre(&component) {
+            Ok(ip) => PluginObjectComposeEventLlmHttpHandlerPre::new(ip)
+                .map(Arc::new)
+                .map_err(|e| PreError::Other(InvokeError::Trap(e.to_string()))),
+            Err(e) => Err(PreError::Link(e.into())),
+        };
+        if let Ok(pre) = &built {
+            cache.insert(sha.to_string(), pre.clone());
+        }
+        // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
+        // never queues behind a cold load (ADR-0172 D9).
+        drop(cache);
+        if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
+            pending.store(disk);
+        }
+        built
+    }
+
+    /// Keep a script runner's disk entry whatever the bound evicts (ADR-0172 D5).
+    fn pin_runner(&self, sha: &str) {
+        if let Some(disk) = self.compile_cache.as_deref() {
+            disk.pin(sha);
+        }
+    }
+
+    /// A call served from memory is a use of its disk entry; a sha that is not a digest is none.
+    fn note_cache_use(&self, sha: &str) {
+        let (Some(disk), Some(digest)) = (self.compile_cache.as_deref(), digest_of_hex(sha)) else { return };
+        disk.note_use(&digest);
     }
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
@@ -581,6 +623,24 @@ impl ExecCtx {
     fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
         self.script_runners.lock_safe().get(media_type).cloned()
     }
+}
+
+/// A lowercase 64-hex sha as its 32 bytes.
+fn digest_of_hex(sha: &str) -> Option<[u8; 32]> {
+    let b = sha.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = nib(b[2 * i])? << 4 | nib(b[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 /// Why a component's pre-instantiation could not be built.
@@ -5239,6 +5299,62 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub fn set_atomic_invocation(&mut self, on: bool) {
         self.ctx.atomic_invocation = on;
+    }
+
+    /// `RESTACT_MAX_COMPONENT_FUNCTIONS`, applied at boot before any upload is compiled.
+    pub fn set_max_component_functions(&mut self, n: usize) {
+        self.ctx.max_component_functions = n;
+    }
+
+    /// Compile deploys in a child (ADR-0164). An executor built directly compiles in-process.
+    pub(crate) fn set_compile_mode(&mut self, mode: crate::compile_child::CompileMode) {
+        self.ctx.compile_mode = mode;
+    }
+
+    /// The slots and queues a deploy's compile child waits for (ADR-0164 D4).
+    pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
+        self.ctx.compile_sched = Some(sched);
+    }
+    /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.
+    pub(crate) fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {
+        let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
+        let sched = self.ctx.compile_sched.clone()?;
+        let c = crate::compile_cache::DeployCompiler::new(
+            cfg.clone().count_limit(Some(self.ctx.max_component_functions)),
+            self.ctx.engine.clone(),
+            self.ctx.compile_cache.clone(),
+            sched,
+            self.ctx.compile_negative.clone(),
+        );
+        #[cfg(test)]
+        let c = c.with_seams(Some(self.ctx.seams.clone()));
+        Some(c)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_stage_gate(&mut self, stage: crate::compile_cache::GateStage, gate: Arc<crate::compile_cache::StageGate>) {
+        self.ctx.seams.set_gate(stage, gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_hit_pause(&mut self, pause: Arc<crate::compile_cache::HitPause>) {
+        self.ctx.seams.set_gate(crate::compile_cache::GateStage::HitOpen, pause);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_panic_after_spawn(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.ctx.seams.set_panic_after_spawn(flag);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compile_spawn_errno(&mut self, errno: i32) {
+        self.ctx.seams.set_spawn_errno(errno);
+    }
+
+    /// [`Self::set_quotas`] over an explicit ledger backend.
+    #[cfg(test)]
+    pub(crate) fn set_quotas_with_backend(&mut self, max_fuel: Option<u64>, backend: Arc<dyn crate::quota::QuotaStore>) {
+        self.ctx.quotas = Arc::new(crate::quota::Quotas::for_test_with_backend(max_fuel, backend));
     }
 
     /// The consistency level the executor was set to; a test-spawned worker is handed it, since its

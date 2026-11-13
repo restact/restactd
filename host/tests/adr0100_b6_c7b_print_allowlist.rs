@@ -166,6 +166,8 @@ const STDERR_ALLOWLIST: &[Entry] = &[
         r#"eprintln!("{line}")"#,
         "ADR-0100 D3: the one unconditional `telemetry:` boot line, raw by design (never RESTACT_LOG-filtered or JSON-wrapped)",
     ),
+    ("src/compile_child.rs", r#"eprintln!("compile child panicked: {info}")"#, "the compile child is a re-exec entry with no subscriber; stderr is its only diagnostic channel (ADR-0164 D1)"),
+    ("src/compile_child.rs", r#"eprintln!("compile used an uncounted mapping: {line}")"#, "the compile child's diagnostic for a mapping the memory ceiling did not count (ADR-0164 D2)"),
     (
         "src/telemetry.rs",
         ".with_writer(std::io::stderr)",
@@ -343,6 +345,9 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/cli.rs", r#"println!("{restore_json}")"#, "restore --json output (restact#522)"),
     ("src/cli/reown.rs", "let mut o = std::io::stdout().lock();", "reown item, done and --json lines through one writer that reports a write error instead of panicking (restact#392, ADR-0131 D7)"),
     ("src/server/serve.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
+    ("src/compile_child.rs", "let mut out = std::io::stdout().lock();", "rule 6 for the compile child: the panic hook's memory refusal frame, the one reply it may write"),
+    ("src/compile_child.rs", "let mut out = std::io::stdout();", "rule 6 for the compile child: the compile reply writer, stdout carries the frame and nothing else (ADR-0164 D1)"),
+    ("src/compile_child.rs", "let mut reply = std::io::stdout().lock();", "rule 6 for the compile child: the probe reply writer (ADR-0164 D2)"),
     ("src/worker.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
 ];
 
@@ -904,7 +909,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 50, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 53, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer + the three compile child reply writers");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

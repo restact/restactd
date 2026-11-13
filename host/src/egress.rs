@@ -53,6 +53,7 @@ use base64::Engine as _;
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::store::ObjectPolicyRecord;
+use crate::secrets::SecretValue;
 
 // ---------------------------------------------------------------------------
 // D9 — the stable `restact_code` taxonomy.
@@ -302,45 +303,6 @@ impl std::fmt::Display for EgressError {
 // enters a caller-visible or persisted string, and the primary guarantee is
 // structural — the host never formats the bytes at all — not the part-4 scrub.
 // ---------------------------------------------------------------------------
-
-/// One resolved secret value, alive only while a request is being built.
-///
-/// Zeroizes on drop ([ADR-0087] D1). Its `Debug` prints a fixed marker, so a
-/// `{:?}` on any structure that transitively holds one — a tracing span, a
-/// panic message, an `unwrap` on a `Result` carrying it — cannot leak material.
-/// There is deliberately NO `Display`, no `Serialize`, and no public accessor:
-/// [`SecretValue::expose`] is crate-private and has exactly one caller, the
-/// splicer below.
-pub(crate) struct SecretValue(zeroize::Zeroizing<Vec<u8>>);
-
-impl SecretValue {
-    /// The value's raw bytes, BORROWED — for the D7.1 scrubber, which needs the
-    /// bytes as they went on the wire (an upstream echoes bytes, not `str`).
-    pub(crate) fn expose_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The value as `&str`, BORROWED — never a copy, never a lossy conversion.
-    /// `None` when the material is not valid UTF-8, which the splicer refuses by
-    /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
-    /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
-    /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it. Two callers: the
-    /// untyped connector's template substitutor (`substitute`, below) and
-    /// ADR-0095's typed `llm` splice, which writes the resolved value into its
-    /// ONE fixed credential header slot directly (no template — D2 forbids a
-    /// typed connector from carrying `splice` at all).
-    pub(crate) fn expose_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-}
-
-impl std::fmt::Debug for SecretValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the value, never its LENGTH (D9: "never values, never lengths").
-        f.write_str("[redacted:secret]")
-    }
-}
 
 /// The request as it will go on the wire: the caller's data with the
 /// connector's `splice` templates substituted (D4.4/D4.5). Header values and the
@@ -1886,8 +1848,8 @@ pub(crate) fn resolve_secret_refs<'a>(
             ));
         }
     }
-    // D4.6: resolve every declared reference, or send nothing. The first and only
-    // caller of `SecretsBackend::resolve()` (ADR-0087's reserved seam).
+    // D4.6: resolve every declared reference, or send nothing. One of the two callers of
+    // `SecretsBackend::resolve()` (the other is the deploy-time verify check, ADR-0161 D22).
     let backend = secrets_backend.ok_or_else(|| {
         EgressError::new(
             SECRET_UNRESOLVABLE,
@@ -1901,7 +1863,7 @@ pub(crate) fn resolve_secret_refs<'a>(
         // the same derivation `secret_mount_put` writes under.
         match backend.resolve(reference) {
             Ok(Some(bytes)) => {
-                let value = SecretValue(bytes);
+                let value = SecretValue::new(bytes);
                 // C1 (fix round 2): a value under the scrub floor can never be
                 // protected by D7.1's backstop — redacting a run that short
                 // would also redact ordinary text of the same length. Checked
@@ -5123,7 +5085,7 @@ mod tests {
     fn secret_carrying_types_never_print_material() {
         // D7's structural half: nothing that holds a resolved value can format
         // it, so a `{:?}` in a log line, a panic, or a tracing span cannot leak.
-        let v = SecretValue(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
+        let v = SecretValue::new(zeroize::Zeroizing::new(SENTINEL.as_bytes().to_vec()));
         let printed = format!("{v:?}");
         assert!(!printed.contains(SENTINEL), "{printed}");
         assert!(!printed.contains(&SENTINEL.len().to_string()), "not even a length: {printed}");
@@ -5170,20 +5132,6 @@ mod tests {
             Self::build("localhost:0".to_string(), Reply::Whole(reply), serves)
         }
 
-        /// A listener on a SPECIFIC loopback address (127.0.0.1 vs 127.0.0.2),
-        /// for the DNS-pinning proof.
-        fn start_on(bind_ip: &str, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:0"), Reply::Whole(reply), serves)
-        }
-
-        /// A listener on a specific address AND port — so two loopback
-        /// addresses can serve the SAME port, which is what makes "the host
-        /// connected to the pinned address, not the other one" observable
-        /// (a connector declares one port).
-        fn start_on_port(bind_ip: &str, port: u16, reply: Vec<u8>, serves: usize) -> Self {
-            Self::build(format!("{bind_ip}:{port}"), Reply::Whole(reply), serves)
-        }
-
         /// An origin that echoes the request it received back as its own
         /// response body — D7's laundering attempt.
         fn start_echo(serves: usize) -> Self {
@@ -5204,11 +5152,32 @@ mod tests {
             )
         }
 
+        /// A listener the caller already bound, so the port is held from the moment it was chosen.
+        fn start_bound(listener: std::net::TcpListener, reply: Vec<u8>, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::from_listener(listener, serve),
+                Reply::Whole(reply),
+                serves,
+            )
+        }
+
         fn build(bind_spec: String, reply: Reply, serves: usize) -> Self {
+            Self::serve(
+                move |serve| crate::tests::test_support::LoopbackServer::start(&bind_spec, serve),
+                reply,
+                serves,
+            )
+        }
+
+        fn serve(
+            launch: impl FnOnce(Box<dyn FnOnce(crate::tests::test_support::Incoming) + Send>) -> crate::tests::test_support::LoopbackServer,
+            reply: Reply,
+            serves: usize,
+        ) -> Self {
             use std::io::{Read, Write};
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_w = seen.clone();
-            let server = crate::tests::test_support::LoopbackServer::start(&bind_spec, move |incoming| {
+            let server = launch(Box::new(move |incoming| {
                 let mut served = 0usize;
                 while served < serves {
                     // `None` once `Drop` has begun: its wake-up connect is never served.
@@ -5267,7 +5236,7 @@ mod tests {
                     }
                     let _ = sock.flush();
                 }
-            });
+            }));
             Self { server, seen }
         }
 
@@ -5634,9 +5603,9 @@ mod tests {
         // connected. `127.0.0.2` is offered first, so it is what gets pinned;
         // `127.0.0.1` is the address a rebinding attacker would swap in at
         // connect time.
-        let pinned = Listener::start_on("127.0.0.2", ok_reply(r#"{"who":"pinned"}"#), 1);
-        let rebind_target =
-            Listener::start_on_port("127.0.0.1", pinned.port, ok_reply(r#"{"who":"rebound"}"#), 1);
+        let (pinned_sock, rebound_sock) = crate::tests::test_support::bind_same_port_pair(None);
+        let pinned = Listener::start_bound(pinned_sock, ok_reply(r#"{"who":"pinned"}"#), 1);
+        let rebind_target = Listener::start_bound(rebound_sock, ok_reply(r#"{"who":"rebound"}"#), 1);
         let (st, cfg) = loopback_call(pinned.port);
         set_resolver_override(vec![
             format!("127.0.0.2:{}", pinned.port).parse().expect("addr"),

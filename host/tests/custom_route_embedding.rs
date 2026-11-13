@@ -27,7 +27,7 @@ fn builder() -> HostBuilder {
             .with_header("x-embed-probe", "yes"))
     });
     let fail: RouteHandler = Arc::new(|_ctx: RouteContext| Err(RouteError::new(418, "short and stout")));
-    HostBuilder::new()
+    HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))
         .register_route("GET", "/embed/ok", ok)
         .register_route("GET", "/embed/fail", fail)
 }
