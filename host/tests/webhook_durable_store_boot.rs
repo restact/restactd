@@ -231,9 +231,9 @@ fn a_bad_cap_refuses_boot_with_the_switch_off() {
 
 #[test]
 fn a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect() {
-    let err = serving(&[(HOST_CAP, "1000"), (OWNER_CAP, "100")]);
+    let err = serving(&[(SWITCH, "off"), (HOST_CAP, "1000"), (OWNER_CAP, "100")]);
     for var in [HOST_CAP, OWNER_CAP] {
-        let want = format!("warning: {var} has no effect while {SWITCH} is off");
+        let want = format!("warning: {var} has no effect while webhook verification is off");
         assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
     }
 }

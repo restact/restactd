@@ -357,6 +357,7 @@ pub(crate) async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
         return Err(BootError::refused(msg));
     }
+    crate::webhook_replay::warn_inert_caps(http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
     // One startup line echoing the resolved quota posture + a warning on an
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.

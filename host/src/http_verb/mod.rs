@@ -350,7 +350,7 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
             .into_iter()
             .filter(|(_, raw)| raw.is_some_and(|r| !r.trim().is_empty()))
             .map(|(var, _)| var)
-            .chain(webhook.then_some(ENV_WEBHOOK))
+            .chain((webhook && v.webhook.is_some()).then_some(ENV_WEBHOOK))
             .chain(max_body.map(|_| ENV_WEBHOOK_MAX_BODY));
         for var in inert {
             tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while {ENV_HANDLERS} is off");
@@ -358,7 +358,8 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
         return Ok(None);
     }
     tracing::info!(target: crate::telemetry::facade::TARGET_BOOT, "HTTP verbs: request-header ceiling is {}", ceiling.join(", "));
-    if webhook && !v.secrets_mount {
+    // Only an operator's explicit setting warrants these; a default is not one.
+    if webhook && v.webhook.is_some() && !v.secrets_mount {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
             "warning: {ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"

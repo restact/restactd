@@ -118,24 +118,23 @@ pub(crate) struct ReplayConfig {
     pub count_refresh_secs: u64,
 }
 
+/// A valid cap that nothing reads says so. `verifying` is whether the host serves webhook verification, as boot resolved it.
+pub(crate) fn warn_inert_caps(verifying: bool) {
+    if verifying {
+        return;
+    }
+    for var in [HOST_CAP_VAR, OWNER_CAP_VAR] {
+        if std::env::var(var).is_ok() {
+            tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while webhook verification is off");
+        }
+    }
+}
+
 impl ReplayConfig {
     /// The boot configuration from the environment. An error names the bad variable and refuses boot.
     pub(crate) fn from_env() -> Result<Self, String> {
         let get = |k: &str| std::env::var(k).ok();
         let caps = ReplayCaps::parse(get(HOST_CAP_VAR).as_deref(), get(OWNER_CAP_VAR).as_deref())?;
-        // A valid cap that nothing reads says so, rather than passing silently.
-        let verifying = get(crate::http_verb::ENV_WEBHOOK).is_some_and(|v| crate::parse_switch(crate::http_verb::ENV_WEBHOOK, &v) == Ok(true));
-        if !verifying {
-            for var in [HOST_CAP_VAR, OWNER_CAP_VAR] {
-                if get(var).is_some() {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_BOOT,
-                        "warning: {var} has no effect while {} is off",
-                        crate::http_verb::ENV_WEBHOOK
-                    );
-                }
-            }
-        }
         let pg_op_ms = crate::pg_op_timeout_ms_from_env();
         let lease_secs = lease_secs(
             crate::env_u64("RESTACT_MAX_VERB_WALL_MS", crate::wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
