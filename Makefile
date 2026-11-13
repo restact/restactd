@@ -231,7 +231,7 @@ run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run
 	./scripts/ci/test-run-dir.sh
 
 .PHONY: check-release-gate
-check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions, and wit/http.wit is not taggable while verb-http-handler is unfinished (self-test first)
+check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions (self-test first)
 	./scripts/check-release-gate-selftest.sh
 	./scripts/check-release-gate.sh
 

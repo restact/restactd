@@ -57,7 +57,6 @@ B|compile-ceiling|./scripts/compile-ceiling-test.sh
 B|auth|./scripts/auth-test.sh
 B|egress|./scripts/egress-test.sh
 B|oidc|./scripts/oidc-test.sh
-B|release-gate|./scripts/release-gate-test.sh
 B|http-sdk|./scripts/http-sdk-test.sh
 B|http-verbs|./scripts/http-verbs-test.sh
 B|webhook|RESTACT_REQUIRE_JS=1 ./scripts/webhook-test.sh

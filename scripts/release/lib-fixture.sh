@@ -101,7 +101,6 @@ fx_repo() { # TMP NAME WS_VERSION KIND -> prints the work repo path
   for s in bump-version.sh preflight.sh notes.sh; do
     [ -f "$here/$s" ] && cp "$here/$s" "$d/scripts/release/$s" && chmod +x "$d/scripts/release/$s"
   done
-  [ -f "$here/../check-release-gate.sh" ] && cp "$here/../check-release-gate.sh" "$d/scripts/check-release-gate.sh" && chmod +x "$d/scripts/check-release-gate.sh"
   git init -q --bare -b main "$tmp/$name.git"
   ( cd "$d" && git init -q -b main . && git remote add origin "$tmp/$name.git" && git add -A \
     && git -c user.name=t -c user.email=t@example.invalid commit -q -m "release $v" \

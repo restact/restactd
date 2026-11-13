@@ -21,9 +21,6 @@ pub(crate) mod frame;
 #[cfg(test)]
 pub(crate) mod frame_tests;
 
-#[cfg(test)]
-mod release_gate_tests;
-
 pub(crate) mod request;
 
 #[cfg(test)]
@@ -45,27 +42,6 @@ pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGIN
 pub(crate) const TOKEN_HANDLERS: &str = "verb-http-handler";
 /// The feature token `RESTACT_WEBHOOK_VERIFICATION` offers.
 pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
-
-/// Whether `verb-http-handler` is finished on both backends. Its switch defaults to this, and the
-/// switch's documentation row exists exactly when it is true (ADR-0161 D2).
-pub(crate) const VERB_HTTP_HANDLER_READY: bool = true;
-/// The same for `webhook-verification`.
-pub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;
-
-/// The release gate (ADR-0161 D2): a release build refuses a switch that is on while its token is
-/// unfinished, so a staging variable never reaches a release in a usable state. `Err` is the whole
-/// `fatal:` line.
-pub(crate) fn release_gate(token: &str, ready: bool, release_build: bool, switch_on: bool) -> Result<(), String> {
-    if ready || !release_build || !switch_on {
-        return Ok(());
-    }
-    let (var, what) = match token {
-        TOKEN_HANDLERS => (ENV_HANDLERS, "HTTP-shaped verbs are"),
-        TOKEN_WEBHOOK => (ENV_WEBHOOK, "webhook verification is"),
-        other => (other, "this feature is"),
-    };
-    Err(format!("fatal: {var}=on, but {what} not finished in this release; unset the variable or set it to off"))
-}
 
 /// The tokens a record's shape implies; the server stamps them into `requires` (ADR-0161 D4).
 pub(crate) fn implied_tokens(http: Option<&HttpDecl>) -> Vec<&'static str> {
@@ -372,10 +348,10 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     }))
 }
 
-/// Each switch as set, or its token's readiness when unset.
+/// Each switch as set, or on when unset.
 fn switches(v: &EnvValues<'_>) -> Result<(bool, bool), String> {
-    let sw = |key, raw: Option<&str>, default| raw.map_or(Ok(default), |r| crate::parse_switch(key, r));
-    Ok((sw(ENV_HANDLERS, v.handlers, VERB_HTTP_HANDLER_READY)?, sw(ENV_WEBHOOK, v.webhook, WEBHOOK_VERIFICATION_READY)?))
+    let sw = |key, raw: Option<&str>| raw.map_or(Ok(true), |r| crate::parse_switch(key, r));
+    Ok((sw(ENV_HANDLERS, v.handlers)?, sw(ENV_WEBHOOK, v.webhook)?))
 }
 
 impl HttpVerbsConfig {
@@ -429,11 +405,6 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
         secrets_mount,
         webhook_max_body: webhook_max_body.as_deref(),
     };
-    // Read once, here: a build without `debug_assertions` is a release build.
-    let release_build = !cfg!(debug_assertions);
-    let (handlers_on, webhook_on) = switches(&values)?;
-    release_gate(TOKEN_HANDLERS, VERB_HTTP_HANDLER_READY, release_build, handlers_on)?;
-    release_gate(TOKEN_WEBHOOK, WEBHOOK_VERIFICATION_READY, release_build, webhook_on)?;
     config_from_values(&values)
 }
 

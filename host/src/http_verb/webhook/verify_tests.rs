@@ -139,3 +139,23 @@ mod otel {
         assert_eq!(lim.dropped(), 7);
     }
 }
+
+#[test]
+fn each_switch_defaults_on_and_an_explicit_value_beats_the_default() {
+    assert!(config_from_values(&EnvValues::default()).expect("parses").is_some());
+    assert!(config_from_values(&EnvValues { handlers: Some("1"), ..Default::default() }).expect("parses").is_some());
+    assert!(config_from_values(&EnvValues { handlers: Some("0"), ..Default::default() }).expect("parses").is_none());
+
+    let on = |webhook| EnvValues { handlers: Some("1"), webhook, secrets_mount: true, ..Default::default() };
+    assert!(config_from_values(&on(None)).expect("parses").expect("on").webhooks.is_some());
+    assert!(config_from_values(&on(Some("1"))).expect("parses").expect("on").webhooks.is_some());
+    assert!(config_from_values(&on(Some("0"))).expect("parses").expect("on").webhooks.is_none());
+}
+
+#[test]
+fn a_malformed_switch_value_names_its_variable() {
+    let e = config_from_values(&EnvValues { handlers: Some("maybe"), ..Default::default() }).expect_err("refuses");
+    assert!(e.contains("RESTACT_VERB_HTTP_HANDLERS"), "{e}");
+    let e = config_from_values(&EnvValues { webhook: Some("maybe"), ..Default::default() }).expect_err("refuses");
+    assert!(e.contains("RESTACT_WEBHOOK_VERIFICATION"), "{e}");
+}

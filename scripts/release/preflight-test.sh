@@ -100,16 +100,6 @@ expect_ok "a candidate dispatch rehearsal is marked prerelease" "$R" --dispatch-
 # preflight only reads: the fixture tree is exactly as committed afterwards.
 if [ -z "$(cd "$R" && git status --porcelain)" ]; then ok "preflight leaves the tree untouched"; else bad "preflight edited the tree" "$(cd "$R" && git status --porcelain)"; fi
 
-# ---- the release gate on the tag path ---------------------------------------------------------------
-# A tree holding wit/http.wit with the readiness constant false is not taggable; a rehearsal does not check it.
-R="$(fx_repo "$TMP" gate 0.1.0 final)"
-mkdir -p "$R/wit" "$R/host/src/http_verb"
-printf 'interface request {}\n' > "$R/wit/http.wit"
-printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\n' > "$R/host/src/http_verb/mod.rs"
-( cd "$R" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m "wit" && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
-expect_refused "a tag on a tree with wit/http.wit and an unfinished constant is refused" "$R" 'wit/http.wit' --tag v0.1.0
-expect_ok "a dispatch rehearsal on that tree is not refused" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
-
 # ---- refused: tag shape ---------------------------------------------------------------------------
 R="$(fx_repo "$TMP" shape 0.1.0 final)"
 expect_refused "a tag without the v prefix is refused" "$R" 'tag|v' --tag 0.1.0
@@ -190,7 +180,7 @@ if [ "$RC" -eq 2 ] && [ -z "$OUT" ]; then ok "--tag together with --dispatch-ver
 
 # ---- nightly: preflight.sh --nightly --ref REF [--skip-unchanged] [--date YYYYMMDD] -----------------
 # A nightly is a prerelease of main: it keeps the lockstep check and, for refs/heads/main, the ancestry check;
-# it skips the CHANGELOG section, the exact-version rule and the tag-only release gate. Tags come from the
+# it skips the CHANGELOG section, and the exact-version rule. Tags come from the
 # local repository (nightly-D, then nightly-D.2, nightly-D.3, ...).
 GIT_T=(git -c user.name=t -c user.email=t@example.invalid)
 tag_at() { # tag_at REPO TAG [REV] [annotated]
@@ -332,13 +322,6 @@ N="$(fx_repo "$TMP" r-lock 0.1.0 rc-empty)"
   && "${GIT_T[@]}" commit -qam drift && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
 expect_refused "nightly: lockstep drift is refused (bump-version.sh --check still runs)" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref $MAIN --date $D
 expect_refused "nightly: lockstep drift is refused for a non-main ref too" "$N" 'bump-version|Cargo\.lock|lock' --nightly --ref refs/heads/feature --date $D
-# The tag-only release gate is skipped: a tree a tag refuses is still nightly-able.
-N="$(fx_repo "$TMP" r-gate 0.1.0 rc-empty)"
-mkdir -p "$N/wit" "$N/host/src/http_verb"
-printf 'interface request {}\n' > "$N/wit/http.wit"
-printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\n' > "$N/host/src/http_verb/mod.rs"
-( cd "$N" && git add -A && "${GIT_T[@]}" commit -qm wit && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
-expect_nightly "nightly: the tag-only release gate is not run" "$N" "0.1.0-nightly.$D" "nightly-$D" --ref $MAIN --date $D
 # No exact-version rule applies, so a plain 0.0.0 workspace is fine. A workspace prerelease or -dev version is refused here, early:
 # publish-nightly.sh accepts only X.Y.Z-nightly.<suffix>, so a build of 0.1.0-rc.1-nightly.D would die after the whole build.
 N="$(fx_repo "$TMP" r-ws 0.0.0 missing)"
