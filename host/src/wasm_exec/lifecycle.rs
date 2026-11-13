@@ -1731,13 +1731,15 @@ mod tests {
         START.get_or_init(std::time::Instant::now).elapsed()
     }
     #[cfg(unix)]
-    const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+    const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
     #[cfg(not(unix))]
     const WALK_CPU_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// The step budget bounds the walk's CPU: pushing an edge costs a step whether or not its target was
     /// seen. Unfixed, this 1.5 MB upload holds a thread for about 50 s before the budget runs out. The bound is
-    /// the walking thread's CPU time, which a loaded runner does not inflate; the 30 s guard only stops a hang.
+    /// the walking thread's CPU time, which waiting does not inflate. A busy debug runner still slows the walk
+    /// itself (1.3 s seen), so the bound keeps a tenfold margin under the unfixed figure. The 30 s guard only
+    /// stops a hang.
     #[test]
     fn the_type_walk_over_wide_tuples_is_bounded_by_its_step_budget() {
         let wasm = wide_chain_with_declarations(105, 10_000, 10_000);
