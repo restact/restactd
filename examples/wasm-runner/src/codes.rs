@@ -106,6 +106,11 @@ pub fn cut(mut s: String) -> String {
     s
 }
 
+/// restactd's refusal for a compile that outgrows its memory ceiling, at its default. The compiler
+/// build's declared maximum equals that default (`wasm-runner.json`), so the sentence is true here.
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+pub const COMPILE_MEMORY: &str = "compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)";
+
 /// The codes only this runner may attest.
 #[cfg_attr(feature = "compiler", allow(dead_code))]
 pub const MINTED: [&str; 4] = [CPU_BUDGET, MEMORY_LIMIT, TRAP, INTERNAL];

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::compile_child::{ChildConfig, Class};
+use crate::compile_child::{failure, ChildConfig, Class, PANIC_OOM_MARKER};
 
 fn runner_json() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/wasm-runner.json");
@@ -16,11 +16,7 @@ fn runner_json() -> Value {
 
 /// The sentence restactd's compile child gives a memory breach, with its ceiling filled in.
 fn restactd_memory_sentence(mem_mb: u64) -> String {
-    let src = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/compile_child.rs")).expect("compile_child.rs");
-    let at = src.find("compiling the component needs more memory").expect("restactd's memory sentence");
-    let line = src[at..].lines().next().expect("a line");
-    let text = line.split('"').next().expect("the sentence ends at a quote").replace("{mem_mb}", &mem_mb.to_string());
-    text.trim_end_matches(')').to_string() + ")"
+    failure(Class::Memory, None, String::new(), mem_mb, 0, 0).detail
 }
 
 #[test]
@@ -50,8 +46,16 @@ fn the_runners_trap_statuses_are_restactds_deploy_and_recompile_statuses() {
 /// the runner's host looks for in the compiler's stderr.
 #[test]
 fn the_runners_markers_include_the_one_restactds_panic_hook_matches() {
-    let src = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/compile_child.rs")).expect("compile_child.rs");
-    assert!(src.contains(r#"to_string().contains("out of memory")"#), "restactd's panic-hook marker moved; update this vector");
     let markers = runner_json()["validate_trap"]["markers"].clone();
-    assert!(markers.as_array().expect("validate_trap.markers is in wasm-runner.json").iter().any(|m| m == "out of memory"));
+    assert!(markers.as_array().expect("validate_trap.markers is in wasm-runner.json").iter().any(|m| m == PANIC_OOM_MARKER));
+}
+
+/// The crash answer is the runner's `other` and `recompile` text, byte for byte.
+#[test]
+fn the_runners_crash_text_is_restactds_crash_text_byte_for_byte() {
+    let j = runner_json();
+    let t = &j["validate_trap"];
+    let crash = failure(Class::Crash, None, String::new(), 1024, 0, 0).detail;
+    assert_eq!(t["other"]["message"].as_str(), Some(crash.as_str()));
+    assert_eq!(t["recompile"]["message"].as_str(), Some(crash.as_str()));
 }

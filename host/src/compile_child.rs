@@ -747,7 +747,7 @@ pub(crate) fn compile_in_child(
 
 /// The caller-facing failure for `class`: the child's own message for a refusal, a fixed sentence that
 /// names the limit for a breach.
-fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64) -> CompileFailure {
+pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64) -> CompileFailure {
     let detail = match (class, reason) {
         (Class::Memory, _) => {
             format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mem_mb})")
@@ -921,13 +921,16 @@ fn read_header(stdin: &mut impl Read) -> Option<Header> {
     })
 }
 
+/// The panic text that marks an allocation failure; the wasm-runner's host looks for it too (`wasm-runner.json`).
+pub(crate) const PANIC_OOM_MARKER: &str = "out of memory";
+
 /// The compile child's entry. It never returns: it exits with the frame written, or with a code the
 /// parent classifies (D1). stdout carries the frame and nothing else; every diagnostic is stderr.
 pub(crate) fn child_main() -> ! {
     std::panic::set_hook(Box::new(|info| {
         eprintln!("compile child panicked: {info}");
         // Cranelift's allocation failures surface as panics; they are the memory ceiling, not a crash.
-        if info.to_string().contains("out of memory") {
+        if info.to_string().contains(PANIC_OOM_MARKER) {
             let mut out = std::io::stdout().lock();
             if write_refused(&mut out, Refusal::Memory, "").and_then(|()| out.flush()).is_ok() {
                 std::process::exit(0)

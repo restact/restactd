@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the wasm-runner pair (ADR-0162): the compiler component (Cranelift, VALIDATE) and the
-# runtime component (no Cranelift, RUN), both from examples/wasm-runner, with plain cargo.
+# runtime component (no Cranelift, RUN), both from examples/wasm-runner, with cargo.
 #
 # Both builds write the same cdylib file name, so each output is copied, renamed, into
 # examples/wasm-runner/target/wasm-runner/ before the next build starts. The sha256 of each is printed.
@@ -16,7 +16,8 @@ rustc --version
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-cargo build --locked --release --target wasm32-wasip2
+# 1024 MiB: restactd's default compile ceiling (ADR-0162 D12).
+cargo rustc --locked --release --target wasm32-wasip2 -- -C link-arg=--max-memory=1073741824
 cp "$BUILT" "$OUT/wasm_compiler.wasm"
 # 2112 MiB: inner memory's doubling growth peaks under 4 x MAX_INNER_MEMORY, plus 64 MiB of the runner's own (ADR-0162 D12).
 cargo rustc --locked --release --target wasm32-wasip2 --no-default-features -- -C link-arg=--max-memory=2214592512

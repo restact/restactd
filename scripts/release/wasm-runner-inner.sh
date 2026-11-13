@@ -11,7 +11,8 @@ BUILT=examples/wasm-runner/target/wasm32-wasip2/release/wasm_runner.wasm
 mkdir -p "$DIR"
 
 # Both builds write the same cdylib name, so each output is copied before the next build.
-cargo build --locked --release --target wasm32-wasip2 --manifest-path "$MANIFEST"
+# 1024 MiB: restactd's default compile ceiling (ADR-0162 D12).
+cargo rustc --locked --release --target wasm32-wasip2 --manifest-path "$MANIFEST" -- -C link-arg=--max-memory=1073741824
 cp "$BUILT" "$DIR/wasm_compiler.wasm"
 # 2112 MiB: inner memory's doubling growth peaks under 4 x MAX_INNER_MEMORY, plus 64 MiB of the runner's own.
 cargo rustc --locked --release --target wasm32-wasip2 --manifest-path "$MANIFEST" --no-default-features -- -C link-arg=--max-memory=2214592512

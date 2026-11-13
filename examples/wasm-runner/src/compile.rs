@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 
 use crate::component_count::{check_component_count, DEFAULT_MAX_COMPONENT_FUNCTIONS};
-use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, INVALID_COMPONENT};
+use crate::codes::{err, forbidden, invalid_with, is_unclean, Failure, COMPILE_MEMORY, INVALID_COMPONENT};
 use crate::config;
 use crate::frame::{self, MAX_COMPONENT_BYTES};
 use crate::policy;
@@ -13,6 +13,15 @@ use crate::stub_host;
 
 fn invalid(e: impl std::fmt::Display) -> Failure {
     invalid_with("", e)
+}
+
+/// A Wasmtime error from compile or serialize: a failed allocation is restactd's memory refusal, as
+/// its compile child answers a returned `OutOfMemory`; anything else keeps Wasmtime's own text.
+fn compile_error(e: wasmtime::Error) -> Failure {
+    if e.downcast_ref::<wasmtime::OutOfMemory>().is_some() {
+        return err(INVALID_COMPONENT, COMPILE_MEMORY);
+    }
+    invalid(e)
 }
 
 /// restactd's `unlinked_import`: the instance (and member) Wasmtime's linker error names.
@@ -45,7 +54,7 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     policy::check_imports(&walk.imports)?;
 
     let engine = config::engine()?;
-    let component = Component::new(&engine, bytes).map_err(invalid)?;
+    let component = Component::new(&engine, bytes).map_err(compile_error)?;
     // restactd's pooling allocator refuses some components at compile; this build has no pool.
     pool_parity::check(bytes)?;
 
@@ -56,11 +65,35 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let pre = linker.instantiate_pre(&component).map_err(|e| forbidden(&unlinked_import(&format!("{e:#}"))))?;
     crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| invalid_with("the component does not implement the verb world: ", e))?;
 
-    let artifact = component.serialize().map_err(invalid)?;
+    let artifact = component.serialize().map_err(compile_error)?;
     drop(component);
     let sha: [u8; 32] = Sha256::digest(&artifact).into();
     let imports: Vec<String> = walk.imports.into_iter().map(|i| i.name).collect();
     frame::envelope(&sha, &imports, artifact)
+}
+
+#[cfg(test)]
+mod compile_error_tests {
+    use super::*;
+    use wasmtime::{Error, OutOfMemory};
+
+    #[test]
+    fn an_out_of_memory_error_is_restactds_memory_refusal() {
+        let f = compile_error(Error::from(OutOfMemory::new(1 << 20)));
+        assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
+    }
+
+    #[test]
+    fn an_out_of_memory_error_under_context_is_still_the_memory_refusal() {
+        let f = compile_error(Error::from(OutOfMemory::new(1 << 20)).context("x"));
+        assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
+    }
+
+    #[test]
+    fn any_other_error_keeps_wasmtimes_text() {
+        let f = compile_error(Error::msg("boom"));
+        assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", "boom"));
+    }
 }
 
 #[cfg(test)]

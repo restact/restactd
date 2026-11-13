@@ -42,6 +42,8 @@
     "max_component_functions": 50000,
     "max_component_instances": 2048,
     "max_wasm_stack": 1048576,
+    "compiler_max_memory": 1073741824,
+    "runner_max_memory": 2214592512,
     "store": {
       "table_elements": 100000,
       "total_component_instances": 1000,
@@ -49,6 +51,17 @@
       "total_memories": 256,
       "total_tables": 256
     }
+  },
+  "validate_trap": {
+    "stderr_capture_bytes": 4096,
+    "markers": ["memory allocation of ", "out of memory", "capacity overflow"],
+    "out_of_memory": {
+      "code": "invalid-component",
+      "status": 400,
+      "message": "compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)"
+    },
+    "other": { "code": "internal", "status": 500, "message": "the host could not compile the component" },
+    "recompile": { "code": "internal", "status": 500, "message": "the host could not compile the component" }
   },
   "runner_codes": ["cpu-budget", "memory-limit", "trap", "internal"],
   "wit_package": "rest-act:plugin@0.1.0",

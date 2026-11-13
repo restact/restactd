@@ -3,7 +3,7 @@
 #              pinned inputs: the Rust image by digest (the FROM line below), cargo-component and a
 #              WASI SDK checked against a sha256 (release/versions.env). Dependencies are `--locked`; the
 #              sources sit at the fixed path /src, so two builds give identical bytes.
-#   wasm-runner - the WebAssembly runner pair (compiler and runtime builds), plain cargo on the same toolchain.
+#   wasm-runner - the WebAssembly runner pair (compiler and runtime builds), cargo on the same toolchain, each build with its declared memory maximum.
 # The `linux-x86_64` and `linux-aarch64` stages are the toolchains for the Linux release binaries: manylinux_2_28 (glibc 2.28,
 # so the binaries run on anything from RHEL 8 / Debian 10 up) with the Rust toolchain of the pinned rust image copied in (rustup's
 # dist toolchain itself runs on glibc 2.17). Nothing compiles in the image: scripts/release/build-linux.sh runs the
@@ -54,7 +54,7 @@ COPY --from=fixtures /fixtures/ /
 # The Rust toolchain source for the linux-x86_64 and linux-aarch64 stages: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS rust-toolchain
 
-# The WebAssembly runner pair (ADR-0162): plain cargo on the pinned toolchain, no WASI SDK or cargo-component.
+# The WebAssembly runner pair (ADR-0162): cargo on the pinned toolchain, no WASI SDK or cargo-component.
 FROM rust-toolchain AS wasm-runner
 RUN rustup target add wasm32-wasip2
 WORKDIR /src
