@@ -6,6 +6,8 @@ CREATE TABLE webhook_replay (
     holder       bytea NOT NULL,
     state        text NOT NULL CHECK (state IN ('pending', 'accepted')),
     retain_until bigint NOT NULL,
+    -- A relative retention (github: 72 h) runs from acceptance: the claim records the span and the accept restamps retain_until.
+    retain_for   bigint,
     claimed_at   bigint NOT NULL,
     lapse_at     timestamptz,
     -- A pending row with no lapse would never lapse, so no claim could take it over.
