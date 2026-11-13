@@ -287,8 +287,8 @@ A sender reports failed deliveries to a verb deployed with `verify`. The host lo
 | `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and write it to the reference again. |
 | `owner-changed` | `503` | The verb's owner changed after the deploy. Redeploy it as the new owner and list that owner in `verifiers`. |
 | `replay`, `in-flight` | `200`, `409` | An earlier delivery with the same signature was accepted, or still runs. Not a fault. |
-| `guard-full` | `503` | The replay guard is full, for the owner or for the host. Raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS` or move the receiver to an owner of its own. |
-| `quota` | `429` | The owner's webhook account is spent for the window. |
+| `guard-full` | `503` | The replay guard is full. The audit line's `scope` and the response detail say which: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. |
+| `quota` | `429` | The owner's webhook account is spent for the window, or has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share; the detail says which). |
 | `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
 
 Every `503` for a key problem looks the same to the sender, by design; the audit line has the reason.

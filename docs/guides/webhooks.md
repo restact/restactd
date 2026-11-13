@@ -2,13 +2,26 @@
 
 A webhook sender such as GitHub, Stripe or Slack calls a URL without credentials and signs the request body with a key it shares with you. restactd can check that signature before your verb runs, so the verb never holds the key and no other entry point can skip the check. This guide builds a receiver for GitHub events that queues work, drains the queue on a schedule, and then covers the signing recipes for the other schemes, what a sender sees when it retries, and the limits you will meet.
 
-The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/stackumi/restact).
+The receiver is an [HTTP verb](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) deployed with `verify` and `verify_secret`. The host checks the delivery in this order: the body size, the route, your `execute` policy, the scheme's header fields, the key, the signature, the replay guard, and the owner's webhook account. Only then does the verb run. The rules are in the [HTTP Verbs draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-http-verbs-00.md).
 
 ## Prerequisites
 
-- A restactd with the JavaScript tier, authentication, a secrets mount and a durable store (a filesystem data directory or PostgreSQL). Start from [Outbound calls and secrets](egress.md#3-start-the-host) for the mount and from [Add authentication](authentication.md) for tokens. Discovery lists `verb-http-handler`, `secrets-management` and `webhook-verification` in `service.features`.
-- A host with HTTP verbs on (`RESTACT_VERB_HTTP_HANDLERS`), the secrets mount open and a durable store. Webhook verification is on once those are met; `RESTACT_WEBHOOK_VERIFICATION=off` turns it off. Without a mount the host logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered` and starts without it, and a host with an in-memory store refuses to start with it on. Discovery then lists `webhook-verification`, and `service.httpVerbs.webhookSchemes` names the schemes.
-- `curl` and `openssl`. The examples use `http://localhost:8080` and a token for `alice` in `$TOKEN`.
+- A restactd with the JavaScript tier and a durable store, `curl` and `openssl`. Webhook verification is on by default but works only with HTTP verbs on (`RESTACT_VERB_HTTP_HANDLERS=1`) and the secrets mount open, and `RESTACT_WEBHOOK_VERIFICATION=off` turns it off. The host refuses to start with verification on and an in-memory store. If you set `RESTACT_WEBHOOK_VERIFICATION` and no mount is configured, the host logs `warning: RESTACT_WEBHOOK_VERIFICATION is on but no secrets mount is configured, so webhook verification is not offered`. At the default it starts without the feature and logs nothing, so check discovery for `webhook-verification` and `service.httpVerbs.webhookSchemes`.
+
+A minimal start, with an empty secrets file the host can use (the egress guide's [section 2](egress.md#2-understand-what-the-host-refuses-to-start-with) explains the mount). Run `restactd` from the release bundle, or `cargo run -p restactd` from a source checkout:
+
+```sh
+mkdir -p secrets && chmod 700 secrets
+echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
+export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
+RESTACT_DATA_DIR=./data \
+RESTACT_VERB_HTTP_HANDLERS=1 \
+RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
+RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+restactd
+```
+
+Mint a token for `alice` in another shell with the same `RESTACT_JWT_SECRET`: `TOKEN=$(restactd token mint --sub alice)` (see [Add authentication](authentication.md)). The examples use `http://localhost:8080`.
 
 The examples store secrets under `ws/1/secrets/`, which is the mount pattern `ws/{ws}/secrets/{name}` from the egress guide. Use your own mount.
 
@@ -32,7 +45,11 @@ A receiver answers anonymous callers, because the signature is the authenticatio
 ```sh
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"purpose":"github receiver"}' http://localhost:8080/v1/github/acme
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"purpose":"github work items"}' http://localhost:8080/v1/work/acme
 ```
+
+The second object is the parent of the work items the receiver writes; the receiver works without it, but you cannot read the parent or list under it until it exists.
 
 The receiver turns each event into a work item and answers `202`. It never does the work itself. Save this as `recv.js`:
 
@@ -61,10 +78,10 @@ function handle(input) {
 
 ```sh
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @recv.js \
-  'http://localhost:8080/v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner'
+  'http://localhost:8080/v1/modules?verb=github/acme:recv&kind=action&lang=text/javascript&http=true&verify=github&verify_secret=ws/1/secrets/github-acme&exec=public&runs_as=owner&llm=deny'
 ```
 
-The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may.
+The response is `201`, and its `http.verify` member names the scheme, the secret reference and the principal that accepted the deliveries. `llm=deny` is required on a host with mediated egress and harmless elsewhere. `runs_as=owner` lets the verb write under the owner's authority. Without it the verb runs as the anonymous principal and can write only where `anonymous` may.
 
 The verb reads the identifiers from the body and not from `X-GitHub-Delivery` or `X-GitHub-Event`. Those two header fields are not part of what GitHub signs, so anyone who holds a delivery can change them. Key a work item by something inside the signed content.
 
@@ -72,7 +89,7 @@ The deploy is refused when a rule is not met. The detail names the rule:
 
 | Refusal | Cause |
 |---|---|
-| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment, or it holds `llm=allow` |
+| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (true of any HTTP verb), or it is granted `llm`. A script verb is granted `llm` by default on a host with mediated egress, so deploy a receiver with `llm=deny` |
 | `403` `secret-not-mount` | `verify_secret` is not under the secrets mount |
 | `403` `secret-denied` | the reference does not exist or you may not read it, answered alike |
 | `403` `secret-not-bound` | the reference's `verifiers` member does not list this route and owner; the detail gives the entry to add |
@@ -94,6 +111,13 @@ curl -gi -X POST -H "X-Hub-Signature-256: sha256=$SIG" -H 'X-GitHub-Event: push'
 HTTP/1.1 202 Accepted
 
 queued
+```
+
+The receiver wrote one work item, at `work/acme/` plus the key with each character outside `A-Za-z0-9-` replaced by `-`, so a timestamp's colons become dashes. List the items and read one:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/v1?prefix=work/acme/'
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/work/acme/push-424242-9f2c1a7
 ```
 
 Send the same request again. The host does not run the verb a second time:
@@ -136,8 +160,6 @@ function invoke(input) {
 ```
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"purpose":"github work items"}' http://localhost:8080/v1/work/acme
 curl -gX POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/javascript' --data-binary @drain.js \
   'http://localhost:8080/v1/modules?verb=work/acme:drain&kind=action&lang=text/javascript'
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -150,7 +172,7 @@ The claim uses `setAtIf`, which needs the `object-cas` feature. A host that runs
 
 Use a schedule and not a hook or a subscription. A hook runs inside the delivery's path and its cost is the owner's, at the sender's rate. A subscription is best effort and drops a firing that arrives inside its minimum gap, after the sender has already had its `2xx`.
 
-What this leaves is small. A retry that the sender signs again is a new delivery, so the receiver sees the same work item key and leaves the first item alone. A drain that crashes between the claim and the work repeats that item once, since a claimed item is not picked up again, so write the work to be safe to repeat, or have the drain also look for items stuck in `claimed`.
+What this leaves is small. A retry that the sender signs again is a new delivery, so the receiver sees the same work item key and leaves the first item alone. A drain that crashes after its claim leaves the item in `claimed`, and the query above never picks it up again. Have the drain also take items stuck in `claimed` past a deadline, and write the work to be safe to repeat, since that retry can run it twice.
 
 ## Signing recipes
 
@@ -234,7 +256,7 @@ The host does not answer a sender's endpoint handshake, because that would turn 
 | The request reached the verb by inheritance and not at its own route | `403` `forbidden` |
 | The body is over the cap | `413` |
 | The key, the binding or the owner's read could not be confirmed | `503` `unavailable` with `Retry-After: 1`, the same for every cause |
-| The owner's webhook account is over its limit | `429` `quota`, naming the owner's webhook account |
+| The owner's webhook account is over its limit for the window, or has too many deliveries running at once on this node | `429` `quota`, naming the owner's webhook account |
 | The replay guard is full | `503` `unavailable`, the detail naming the variable |
 
 The reasons behind a `403` are `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp` and "does not match". They describe only the request. A failure on your side is always the same `503`, so an anonymous sender learns nothing about whether the secret exists, who may read it or how long it is.
@@ -268,7 +290,7 @@ A verify-gated route ignores `Idempotency-Key`. The replay guard is its deduplic
 
 A verified delivery does not run on the caller's account, since the caller is anonymous, and it does not run on the owner's own account either. Each owner has a webhook account, shared by all of that owner's verify-gated verbs. The delivery's fuel and calls are charged to it. A flood of signed deliveries therefore cannot use up the quota that your own requests draw on.
 
-The account is capped even on a host with no quota configured: 65536 calls and 13107200000000 units of fuel a day. Past the cap a delivery gets `429` with a detail such as `the owner's webhook account calls quota exhausted`, and `github` never retries it. An operator whose receivers are busier sets `RESTACT_QUOTA_CALLS` and `RESTACT_QUOTA_FUEL` high enough. Those variables cap ordinary principals too, so raising the webhook account's limit raises theirs as well. The account's window is `RESTACT_QUOTA_WINDOW_SECS`, or a day when it is unset. The boot line shows the caps in effect:
+The account is capped even on a host with no quota configured: 65536 calls and 13107200000000 units of fuel a day. Past the cap a delivery gets `429` with a detail such as `the owner's webhook account calls quota exhausted`, and `github` never retries it. A delivery that finds the owner's webhook account already running its share of concurrent verbs on the node gets `429` `quota` too, with the detail `the owner's webhook account has too many deliveries in flight`; the per-principal cap `RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share. An operator whose receivers are busier sets `RESTACT_QUOTA_CALLS` and `RESTACT_QUOTA_FUEL` high enough. Those variables cap ordinary principals too, so raising the webhook account's limit raises theirs as well. The account's window is `RESTACT_QUOTA_WINDOW_SECS`, or a day when it is unset. The boot line shows the caps in effect:
 
 ```text
 quota: fuel=off calls=off storage_bytes=off objects=off window=lifetime webhook: calls=65536 (default) fuel=13107200000000 (default) window=86400s (default)
