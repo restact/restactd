@@ -15,6 +15,8 @@ const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ?
 const runId = arg('run', 'scratch');
 const only = arg('only', '').split(',').filter(Boolean);
 const nameFilter = arg('filter', '');
+// The adversarial shapes are the workerd driver's; `--adversarial` runs them here too.
+const withAdversarial = process.argv.includes('--adversarial');
 const outDir = join(here, '..', 'runs', runId);
 mkdirSync(outDir, { recursive: true });
 const gc = () => { if (!globalThis.gc) throw new Error('run with node --expose-gc'); globalThis.gc(); };
@@ -56,7 +58,7 @@ function timed(comp, f, warm = 3) {
 const items = {
   // VALIDATE at the sizes of the native run, with the shapes' functions.
   validate() {
-    return manifest.filter((m) => m.name.includes(nameFilter)).map((m) => {
+    return manifest.filter((m) => m.name.includes(nameFilter) && (withAdversarial || !m.adversarial)).map((m) => {
       const wasm = input(m.file);
       const r = timed(compiler, frame(MODE_VALIDATE, wasm));
       const row = { name: m.name, bytes: m.bytes, functions: m.functions, cold_ms: r.cold_ms, warm_ms: r.warm_ms, times_ms: r.times_ms,
