@@ -846,6 +846,11 @@ impl WasmtimeExecutor {
         self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
     }
 
+    /// The compile-cache root, when the disk cache is on.
+    pub(crate) fn compile_cache_root(&self) -> Option<std::path::PathBuf> {
+        self.ctx.compile_cache.as_ref().map(|c| c.config().root().to_path_buf())
+    }
+
     /// What a worker enforces with the parent: the cap, the pinned runners and whether the parent's
     /// lock probe failed (ADR-0172 D5).
     pub(crate) fn compile_cache_bound_for_worker(&self) -> Option<(u64, Vec<String>, bool)> {

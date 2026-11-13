@@ -317,6 +317,8 @@ pub struct ProcessExecutor {
     /// needs no filesystem store.
     data_dir: Option<String>,
     exe: PathBuf,
+    /// This host's slice of the compile-cache root; `None` when it has no compile pool or no cache.
+    instance: Option<crate::compile_cache::instance::Instance>,
     worker_timeout_ms: u64,
     /// The most worker stdout the parent reads (see [`worker_stdout_limit`]).
     stdout_limit: usize,
@@ -337,7 +339,18 @@ fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -
 }
 
 impl ProcessExecutor {
-    pub fn new(inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
+    pub fn new(mut inner: WasmtimeExecutor, data_dir: Option<String>) -> std::io::Result<Self> {
+        // ADR-0164 D4: with a compile pool and a cache root, this host's workers share the pool through lock files
+        // under its own instance directory, and the parent's own compiles take the same files.
+        let instance = match (inner.compile_cache_root(), inner.compile_handoff()) {
+            (Some(root), Some((_, cpu_seconds, _, slots))) => {
+                let instance = crate::compile_cache::instance::Instance::create(&root)?;
+                let files = crate::compile_cache::slots::SlotFiles::new(instance.slots_dir().to_path_buf(), slots);
+                inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::with_slot_files(slots, cpu_seconds, files));
+                Some(instance)
+            }
+            _ => None,
+        };
         let worker_timeout_ms = worker_timeout_ms_from_env();
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
@@ -351,6 +364,7 @@ impl ProcessExecutor {
             inner,
             data_dir,
             exe: std::env::current_exe()?,
+            instance,
             worker_timeout_ms,
             stdout_limit,
             lifecycle_limit: crate::events::total_max_bytes(),
@@ -559,7 +573,7 @@ impl ProcessExecutor {
                 cpu_seconds,
                 artifact_cap,
                 slots,
-                instance: None,
+                instance: self.instance.as_ref().map(|i| i.id().to_string()),
                 request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
             }),
         };
