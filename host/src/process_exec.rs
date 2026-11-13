@@ -5109,4 +5109,34 @@ mod tests {
             "{N4_GLOBALS} multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
         );
     }
+
+    // ---- ADR-0164 D5: the worker's environment carries no compile limit ------------
+
+    #[test]
+    fn the_worker_command_removes_every_compile_variable() {
+        // The hand-off carries the limits, so the environment must carry none (ADR-0164 D5). `env_remove` is reported
+        // whether or not the variable is set in the test's own environment.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+        let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+        let cmd = pe.worker_command();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for name in [
+            "RESTACT_COMPILE_MAX_MEMORY_MB",
+            "RESTACT_COMPILE_CPU_SECONDS",
+            "RESTACT_COMPILE_CONCURRENCY",
+            "RESTACT_COMPILE_ALLOW_UNENFORCED",
+            "RESTACT_COMPILE_CACHE_DIR",
+            "RESTACT_COMPILE_CACHE_KEY_FILE",
+            "RESTACT_COMPILE_CACHE_MAX_BYTES",
+        ] {
+            assert!(envs.iter().any(|(k, v)| *k == name && v.is_none()), "{name} is removed from the worker's environment");
+        }
+        for (k, v) in &envs {
+            if k.to_string_lossy().starts_with("RESTACT_COMPILE_") {
+                assert!(v.is_none(), "{k:?} reaches the worker with a value");
+            }
+        }
+    }
 }
