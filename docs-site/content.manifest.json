@@ -133,6 +133,13 @@
     "label": "Outbound calls and secrets"
   },
   {
+    "src": "docs/guides/webhooks.md",
+    "slug": "guides/webhooks",
+    "group": "Guides",
+    "order": 95,
+    "label": "Signed webhooks"
+  },
+  {
     "src": "docs/guides/authentication.md",
     "slug": "guides/authentication",
     "group": "Guides",

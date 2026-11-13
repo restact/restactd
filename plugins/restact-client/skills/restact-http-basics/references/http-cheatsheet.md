@@ -62,6 +62,7 @@ A verb deployed with `http=true` answers with a status, header fields and conten
   `conflict` code the status names.
 - **Over MCP** (`/mcp` facet, `restact mcp` bridge): the tool result is `{status, location?, body?}`; read
   `structuredContent.body`. `400` or more is a tool error whose first item opens "the verb answered NNN".
+- **Signed webhooks** (feature `webhook-verification`). A verb deployed with `verify` takes only deliveries the host verified: bad signature `403 signature-invalid`; the same delivery again `200` with `Restact-Webhook-Replay: 1`; a duplicate while the first runs `409`; an unconfirmable key or a full replay guard `503` + `Retry-After: 1`; a spent webhook account `429`. See `restact-publish-verbs/references/verifiers.md`.
 - **Discovery/OpenAPI.** The descriptor has `httpVerb` (`requestHeaders`, `produces`, `redirects`); `/openapi.json`
   lists the statuses the kind and grant admit, declared request headers as header parameters, and a `Location`
   header on `302`/`303`.
