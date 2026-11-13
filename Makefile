@@ -22,7 +22,7 @@ PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -231,7 +231,7 @@ run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run
 	./scripts/ci/test-run-dir.sh
 
 .PHONY: check-release-gate
-check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions, and wit/http.wit is not taggable while verb-http-handler is unfinished (self-test first)
+check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions (self-test first)
 	./scripts/check-release-gate-selftest.sh
 	./scripts/check-release-gate.sh
 
@@ -477,6 +477,14 @@ isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=proc
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
+.PHONY: http-verbs-test
+http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
+	./scripts/http-verbs-test.sh
+
+.PHONY: webhook-test
+webhook-test: ## Webhook verification (ADR-0161): signed deliveries, replay, claims, refusals, limits, key rotation, both backends; needs the JS runner
+	./scripts/webhook-test.sh
+
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
 	./scripts/accessor-test.sh
@@ -594,7 +602,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m13-prefix.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m14-http-verbs.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 

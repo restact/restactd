@@ -12,12 +12,12 @@
 # A nightly prints four: version=<workspace version>-nightly.D[.N], prerelease=true, tag=nightly-D[.N], skip=false.
 # Its tag is nightly-<date>, or nightly-<date>.N (N from 2) when a nightly for that date exists locally; only tags
 # of exactly that shape count. A nightly keeps the lockstep check and, for REF refs/heads/main (the only ref that
-# publishes), the ancestor-of-origin/main check; it skips the CHANGELOG and release-gate checks. With
+# publishes), the ancestor-of-origin/main check; it skips the CHANGELOG check. With
 # --skip-unchanged (which needs GH_TOKEN and GH_REPO, and is the only thing that calls gh), when the newest PUBLISHED
 # nightly prerelease (a tag with no release, a draft or a non-prerelease never counts) already points at HEAD, prints
 # only `skip=true` and exits 0. A gh failure exits 1; a published tag missing from the checkout builds, with a note.
 # On failure exits 1 with `preflight: <reason>` on stderr and nothing on stdout. Usage errors exit 2.
-# Checks: the version is well formed; a tag run also passes check-release-gate.sh --tag; bump-version.sh --check passes; the CHANGELOG has a non-empty
+# Checks: the version is well formed; bump-version.sh --check passes; the CHANGELOG has a non-empty
 # section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
 # the workspace version, and the section is `## [X.Y.Z]` for a final, `## [Unreleased]` for a candidate.
 # A DISPATCH run is a rehearsal: only the semver shape is checked (no workspace match), and the notes
@@ -155,11 +155,6 @@ else
   BODY="$(section_body "$SECTION")"
 fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
-
-# A tag also holds what only a release may not ship: WIT for a feature the host refuses to run (ADR-0161 D2).
-if [ "$MODE" = --tag ]; then
-  GATE_OUT="$("$ROOT/scripts/check-release-gate.sh" --tag 2>&1)" || die "the release gate check failed: $(printf '%s' "$GATE_OUT" | tr '\n' ' ')"
-fi
 
 git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"
 git -C "$ROOT" merge-base --is-ancestor HEAD origin/main || die "the tagged commit is not an ancestor of origin/main"

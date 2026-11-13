@@ -22,8 +22,17 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > and `set_verb_props` take `if_match`, and `deploy_verb` takes
 > `if_none_match: "*"` (create-only). `get_verb` then also returns
 > `etags` (`code`, `policy`, `props`): pass the matching one as `if_match`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
-> segment is refused, never encoded. The HTTP workflow below is the
-> fallback for Codex/Cursor and other MCP-less environments.
+> segment is refused, never encoded. `deploy_verb` also takes `runs_as`
+> (`owner` or `caller`; offered only with `RESTACT_MCP_ALLOW_VERB_ADMIN`) and, on a
+> host advertising `verb-http-handler`, `http`, `request_headers`, `http_produces`
+> and `redirects` for an HTTP verb (own status, `Location`, header fields), and `verify` and
+> `verify_secret` for a signed webhook receiver (feature `webhook-verification`; `references/verifiers.md`;
+> the deploy result says it is reachable by signed deliveries only). A
+> redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it.
+> An HTTP verb's tool result is `{status, location?, body?}`: read what it returned
+> at `structuredContent.body`; a status of 400 or more is a tool error. The
+> `restact-mcp:guide/authoring` resource has an HTTP section. The HTTP workflow
+> below is the fallback for Codex/Cursor and other MCP-less environments.
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` →
 > `service.acceptedSourceLanguages` is the list of upload `Content-Type`s that
@@ -85,7 +94,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `--request-header`, `--http-produces`, `--redirects` (host feature `verb-http-handler`). `--update` replaces only the code and takes no other option except `--lib`.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
-   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):
+   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`, and the
+   HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `restact call`). A `422` at deploy names the
@@ -102,6 +112,15 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 
 6. **Iterate / manage** via the `:verb/{code,policy,meta,props}` properties —
    read-back, replace, delete, effective limits: `references/management-plane.md`.
+
+## HTTP-shaped verbs
+
+Deploy with `http` (CLI `--http`; host feature `verb-http-handler`) when the caller needs a `201` with a
+`Location`, a `404`/`422` that says why, a redirect or a download name. A script defines `handle(input)` and
+returns `{status, headers, body}`; the status table, header rules and `request_headers`/`http_produces`/
+`redirects` are in `references/script-verb-contract.md` and `references/publish-options.md`. A refused response
+is `500 invalid-verb-response`. `PUT :verb/code` and rollback keep the declaration; a `POST /v1/modules` redeploy that omits `http`
+(or the bridge's `http: false`) drops it.
 
 ## Choosing kind and declaring calls
 

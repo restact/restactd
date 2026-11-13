@@ -9,7 +9,7 @@ use super::{test_support, PgBackend};
 use crate::pg::shared::PgSharedState;
 use crate::shared_state::SharedState;
 use crate::webhook_replay::*;
-use crate::tests::webhook_replay_tests::{audit_lines, cfg, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
+use crate::tests::webhook_replay_tests::{audit_lines, cfg, github_retention_runs_from_acceptance, fill_counts_unexpired_only, fill_gauge_and_warning, id, owner, run_shared_cases, Rig};
 
 fn url(what: &str) -> Option<String> {
     let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
@@ -186,6 +186,16 @@ impl Rig for PgRig {
         )
         .expect("age the rows");
     }
+}
+
+/// The same retention rule on the database's clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_github_retention_runs_from_acceptance() {
+    with_scratch("pg_github_retention_runs_from_acceptance", 1, |u| async move {
+        let b = test_support::backend(&u).expect("connect");
+        github_retention_runs_from_acceptance(&PgRig(b));
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

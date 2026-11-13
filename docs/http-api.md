@@ -79,6 +79,38 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 [Async operations](#async-operations); an anonymous caller on a host with authentication configured
 is the exception and gets the synchronous result).
 
+### HTTP verbs
+
+A verb deployed with `http=true` (feature `verb-http-handler`, offered when discovery lists the token) answers
+with a status, header fields and content type of its own; [Authoring verbs](authoring-verbs.md#http-verbs-status-header-fields-and-redirects)
+shows how to write one. What a client sees:
+
+- **Status.** A function answers `200`, `204`, `400`, `403`, `404`, `409`, `410`, `415` or `422`, and `302` when
+  deployed with a `redirects` grant. An action may also answer `201`, `202` and, with a grant, `303`. The host
+  refuses every other status the verb sets (`1xx`, `401`, `407`, `408`, `429`, `5xx`, `304`, `412`, ranges, other
+  redirects) with `500` `invalid-verb-response`, whose detail names the rule and never the verb's value. An
+  accessor narrows the table by its name (`201` from `create`, `204` from `create`, `update`, `set` and `delete`,
+  never `302` or `303`).
+- **Header fields.** The verb may set only `Content-Disposition` (rebuilt by the host), `Cache-Control` (a function:
+  `no-store` and `must-revalidate` only), `Content-Language` and `Location`, at most 8192 bytes together. It reads
+  only the request header fields it declared in `request_headers`, inside the ceiling in
+  `service.httpVerbs.requestHeaders`.
+- **`Location`.** Sent only with `201`, `302` or `303`, and required by the last two. A path, or with
+  `redirects=listed-origins` an absolute `https` URL to an origin the operator listed. The host sends the
+  serialization it checked.
+- **Caching.** A function answers `Cache-Control: private, no-cache` (plus the verb's `no-store` or
+  `must-revalidate`) and `Vary: Authorization` with the declared request header names. An `ETag`, `If-None-Match`
+  and `If-Match` apply to a function's `200` only. An action answers `no-store`. `Prefer: respond-async` is ignored.
+- **Failure.** A status of `400` or more discards the verb's writes, hooks and events; its body is still served.
+  A composed HTTP verb that answers `400` or more fails the caller with the `invalid-input`, `forbidden`,
+  `not-found` or `conflict` code its status names.
+- **Discovery and OpenAPI.** The verb's descriptor carries `httpVerb` (`requestHeaders`, `produces`, `redirects`),
+  and `/openapi.json` lists the statuses its kind and grant admit, its declared request header fields as header
+  parameters (not `Accept`, `Content-Type` or `Authorization`) and a `Location` response header on `302` and `303`.
+- **MCP facet.** `invoke_verb` answers with `structuredContent` `{status, location?, body?}` at every status; `400`
+  and above is a tool error that opens "the verb answered NNN". A body that is not UTF-8 has no `body` member and
+  follows as one base64 content item.
+
 ### Store failures at commit
 
 A store failure while a verb's buffered writes commit (a reload, a write, or a write lock that cannot be
@@ -91,6 +123,10 @@ happen. No lifecycle hook, change event or provenance stamp follows the failed w
   scope, so a shared-scope failure answers `503` after the bound write landed; each `set-at` has already
   committed at its call. A retry can therefore re-apply writes that already landed.
 - Composed frames commit per frame in both modes.
+- An HTTP verb (`http=true`) commits like `atomic-invocation` at every level, and a status of 400 or more discards the
+  write set, the hooks and the events it buffered. A composed HTTP verb, or one fired by a hook, schedule or subscription, that
+  answers 400 or more fails with `invalid-input`, `forbidden`, `not-found` or `conflict` (the status names which), and an
+  accessor that is an HTTP verb answers the data plane with its own status and header fields and sees the request's method.
 - Policy discards at commit (a `final` property, a `$policy` veto, a size cap) are not store failures; the
   call answers as it would without them.
 
@@ -372,7 +408,7 @@ others read thereby discloses its deployed route to them. See [Configuration →
 ### Deploy a verb
 
 ```text
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&input_schema=<json>][&output_schema=<json>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&http=true][&request_headers=<name,...>][&http_produces=<media-type,...>][&redirects=none|same-origin|listed-origins][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1][&requires=<feature,...>]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -540,6 +576,14 @@ deploy shape applies with a `def invoke(input)` script:
 curl -X POST -H 'Content-Type: text/x-python' --data-binary @verb.py \
      'localhost:8080/v1/modules?verb=docs:summarize&kind=function&lang=text/x-python'   # -> 201
 ```
+
+`http=true` declares an HTTP verb (feature `verb-http-handler`, offered when discovery lists the token). The
+other three parameters are refused without it: `request_headers` names the request header fields the verb reads
+(at most 16, each in the ceiling listed in discovery as `service.httpVerbs.requestHeaders` and off the host's deny list), `http_produces` the media types it may set besides `produces` (at most 16, none
+that only the server writes), and `redirects` the redirect grant (`none` by default; `none` only on an accessor).
+On a host that does not offer the token these are unknown parameters (`400`). The server adds `verb-http-handler` to
+the verb's `requires`. A code replacement and a rollback keep the declaration; a profile deployment states it again,
+and omitting it declares none, with a warning.
 
 ### Verb properties
 
@@ -716,7 +760,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such property/resolution/object (`not-found`); a route that resolves to no verb is `verb-not-deployed` |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | the request-body transfer deadline, for a request whose content was still arriving (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, or whose outcome is unknown: under `RESTACT_ISOLATION=process` a worker lost without a reply (detail "lost before it answered"), or a store fault at the commit of an atomic invocation, when the host can't tell what was written, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | request content over a size cap (`payload-too-large`, for a module and for any request body, including one the HTTP layer rejects) or an object over its per-object cap (`object-too-large`) |
 | `414` | the request target (path and query) is over 64 KiB; the response has no body. A proxy in front can also answer it, at a lower limit |
@@ -724,7 +768,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`), or a verb returned a host-reserved code it may not raise (anything but `invalid-input`, `forbidden`, `not-found` and `conflict`), answered `invalid-input` with the attempted code in the detail |
 | `429` | quota / rate / fuel budget exhausted, a deploy that would create a verb past the owner's verb cap or a schedule or subscription past the per-tenant registration cap (`quota`, no `Retry-After`; delete one), or the caller already has its maximum number of verbs executing, or of in-flight `Idempotency-Key` requests (`Retry-After: 1`), or, under authentication, an unauthenticated caller's share of the request slots or of the body budget is full (`Retry-After: 1`; nothing was done) |
 | `431` | the request line plus headers are over 128 KiB, or there are more than 100 header fields; the response has no body and the connection closes. A proxy in front can also answer it, at a lower limit |
-| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`) |
+| `500` | the guest trapped (`trap`), a binary value's `$blob` reference is dangling or corrupt (`internal`), the script runner failed, including while validating an upload with an error that does not describe the source (`internal`; only a syntax error, or the parse exhausting its limits, is `422 invalid-source`), a host fault that is not the store, such as a failed task (`internal`), or a stored verb no longer links against this host (`verb-unlinkable`), or an HTTP verb's response broke a rule (`invalid-verb-response`: a refused status, header field, `Location` or content type, or a `handle` return of the wrong shape; the detail names the rule, never the verb's value) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
@@ -860,13 +904,19 @@ runs normally. With `Prefer: respond-async` the first request's `202` (its `Loca
 result: a repeat replays it and starts no second operation, even if that operation failed, so use a new key to retry
 a failed operation. Anonymous callers share one identity, so their valid key is ignored and the action just runs.
 A request whose client timed out or disconnected keeps its key claimed until its verb ends: a retry
-meanwhile answers `409`, then replays the result. A host without PostgreSQL bounds the keys it holds: a
+meanwhile answers `409`, then replays the result. Under `RESTACT_ISOLATION=process`, a worker lost without a reply (killed, or no readable output) may have committed, so its key keeps answering `409` `conflict` with the detail "lost before it answered" until the entry ages out and the action is not run again: send a new key. A store fault at the commit of an atomic invocation does the same, in process or isolated, because the host can't tell what was written. A host without PostgreSQL bounds the keys it holds: a
 new key answers `503` `unavailable` while the whole server's table of in-flight keys is full, and `429`
 `quota` with `Retry-After: 1` while the caller already holds its share of them (a quarter of the table).
 Once the table is full, a new key evicts the oldest stored result of the caller holding the most of
 them. Each caller keeps about an even share of the stored results among the callers holding them, so a
 caller with many identities counts as many callers. Stored results are best-effort: once one is evicted, a
 retry with its key runs the action again.
+
+The claim key is the caller, the route and the `Idempotency-Key` value, not the method. So when two methods reach
+the same route, one key replays the first response to the other: a `PUT /v1/o` and a `PATCH /v1/o` that both
+dispatch to an `update` accessor, or `POST /v1/o:update` and `PUT /v1/o`. This follows from the host ignoring the
+body: it never compares a repeat's content with the first request's. An HTTP verb's stored response is its whole
+response (status, header fields, content type and body); only a status below `400` is stored.
 
 ### Async operations
 

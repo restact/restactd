@@ -130,6 +130,24 @@ pub(crate) async fn serve(
     // `set_secrets_backend`, once the executor exists, so the mediated mount
     // (D4, tranche c) can reach it.
     let secrets_backend = crate::secrets::open_secrets_backend_from_env()?;
+    // One wrapped backend for the mount's writers and every reader, so a write on this node drops
+    // the webhook key cache's entry (ADR-0161 D17); a worker never holds one.
+    let (secrets_backend, webhook_keys) = match secrets_backend {
+        Some(b) => {
+            let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(b);
+            (Some(wrapped), Some(cache))
+        }
+        None => (None, None),
+    };
+    if let Some(cache) = webhook_keys.clone() {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                cache.sweep(std::time::Instant::now());
+            }
+        });
+    }
     // The per-owner object cap: a set-but-unusable value refuses boot, before the store opens.
     let object_cap = match quota::object_cap_from_env() {
         Ok(c) => c,
@@ -240,10 +258,6 @@ pub(crate) async fn serve(
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
     // HTTP-layer only and lives in AppState.
-    // One startup line echoing the resolved quota posture + a warning on an
-    // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
-    // "lifetime", the lockout the operator set it to escape) — ADR-0057.
-    quotas.log_config(store.storage_cap(), store.object_cap());
     // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
     // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization), except under
     // RESTACT_ISOLATION=process, where it refuses boot too (ADR-0164).
@@ -294,7 +308,7 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
     let compile_hold = wexec.hold_compile_cache();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);
@@ -328,21 +342,38 @@ pub(crate) async fn serve(
     let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
         Ok(c) => c,
         Err(e) => {
-            // The release gate's refusal is already a whole `fatal:` line.
-            let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
+            let line = format!("fatal: {e}");
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
             return Err(BootError::refused(line));
         }
     };
     // ADR-0161 D1: the replay guard must outlive a restart, so verification is offered only on a store that keeps identities.
+    // An operator's explicit `on` is refused; the unset default is not their setting, so the token is left out with one line.
+    let mut http_verbs = http_verbs;
     if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) && data_dir.is_none() && !(cfg!(feature = "postgres") && pg_url.is_some()) {
-        let msg = format!(
-            "{} needs a durable store to keep accepted deliveries across restarts: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL), or turn it off",
-            crate::http_verb::ENV_WEBHOOK
+        if crate::env_set(crate::http_verb::ENV_WEBHOOK).map_err(BootError::refused)?.is_some() {
+            let msg = format!(
+                "{} needs a durable store to keep accepted deliveries across restarts: set {}=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)",
+                crate::http_verb::ENV_WEBHOOK,
+                crate::http_verb::ENV_WEBHOOK
+            );
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+            return Err(BootError::refused(msg));
+        }
+        if let Some(c) = http_verbs.as_mut() {
+            c.webhooks = None;
+        }
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)"
         );
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
-        return Err(BootError::refused(msg));
     }
+    crate::webhook_replay::warn_inert_caps(http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
+    // One startup line echoing the resolved quota posture + a warning on an
+    // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
+    // "lifetime", the lockout the operator set it to escape) — ADR-0057.
+    // The webhook account's caps are part of the line, so it is logged once verification is known (ADR-0161 D20).
+    quotas.log_config(store.storage_cap(), store.object_cap(), http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -800,6 +831,7 @@ pub(crate) async fn serve(
         // engine got above, so the splice resolves through one backend and one
         // boot check — and only ever in this process.
         secrets_backend: secrets_backend.clone(),
+        webhook_keys,
         principal_inflight: Arc::new(principal_inflight),
         body_budget,
         response_budget,
@@ -827,6 +859,9 @@ pub(crate) async fn serve(
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
     bootstrap_all(&state, bootstrap::CompileTurn::Boot);
+    if let Some(cfg) = &state.http_verbs {
+        crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
+    }
     // The runners are registered and pinned: eviction turns on and the cache is brought under its cap
     // (ADR-0172 D5, D6).
     if let Some(hold) = compile_hold {

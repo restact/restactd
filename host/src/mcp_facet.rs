@@ -228,7 +228,8 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
 /// (a non-textual type, or bytes that are not UTF-8) is base64 of the exact bytes: an `image` or
 /// `audio` block for those types, otherwise an embedded blob resource at `uri`, the URL of the
 /// equivalent HTTP request. A failure whose body is a JSON object is a structured tool error;
-/// any other failure body is a text error.
+/// any other failure body is a text error. A response marked `HttpVerbResponse` takes
+/// `http_verb_result`'s envelope instead (ADR-0161 D15).
 async fn response_to_tool_result(
     resp: axum::response::Response,
     version: Option<&ProtocolVersion>,
@@ -236,6 +237,8 @@ async fn response_to_tool_result(
 ) -> CallToolResult {
     let status = resp.status();
     let undeclared = resp.extensions().get::<crate::invoke::UndeclaredMediaType>().is_some();
+    let http_verb = resp.extensions().get::<crate::invoke::HttpVerbResponse>().is_some();
+    let location = resp.headers().get(axum::http::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_string);
     let content_type = resp
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -244,6 +247,9 @@ async fn response_to_tool_result(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
+    if http_verb {
+        return http_verb_result(status, location, content_type.filter(|_| !undeclared), &bytes, uri);
+    }
     if status.is_success() {
         return success_result(&bytes, content_type.as_deref(), undeclared, version, uri);
     }
@@ -256,14 +262,88 @@ async fn response_to_tool_result(
     }
 }
 
-fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
+fn media_essence(content_type: &str) -> String {
+    content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn is_json_essence(essence: &str) -> bool {
+    essence == "application/json" || essence.ends_with("+json")
+}
+
+/// An HTTP verb's own response as the draft's tool result (ADR-0161 D15): the server's envelope
+/// `{status, location?, body?}` at every status, a tool error from 400, the lead sentence, then the body
+/// as text, or as one base64 item when it is not UTF-8.
+fn http_verb_result(status: StatusCode, location: Option<String>, content_type: Option<String>, bytes: &[u8], uri: &str) -> CallToolResult {
+    let code = status.as_u16();
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = &location {
+        envelope.insert("location".into(), serde_json::json!(l));
+    }
+    // A body that is not UTF-8 has no `body` member; its bytes ride base64 in a second content item.
+    let utf8 = std::str::from_utf8(bytes).ok();
+    if let (false, Some(text)) = (bytes.is_empty(), utf8) {
+        let is_json = content_type.as_deref().map(media_essence).is_some_and(|e| is_json_essence(&e));
+        // A repeated member name leaves `body` as the exact text, so no two readers of one result disagree.
+        let body = if is_json { crate::strict_json::from_slice_allow_nul(bytes).ok() } else { None };
+        envelope.insert("body".into(), body.unwrap_or_else(|| Value::String(text.to_string())));
+    }
+    let error = code >= 400;
+    let mut lead = format!("the verb answered {code}");
+    if let Some(l) = &location {
+        lead.push_str(&format!("; Location: {l}"));
+    }
+    if error {
+        lead.push_str("; its content follows (the verb's own, not a refusal of the server)");
+    }
+    let mut content = vec![ContentBlock::text(lead)];
+    match (bytes.is_empty(), utf8) {
+        (true, _) => {}
+        (false, Some(text)) => content.push(ContentBlock::text(text.to_string())),
+        (false, None) => content.push(binary_block(bytes, content_type.as_deref(), uri)),
+    }
+    let mut result = if error { CallToolResult::error(content) } else { CallToolResult::success(content) };
+    result.structured_content = Some(Value::Object(envelope));
+    let mut meta = serde_json::Map::new();
+    meta.insert("status".into(), serde_json::json!(code));
+    if let Some(l) = location {
+        meta.insert("location".into(), serde_json::json!(l));
+    }
+    if let Some(c) = content_type {
+        meta.insert("contentType".into(), serde_json::json!(c));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("restact/http-response".into(), Value::Object(meta));
+    result.meta = Some(rmcp::model::MetaObject(m));
+    result
+}
+
+/// The base64 item for bytes that are not UTF-8: image and audio by media type, else a blob resource at the
+/// route's URI. As the bridge's `body_result` does, an octet-stream type of any spelling is the bare type.
+fn binary_block(bytes: &[u8], content_type: Option<&str>, uri: &str) -> ContentBlock {
     use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let mime = essence.as_deref().unwrap_or("application/octet-stream");
+    if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
+        ContentBlock::image(data, mime)
+    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
+        ContentBlock::audio(data, mime)
+    } else {
+        // Any other declared type keeps its own Content-Type, parameters included.
+        let mime = match essence.as_deref() {
+            None | Some("application/octet-stream") => "application/octet-stream",
+            Some(_) => content_type.map(str::trim).unwrap_or("application/octet-stream"),
+        };
+        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
+    }
+}
+
+fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, version: Option<&ProtocolVersion>, uri: &str) -> CallToolResult {
     // An undeclared type is the host's octet-stream fallback, not the verb's word: classify by content.
     let content_type = if undeclared { None } else { content_type };
-    let essence = content_type
-        .map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty());
-    let is_json = undeclared || essence.as_deref().is_some_and(|e| e == "application/json" || e.ends_with("+json"));
+    let essence = content_type.map(media_essence).filter(|e| !e.is_empty());
+    let is_json = undeclared || essence.as_deref().is_some_and(is_json_essence);
     let textual = match essence.as_deref() {
         None => true,
         Some(e) => {
@@ -289,18 +369,7 @@ fn success_result(bytes: &[u8], content_type: Option<&str>, undeclared: bool, ve
             return CallToolResult::success(vec![ContentBlock::text(text)]);
         }
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mime = essence.as_deref().unwrap_or("application/octet-stream");
-    let block = if essence.as_deref().is_some_and(|e| e.starts_with("image/")) {
-        ContentBlock::image(data, mime)
-    } else if essence.as_deref().is_some_and(|e| e.starts_with("audio/")) {
-        ContentBlock::audio(data, mime)
-    } else {
-        // The resource keeps the response's own Content-Type, parameters included.
-        let mime = content_type.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("application/octet-stream");
-        ContentBlock::resource(rmcp::model::ResourceContents::blob(data, uri).with_mime_type(mime))
-    };
-    CallToolResult::success(vec![block])
+    CallToolResult::success(vec![binary_block(bytes, content_type, uri)])
 }
 
 /// Percent-encode a route or object path for a resource uri: everything a URL path cannot carry
@@ -654,8 +723,16 @@ impl RestactMcpServer {
         // `deleg` is always `None` here today (D7 refuses the facet under delegation
         // above); it is threaded so that relaxing that refusal (#265, the single
         // /mcp program) cannot hand a native verb the raw delegated bearer.
-        let header_vec = crate::collect_request_headers(&headers, &deleg);
-        let resp = if kind == VerbKind::Function {
+        // An HTTP verb runs through its own path and sees none of this request's header fields: the
+        // synthetic request carries only the kind's method (ADR-0161 D15).
+        let resp = if crate::invoke::is_http_route(&self.state, &route) {
+            let actor = deleg.as_ref().map(|d| d.actor.clone());
+            if kind == VerbKind::Function {
+                crate::invoke::invoke_http_function(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("GET"), principal, body, crate::Preconditions::default(), Vec::new(), actor).await
+            } else {
+                crate::invoke::invoke_http_action(&self.state, &route, crate::http_verb::frame::HttpEntry::facet("POST"), principal, None, body, Vec::new(), actor).await
+            }
+        } else if kind == VerbKind::Function {
             invoke_op(
                 &self.state,
                 &route,
@@ -663,12 +740,12 @@ impl RestactMcpServer {
                 principal,
                 body,
                 crate::Preconditions::default(),
-                header_vec,
+                crate::collect_request_headers(&headers, &deleg),
                 deleg.as_ref().map(|d| d.actor.clone()),
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
+            invoke_action(&self.state, &route, principal, None, body, crate::collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }

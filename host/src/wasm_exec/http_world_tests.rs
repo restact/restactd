@@ -148,7 +148,7 @@ fn run(bytes: &[u8], fuel: u64) -> std::result::Result<Vec<u8>, InvokeError> {
 fn a_refused_setter_is_sticky_even_when_the_verb_swallows_it() {
     let (status, code, detail) = crate::http_util::invoke_error_parts(run(&calls_set_status_then(""), 1_000_000).expect_err("sticky refusal"));
     assert_eq!((status.as_u16(), code.as_str()), (500, "invalid-verb-response"), "{detail}");
-    assert!(detail.contains("response.setStatus") && detail.contains("http=true"), "{detail}");
+    assert!(detail.contains("response.set-status") && detail.contains("http=true"), "{detail}");
 }
 
 /// The sticky refusal also replaces a guest's own error return (tag 1 at the result area).
@@ -218,9 +218,8 @@ fn wit_http_declares_exactly_the_four_approved_worlds() {
 
 /// A script verb that never deployed with `http=true` may not set a response: the setter answers
 /// a sticky `500 invalid-verb-response`, even if the script swallows the first error. Needs the
-/// runner's `response` global, so it stays ignored until the JavaScript runner exposes it.
+/// built JavaScript runner's `response` global.
 #[test]
-#[ignore = "needs the JS runner's `response` global"]
 fn a_non_http_script_verb_calling_a_setter_gets_a_sticky_500() {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {

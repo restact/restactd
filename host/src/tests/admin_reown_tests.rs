@@ -1458,6 +1458,9 @@ impl Executor for ConflictExec {
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
     }
+    fn invoke_http(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>, entry: crate::http_verb::frame::HttpEntry) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        self.inner.invoke_http(route, required, principal, input, entry)
+    }
     fn descriptors(&self) -> Vec<crate::registry::VerbInfo> { self.inner.descriptors() }
     fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
     fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }

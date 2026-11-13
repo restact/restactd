@@ -884,6 +884,9 @@ mod budget_tests;
 mod webhook_replay_tests;
 
 #[cfg(test)]
+mod webhook_account_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::{connect_audit, connect_options, parse_resync_interval, run_blocking};
     use sqlx::postgres::PgSslMode;

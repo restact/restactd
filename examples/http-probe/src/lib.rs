@@ -1,0 +1,154 @@
+//! `http-probe`: a test verb for the HTTP verb frame (ADR-0161). Its input is a JSON array of ops,
+//! run in order, or `{"ops": [...]}` for a caller that can only send an object (the MCP facet's
+//! `invoke_verb`); the payload it returns is the text the `body` and `compose` ops append.
+//!
+//!   {"op":"set-status","value":<u16>}                  -> response.set-status
+//!   {"op":"set-header","name":..,"value":..}           -> response.set-header
+//!   {"op":"set-content-type","value":..}               -> response.set-content-type
+//!   {"op":"body","value":<string>}                     -> append the text
+//!   {"op":"body-hex","value":<hex string>}             -> append those raw bytes (a body that need not be UTF-8)
+//!   {"op":"compose","route":..,"input":<string>}       -> compose.invoke, append the output
+//!   {"op":"set","value":<json>}                        -> object.set("value", ..)
+//!   {"op":"set-at","path":..,"value":<json>}           -> object.set-at(path, "value", ..)
+//!   {"op":"publish","topic":..,"name":..,"data":<string, default "">} -> event.publish
+//!   {"op":"set-at-if","path":..,"value":<json>,"expected":<json, optional>} -> object.set-at-if(path, "value", ..)
+//!   {"op":"remove","name":..}                          -> object.remove
+//!   {"op":"remove-at","path":..,"name":..}             -> object.remove-at
+//!   {"op":"set-bytes-at","path":..,"content_type":..,"data":<string>} -> object.set-bytes-at(path, content_type, data bytes)
+//!   {"op":"method"}                                    -> append request.method()
+//!   {"op":"header","name":..}                          -> append request.header(name), or ERR:<code>:<message>;
+//!   {"op":"trap"}                                      -> a Wasm trap
+//!   {"op":"fail","code":..,"message":..}               -> return an invocation-error
+//!
+//! A setter, write or compose that fails does not stop the script: `ERR:<code>:<message>;` is
+//! appended and the run goes on.
+#[allow(warnings)]
+mod bindings;
+
+use bindings::rest_act::plugin::{compose, event, object, request, response};
+use bindings::{Guest, InvocationError, Payload};
+use serde_json::Value;
+
+struct Component;
+
+fn err(code: &str, message: &str) -> InvocationError {
+    InvocationError { code: code.to_string(), message: message.to_string() }
+}
+
+fn text<'a>(op: &'a Value, key: &str) -> Result<&'a str, InvocationError> {
+    op.get(key).and_then(Value::as_str).ok_or_else(|| err("invalid-input", &format!("op needs a string `{key}`")))
+}
+
+fn property(v: &Value) -> object::PropertyValue {
+    match v {
+        Value::String(s) => object::PropertyValue::Text(s.clone()),
+        other => object::PropertyValue::Json(other.to_string()),
+    }
+}
+
+fn hex_bytes(s: &str) -> Result<Vec<u8>, InvocationError> {
+    let digit = |b: u8| (b as char).to_digit(16).ok_or_else(|| err("invalid-input", "body-hex needs an even-length hex string"));
+    if s.len() % 2 != 0 {
+        return Err(err("invalid-input", "body-hex needs an even-length hex string"));
+    }
+    s.as_bytes().chunks(2).map(|p| Ok((digit(p[0])? * 16 + digit(p[1])?) as u8)).collect()
+}
+
+fn note(out: &mut Vec<u8>, code: &str, message: &str) {
+    out.extend_from_slice(format!("ERR:{code}:{message};").as_bytes());
+}
+
+impl Guest for Component {
+    fn invoke(input: Payload) -> Result<Payload, InvocationError> {
+        let parsed: Value = serde_json::from_slice(&input).map_err(|e| err("invalid-input", &format!("not a JSON array of ops: {e}")))?;
+        let ops: Vec<Value> = match parsed {
+            Value::Object(mut o) => match o.remove("ops") {
+                Some(Value::Array(a)) => a,
+                _ => return Err(err("invalid-input", "an object input needs an `ops` array")),
+            },
+            Value::Array(a) => a,
+            _ => return Err(err("invalid-input", "not a JSON array of ops")),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        for op in &ops {
+            match text(op, "op")? {
+                "set-status" => {
+                    let v = op.get("value").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
+                    let v = v.ok_or_else(|| err("invalid-input", "set-status needs a u16 `value`"))?;
+                    if let Err(e) = response::set_status(v) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-header" => {
+                    if let Err(e) = response::set_header(text(op, "name")?, text(op, "value")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-content-type" => {
+                    if let Err(e) = response::set_content_type(text(op, "value")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "body" => out.extend_from_slice(text(op, "value")?.as_bytes()),
+                "body-hex" => out.extend_from_slice(&hex_bytes(text(op, "value")?)?),
+                "compose" => match compose::invoke(text(op, "route")?, text(op, "input")?.as_bytes()) {
+                    Ok(o) => out.extend_from_slice(&o),
+                    Err(e) => note(&mut out, &e.code, &e.message),
+                },
+                "set" => {
+                    let v = op.get("value").ok_or_else(|| err("invalid-input", "set needs a `value`"))?;
+                    if let Err(e) = object::set("value", &property(v)) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-at" => {
+                    let v = op.get("value").ok_or_else(|| err("invalid-input", "set-at needs a `value`"))?;
+                    if let Err(e) = object::set_at(text(op, "path")?, "value", &property(v)) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "publish" => {
+                    let data = op.get("data").and_then(Value::as_str).unwrap_or("");
+                    if let Err(e) = event::publish(text(op, "topic")?, text(op, "name")?, data) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-at-if" => {
+                    let expected = op.get("expected").map(property);
+                    let v = property(op.get("value").ok_or_else(|| err("invalid-input", "set-at-if needs a `value`"))?);
+                    if let Err(e) = object::set_at_if(text(op, "path")?, "value", &v, expected.as_ref()) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "remove" => {
+                    if let Err(e) = object::remove(text(op, "name")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "remove-at" => {
+                    if let Err(e) = object::remove_at(text(op, "path")?, text(op, "name")?) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "set-bytes-at" => {
+                    let data = text(op, "data")?.as_bytes().to_vec();
+                    if let Err(e) = object::set_bytes_at(text(op, "path")?, text(op, "content_type")?, &data) {
+                        note(&mut out, &e.code, &e.message);
+                    }
+                }
+                "method" => out.extend_from_slice(request::method().as_bytes()),
+                "header" => match request::header(text(op, "name")?) {
+                    Ok(Some(v)) => out.extend_from_slice(v.as_bytes()),
+                    Ok(None) => {}
+                    Err(e) => note(&mut out, &e.code, &e.message),
+                },
+                "trap" => unreachable!("http-probe was asked to trap"),
+                "fail" => return Err(err(text(op, "code")?, text(op, "message")?)),
+                other => return Err(err("invalid-input", &format!("unknown op `{other}`"))),
+            }
+        }
+        Ok(out)
+    }
+}
+
+bindings::export!(Component with_types_in bindings);

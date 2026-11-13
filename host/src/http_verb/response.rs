@@ -48,7 +48,7 @@ fn refuse<T>(detail: impl Into<String>) -> Result<T, Refusal> {
 }
 
 /// A field name safe to print: a verb-chosen name is echoed only when it is a short token.
-fn printable(name: &str) -> &str {
+pub(crate) fn printable(name: &str) -> &str {
     if !name.is_empty() && name.len() <= 64 && name.bytes().all(is_tchar) {
         name
     } else {

@@ -9,8 +9,9 @@
 //!
 //! **No guest verb, and no method on this module's own trait reachable from a
 //! verb or an HTTP response, ever resolves a value.** `resolve()` exists for the
-//! the mediated-egress splice's point-of-use resolution (ADR-0094) and for the deploy-time
-//! length check of a verify secret (ADR-0161 D22); both hold the value in a `SecretValue`.
+//! the mediated-egress splice's point-of-use resolution (ADR-0094), the deploy-time
+//! length check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17); each holds the
+//! value in a `SecretValue`.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
 //! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
 //! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
@@ -95,8 +96,8 @@ pub struct SecretMeta {
 /// tranche's job; this trait just takes the derived `key` as a string).
 ///
 /// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094) and the
-/// deploy-time check of a verify secret (ADR-0161 D22) call it.
+/// response — `resolve()` is host-internal only: the mediated-egress splice (ADR-0094), the
+/// deploy-time check of a verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17) call it.
 pub trait SecretsBackend: Send + Sync {
     /// Create or rotate `key` to `value`: every put bumps the version. Returns
     /// metadata only — never echoes the value back.
@@ -107,14 +108,54 @@ pub trait SecretsBackend: Send + Sync {
     /// half-delete can complete on retry — the R5 posture this trait supports).
     fn delete(&self, key: &str) -> io::Result<()>;
     /// Resolve `key`'s current value. **Host-internal only** — its callers are
-    /// the mediated-egress splice (ADR-0094) and the deploy-time check of a
-    /// verify secret (ADR-0161 D22). The returned buffer zeroizes on drop.
+    /// the mediated-egress splice (ADR-0094), the deploy-time check of a
+    /// verify secret (ADR-0161 D22) and the webhook key cache (ADR-0161 D17). The returned buffer zeroizes on drop.
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file
     /// backend) or an authenticated round-trip (OpenBao, tranche b).
     fn ping(&self) -> io::Result<()>;
     /// Human label for logs (matches the `Store`/`Coordinator` convention).
     fn label(&self) -> &'static str;
+}
+
+/// A backend whose writes drop the webhook key cache's entry for the key (ADR-0161 D17), so a
+/// rotated or deleted verify key stops serving on this node at once. Reads pass straight through:
+/// the cache resolves through the inner backend.
+pub(crate) struct InvalidatingBackend {
+    inner: Arc<dyn SecretsBackend>,
+    cache: Arc<crate::http_verb::webhook::keys::KeyCache>,
+}
+
+impl InvalidatingBackend {
+    pub(crate) fn new(inner: Arc<dyn SecretsBackend>, cache: Arc<crate::http_verb::webhook::keys::KeyCache>) -> Self {
+        Self { inner, cache }
+    }
+}
+
+impl SecretsBackend for InvalidatingBackend {
+    fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
+        // Invalidate whatever the write's outcome: a failed write may still have landed.
+        let r = self.inner.put(key, value);
+        self.cache.invalidate(key);
+        r
+    }
+    fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
+        self.inner.meta(key)
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        let r = self.inner.delete(key);
+        self.cache.invalidate(key);
+        r
+    }
+    fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.resolve(key)
+    }
+    fn ping(&self) -> io::Result<()> {
+        self.inner.ping()
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
 }
 
 // ---------------------------------------------------------------------------

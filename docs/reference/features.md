@@ -6,7 +6,7 @@ A host lists the optional features it supports as strings in `service.features` 
 curl -s localhost:8080/.well-known/restact | jq '.service.features'
 ```
 
-A host with no configuration advertises 49 tokens, and 50 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+A host with no configuration advertises 52 tokens, and 53 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [REST:ACT specification](https://github.com/stackumi/restact) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
 
 Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
 
@@ -18,6 +18,8 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-reference-deployment` | `POST /v1/modules` creates or replaces a verb. | **default** | [HTTP API](../http-api.md) |
 | `verb-private-default` | A new verb is owner-only until the deployer widens its policy. | **default** | [Authoring reference](../authoring-verbs.md) |
 | `verb-conditional-requests` | `ETag` and `If-Match` on verb code, policy and property writes, and `If-None-Match: *` to create without replacing. | **default** | [HTTP API](../http-api.md) |
+| `verb-http-handler` | A verb deployed with `http=true` sets its own status, `Location`, header fields and content type, and reads the request fields it declares. | **default** (`RESTACT_VERB_HTTP_HANDLERS=off` removes it) | [Authoring reference](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects) |
+| `webhook-verification` | A verb deployed with `verify` answers only deliveries whose signature the host has checked; `service.httpVerbs.webhookSchemes` lists the schemes. Needs `verb-http-handler` and `secrets-management`. | opt-in: needs the secrets mount open and a durable store (`RESTACT_DATA_DIR` or PostgreSQL); `RESTACT_WEBHOOK_VERIFICATION=off` removes it | [Receive signed webhooks](../guides/webhooks.md) |
 | `verb-history` | `GET :verb/history` and `POST :verb/rollback`: the deployment history of a verb and a rollback to an earlier version. | **default** | [HTTP API](../http-api.md) |
 | `verb-schemas` | `POST /v1/modules` takes `input_schema` and `output_schema` (JSON Schema 2020-12, at most 8 KiB each), carried as `inputSchema` and `outputSchema` in discovery and typing `/openapi.json` and the `restact mcp` tools. Advisory; never enforced. | **default** | [HTTP API](../http-api.md) |
 | `source-languages` | At least one source language besides `application/wasm` is accepted on upload. The accepted types are in `acceptedSourceLanguages`. | opt-in: start the host with the JavaScript runner, the Python runner, or both built | [Language tiers](../concepts/language-tiers.md) |
@@ -93,6 +95,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
 | `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. The headers are sent only while this token is advertised, never beyond it. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `registration-outcomes` | A schedule or subscription records the outcome of its firings and deliveries. | **default** while schedules or event subscriptions are on | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets
 

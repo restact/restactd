@@ -565,6 +565,64 @@ start_host && suite_precond "in-process"
 say "Preconditions on accessor/verb routes, process isolation (restact#576, #659)"
 start_host RESTACT_ISOLATION=process && suite_precond "process"
 
+# suite_http_accessor <label>: an HTTP verb (ADR-0161) serving as an accessor. The client gets the verb's
+# status, a status of 400 or more discards the accessor's writes, an accessor never redirects, and the
+# verb sees the data-plane request's own method, in-process and under isolation. Python source verbs
+# (a `handle` sets the status); RESTACT_REQUIRE_PY=1 turns a missing runner into a failure.
+PYR="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
+PYH='Content-Type: text/x-python'
+hdep() { local d="$1" verb="$2" kind="$3" src="$4"; code "$d" 201 -X POST -H "$PYH" --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/x-python&http=true&redirects=none&object=allow&exec=public&$WALL"; }
+hk() { curl -gs "$B/v1/$1" | sed -n 's/.*"k":"\([^"]*\)".*/\1/p'; }
+
+suite_http_accessor() {
+  local m="$1" r k
+  say "[$m] HTTP-shaped verbs as accessors (ADR-0161 D15)"
+  code "[$m] seed ha/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/v1/ha/1"
+  code "[$m] seed hb/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/v1/hb/1"
+  hdep "[$m] deploy ha/{id}:update answering 204 after a write" 'ha/%7Bid%7D:update' action "def handle(i):
+    obj.set('k', '1')
+    return {'status': 204}"
+  hdep "[$m] deploy hb/{id}:update answering 409 after a write" 'hb/%7Bid%7D:update' action "def handle(i):
+    obj.set('k', '2')
+    return {'status': 409, 'body': 'taken'}"
+  code "[$m] PUT to an :update accessor answering 204 is 204" 204 -X PUT -H "$JA" -d '{"k":"9"}' "$B/v1/ha/1"
+  k="$(hk ha/1)"; [ "$k" = 1 ] && ok "[$m] a 204 commits the accessor's write" || bad "[$m] a 204 should commit the write, k=$k"
+  r="$(curl -gs -w '\n%{http_code}' -X PUT -H "$JA" -d '{"k":"9"}' "$B/v1/hb/1")"
+  [ "${r##*$'\n'}" = 409 ] && ok "[$m] the accessor's 409 is the client's 409" || bad "[$m] wanted 409, got '${r##*$'\n'}'"
+  case "$r" in *taken*) ok "[$m] the 409 carries the verb's own body";; *) bad "[$m] the 409 lacks the verb's body: $r";; esac
+  k="$(hk hb/1)"; [ "$k" = 0 ] && ok "[$m] a 409 leaves the object unchanged" || bad "[$m] a 409 must discard the write, k=$k"
+
+  code "[$m] seed hg/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/v1/hg/1"
+  hdep "[$m] deploy hg/{id}:get trying 302" 'hg/%7Bid%7D:get' function "def handle(i):
+    return {'status': 302, 'headers': {'Location': '/elsewhere'}}"
+  r="$(curl -gs -D - "$B/v1/hg/1")"
+  case "$r" in HTTP/*" 500"*) ok "[$m] a get accessor trying 302 is 500";; *) bad "[$m] a get accessor trying 302: wanted 500, got: $r";; esac
+  case "$r" in *invalid-verb-response*) ok "[$m] ... invalid-verb-response";; *) bad "[$m] 500 lacks invalid-verb-response: $r";; esac
+  case "$r" in *[Ll]ocation:*) bad "[$m] a Location was served from a get accessor";; *) ok "[$m] no Location is served";; esac
+
+  # The accessor sees the request's method. The GET accessor is the control (it always saw GET).
+  local M="def handle(i):
+    return {'status': 200, 'body': request.method()}" pair verb meth obj
+  for pair in get:GET:function update:PUT:action set:PATCH:action create:POST:action delete:DELETE:action; do
+    verb="${pair%%:*}"; meth="${pair#*:}"; meth="${meth%%:*}"; obj="hm$verb"
+    code "[$m] seed $obj/1" 201 -X PUT -H "$JA" -d '{"k":"0"}' "$B/v1/$obj/1"
+    hdep "[$m] deploy $obj/{id}:$verb" "$obj/%7Bid%7D:$verb" "${pair##*:}" "$M"
+    r="$(curl -gs -X "$meth" -H "$JA" -d '{}' "$B/v1/$obj/1")"
+    [ "$r" = "$meth" ] && ok "[$m] the $verb accessor sees $meth" || bad "[$m] the $verb accessor: wanted $meth, got '$r'"
+  done
+}
+
+if [ -f "$PYR" ]; then
+  say "HTTP-shaped verbs as accessors, in-process"
+  start_host RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_PY_RUNNER_WASM="$PYR" && suite_http_accessor "in-process"
+  say "HTTP-shaped verbs as accessors, process isolation"
+  start_host RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_PY_RUNNER_WASM="$PYR" RESTACT_ISOLATION=process && suite_http_accessor "process"
+elif [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then
+  bad "Python runner missing ($PYR) but RESTACT_REQUIRE_PY=1: build it with scripts/build-py-runner.sh"
+else
+  say "skip: Python runner not built ($PYR)"
+fi
+
 # Accessor dispatch can be disabled, falling back to stored data on the same routes.
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
 start_host RESTACT_ACCESSOR_DISPATCH=off || true

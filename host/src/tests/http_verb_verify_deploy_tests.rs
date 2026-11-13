@@ -1016,3 +1016,46 @@ async fn the_anonymous_storage_warning_needs_the_object_grant() {
         assert!(!resp.warnings().iter().any(|w| w == ANON_STORAGE), "[{}] no storage is granted: {}", be.name, resp.text);
     }
 }
+
+// ---- discovery and OpenAPI name the scheme only ----------------------------------------------
+
+/// A deployed verify-gated verb is listed with `httpVerb.verify == {scheme}` by discovery and by
+/// `/openapi.json`, to an authenticated caller and to an anonymous one, and neither rendering carries
+/// the secret reference, its path or the acceptor (ADR-0161 D24).
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
+    for be in backends() {
+        let st = host(be.store.clone(), true);
+        // A verb requiring a token the server does not advertise is hidden from every listing, so
+        // the token is advertised here whatever the discovery document's own feature list says.
+        let mut features = st.exec.advertised_features().map(|f| (*f).clone()).unwrap_or_default();
+        features.insert("webhook-verification".to_string());
+        st.exec.set_advertised_features(Arc::new(features));
+        let r = route("disc");
+        let reference = gated_ok(&st, "alice", &r, "").await;
+        let plain_route = route("discplain");
+        let plain = deploy(&st, "alice", &format!("verb={plain_route}&kind=action&exec=public&http=true")).await;
+        assert_eq!(plain.status, StatusCode::CREATED, "[{}] setup: {}", be.name, plain.text);
+        let tok = token("alice");
+        for (who, bearer) in [("alice", Some(tok.as_str())), ("anonymous", None)] {
+            let disc = send(&st, "GET", "/.well-known/restact", bearer, "application/json", Vec::new()).await;
+            assert_eq!(disc.status, StatusCode::OK, "[{} {who}] {}", be.name, disc.text);
+            let entry = disc.json["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == r.as_str()).cloned().unwrap_or_else(|| panic!("[{} {who}] the verb is listed: {}", be.name, disc.text));
+            assert_eq!(entry["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "[{} {who}] discovery: {entry}", be.name);
+            let control = disc.json["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == plain_route.as_str()).cloned().unwrap_or_else(|| panic!("[{} {who}] control listed", be.name));
+            assert!(control["verb"]["httpVerb"].get("verify").is_none(), "[{} {who}] an unverified verb has no verify: {control}", be.name);
+
+            let oa = send(&st, "GET", "/openapi.json", bearer, "application/json", Vec::new()).await;
+            assert_eq!(oa.status, StatusCode::OK, "[{} {who}] {}", be.name, oa.text);
+            let ops: Vec<&Value> = oa.json["paths"].as_object().expect("paths").iter().filter(|(k, _)| k.ends_with(r.rsplit(':').next().unwrap())).flat_map(|(_, item)| item.as_object().expect("item").values()).collect();
+            assert_eq!(ops.len(), 1, "[{} {who}] one operation for the verb: {}", be.name, oa.json["paths"]);
+            assert_eq!(ops[0]["x-restact-verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "[{} {who}] openapi: {}", be.name, ops[0]);
+
+            for (what, text) in [("discovery", entry.to_string()), ("openapi", ops[0].to_string())] {
+                for leak in [reference.as_str(), "ws/1/secrets", "accepted_by", "acceptedBy"] {
+                    assert!(!text.contains(leak), "[{} {who}] {what} must not carry `{leak}`: {text}", be.name);
+                }
+            }
+        }
+    }
+}
