@@ -207,8 +207,11 @@ fn the_deploy_marker_names_exactly_the_imports_restactd_deploys_refuse() {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     for e in doc["entries"].as_array().unwrap() {
         let name = e["import"].as_str().unwrap();
-        let marked = e.get("restactd_deploy").and_then(Value::as_str);
-        assert_eq!(marked == Some("disallowed-import"), crate::wasm_exec::is_http_import(name), "{name}: the marker and restactd's deploy rule disagree");
-        assert!(marked.is_none() || marked == Some("disallowed-import"), "{name}: unknown restactd_deploy value");
+        let marker = e.get("restactd_deploy");
+        assert!(
+            marker.is_none() || marker.and_then(Value::as_str) == Some("disallowed-import"),
+            "{name}: restactd_deploy must be absent or the string \"disallowed-import\""
+        );
+        assert_eq!(marker.is_some(), crate::wasm_exec::is_http_import(name), "{name}: the marker and restactd's deploy rule disagree");
     }
 }
