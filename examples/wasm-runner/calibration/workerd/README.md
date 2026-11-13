@@ -10,4 +10,4 @@ writes `../runs/run1/workerd-*.json`. The driver starts workerd under `systemd-r
 synchronous execution), reports the instance's linear memory from the Worker and the process's resident-set
 high-water mark around each call, and kills workerd by PID when it ends. Run it on a quiet machine: a timing is
 only meaningful with a 1-minute load below 4. Local workerd applies no isolate memory limit, so the figures are
-the engine-independent peaks and the process's resident memory, not Cloudflare's per-isolate accounting.
+the instance's linear-memory peaks and the process's resident memory, not Cloudflare's per-isolate accounting.

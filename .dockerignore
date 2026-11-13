@@ -21,6 +21,11 @@ host/.module-store/
 .claude/
 .playwright-mcp/
 
+# Calibration scratch (the pair's source is all the release stage needs)
+examples/wasm-runner/calibration/runs/
+examples/wasm-runner/calibration/node/inputs/
+examples/wasm-runner/calibration/node/gen/
+
 # Node / generated site bundles
 node_modules/
 site/dist/

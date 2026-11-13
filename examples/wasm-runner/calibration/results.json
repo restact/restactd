@@ -9919,18 +9919,30 @@
  "fits": {
   "peak_bytes": {
    "a_bytes": 1769472,
-   "b_bytes_per_byte": 45025.41653333334,
-   "b_from_shape": "nested_br_table_one",
+   "b_bound_bytes_per_byte": 35.950768546908385,
+   "b_bound_at": "js_runner",
+   "bound_over": [
+    "code-heavy 64 KiB",
+    "code-heavy 256 KiB",
+    "code-heavy 512 KiB",
+    "code-heavy 1 MiB",
+    "code-heavy 2 MiB",
+    "code-heavy 4 MiB",
+    "code-heavy 8 MiB",
+    "code-heavy 10 MiB",
+    "js_runner",
+    "py_runner"
+   ],
    "f_bytes_per_function": {
     "empty_funcs": 4463.715794527125,
     "empty_funcs_escaped": 9176.200531249046
    },
-   "note": "b is the steepest step between two measured sizes of any one shape; a shape whose peak saturates (nested_br_table) makes the line an upper bound only for the sizes measured"
+   "note": "b_bound is the largest (peak - a) / bytes over bound_over, so a + b x bytes is at or above each of those points; it does not bound the function-dense or nesting shapes, which f and the adversarial table cover. per_shape holds the steepest step between two sizes of each shape, for reading only"
   },
   "time_ms": {
    "c_ms": 1.537121,
-   "d_ms_per_byte": 0.019126611933333326,
-   "d_from_shape": "nested_br_table_one",
+   "d_bound_ms_per_byte": 0.0022769614893090404,
+   "d_bound_at": "js_runner",
    "d_ms_per_function": {
     "empty_funcs": 0.10265247017522804,
     "empty_funcs_escaped": 0.20482070121820903
@@ -10389,8 +10401,8 @@
  "budget_pairs": {
   "count_accepted_points": [
    {
-    "name": "restact-js workerd isolate (128 MB isolate minus the 13 MiB runner baseline)",
-    "mib": 115,
+    "name": "workerd 128 MB isolate (122.1 MiB) less the restact-js runner's 13 MiB baseline; the compiler's own code is not counted",
+    "mib": 109.0703125,
     "pairs": [
      {
       "function_cap": 4096,
@@ -10515,8 +10527,8 @@
   ],
   "validate_accepted_points": [
    {
-    "name": "restact-js workerd isolate (128 MB isolate minus the 13 MiB runner baseline)",
-    "mib": 115,
+    "name": "workerd 128 MB isolate (122.1 MiB) less the restact-js runner's 13 MiB baseline; the compiler's own code is not counted",
+    "mib": 109.0703125,
     "pairs": [
      {
       "function_cap": 4096,
@@ -11388,159 +11400,159 @@
  },
  "anchors": {
   "local": {
+   "pair": "examples/wasm-runner/target/wasm-runner",
    "compiler_sha256": "ec07f8865d2342a87f8f597595cf47a6c13b4cb48a50352e14e64e9c46ccfe06",
-   "load1_end": 4.2,
+   "runner_sha256": "23c7224467e45dcc3d89d707260a8a239ad91907c41fa77eeeab86c03d79bf99",
    "load1_start": 3.79,
-   "pair_dir": "/home/chris/code/restact/.claude/worktrees/feat-1262/examples/wasm-runner/harness/../target/wasm-runner",
+   "load1_end": 4.2,
    "points": [
     {
      "name": "VALIDATE trivial verb",
-     "peak_agrees": true,
      "peak_bytes": 1769472,
      "peak_pages": 27,
+     "time_ms": 1.687916,
      "reference_peak_bytes": 1769472,
      "reference_time_ms": 1.537121,
-     "time_agrees": true,
-     "time_ms": 1.687916
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE code-heavy 10 MiB",
-     "peak_agrees": true,
      "peak_bytes": 166723584,
      "peak_pages": 2544,
+     "time_ms": 18768.235692,
      "reference_peak_bytes": 166723584,
      "reference_time_ms": 18881.129888,
-     "time_agrees": true,
-     "time_ms": 18768.235692
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE nested_br_table_one depth 10000",
-     "peak_agrees": true,
      "peak_bytes": 609091584,
      "peak_pages": 9294,
+     "time_ms": 347.541892,
      "reference_peak_bytes": 609091584,
      "reference_time_ms": 372.428522,
-     "time_agrees": true,
-     "time_ms": 347.541892
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE nested_br_table_one depth 15000",
-     "peak_agrees": true,
      "peak_bytes": 1359740928,
      "peak_pages": 20748,
+     "time_ms": 708.11101,
      "reference_peak_bytes": 1359740928,
      "reference_time_ms": 747.653422,
-     "time_agrees": true,
-     "time_ms": 708.11101
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE js_runner",
-     "peak_agrees": true,
      "peak_bytes": 37355520,
      "peak_pages": 570,
+     "time_ms": 2333.4451249999997,
      "reference_peak_bytes": 37355520,
      "reference_time_ms": 2296.707926,
-     "time_agrees": true,
-     "time_ms": 2333.4451249999997
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE py_runner",
-     "peak_agrees": true,
      "peak_bytes": 154009600,
      "peak_pages": 2350,
+     "time_ms": 10597.377538,
      "reference_peak_bytes": 154009600,
      "reference_time_ms": 10705.253965,
-     "time_agrees": true,
-     "time_ms": 10597.377538
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
-     "peak_agrees": true,
      "peak_bytes": 43057152,
      "peak_pages": 657,
+     "time_ms": 28.896622,
      "reference_peak_bytes": 43057152,
      "reference_time_ms": 29.313078,
-     "time_agrees": true,
-     "time_ms": 28.896622
+     "peak_agrees": true,
+     "time_agrees": true
     }
-   ],
-   "runner_sha256": "23c7224467e45dcc3d89d707260a8a239ad91907c41fa77eeeab86c03d79bf99"
+   ]
   },
   "release": {
    "compiler_sha256": "4a08d35c78ab911e4758f540b20ea556d4838a938ce6f385c59acb9ed1e42b51",
-   "load1_end": 4.46,
-   "load1_start": 3.95,
-   "pair_dir": "/home/chris/code/restact/.claude/worktrees/feat-1262/examples/wasm-runner/calibration/runs/release-pair",
+   "load1_end": 4.47,
+   "load1_start": 3.47,
+   "pair": "examples/wasm-runner/calibration/runs/release-pair",
    "points": [
     {
      "name": "VALIDATE trivial verb",
-     "peak_agrees": true,
      "peak_bytes": 1769472,
      "peak_pages": 27,
+     "time_ms": 1.554044,
      "reference_peak_bytes": 1769472,
      "reference_time_ms": 1.537121,
-     "time_agrees": true,
-     "time_ms": 1.684479
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE code-heavy 10 MiB",
-     "peak_agrees": true,
      "peak_bytes": 166723584,
      "peak_pages": 2544,
+     "time_ms": 18851.011108000002,
      "reference_peak_bytes": 166723584,
      "reference_time_ms": 18881.129888,
-     "time_agrees": true,
-     "time_ms": 18529.941482000002
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE nested_br_table_one depth 10000",
-     "peak_agrees": true,
      "peak_bytes": 609091584,
      "peak_pages": 9294,
+     "time_ms": 353.468122,
      "reference_peak_bytes": 609091584,
      "reference_time_ms": 372.428522,
-     "time_agrees": true,
-     "time_ms": 346.524216
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE nested_br_table_one depth 15000",
-     "peak_agrees": true,
      "peak_bytes": 1359740928,
      "peak_pages": 20748,
+     "time_ms": 755.5249080000001,
      "reference_peak_bytes": 1359740928,
      "reference_time_ms": 747.653422,
-     "time_agrees": true,
-     "time_ms": 700.099868
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE js_runner",
-     "peak_agrees": true,
      "peak_bytes": 37355520,
      "peak_pages": 570,
+     "time_ms": 2324.659279,
      "reference_peak_bytes": 37355520,
      "reference_time_ms": 2296.707926,
-     "time_agrees": true,
-     "time_ms": 2373.099269
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "VALIDATE py_runner",
-     "peak_agrees": true,
      "peak_bytes": 154009600,
      "peak_pages": 2350,
+     "time_ms": 10557.647059,
      "reference_peak_bytes": 154009600,
      "reference_time_ms": 10705.253965,
-     "time_agrees": true,
-     "time_ms": 10653.139296
+     "peak_agrees": true,
+     "time_agrees": true
     },
     {
      "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
-     "peak_agrees": true,
      "peak_bytes": 43057152,
      "peak_pages": 657,
+     "time_ms": 28.301453000000002,
      "reference_peak_bytes": 43057152,
      "reference_time_ms": 29.313078,
-     "time_agrees": true,
-     "time_ms": 28.319731
+     "peak_agrees": true,
+     "time_agrees": true
     }
    ],
    "runner_sha256": "0d783b62fce866d69a65dc2ae34bb14f099cdf95f23e8df1d58fc7c4b832d39a"
@@ -11557,49 +11569,49 @@
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 1.687916,
-      "release_ms": 1.684479
+      "release_ms": 1.554044
      },
      {
       "name": "VALIDATE code-heavy 10 MiB",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 18768.235692,
-      "release_ms": 18529.941482000002
+      "release_ms": 18851.011108000002
      },
      {
       "name": "VALIDATE nested_br_table_one depth 10000",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 347.541892,
-      "release_ms": 346.524216
+      "release_ms": 353.468122
      },
      {
       "name": "VALIDATE nested_br_table_one depth 15000",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 708.11101,
-      "release_ms": 700.099868
+      "release_ms": 755.5249080000001
      },
      {
       "name": "VALIDATE js_runner",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 2333.4451249999997,
-      "release_ms": 2373.099269
+      "release_ms": 2324.659279
      },
      {
       "name": "VALIDATE py_runner",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 10597.377538,
-      "release_ms": 10653.139296
+      "release_ms": 10557.647059
      },
      {
       "name": "RUN D13: echo, 32 MiB cap, 12 MiB input",
       "peaks_equal_to_page": true,
       "times_agree": true,
       "local_ms": 28.896622,
-      "release_ms": 28.319731
+      "release_ms": 28.301453000000002
      }
     ]
    }
@@ -13137,6 +13149,7 @@
     "sha256": "f863209b4a9c5b7661815f22392cc9a935c3ba41362e62947d58dd7ec4760809"
    }
   ],
+  "validate_runs": "first run only (w1); the hash, fuel and D13 items have a second run",
   "validate_vs_native_pages": {
    "compared": 69,
    "equal": 66,
@@ -13305,8 +13318,8 @@
    }
   },
   "budget_pairs_128_mb_isolate": {
-   "name": "restact-js workerd isolate (128 MB isolate minus the 13 MiB runner baseline)",
-   "mib": 115,
+   "name": "workerd 128 MB isolate (122.1 MiB) less the restact-js runner's 13 MiB baseline; the compiler's own code is not counted",
+   "mib": 109.0703125,
    "pairs": [
     {
      "function_cap": 4096,
@@ -13336,8 +13349,8 @@
    ]
   },
   "budget_pairs_128_mb_isolate_count_accepted": {
-   "name": "restact-js workerd isolate (128 MB isolate minus the 13 MiB runner baseline)",
-   "mib": 115,
+   "name": "workerd 128 MB isolate (122.1 MiB) less the restact-js runner's 13 MiB baseline; the compiler's own code is not counted",
+   "mib": 109.0703125,
    "pairs": [
     {
      "function_cap": 4096,

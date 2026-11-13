@@ -4,11 +4,11 @@ The measured costs behind H6 and H12 of [the reference page](../../../docs/refer
 
 | Part | What it measures | How to run it |
 |---|---|---|
-| `../harness/tests/calibrate.rs` | The native half: Wasmtime running the pair, and restactd's own compile child. | `cargo test --release --manifest-path ../harness/Cargo.toml --test calibrate -- --ignored --test-threads=1 --nocapture` |
+| `../harness/tests/calibrate.rs` | The native half: Wasmtime running the pair, and a child process compiling on the same Wasmtime with restactd's engine configuration (not the compile-child binary). | `cargo test --release --manifest-path ../harness/Cargo.toml --test calibrate -- --ignored --test-threads=1 --nocapture` |
 | `node/` | The pair transpiled by jco, on Node 22. | [`node/README.md`](node/README.md) |
 | `workerd/` | The same transpiled pair inside bare `workerd`. | [`workerd/README.md`](workerd/README.md) |
-| `assemble.mjs` | Joins the runs into `results.json`: `node assemble.mjs --runs run1,run2 --rerun run3 --workerd w1,w2`. | after the three parts above |
-| `calibrate_anchors` | Re-measures a fixed set on one pair in about two and a half minutes. | `WASM_RUNNER_PAIR_DIR=<pair directory> cargo test --release --manifest-path ../harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture` |
+| `assemble.mjs` | The only writer of `results.json`. Joins the runs and the anchors files: `node assemble.mjs --runs run1,run2 --rerun run3 --workerd w1,w2`. | after the three parts above |
+| `calibrate_anchors` | Re-measures a fixed set on one pair in about two and a half minutes and writes `runs/anchors-<label>.json`; `assemble.mjs` folds it into `results.json`. | `WASM_RUNNER_PAIR_DIR=<pair directory, relative to the repository root> CALIBRATION_ANCHOR_LABEL=<label> cargo test --release --manifest-path ../harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture` |
 
 The raw runs are in `runs/`, which git ignores.
 

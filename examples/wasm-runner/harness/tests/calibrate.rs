@@ -10,7 +10,7 @@
 //! Each test writes `calibration/runs/<CALIBRATION_RUN>/<item>.json`; `calibration/assemble.mjs` folds
 //! two runs into `results.json`. Peaks are the largest total the outer store's limiter was asked to
 //! grow the instance's linear memories to. Linear memory never shrinks and the instance is fresh, so
-//! that is the instance's peak, and it does not depend on the engine that runs the component. Times
+//! that is the instance's peak on this engine; the Node and workerd drivers measure it again. Times
 //! are wall clock around instantiate and call on an outer engine with fuel and epochs off.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -37,6 +37,8 @@ struct Peaks {
     total: usize,
     peak: usize,
     denied: bool,
+    /// `total` and `peak` before the grow in flight, so a grow Wasmtime then refuses is not counted.
+    before: (usize, usize),
 }
 
 impl ResourceLimiter for Peaks {
@@ -46,9 +48,14 @@ impl ResourceLimiter for Peaks {
             self.denied = true;
             return Ok(false);
         }
+        self.before = (self.total, self.peak);
         self.total = total;
         self.peak = self.peak.max(total);
         Ok(true)
+    }
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        (self.total, self.peak) = self.before;
+        Ok(())
     }
     fn table_growing(&mut self, _c: usize, _d: usize, _m: Option<usize>) -> wasmtime::Result<bool> {
         Ok(true)
@@ -131,7 +138,7 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
             let l = linker(&engine);
             let mut store = Store::new(
                 &engine,
-                St { wasi: engine::wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false } },
+                St { wasi: engine::wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
             );
             store.limiter(|s| &mut s.peaks);
             let pre = l.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmPre::new).expect("link");
@@ -285,7 +292,7 @@ fn wait_for_memory() {
 /// Shapes whose native compile hit the 8 GiB cap: a larger size of the same shape is not run.
 static CAPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// restactd's native compile of `wasm`, in a fresh process so an earlier compile's heap cannot hide
+/// A native compile of `wasm` on the same Wasmtime with restactd's engine configuration (not the compile-child binary), in a fresh process so an earlier compile's heap cannot hide
 /// this one's growth: the resident set's high-water mark above its level before the compile. The child
 /// runs in a cgroup capped at 8 GiB with no swap; a child the cap kills is recorded as over the cap.
 fn native_compile(shape: &str, wasm: &[u8]) -> Value {
@@ -630,7 +637,8 @@ fn calibrate_baselines() {
 /// The pair `calibrate_anchors` measures: `WASM_RUNNER_PAIR_DIR` (a release build's output), else the local build.
 fn anchor_pair_dir() -> PathBuf {
     match std::env::var_os("WASM_RUNNER_PAIR_DIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d),
+        // Cargo runs a test from the package directory; a relative path is the repository's.
+        Some(d) if !d.is_empty() => fixtures::repo_root().join(d),
         _ => artifact::dir(),
     }
 }
@@ -640,19 +648,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// Peaks agree to the 64 KiB page; a time agrees within 10 ms when both are under 100 ms, else within 10%.
-fn times_agree(a: f64, b: f64) -> bool {
-    if a.max(b) < 100.0 {
-        (a - b).abs() <= 10.0
-    } else {
-        (a - b).abs() / a.min(b) <= 0.10
-    }
-}
-
-/// Re-measures a fixed set on one pair, in about two minutes, and records it in `results.json`
-/// `anchors.<CALIBRATION_ANCHOR_LABEL>` next to the reference values (`anchors_reference`) taken
-/// from the full calibration. `WASM_RUNNER_PAIR_DIR` picks the pair; the label defaults to `local`.
-/// Run it before the release and compare the `agrees` fields.
+/// Re-measures a fixed set on one pair, in about two minutes, and writes
+/// `calibration/runs/anchors-<CALIBRATION_ANCHOR_LABEL>.json`. `WASM_RUNNER_PAIR_DIR` picks the pair
+/// (a relative path is the repository's); the label defaults to `local`. `calibration/assemble.mjs`
+/// compares the file with the full calibration's values and is the only writer of `results.json`.
 #[test]
 #[ignore = "measurement"]
 fn calibrate_anchors() {
@@ -694,25 +693,15 @@ fn calibrate_anchors() {
     assert!(m.result.is_ok(), "the D13 case must complete");
     points.push(("RUN D13: echo, 32 MiB cap, 12 MiB input".into(), m.peak, t));
 
-    let results_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../calibration/results.json");
-    let mut doc: Value = std::fs::read_to_string(&results_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
-    let reference = doc["anchors_reference"].clone();
-    let rows: Vec<Value> = points
-        .iter()
-        .map(|(name, peak, t)| {
-            let mut row = json!({ "name": name, "peak_bytes": peak, "peak_pages": pages(*peak), "time_ms": t });
-            if let (Some(rp), Some(rt)) = (reference[name]["peak_bytes"].as_u64(), reference[name]["time_ms"].as_f64()) {
-                row["reference_peak_bytes"] = json!(rp);
-                row["reference_time_ms"] = json!(rt);
-                row["peak_agrees"] = json!(pages(*peak) == pages(rp as usize));
-                row["time_agrees"] = json!(times_agree(*t, rt));
-            }
-            row
-        })
-        .collect();
+    let rows: Vec<Value> = points.iter().map(|(name, peak, t)| json!({ "name": name, "peak_bytes": peak, "peak_pages": pages(*peak), "time_ms": t })).collect();
     let label = std::env::var("CALIBRATION_ANCHOR_LABEL").unwrap_or_else(|_| "local".into());
-    doc["anchors"][&label] = json!({ "pair_dir": dir.display().to_string(), "compiler_sha256": sha256_hex(&comp_bytes), "runner_sha256": sha256_hex(&run_bytes), "load1_start": l0, "load1_end": load1(), "points": rows });
-    std::fs::write(&results_path, serde_json::to_string_pretty(&doc).expect("json") + "\n").expect("write results.json");
+    // The pair is named by its path under the repository, never an absolute one; `assemble.mjs` joins this file into results.json.
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let pair = canon(&dir).strip_prefix(canon(&fixtures::repo_root())).map_or_else(|_| "outside the repository".to_string(), |r| r.display().to_string());
+    let doc = json!({ "label": label, "pair": pair, "compiler_sha256": sha256_hex(&comp_bytes), "runner_sha256": sha256_hex(&run_bytes), "load1_start": l0, "load1_end": load1(), "points": rows });
+    let runs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../calibration/runs");
+    std::fs::create_dir_all(&runs).expect("runs dir");
+    std::fs::write(runs.join(format!("anchors-{label}.json")), serde_json::to_string_pretty(&doc).expect("json") + "\n").expect("write the anchors file");
     for r in &rows {
         eprintln!("  {r}");
     }

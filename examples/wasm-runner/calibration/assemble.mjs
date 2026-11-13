@@ -18,7 +18,7 @@ const readRun = (r) => Object.fromEntries(readdirSync(join(here, 'runs', r)).fil
 const A = readRun(r1), B = readRun(r2);
 const sh = (c) => execSync(c, { encoding: 'utf8', cwd: here }).trim();
 
-// A third run and the existing results.json's anchors survive a re-assembly.
+// The existing results.json is read for the pair hashes when no anchors file is present.
 const previous = (() => { try { return JSON.parse(readFileSync(join(here, 'results.json'), 'utf8')); } catch { return {}; } })();
 // Two timings agree within 10 ms when both are under 100 ms, else within 10%.
 const agrees = (a, b) => (Math.max(a, b) < 100 ? Math.abs(a - b) <= 10 : Math.abs(a - b) / Math.min(a, b) <= 0.10);
@@ -79,8 +79,8 @@ const best = (name, key, f) => { const x = [A, B].map((R) => allValidate(R).find
 const merged = allValidate(A).map((p) => ({ ...p, time_ms: best(p.name, 'time_ms', Math.min), peak_bytes: Math.max(p.peak_bytes, best(p.name, 'peak_bytes', Math.max) ?? 0) }));
 const compiled = merged.filter((p) => p.compiled !== false && p.name && p.peak_bytes);
 
-// Fits. a, c: the trivial verb. b, d: the steepest slope across sizes of any shape that stays within
-// 1 GiB (the shapes above it are step-shaped, reported in the 1024 MiB table). f: slope per function.
+// Fits. a, c: the trivial verb. b, d: the largest (value - a) / bytes over the ordinary-code points, so the line
+// a + b x bytes is at or above every one of them, the real runners included. f: slope per function.
 const triv = A.baselines.data.validate_trivial;
 const a0 = triv.peak_bytes, c0 = triv.time_ms;
 const slopes = (rows, k) => { const r = [...rows].sort((x, y) => x.bytes - y.bytes); let m = { v: 0 }; for (let i = 1; i < r.length; i++) { const db = r[i].bytes - r[i - 1].bytes; if (db >= 4096) { const v = (r[i][k] - r[i - 1][k]) / db; if (v > m.v) m = { v, from: r[i - 1].name, to: r[i].name }; } } return m; };
@@ -91,9 +91,12 @@ const perShape = Object.entries(byShape).map(([shape, rows]) => ({ shape, peak_p
 const worst = (k) => perShape.reduce((m, s) => (s[k].v > (m?.[k].v ?? -1) ? s : m), null);
 const funcRows = (shape) => merged.filter((p) => p.shape === shape && p.accepted === true).sort((x, y) => x.functions - y.functions);
 const perFn = (shape, k) => { const r = funcRows(shape); const l = r[r.length - 1], f = r[0]; return (l[k] - f[k]) / (l.functions - f.functions); };
+const ordinary = compiled.filter((p) => (p.shape === 'code_heavy' || p.shape === 'real') && p.accepted === true);
+const bound = (key, base) => ordinary.reduce((m, p) => { const v = (p[key] - base) / p.bytes; return v > m.v ? { v, at: p.name } : m; }, { v: 0 });
+const bPeak = bound('peak_bytes', a0), dTime = bound('time_ms', c0);
 const fits = {
-  peak_bytes: { a_bytes: a0, b_bytes_per_byte: worst('peak_per_byte')?.peak_per_byte.v, b_from_shape: worst('peak_per_byte')?.shape, f_bytes_per_function: { empty_funcs: perFn('empty_funcs', 'peak_bytes'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'peak_bytes') }, note: 'b is the steepest step between two measured sizes of any one shape; a shape whose peak saturates (nested_br_table) makes the line an upper bound only for the sizes measured' },
-  time_ms: { c_ms: c0, d_ms_per_byte: worst('time_per_byte_ms')?.time_per_byte_ms.v, d_from_shape: worst('time_per_byte_ms')?.shape, d_ms_per_function: { empty_funcs: perFn('empty_funcs', 'time_ms'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'time_ms') } },
+  peak_bytes: { a_bytes: a0, b_bound_bytes_per_byte: bPeak.v, b_bound_at: bPeak.at, bound_over: ordinary.map((p) => p.name), f_bytes_per_function: { empty_funcs: perFn('empty_funcs', 'peak_bytes'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'peak_bytes') }, note: 'b_bound is the largest (peak - a) / bytes over bound_over, so a + b x bytes is at or above each of those points; it does not bound the function-dense or nesting shapes, which f and the adversarial table cover. per_shape holds the steepest step between two sizes of each shape, for reading only' },
+  time_ms: { c_ms: c0, d_bound_ms_per_byte: dTime.v, d_bound_at: dTime.at, d_ms_per_function: { empty_funcs: perFn('empty_funcs', 'time_ms'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'time_ms') } },
   per_shape: perShape,
 };
 
@@ -103,7 +106,7 @@ const SIZES = [4, 8, 16, 32, 64, 256, 512, 1024, 2048, 4096, 8192, 10240].map((k
 const FNS = [4096, 8192, 16384, 32752, 49992];
 const envelopeOf = (rows) => (size, fn) => Math.max(a0, ...rows.filter((p) => p.bytes <= size && p.functions <= fn).map((p) => p.peak_bytes));
 const envelopeCompiled = envelopeOf(compiled), envelopeAccepted = envelopeOf(compiled.filter((p) => p.accepted === true));
-const BUDGETS = [{ name: 'restact-js workerd isolate (128 MB isolate minus the 13 MiB runner baseline)', mib: 128 - 13 }, { name: 'Node, 512 MiB', mib: 512 }, { name: 'Node, 1024 MiB (RESTACT_COMPILE_MAX_MEMORY_MB default)', mib: 1024 }, { name: 'Node, 2048 MiB', mib: 2048 }];
+const BUDGETS = [{ name: 'workerd 128 MB isolate (122.1 MiB) less the restact-js runner\'s 13 MiB baseline; the compiler\'s own code is not counted', mib: 128e6 / MIB - 13 }, { name: 'Node, 512 MiB', mib: 512 }, { name: 'Node, 1024 MiB (RESTACT_COMPILE_MAX_MEMORY_MB default)', mib: 1024 }, { name: 'Node, 2048 MiB', mib: 2048 }];
 const pairsFor = (envelope) => BUDGETS.map((b) => ({ ...b, pairs: FNS.map((fn) => { const ok = SIZES.filter((s) => envelope(s, fn) <= b.mib * MIB); return { function_cap: fn, size_cap_bytes: ok.length ? ok[ok.length - 1] : null, worst_peak_mib_at_that_size: ok.length ? +(envelope(ok[ok.length - 1], fn) / MIB).toFixed(1) : null }; }) }));
 // Over every point the count accepts (null: a tiny hostile component already exceeds the budget, so no size cap bounds the peak),
 // and over the points VALIDATE finally accepts.
@@ -124,17 +127,6 @@ const verdict = {
   shapes,
   refused_by_the_count_before_compiling_no_peak: notCompiled,
 };
-
-// Whether the local and release pairs agree with A and with each other: peaks to the page, times by the 10 ms / 10% rule.
-function anchorsAgreement(anchors) {
-  const { local, release } = anchors;
-  if (!local || !release) return {};
-  const byName = (a) => Object.fromEntries(a.points.map((p) => [p.name, p]));
-  const [l, r] = [byName(local), byName(release)];
-  const rows = Object.keys(l).map((n) => ({ name: n, peaks_equal_to_page: Math.ceil(l[n].peak_bytes / PAGE) === Math.ceil(r[n].peak_bytes / PAGE), times_agree: agrees(l[n].time_ms, r[n].time_ms), local_ms: l[n].time_ms, release_ms: r[n].time_ms }));
-  const vsA = (a) => a.points.every((p) => p.peak_agrees && p.time_agrees);
-  return { agreement: { local_matches_a: vsA(local), release_matches_a: vsA(release), local_vs_release: { all_peaks_equal: rows.every((x) => x.peaks_equal_to_page), all_times_agree: rows.every((x) => x.times_agree), points: rows } } };
-}
 
 function anchorsReference() {
   const pick = (rows, name) => rows.find((p) => p.name === name);
@@ -172,6 +164,7 @@ function workerdSection() {
     runs: { first: w1, second: w2 ?? null },
     load1_at_start: Object.fromEntries(Object.entries(W1).map(([k, x]) => [k, { first: x.load1_start, second: W2[k]?.load1_start }])),
     validate: val,
+    validate_runs: 'first run only (w1); the hash, fuel and D13 items have a second run',
     validate_vs_native_pages: { compared: compareNative.length, equal: compareNative.filter((c) => c.equal).length, differing: compareNative.filter((c) => c.equal === false), unmatched: compareNative.filter((c) => c.note).length },
     hash_cost: { first: W1['workerd-hash']?.data.map((x) => ({ artifact_mib: x.artifact_mib, ms_per_mib: x.hash_ms_per_mib })), second: W2['workerd-hash']?.data.map((x) => ({ artifact_mib: x.artifact_mib, ms_per_mib: x.hash_ms_per_mib })), method: 'RUN with a wrong expected hash minus RUN with a bad header version, timed over HTTP, minimum of 9 interleaved each; the frame transfer cancels' },
     inner_fuel_per_second: { first: W1['workerd-fuel']?.data.map((x) => ({ verb: x.verb, slope: x.fuel_per_second_slope })), second: W2['workerd-fuel']?.data.map((x) => ({ verb: x.verb, slope: x.fuel_per_second_slope })) },
@@ -188,6 +181,34 @@ function workerdSection() {
   };
 }
 
+// The anchors files the harness wrote (runs/anchors-<label>.json), each point compared with the full run's value.
+const reference = anchorsReference();
+function foldAnchors() {
+  const out = {};
+  for (const label of ['local', 'release']) {
+    let f;
+    try { f = JSON.parse(readFileSync(join(here, 'runs', `anchors-${label}.json`), 'utf8')); } catch { f = previous.anchors?.[label]; }
+    if (!f) continue;
+    const { pair_dir: _dropped, label: _l, ...rest } = f;
+    out[label] = { ...rest, points: f.points.map((p) => {
+      const r = reference[p.name];
+      return r ? { name: p.name, peak_bytes: p.peak_bytes, peak_pages: p.peak_pages, time_ms: p.time_ms, reference_peak_bytes: r.peak_bytes, reference_time_ms: r.time_ms, peak_agrees: Math.ceil(p.peak_bytes / PAGE) === Math.ceil(r.peak_bytes / PAGE), time_agrees: agrees(p.time_ms, r.time_ms) } : p;
+    }) };
+  }
+  return out;
+}
+const anchors = foldAnchors();
+
+// Whether the local and release pairs agree with A and with each other: peaks to the page, times by the 10 ms / 10% rule.
+function anchorsAgreement({ local, release }) {
+  if (!local || !release) return {};
+  const byName = (a) => Object.fromEntries(a.points.map((p) => [p.name, p]));
+  const [l, r] = [byName(local), byName(release)];
+  const rows = Object.keys(l).map((n) => ({ name: n, peaks_equal_to_page: Math.ceil(l[n].peak_bytes / PAGE) === Math.ceil(r[n].peak_bytes / PAGE), times_agree: agrees(l[n].time_ms, r[n].time_ms), local_ms: l[n].time_ms, release_ms: r[n].time_ms }));
+  const vsA = (a) => a.points.every((p) => p.peak_agrees && p.time_agrees);
+  return { agreement: { local_matches_a: vsA(local), release_matches_a: vsA(release), local_vs_release: { all_peaks_equal: rows.every((x) => x.peaks_equal_to_page), all_times_agree: rows.every((x) => x.times_agree), points: rows } } };
+}
+
 const results = {
   generated: new Date().toISOString().slice(0, 10),
   runs: { first: r1, second: r2 },
@@ -198,8 +219,8 @@ const results = {
     cpu: sh("lscpu | sed -n 's/^Model name:[ \\t]*//p'"), rustc: sh('rustc --version'),
   },
   // The release build's pair when its anchors are recorded, else the local build's; the measured pair is the one every figure above was taken on.
-  pair_sha256: previous.anchors?.release ? { compiler: previous.anchors.release.compiler_sha256, runner: previous.anchors.release.runner_sha256 } : previous.pair_sha256,
-  local_build_sha256: previous.anchors?.local ? { compiler: previous.anchors.local.compiler_sha256, runner: previous.anchors.local.runner_sha256 } : previous.local_build_sha256,
+  pair_sha256: anchors.release ? { compiler: anchors.release.compiler_sha256, runner: anchors.release.runner_sha256 } : previous.pair_sha256,
+  local_build_sha256: anchors.local ? { compiler: anchors.local.compiler_sha256, runner: anchors.local.runner_sha256 } : previous.local_build_sha256,
   measured_pair_sha256_ab: previous.measured_pair_sha256_ab ?? A['node-d13']?.meta.sha256,
   load1_at_start: Object.fromEntries(Object.entries(A).map(([k, v]) => [k, { first: v.load1_start, second: B[k]?.load1_start }])),
   agreement,
@@ -212,9 +233,14 @@ const results = {
   budget_pairs: pairs,
   vs_1024_mib: verdict,
   reruns: { run: rerunId, selection: 'points over 10% and over 2 ms apart in the first two runs', judgement: 'two closest of three; under 100 ms within 10 ms, else within 10%; final is the lower of that pair, and replaces both runs\' value in items.*.first and items.*.second at that point (the three raw values are here)', points: reruns, unresolved: reruns.filter((r) => r.agrees === false).length },
-  anchors_reference: anchorsReference(),
-  anchors: previous.anchors && { ...previous.anchors, ...anchorsAgreement(previous.anchors) },
+  anchors_reference: reference,
+  anchors: Object.keys(anchors).length ? { ...anchors, ...anchorsAgreement(anchors) } : undefined,
   workerd: workerdSection(),
 };
-writeFileSync(join(here, 'results.json'), JSON.stringify(results, null, 1) + '\n');
+// No machine-identifying path reaches the published file; a driver's variant directory is described instead.
+const scrub = (o) => { for (const [k, v] of Object.entries(o ?? {})) { if (k === 'variant_dir') o[k] = 'a compiler build with the pool-parity step removed'; else if (v && typeof v === 'object') scrub(v); } };
+scrub(results);
+const text = JSON.stringify(results, null, 1) + '\n';
+if (/\/home\/|\.superpowers|\.claude\//.test(text)) throw new Error('results.json would carry a local path');
+writeFileSync(join(here, 'results.json'), text);
 console.error(`results.json written: ${Object.keys(results.items).length} items; ${above.length} compiled points above 1024 MiB; agreement: ${Object.entries(agreement).map(([k, v]) => `${k} t${v.timings_over_10pct ?? '?'}/p${v.peaks_off_by_a_page ?? '?'}`).join(' ')}`);
