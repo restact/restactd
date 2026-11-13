@@ -123,7 +123,7 @@ function, `303` for an action, never for an accessor; `201` only from `create`; 
 and lists each declared request header as an optional header parameter except `Accept`, `Content-Type` and
 `Authorization`, which OpenAPI 3.1 ignores.
 
-Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, still false, and
+Each token has a readiness constant (`VERB_HTTP_HANDLER_READY`, false, and
 `WEBHOOK_VERIFICATION_READY`, true), and its switch defaults to it. `release_gate` is a pure function that refuses a switch that is
 on, for a token that is not ready, in a release build (no `debug_assertions`); `config_from_env`
 calls it once with `!cfg!(debug_assertions)`. `scripts/check-release-gate.sh` is the static half: no
@@ -132,7 +132,9 @@ taggable while the handlers constant is false. The switch variables get a config
 their constant is true.
 
 The dependent variables are validated whatever the switches say. A valid one with no effect logs
-`warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`.
+`warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`; the three webhook limits
+(`RESTACT_WEBHOOK_MAX_BODY_BYTES` and the two replay caps) decide from whether the host resolved
+webhook verification on, and log `warning: <VAR> has no effect while webhook verification is off`.
 
 ## Response rules
 
