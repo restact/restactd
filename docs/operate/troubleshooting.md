@@ -259,6 +259,16 @@ A deleted root has to be re-created before its owner's descendants can be reache
 
 The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
 
+### `500 internal` or `503` on the first call to a stored verb
+
+```json
+{"detail":"the stored component could not be compiled within this host's compile limits","restact_code":"internal",…}
+```
+
+A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component.
+
+A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+
 ### `405` when invoking a verb
 
 ```json

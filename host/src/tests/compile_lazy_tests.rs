@@ -7,11 +7,11 @@
 //! - `gate.<n>` present: park until `go.<n>` appears;
 //! - `mode` or `mode.<n>` (the latter wins): `real` (default; the real child), `busy` (exit 3), `xcpu` (SIGXCPU),
 //!   `abrt` (SIGABRT, the memory class) or `refused` (a refusal frame).
+//!
 //! A cell that never sees its child spawned means the parent compiled the bytes itself, which is the gap.
 //!
-//! `LazyNegativeCache` in `compile_cache::sched` is the one seam these cells name that does not exist yet:
-//! `new()`, `record(tuple, Class, now)`, `record_ok(tuple)` and `lookup(tuple, now) -> bool`, a cache apart from the
-//! deploy one. A `cfg(test)` placeholder stands in so the lib still builds.
+//! `LazyNegativeCache` in `compile_cache::sched`: `new()`, `record(tuple, Class, now)`, `record_ok(tuple)` and `lookup(tuple, now) -> bool`, a cache apart from the
+//! deploy one.
 //!
 //! Run with `cargo test -p restactd --lib compile_lazy`.
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
@@ -536,6 +536,8 @@ async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
     assert_eq!(h.spawned(), 1, "both wait for the slot");
     h.flag("go.1", "");
     h.child_spawned(2, "the next compile after the slot freed").await;
+    // The stub records its pid only after it has read the whole request.
+    until("the second child has read its request", Duration::from_secs(5), || pids(h.dir.path()).len() >= 2).await;
     let next = h.request(2);
     let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
     assert!(has(&next, &lazy_bytes), "the slot went to the lazy compile first");

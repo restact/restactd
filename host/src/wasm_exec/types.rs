@@ -685,6 +685,9 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
+    /// The host cannot serve the call right now (a compile it needs is waiting on load) → `503` with
+    /// `Retry-After: retry_after_secs`.
+    Busy { detail: String, retry_after_secs: u64 },
     /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
     /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
     /// store error go to the log, never the caller (restact#999).
@@ -723,6 +726,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
             InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
         }

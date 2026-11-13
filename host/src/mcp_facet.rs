@@ -665,10 +665,11 @@ impl RestactMcpServer {
                 crate::Preconditions::default(),
                 header_vec,
                 deleg.as_ref().map(|d| d.actor.clone()),
+                None,
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
+            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone()), None).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }

@@ -131,6 +131,8 @@ pub(crate) async fn invoke_op(
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
+    deadline: Option<std::time::Instant>,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -156,7 +158,7 @@ pub(crate) async fn invoke_op(
         crate::request::with_request(reqctx2, || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    st.exec.invoke(&route2, Some(required), &principal, input)
+                    crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke(&route2, Some(required), &principal, input))
                 })
             })
         })
@@ -358,6 +360,7 @@ fn replay_response(state: &Arc<AppState>, route: &str, stored: Vec<u8>) -> Respo
 
 /// Invoke an action, honoring an Idempotency-Key (F-3): a repeated key replays
 /// the original successful result instead of re-executing the side effect.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_action(
     state: &Arc<AppState>,
     route: &str,
@@ -367,13 +370,14 @@ pub(crate) async fn invoke_action(
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
+    deadline: Option<std::time::Instant>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor, deadline).await;
     };
     // The claim moves into the blocking closure, so it outlives a dropped request for as long as the
     // verb runs.
@@ -397,8 +401,9 @@ pub(crate) async fn invoke_action(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    claim.state.exec
-                        .invoke(&route2, Some(VerbKind::Action), &principal, input)
+                    crate::wasm_exec::with_request_deadline(deadline, || {
+                        claim.state.exec.invoke(&route2, Some(VerbKind::Action), &principal, input)
+                    })
                 })
             })
         });

@@ -209,6 +209,18 @@ impl Scheduler {
     /// A slot in the priority class: ahead of every deploy queue, behind nobody but earlier priority waiters,
     /// waiting at most one backstop and past the queue bounds. `None`: no slot in time, nothing was taken.
     pub async fn acquire_priority(self: &Arc<Self>) -> Option<Lease> {
+        self.acquire_priority_within(self.backstop()).await
+    }
+
+    /// A lazy compile's slot: the priority class, waiting at most what is left of the invocation's deadline
+    /// after the compile's own CPU limit, and never past one backstop. A free slot starts at once.
+    pub async fn acquire_lazy(self: &Arc<Self>, deadline: Option<Duration>) -> Option<Lease> {
+        let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
+        let wait = deadline.map_or(self.backstop(), |d| d.saturating_sub(cpu).min(self.backstop()));
+        self.acquire_priority_within(wait).await
+    }
+
+    async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
         let (rx, id) = {
             let mut st = self.state.lock_safe();
             if st.running < self.slots && st.priority.is_empty() {
@@ -222,7 +234,7 @@ impl Scheduler {
             (rx, id)
         };
         let mut guard = WaitGuard { sched: self.clone(), key: String::new(), id, rx, armed: true, priority: true };
-        let granted = match tokio::time::timeout(self.backstop(), &mut guard.rx).await {
+        let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(())) => true,
             _ => matches!(guard.rx.try_recv(), Ok(())),
         };
@@ -400,23 +412,95 @@ impl NegativeCache {
     }
 }
 
-/// Stands in for the lazy negative cache (ADR-0164 D4) so the lazy cells build. It remembers nothing; the real
-/// type replaces it and this is deleted.
-#[cfg(test)]
-pub struct LazyNegativeCache;
+/// How long a lazy refused or memory refusal is remembered.
+const LAZY_TTL: Duration = Duration::from_secs(600);
+/// How long a repeated CPU refusal is remembered; CPU depends on load, so it is short.
+const LAZY_CPU_TTL: Duration = Duration::from_secs(60);
+/// Entries kept per cache (ADR-0164 D4); a deploy flood cannot churn these out, they are separate.
+const LAZY_CAP: usize = 512;
 
-#[cfg(test)]
+/// What a remembered lazy refusal answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Remembered {
+    pub class: Class,
+    /// Whole seconds left on the entry, at least 1.
+    pub retry_after: u64,
+}
+
+/// Stored components the host refused to compile at first use (ADR-0164 D4). Apart from the deploy cache so cheap
+/// deploy refusals cannot evict these. Refused and memory live ten minutes; a CPU refusal is stored only after
+/// two in a row for the same tuple, for a minute, because it depends on load and must not be pinned by one bad moment.
+pub(crate) struct LazyNegativeCache {
+    entries: HashMap<[u8; 32], (Class, Instant)>,
+    streaks: HashMap<[u8; 32], u32>,
+}
+
+impl Default for LazyNegativeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LazyNegativeCache {
-    pub fn new() -> Self {
-        LazyNegativeCache
+    pub(crate) fn new() -> Self {
+        LazyNegativeCache { entries: HashMap::new(), streaks: HashMap::new() }
     }
 
-    pub fn record(&mut self, _tuple: [u8; 32], _class: Class, _now: Instant) {}
+    pub(crate) fn record(&mut self, tuple: [u8; 32], class: Class, now: Instant) {
+        let ttl = match class {
+            Class::Refused | Class::Memory => LAZY_TTL,
+            Class::Cpu => {
+                let n = self.streaks.entry(tuple).or_insert(0);
+                *n += 1;
+                if *n < 2 {
+                    self.trim(now);
+                    return;
+                }
+                LAZY_CPU_TTL
+            }
+            _ => return,
+        };
+        self.trim(now);
+        self.entries.insert(tuple, (class, now + ttl));
+    }
 
-    pub fn record_ok(&mut self, _tuple: [u8; 32]) {}
+    /// A compile of `tuple` succeeded: a CPU streak is over.
+    pub(crate) fn record_ok(&mut self, tuple: [u8; 32]) {
+        self.streaks.remove(&tuple);
+    }
 
-    pub fn lookup(&mut self, _tuple: [u8; 32], _now: Instant) -> bool {
-        false
+    /// Keep both maps under the cap: expired entries go first, then the one expiring soonest.
+    fn trim(&mut self, now: Instant) {
+        if self.entries.len() >= LAZY_CAP {
+            self.entries.retain(|_, (_, t)| *t > now);
+            if self.entries.len() >= LAZY_CAP {
+                if let Some(k) = self.entries.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k) {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+        if self.streaks.len() >= LAZY_CAP {
+            if let Some(k) = self.streaks.keys().next().copied() {
+                self.streaks.remove(&k);
+            }
+        }
+    }
+
+    /// The remembered answer for `tuple`, if it is still live.
+    pub(crate) fn get(&mut self, tuple: [u8; 32], now: Instant) -> Option<Remembered> {
+        match self.entries.get(&tuple) {
+            Some((_, t)) if *t <= now => {
+                self.entries.remove(&tuple);
+                None
+            }
+            Some((class, t)) => Some(Remembered { class: *class, retry_after: t.saturating_duration_since(now).as_secs().max(1) }),
+            None => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup(&mut self, tuple: [u8; 32], now: Instant) -> bool {
+        self.get(tuple, now).is_some()
     }
 }
 

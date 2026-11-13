@@ -38,6 +38,8 @@ An executor built directly compiles in-process; `CompileMode::Child` is the seam
 parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
 tight one must be refused it, and the fingerprints must match.
 
+**A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one: refused and memory for ten minutes, cpu for a minute after two in a row. The entry is written after the executor's cache is updated and the followers are released.
+
 **Admission and charge.** A component upload resolves in `DeployCompiler::resolve` before it takes a wasm permit:
 free refusals first, then the cache hit, the negative cache and a slot from the scheduler. A slot is a lease
 the compile's blocking thread holds until the child is reaped and the hand-off done, so an abandoned request
