@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Guard (A-security-10r): no Cargo profile used for release artifacts sets `debug-assertions`.
+# Guard (ADR-0161 D2): no Cargo profile used for release artifacts sets `debug-assertions`.
 # The host compiles its debug-only test seams under `cfg(debug_assertions)`: env-driven hooks that
 # bend the compile-ceiling probes (boot.rs `bend_probes`) and pause the deploy path
-# (compile_cache.rs `deploy_hit_pause`, `deploy_handoff_pause`, compile_cache/sched.rs). A release
+# (compile_cache.rs `deploy_hit_pause`, `deploy_handoff_pause`, compile_cache/sched.rs, store.rs `test_pause`). A release
 # build is one without it, so a profile that sets it would ship those hooks. Every profile except
 # dev, test and bench is checked, in every Cargo.toml under the root, package overrides included.
 # Self-test: scripts/check-release-gate-selftest.sh. Exit 0 clean, 1 on a violation (on stderr).

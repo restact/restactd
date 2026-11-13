@@ -342,8 +342,7 @@ pub(crate) async fn serve(
     let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
         Ok(c) => c,
         Err(e) => {
-            // The release gate's refusal is already a whole `fatal:` line.
-            let line = if e.starts_with("fatal: ") { e } else { format!("fatal: {e}") };
+            let line = format!("fatal: {e}");
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
             return Err(BootError::refused(line));
         }

@@ -66,6 +66,14 @@ fn a_bad_boolean_refuses_boot_naming_the_variable() {
     }
 }
 
+#[test]
+fn a_malformed_switch_value_names_its_variable() {
+    let e = config_from_values(&EnvValues { handlers: Some("maybe"), ..Default::default() }).expect_err("refuses");
+    assert!(e.contains("RESTACT_VERB_HTTP_HANDLERS"), "{e}");
+    let e = config_from_values(&EnvValues { webhook: Some("maybe"), ..Default::default() }).expect_err("refuses");
+    assert!(e.contains("RESTACT_WEBHOOK_VERIFICATION"), "{e}");
+}
+
 /// The reference host's default ceiling (draft, "Reference-host defaults"; ADR-0161 D12).
 const DEFAULT_CEILING: [&str; 14] = [
     "accept", "accept-language", "content-type", "x-hub-signature-256", "x-github-event",

@@ -314,7 +314,7 @@ fn a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect() {
 }
 
 /// The switch on is not verification live: with no secrets mount the host offers none, so every sizing variable is
-/// inert and says so. Holds whatever the readiness constant is.
+/// inert and says so.
 #[test]
 fn caps_warn_when_the_switch_is_on_but_verification_is_not_offered() {
     let err = serving(&[

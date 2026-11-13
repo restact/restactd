@@ -17,7 +17,7 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
 pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -41,7 +41,7 @@ edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under 
 stackumi/restact PR #90, names in place of its ten), the names below, replay identities that
 survive a restart (D21), webhook verification only over a durable store (D1, D21), and the
 sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The
-x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) still wait on a maintainer, and a switch defaults on only once PR #90 carries its token's sentences (D2).
+x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) were approved by a maintainer on 2026-11-10, and PR #90, carrying both tokens' sentences, merged on 2026-11-11 before either switch defaulted on (D2).
 
 **Names.** The tokens `verb-http-handler` and `webhook-verification`; the draft's variables
 `RESTACT_VERB_HTTP_HANDLERS`, `RESTACT_WEBHOOK_VERIFICATION`, `RESTACT_VERB_HTTP_REQUEST_HEADERS`

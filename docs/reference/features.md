@@ -95,6 +95,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
 | `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. The headers are sent only while this token is advertised, never beyond it. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `registration-outcomes` | A schedule or subscription records the outcome of its firings and deliveries. | **default** while schedules or event subscriptions are on | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets
 

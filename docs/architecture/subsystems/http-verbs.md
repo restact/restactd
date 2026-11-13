@@ -125,10 +125,9 @@ function, `303` for an action, never for an accessor; `201` only from `create`; 
 and lists each declared request header as an optional header parameter except `Accept`, `Content-Type` and
 `Authorization`, which OpenAPI 3.1 ignores.
 
-A release build refuses nothing at boot on account of these switches. The one static check that remains is
-`scripts/check-release-gate.sh`: no release-artifact Cargo profile sets `debug-assertions`, because
-`cfg(debug_assertions)` still gates the host's environment-driven test seams, and a release profile that
-set it would ship them.
+`scripts/check-release-gate.sh` fails when a release-artifact Cargo profile sets `debug-assertions`, because
+`cfg(debug_assertions)` gates the host's environment-driven test seams and a release profile that set it
+would ship them.
 
 The dependent variables are validated whatever the switches say. A valid one with no effect logs
 `warning: <VAR> has no effect while RESTACT_VERB_HTTP_HANDLERS is off`; the three webhook limits

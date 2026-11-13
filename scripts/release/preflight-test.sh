@@ -180,7 +180,7 @@ if [ "$RC" -eq 2 ] && [ -z "$OUT" ]; then ok "--tag together with --dispatch-ver
 
 # ---- nightly: preflight.sh --nightly --ref REF [--skip-unchanged] [--date YYYYMMDD] -----------------
 # A nightly is a prerelease of main: it keeps the lockstep check and, for refs/heads/main, the ancestry check;
-# it skips the CHANGELOG section, and the exact-version rule. Tags come from the
+# it skips the CHANGELOG section and the exact-version rule. Tags come from the
 # local repository (nightly-D, then nightly-D.2, nightly-D.3, ...).
 GIT_T=(git -c user.name=t -c user.email=t@example.invalid)
 tag_at() { # tag_at REPO TAG [REV] [annotated]
