@@ -12,7 +12,7 @@ The pair is in the `restactd-runners` tarball (see [Install](../start/install.md
 |---|---|---|
 | `wasm_compiler.wasm` | Wasmtime with Cranelift and Pulley. Handles frame mode `0x02` (VALIDATE) only. Its world is `plugin`. | When a verb is deployed. |
 | `wasm_runner.wasm` | Wasmtime's runtime and Pulley, no Cranelift. Handles frame mode `0x01` (RUN) only. Its world is `plugin-object-compose-event-llm`. | On every invocation. |
-| `wasm-runner.json` | Build facts: the Wasmtime version, both feature sets, the engine config, the frame versions, the limit ceilings and the runner codes. | When pinning, and when computing cache keys. |
+| `wasm-runner.json` | Build facts: the Wasmtime version, both feature sets, the engine config, the frame versions, the limit ceilings (including each build's declared maximum linear memory), the runner codes, and the `validate_trap` mapping of H14: the stderr markers, the capture size, and the code, status and text of each answer. | When pinning, and when computing cache keys. |
 | `SHA256SUMS` | The sha256 of the other three files. | When pinning. |
 
 Each build answers `internal` ("unsupported frame mode") to the other's mode. The two wasm file names are fixed: jco names the core modules it generates after them, so a rename breaks every consumer.
@@ -99,7 +99,7 @@ The verb inside the runner sees an inert WASI. It has no environment, no argumen
 1. A component over 10 MiB is refused `invalid-component`.
 2. The runner counts what the component will cost to compile: defined functions, function types and canonical entries (trampolines), at every nesting level, and the component instances the component flattens to, the root counting one. More than 50,000 units, or more than 2048 instances, is refused `invalid-component` with both numbers. So is a component-typed import, or an alias of a component out of an instance. `RESTACT_MAX_COMPONENT_FUNCTIONS` in [Configuration](../configuration.md) gives the full unit rule: canonical entries weigh more than one, component-level work counts once per flattened instance, and imported functions do not count. The runner's unit limit is fixed at restactd's default; a restactd that raised `RESTACT_MAX_COMPONENT_FUNCTIONS` accepts larger components than the runner does. The limits are recorded in `wasm-runner.json` as `max_component_functions` and `max_component_instances`.
 3. The runner reads the component's top-level sections and checks every import against restactd's allowlist, before it compiles anything. A refused import answers `disallowed-import`.
-4. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`.
+4. It compiles the component. A component Wasmtime cannot parse or validate answers `invalid-component`. A compile that fails an allocation because Wasmtime returned an out-of-memory error answers `invalid-component` with restactd's memory text (see [VALIDATE that traps](#validate-that-traps)).
 5. It applies the limits restactd's pooling allocator would apply at compile time, which the runner has no pool to enforce. A component over them answers `invalid-component`.
 6. It links the component against the runtime build's world. A member or version the world lacks answers `disallowed-import` naming the instance. A component that does not implement the verb world answers `invalid-component`.
 7. It serializes the artifact, hashes it and returns the envelope.
@@ -128,7 +128,7 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 | Code | Raised when |
 |---|---|
 | `internal` | The frame or a header is malformed, the mode belongs to the other build, VALIDATE has input, the artifact hash does not match, the artifact is incompatible or cannot be loaded, or the engine cannot be set up. |
-| `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, or does not implement the verb world. |
+| `invalid-component` | The component is over 10 MiB, is over the compiled-unit count or the 2048-instance cap, is not a valid component, exceeds restactd's pool limits, does not implement the verb world, or needs more memory to compile than the compiler build's 1024 MiB maximum (the message is `compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)`, restactd's own). |
 | `disallowed-import` | The component imports an interface restactd refuses, or one the runtime build's world does not provide. The message is `module imports forbidden interface '<name>'`. |
 | `cpu-budget` | The inner verb ran out of fuel. |
 | `memory-limit` | The inner verb's memory or table growth was refused, or the wasm stack overflowed. A refused growth outranks fuel, so a verb that exceeds its memory and then loops answers `memory-limit`. |
@@ -136,6 +136,19 @@ The store limits mirror restactd's: 1000 component instances and 1000 core insta
 | `invalid-input` | The inner verb returned `cpu-budget`, `memory-limit`, `trap` or `internal` that no forwarded import handed it in this frame. The message is `the verb raised '<code>', a code only the host may raise: <message>`. |
 
 The runner mints `cpu-budget`, `memory-limit`, `trap` and `internal`. Any other code the verb returns passes through unchanged, for the host's own reserved-code gate. [Errors](errors.md) lists what each code means over HTTP.
+
+### VALIDATE that traps
+
+A compile that outgrows the compiler build's declared maximum cannot return a frame. The build is wasm32 with `panic=abort`, so a failed allocation prints a line on stderr and the instance traps. The runner cannot return a refusal, so the host maps the trap (H14), reading the instance's `wasi:cli/stderr`. Only the compiler's own code writes the markers, because VALIDATE never runs the uploaded component.
+
+| Outcome of the VALIDATE call | Deploy answer | Recompile of a stored component (H10) |
+|---|---|---|
+| A frame (envelope or refusal) | as returned | as returned |
+| A trap, and the capture holds a marker | `400 invalid-component`, the memory text | `500 internal`, the crash text |
+| A trap with no marker, or nothing captured | `500 internal`, the crash text | `500 internal`, the crash text |
+| The host's own deadline or a platform kill | the host's own answer | the host's own answer |
+
+The markers are `memory allocation of ` (std's allocation-failure line), `out of memory` (Wasmtime's report of a failed allocation) and `capacity overflow` (one request above 2 GiB). The memory text is `compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)`, restactd's own at its default ceiling, which the compiler's maximum equals; the crash text is `the host could not compile the component`. A host whose lower platform limit tripped first sends the same text. `wasm-runner.json` carries the markers, the capture size and each answer as `validate_trap`.
 
 ## The host contract
 
@@ -146,14 +159,15 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 - **H3.** The host MUST pass that recorded hash as the run header's expected hash, never a hash computed from the bytes being loaded. It MAY also verify the hash before sending the frame.
 - **H4.** The host MUST use a fresh runner instance for each RUN and a fresh compiler instance for each VALIDATE, never shared across invocations or principals.
 - **H5.** The host MUST bind the runner's imports by the verb's recorded grants, run every forwarded call as the caller, and deny a withheld capability at its own boundary, as for an interpreted verb.
-- **H6.** The host MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its own deadline or the platform's CPU limit), and with a component size cap taken from the published calibration where it cannot. It SHOULD set inner fuel below its CPU deadline, using the published calibration. Untrusted Wasm verbs belong on a host that can preempt.
+- **H6.** The host MUST bound the compiler and runner instances with a CPU deadline where it can preempt them (its own deadline or the platform's CPU limit). Where it cannot, it MUST also cap both instances' memory, through the builds' declared maximums (1024 MiB for the compiler, 2112 MiB for the runner) or a lower platform limit, and SHOULD refuse components above a size cap, for time (H12). A size cap alone does not bound VALIDATE's memory. The host SHOULD set inner fuel below its CPU deadline, using the published calibration. Untrusted Wasm verbs belong on a host that can preempt.
 - **H7.** The host SHOULD treat `cpu-budget`, `memory-limit`, `trap` and `internal` returned by a wasm-runner frame as attested by the runner, and pass every other code through its own reserved-code gate.
 - **H8.** The host MUST derive grants from the VALIDATE import list after its own state checks.
 - **H9.** The host MUST pin both components by sha256 from the release, directly or through the sha256 of `SHA256SUMS`, check them at load, and never patch them.
 - **H10.** On a re-pin, the host misses the cache and recompiles from the component. A rewrite of the recorded hash that is conditional on the component hash is idempotent, because compiles are deterministic.
 - **H11.** The host MUST build the header only from its configuration and the verb record.
-- **H12.** The host SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the published compile peaks and its own memory budget.
+- **H12.** The host SHOULD refuse a component above its own size cap before VALIDATE, with the cap set from the published compile times and its own deadline. The size cap does not bound VALIDATE's memory. A host whose memory budget is below the compiler's declared maximum also sets the cap from the published peaks, so that ordinary components are refused at the cap and not stopped by the platform's limit.
 - **H13.** The host SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
+- **H14.** The host SHOULD capture the compiler instance's `wasi:cli/stderr` for each VALIDATE, keeping at least the first 4 KiB and never failing a write. When the instance traps, it answers `invalid-component` with restactd's text at its default ceiling when the capture holds one of the out-of-memory markers that `wasm-runner.json` lists; `internal` with "the host could not compile the component" for any other trap, and for every trap when it captures nothing; and `internal` for either, when it is recompiling a stored component (H10). A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the compiler's own code writes a marker, since VALIDATE never runs the component, and either answer refuses it.
 
 ## What Tier 2 means
 
@@ -175,7 +189,7 @@ Linear memory never shrinks, so an instance's peak is the sum of what was live a
 
 The runtime build declares a maximum linear memory of 2112 MiB. Inner memory doubles its capacity and copies on growth, so the last doubling holds the old and the new capacity, and every earlier one, at once. That is under four times the header's cap: 2048 MiB at the 512 MiB maximum, and in the worst case, growth by `memory.size + 1` from one page, 2,046.9 MiB, plus the runner's own 64 MiB. The factor of four applies at every cap. At a 32 MiB cap, a verb that restactd serves can need more than 128 MiB of the runner's linear memory before a JavaScript heap is counted.
 
-A JavaScript host cannot cap an instance's memory from outside, so the declared maximum and the platform's own limit are what bound an escaped verb. The compiler build declares no maximum. For ordinary code its peak grows with the component's size; deeply nested blocks grow with the square of their depth, so a size cap holds them only on the sizes measured, and a component of a few kilobytes that declares many tables costs gigabytes, so no practical size cap bounds it (see [Calibration](#calibration)).
+A JavaScript host cannot cap an instance's memory from outside, so the declared maximum and the platform's own limit are what bound an escaped verb. The compiler build declares a maximum linear memory of 1024 MiB, restactd's default compile ceiling. For ordinary code its peak grows with the component's size; deeply nested blocks grow with the square of their depth, and a component of a few kilobytes that declares many tables costs gigabytes, so no size cap bounds the compile's memory and the maximum does. A compile that reaches it fails an allocation and the instance traps, which the host maps as H14 says (see [Calibration](#calibration)).
 
 The default for a verb that requests no memory is 32 MiB (H13). The ceiling a host allows is its choice, up to 512 MiB.
 
@@ -324,7 +338,7 @@ Some components cost far more than their size. `nested_br_table_one` is one func
 - The largest need measured is `table_filled 2 MiB`: it reached 3,256.8 MiB and was refused its next growth at the 4 GiB limit of a wasm32 memory.
 <!-- calibration:end nestingfacts -->
 
-The compiler accepts the nesting shapes: it produces an artifact, and the compiled-unit count does not refuse them. Other shapes that the count accepts cost more than their size too, and VALIDATE refuses them only after compiling. A component declaring many tables costs a large fixed amount per table for a few bytes of declaration, so no practical size cap bounds it. One declaring many memories in one module grows linearly with its size, so a cap computed from that rate does bound it (`past_bound`). The 4 GiB limit of a wasm32 memory is the one bound a host that can neither preempt nor cap memory has. On workerd the deepest nesting point completed with no limit applied: local workerd has no isolate limit, so only a platform-side limit bounds it there (`workerd.isolate_memory`). restactd's compile memory ceiling, `RESTACT_COMPILE_MAX_MEMORY_MB` (see [Configuration](../configuration.md)), refuses a compile that needs more.
+The compiled-unit count does not refuse the nesting shapes, and the compiler produces an artifact for each whose peak is under its 1024 MiB maximum; one above it is refused (H14). Other shapes that the count accepts cost more than their size too, and VALIDATE refuses them only after compiling. A component declaring many tables costs a large fixed amount per table for a few bytes of declaration, so no practical size cap bounds it. One declaring many memories in one module grows linearly with its size, so a cap computed from that rate does bound it (`past_bound`). The compiler build's declared 1024 MiB maximum bounds the memory of a host that can neither preempt nor cap memory; a compile that reaches it is refused (H14), so a point whose peak is above 1024 MiB in the tables above is refused at the maximum on the shipped pair. On workerd the deepest nesting point completed with no limit applied: local workerd has no isolate limit, so only a platform-side limit bounds it there (`workerd.isolate_memory`). restactd's compile memory ceiling, `RESTACT_COMPILE_MAX_MEMORY_MB` (see [Configuration](../configuration.md)), refuses a compile that needs more, in the same words.
 
 ### The cost of a RUN
 
@@ -377,7 +391,7 @@ A `(size cap, function cap)` pair for a memory budget is the largest component s
 | Node 2048 MiB | 64 KiB | 984.8 MiB | none binds (4,096 to 49,992) |
 <!-- calibration:end budget -->
 
-The worst peak behind each pair is the nesting shape, at the size cap. The pairs are computed over the points VALIDATE accepts, so they leave out the shapes it refuses after compiling.
+The worst peak behind each pair is the nesting shape, at the size cap. The pairs are computed over the points VALIDATE accepts, so they leave out the shapes it refuses after compiling. A budget of 1024 MiB or more is a memory the compiler's declared maximum already bounds, so a pair there is a size cap for time only.
 
 <!-- calibration:begin budgetfacts -->
 Over every shape the compiled-unit count accepts, including those VALIDATE refuses after compiling, the largest size cap by budget is (`budget_pairs.count_accepted_points`): 109.1 MiB: no size cap fits; 512 MiB: no size cap fits; 1,024 MiB: no size cap fits; 2,048 MiB: 64 KiB, worst peak 1,745.6 MiB. A host that can neither preempt nor cap memory is therefore not protected by a size cap alone.

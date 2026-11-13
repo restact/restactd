@@ -12,6 +12,8 @@ The measured costs behind H6 and H12 of [the reference page](../../../docs/refer
 
 The raw runs are in `runs/`, which git ignores.
 
+The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unbounded peak is above it traps in the native leg and the anchors: the recorded peak is the maximum, and the point counts as refused, not accepted.
+
 ## One pair for every figure
 
 Every leg measures the pair in `WASM_RUNNER_PAIR_DIR` when it is set (a path relative to the repository root, or absolute), else the local build in `examples/wasm-runner/target/wasm-runner`. Each native item records the sha256s of the pair it loaded (`pair`); `node/transpile.mjs` records the pair it transpiled in `node/gen/PAIR.json`, which the Node and workerd drivers report as `meta.sha256`. `assemble.mjs` refuses runs that measured different pairs, naming the runs and sha256 prefixes. For the published figures, point every leg at the release pair, so that the measured pair is the published pair.
