@@ -9391,7 +9391,7 @@
       }
      }
     ],
-    "variant_dir": "/home/chris/code/restact/.superpowers/sdd/release-coord/t5-variant/out"
+    "variant_dir": "a compiler build with the pool-parity step removed"
    },
    "second": {
     "points": [
@@ -9486,7 +9486,7 @@
       }
      }
     ],
-    "variant_dir": "/home/chris/code/restact/.superpowers/sdd/release-coord/t5-variant/out"
+    "variant_dir": "a compiler build with the pool-parity step removed"
    }
   },
   "validate_code_heavy": {
