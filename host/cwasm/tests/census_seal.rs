@@ -204,6 +204,28 @@ fn c3_a_v1_entry_with_only_its_version_byte_rewritten_fails_the_tag_and_never_re
     assert!(!ran, "admit never runs on a forged entry");
 }
 
+/// The case the length bound cannot stop: the artifact's first two bytes read as a length within the bound, so
+/// only the header and the versioned label under the tag refuse a v1 entry whose version byte was rewritten.
+#[test]
+fn c3_a_v1_entry_read_as_an_in_bound_length_with_its_version_byte_rewritten_fails_the_tag() {
+    let f = fixture();
+    for lead in [[0x00, 0x00], [0x10, 0x00], [0x00, 0x04]] {
+        let mut artifact = lead.to_vec();
+        artifact.resize(4_096, 0xAB);
+        let mut forged = old_entry(&f.key, &f.fp, &artifact);
+        assert_eq!(forged[6], b'1');
+        forged[6] = b'2';
+        assert!(u16::from_le_bytes(lead) as usize <= 1024, "the length the artifact reads as is inside the bound");
+        let mut ran = false;
+        let r = open(&f.engine, &f.key, &f.fp, &DIGEST, &forged, |_, _| {
+            ran = true;
+            Ok::<_, String>(())
+        });
+        assert_eq!(r.err(), Some(Error::Tag), "lead {lead:02x?}");
+        assert!(!ran, "admit never runs on a forged entry (lead {lead:02x?})");
+    }
+}
+
 /// An entry tagged the way the current format tags it, with any census length, for cells that need a valid tag.
 fn tagged_entry(key: &CacheKey, fp: &Fingerprint, census: &[u8], artifact: &[u8]) -> Vec<u8> {
     let len = (census.len() as u16).to_le_bytes();
@@ -236,7 +258,7 @@ fn c3_a_census_over_the_bound_is_refused_by_open_even_under_a_valid_tag_and_a_pe
         ran = true;
         Ok::<_, String>(())
     });
-    assert!(r.is_err());
+    assert_eq!(r.err(), Some(Error::Tag));
     assert!(!ran, "a census over the bound never reaches admit");
 }
 
