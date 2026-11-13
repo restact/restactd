@@ -154,14 +154,23 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
 fn timed(engine: &Engine, component: &Component, frame: &[u8]) -> (Meas, Vec<f64>) {
     let first = call(engine, component, frame);
     let mut times = vec![ms(first.wall)];
-    if first.wall < Duration::from_secs(3) {
-        for _ in 0..2 {
-            let again = call(engine, component, frame);
-            assert_eq!(again.peak, first.peak, "a peak differs between identical calls");
-            times.push(ms(again.wall));
-        }
+    // CALIBRATION_REPEAT=n takes n samples of every point, however long it runs.
+    let extra = repeat().map_or(if first.wall < Duration::from_secs(3) { 2 } else { 0 }, |n| n.saturating_sub(1));
+    for _ in 0..extra {
+        let again = call(engine, component, frame);
+        assert_eq!(again.peak, first.peak, "a peak differs between identical calls");
+        times.push(ms(again.wall));
     }
     (first, times)
+}
+
+fn repeat() -> Option<usize> {
+    std::env::var("CALIBRATION_REPEAT").ok().and_then(|v| v.parse().ok())
+}
+
+/// False when CALIBRATION_POINTS (names joined by `|`) is set and omits `name`, so a re-run measures chosen points only.
+fn wanted(name: &str) -> bool {
+    std::env::var("CALIBRATION_POINTS").map_or(true, |p| p.split('|').any(|n| n == name))
 }
 
 fn ms(d: Duration) -> f64 {
@@ -283,24 +292,37 @@ fn native_compile(shape: &str, wasm: &[u8]) -> Value {
     if CAPPED.lock().map(|c| c.iter().any(|s| s == shape)).unwrap_or(false) {
         return json!({ "ok": false, "skipped": "a smaller size of this shape already hit the 8 GiB cap", "size_bytes": wasm.len() });
     }
-    wait_for_memory();
     let file = std::env::temp_dir().join(format!("calibrate-native-{}.wasm", std::process::id()));
     std::fs::write(&file, wasm).expect("write the component");
+    // With CALIBRATION_REPEAT the child runs that many times and the quickest compile is kept.
+    let mut best: Option<Value> = None;
+    for _ in 0..repeat().unwrap_or(1) {
+        let Some(v) = native_child(&file) else {
+            if let Ok(mut c) = CAPPED.lock() {
+                c.push(shape.to_string());
+            }
+            let _ = std::fs::remove_file(&file);
+            return json!({ "ok": false, "peak": ">8 GiB (capped)", "size_bytes": wasm.len() });
+        };
+        if best.as_ref().map_or(true, |b| v["time_ms"].as_f64() < b["time_ms"].as_f64()) {
+            best = Some(v);
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+    best.unwrap_or_default()
+}
+
+/// One native compile of the component in `file`, in a memory-capped scope; `None` when the cap killed it.
+fn native_child(file: &std::path::Path) -> Option<Value> {
+    wait_for_memory();
     let out = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "-q", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0"])
         .arg(std::env::current_exe().expect("exe"))
         .args(["--ignored", "--exact", "calibrate_native_child", "--nocapture", "--test-threads=1"])
-        .env("CALIBRATION_NATIVE_WASM", &file)
+        .env("CALIBRATION_NATIVE_WASM", file)
         .output()
         .expect("run the native child");
-    let _ = std::fs::remove_file(&file);
-    let found = String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.split_once("NATIVE-RESULT ").and_then(|(_, j)| serde_json::from_str(j).ok()));
-    found.unwrap_or_else(|| {
-        if let Ok(mut c) = CAPPED.lock() {
-            c.push(shape.to_string());
-        }
-        json!({ "ok": false, "peak": ">8 GiB (capped)", "size_bytes": wasm.len(), "child_status": out.status.to_string() })
-    })
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.split_once("NATIVE-RESULT ").and_then(|(_, j)| serde_json::from_str(j).ok()))
 }
 
 /// The child half of `native_compile`; does nothing unless the parent set the variable.
@@ -361,14 +383,12 @@ fn calibrate_per_function() {
     emit("per_function", l0, json!(points));
 }
 
-#[test]
-#[ignore = "measurement"]
-fn calibrate_adversarial_shapes() {
-    let r = rig();
-    let l0 = load1();
+type Gen = Box<dyn Fn(usize) -> Vec<u8>>;
+
+/// The generators whose size is a byte target, by shape name.
+fn byte_shapes() -> Vec<(&'static str, Gen)> {
     let adapt = |k: Adapt| move |n: usize| shapes::adapters(n, k);
-    type Gen = Box<dyn Fn(usize) -> Vec<u8>>;
-    let byte_shapes: Vec<(&str, Gen)> = vec![
+    vec![
         ("live_values", Box::new(shapes::live_values)),
         ("many_locals", Box::new(shapes::many_locals)),
         ("nested_globals", Box::new(shapes::nested_globals)),
@@ -380,7 +400,22 @@ fn calibrate_adversarial_shapes() {
         ("nested_br_table", Box::new(shapes::nested_br_table)),
         ("memories_one_module", Box::new(shapes::memories_one_module)),
         ("table_filled", Box::new(shapes::table_filled)),
-    ];
+    ]
+}
+
+/// Labels of the sizes a byte shape is measured at; the four small ones only for the probes.
+fn size_targets(shape: &str) -> Vec<(&'static str, usize)> {
+    let small = [("4 KiB", 4 * KIB), ("8 KiB", 8 * KIB), ("16 KiB", 16 * KIB), ("32 KiB", 32 * KIB)];
+    let probe = matches!(shape, "nested_br_table" | "live_values");
+    small.into_iter().filter(|_| probe).chain(SIZES).collect()
+}
+
+#[test]
+#[ignore = "measurement"]
+fn calibrate_adversarial_shapes() {
+    let r = rig();
+    let l0 = load1();
+    let byte_shapes = byte_shapes();
     let only = std::env::var("CALIBRATION_SHAPES").ok();
     let mut points = Vec::new();
     for (shape, gen) in &byte_shapes {
@@ -388,9 +423,7 @@ fn calibrate_adversarial_shapes() {
             continue;
         }
         // Below the brief's smallest size, so a size cap that fits a small budget can be read off.
-        let small = [("4 KiB", 4 * KIB), ("8 KiB", 8 * KIB), ("16 KiB", 16 * KIB), ("32 KiB", 32 * KIB)];
-        let probe = matches!(*shape, "nested_br_table" | "live_values");
-        for (label, target) in small.into_iter().filter(|_| probe).chain(SIZES) {
+        for (label, target) in size_targets(shape).into_iter().filter(|(l, _)| wanted(&format!("{shape} {l}"))) {
             match built(gen.as_ref(), target) {
                 Ok((wasm, n)) => points.push(with_native(validate_point(&r.engine, &r.compiler, &format!("{shape} {label}"), shape, Some(n), &wasm), &wasm)),
                 Err(e) => points.push(json!({ "name": format!("{shape} {label}"), "shape": shape, "generator_failed": e })),
@@ -403,7 +436,7 @@ fn calibrate_adversarial_shapes() {
         .chain([1usize, 10, 100].iter().map(|n| (format!("tables_hostile x{n}"), "tables_hostile", *n, shapes::tables_hostile(*n))))
         .chain([2_000usize, 5_000, 10_000, 15_000, 20_000, 25_000].iter().map(|d| (format!("nested_br_table_one depth {d}"), "nested_br_table_one", *d, shapes::nested_br_table_one(*d))))
         .collect();
-    for (name, shape, n, wasm) in fixed {
+    for (name, shape, n, wasm) in fixed.into_iter().filter(|f| wanted(&f.0)) {
         if only.as_deref().is_some_and(|o| !o.split(',').any(|s| s == shape)) {
             continue;
         }
@@ -454,7 +487,7 @@ fn calibrate_run_many_functions() {
             ]
         })
         .collect();
-    for (name, wasm) in cases {
+    for (name, wasm) in cases.into_iter().filter(|c| wanted(&c.0)) {
         let (units, _) = shapes::units(&wasm).unwrap_or((0, 0));
         let v = r.compiler_validate(&wasm);
         let Some(env) = v else {
@@ -540,7 +573,7 @@ fn calibrate_d13_run() {
         ("echo, 512 MiB cap, 12 MiB input", echo, 512 * MIB, 12 * MIB),
         ("worst growth to the 512 MiB cap (D12), no input", worst512, 512 * MIB, 0),
     ];
-    for (name, wasm, cap, input) in cases {
+    for (name, wasm, cap, input) in cases.into_iter().filter(|c| wanted(c.0)) {
         let env = r.compiler_validate(&wasm).unwrap_or_else(|| panic!("{name}: VALIDATE refused the verb"));
         let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fixtures::FUEL, cap as u64) };
         let data = shapes::noise(input);
@@ -592,6 +625,97 @@ fn calibrate_baselines() {
     emit("baselines", l0, json!({ "validate_trivial": v, "run_trivial": { "peak_bytes": m.peak, "peak_pages": pages(m.peak), "time_ms": min(&times), "times_ms": times, "artifact_bytes": env.artifact.len() } }));
 }
 
+/// The pair `calibrate_anchors` measures: `WASM_RUNNER_PAIR_DIR` (a release build's output), else the local build.
+fn anchor_pair_dir() -> PathBuf {
+    match std::env::var_os("WASM_RUNNER_PAIR_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => artifact::dir(),
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(bytes))
+}
+
+/// Peaks agree to the 64 KiB page; a time agrees within 10 ms when both are under 100 ms, else within 10%.
+fn times_agree(a: f64, b: f64) -> bool {
+    if a.max(b) < 100.0 {
+        (a - b).abs() <= 10.0
+    } else {
+        (a - b).abs() / a.min(b) <= 0.10
+    }
+}
+
+/// Re-measures a fixed set on one pair, in about two minutes, and records it in `results.json`
+/// `anchors.<CALIBRATION_ANCHOR_LABEL>` next to the reference values (`anchors_reference`) taken
+/// from the full calibration. `WASM_RUNNER_PAIR_DIR` picks the pair; the label defaults to `local`.
+/// Run it before the release and compare the `agrees` fields.
+#[test]
+#[ignore = "measurement"]
+fn calibrate_anchors() {
+    let dir = anchor_pair_dir();
+    let engine = outer_engine();
+    let comp_bytes = std::fs::read(dir.join(artifact::COMPILER_FILE)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let run_bytes = std::fs::read(dir.join(artifact::RUNNER_FILE)).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let (compiler, runner) = (Component::new(&engine, &comp_bytes).expect("compiler"), Component::new(&engine, &run_bytes).expect("runner"));
+    let l0 = load1();
+    let samples = |component: &Component, frame: &[u8]| -> (Meas, f64) {
+        let first = call(&engine, component, frame);
+        let mut t = vec![ms(first.wall)];
+        for _ in 0..2 {
+            let again = call(&engine, component, frame);
+            assert_eq!(again.peak, first.peak, "a peak differs between identical calls");
+            t.push(ms(again.wall));
+        }
+        (first, min(&t))
+    };
+    let read = |rel: &str| std::fs::read(fixtures::repo_root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let mut points: Vec<(String, usize, f64)> = Vec::new();
+    let mut validate = |name: &str, wasm: &[u8]| {
+        wait_for_memory();
+        let (m, t) = samples(&compiler, &frame::validate_frame(wasm));
+        assert!(m.result.is_ok(), "{name}: VALIDATE refused");
+        points.push((format!("VALIDATE {name}"), m.peak, t));
+    };
+    validate("trivial verb", &fixtures::verb_component(""));
+    validate("code-heavy 10 MiB", &shapes::scaled(&shapes::code_heavy, 10 * MIB - 100 * KIB).0);
+    validate("nested_br_table_one depth 10000", &shapes::nested_br_table_one(10_000));
+    validate("nested_br_table_one depth 15000", &shapes::nested_br_table_one(15_000));
+    validate("js_runner", &read("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"));
+    validate("py_runner", &read("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"));
+    // The echo verb under a 32 MiB inner cap with a 12 MiB input (the D13 case).
+    let (echo, _) = shapes::scaled(&|n| shapes::echo_verb(n, None), MIB);
+    let env = Envelope::parse(&call(&engine, &compiler, &frame::validate_frame(&echo)).result.expect("echo validates")).expect("envelope");
+    let header = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, fixtures::FUEL, (32 * MIB) as u64) };
+    let (m, t) = samples(&runner, &frame::run_frame(&header, &env.artifact, &shapes::noise(12 * MIB)));
+    assert!(m.result.is_ok(), "the D13 case must complete");
+    points.push(("RUN D13: echo, 32 MiB cap, 12 MiB input".into(), m.peak, t));
+
+    let results_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../calibration/results.json");
+    let mut doc: Value = std::fs::read_to_string(&results_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
+    let reference = doc["anchors_reference"].clone();
+    let rows: Vec<Value> = points
+        .iter()
+        .map(|(name, peak, t)| {
+            let mut row = json!({ "name": name, "peak_bytes": peak, "peak_pages": pages(*peak), "time_ms": t });
+            if let (Some(rp), Some(rt)) = (reference[name]["peak_bytes"].as_u64(), reference[name]["time_ms"].as_f64()) {
+                row["reference_peak_bytes"] = json!(rp);
+                row["reference_time_ms"] = json!(rt);
+                row["peak_agrees"] = json!(pages(*peak) == pages(rp as usize));
+                row["time_agrees"] = json!(times_agree(*t, rt));
+            }
+            row
+        })
+        .collect();
+    let label = std::env::var("CALIBRATION_ANCHOR_LABEL").unwrap_or_else(|_| "local".into());
+    doc["anchors"][&label] = json!({ "pair_dir": dir.display().to_string(), "compiler_sha256": sha256_hex(&comp_bytes), "runner_sha256": sha256_hex(&run_bytes), "load1_start": l0, "load1_end": load1(), "points": rows });
+    std::fs::write(&results_path, serde_json::to_string_pretty(&doc).expect("json") + "\n").expect("write results.json");
+    for r in &rows {
+        eprintln!("  {r}");
+    }
+}
+
 /// Writes the components the Node driver compiles and runs into `calibration/node/inputs/`, so both
 /// engines see byte-identical inputs.
 #[test]
@@ -621,5 +745,38 @@ fn calibrate_export_inputs() {
     put("echo-1MiB.wasm", "echo verb, 1 MiB", &echo);
     put("burn-spin.wasm", "burner, spin", &shapes::burner(Burn::Spin));
     put("burn-mixed.wasm", "burner, mixed", &shapes::burner(Burn::Mixed));
+    // The shapes VALIDATE accepts that the workerd driver also runs, flagged so the Node driver skips them.
+    const ACCEPTED: [(&str, &[&str]); 10] = [
+        ("live_values", &["4 KiB", "8 KiB", "16 KiB", "32 KiB", "64 KiB", "256 KiB", "512 KiB", "1 MiB", "2 MiB"]),
+        ("many_locals", &["64 KiB", "256 KiB", "512 KiB", "1 MiB", "2 MiB"]),
+        ("nested_globals", &["64 KiB", "256 KiB"]),
+        ("import_list", &["64 KiB", "256 KiB"]),
+        ("memories_many_modules", &["64 KiB", "256 KiB", "512 KiB"]),
+        ("adapters_utf16_to_utf8", &["64 KiB", "256 KiB", "512 KiB", "1 MiB"]),
+        ("adapters_latin1_wide", &["64 KiB", "256 KiB", "512 KiB", "1 MiB"]),
+        ("adapters_opaque_alias", &["64 KiB", "256 KiB"]),
+        ("nested_br_table", &["4 KiB", "8 KiB", "16 KiB", "32 KiB", "64 KiB", "256 KiB", "512 KiB", "1 MiB", "2 MiB"]),
+        ("table_filled", &["64 KiB"]),
+    ];
+    let mut adversarial = Vec::new();
+    for (shape, gen) in byte_shapes() {
+        let Some((_, labels)) = ACCEPTED.iter().find(|(s, _)| *s == shape) else { continue };
+        for (label, target) in size_targets(shape).into_iter().filter(|(l, _)| labels.contains(l)) {
+            let (wasm, _) = shapes::scaled(gen.as_ref(), target);
+            adversarial.push((format!("adv-{shape}-{}.wasm", label.replace(' ', "")), format!("{shape} {label}"), wasm));
+        }
+    }
+    for d in [2_000usize, 5_000, 10_000, 15_000, 20_000, 25_000] {
+        adversarial.push((format!("adv-nested_br_table_one-{d}.wasm"), format!("nested_br_table_one depth {d}"), shapes::nested_br_table_one(d)));
+    }
+    for d in [4usize, 6, 8, 10] {
+        adversarial.push((format!("adv-instance_tree-{d}.wasm"), format!("instance_tree depth {d}"), shapes::instance_tree(d)));
+    }
+    for (file, name, wasm) in &adversarial {
+        put(file, name, wasm);
+    }
+    for m in manifest.iter_mut().filter(|m| m["file"].as_str().is_some_and(|f| f.starts_with("adv-"))) {
+        m["adversarial"] = json!(true);
+    }
     std::fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).expect("json")).expect("manifest");
 }
