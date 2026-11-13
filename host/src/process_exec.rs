@@ -216,6 +216,7 @@ impl HttpRun {
         principal: &Principal,
     ) -> Result<Self, InvokeError> {
         let pinned = deployment_pin(exec, route)?;
+        // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
         let may_execute = pinned
             .as_ref()
             .is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &crate::executors::ExecutorReaders(exec)));
