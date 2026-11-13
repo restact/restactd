@@ -116,6 +116,7 @@ fn host_bin() -> PathBuf {
 /// A durable store holding deployed verbs whose cache entries are gone, and the cache root they were deployed under.
 struct Seed {
     tmp: tempfile::TempDir,
+    #[allow(dead_code)]
     routes: Vec<String>,
 }
 

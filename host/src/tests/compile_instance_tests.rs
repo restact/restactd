@@ -79,7 +79,7 @@ fn a_killed_holder_frees_its_slot() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("compile-0.lock");
     std::fs::write(&file, b"").unwrap();
-    let mut holder = Command::new("flock").arg("-x").arg(&file).args(["sleep", "30"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("util-linux flock");
+    let mut holder = Command::new("flock").arg("-x").arg("-o").arg(&file).args(["sleep", "30"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("util-linux flock");
     let end = Instant::now() + Duration::from_secs(5);
     while !locked(&file) {
         assert!(Instant::now() < end, "the holder never took the lock");
@@ -118,10 +118,10 @@ fn a_parents_lease_holds_a_slot_file_a_worker_waits_on_and_the_other_way_round()
     drop(lease);
     let g = worker.acquire(Duration::from_millis(500)).expect("freed when the lease drops");
 
-    let waited = rt.block_on(tokio::time::timeout(Duration::from_millis(300), sched.acquire_priority()));
+    let waited = rt.block_on(async { tokio::time::timeout(Duration::from_millis(300), sched.acquire_priority()).await });
     assert!(waited.is_err(), "a slot a worker holds blocks the parent's compile, though its own count is free");
     drop(g);
-    let again = rt.block_on(tokio::time::timeout(Duration::from_secs(2), sched.acquire_priority()));
+    let again = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), sched.acquire_priority()).await });
     assert!(matches!(again, Ok(Some(_))), "the parent proceeds once the worker lets go");
 }
 
@@ -132,7 +132,7 @@ fn two_schedulers_over_two_directories_never_contend() {
     let sb = Scheduler::with_slot_files(1, 1, SlotFiles::new(b.path().to_path_buf(), 1));
     let rt = rt();
     let _la = rt.block_on(sa.acquire_priority()).unwrap();
-    let lb = rt.block_on(tokio::time::timeout(Duration::from_millis(500), sb.acquire_priority()));
+    let lb = rt.block_on(async { tokio::time::timeout(Duration::from_millis(500), sb.acquire_priority()).await });
     assert!(matches!(lb, Ok(Some(_))), "another instance's pool is its own");
 }
 
