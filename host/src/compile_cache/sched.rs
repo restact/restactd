@@ -213,14 +213,17 @@ impl Scheduler {
     }
 
     /// A lazy compile's slot: the priority class, waiting at most what is left of the invocation's deadline
-    /// after the compile's own CPU limit, and never past one backstop. A free slot starts at once.
+    /// after the compile's own CPU limit, never past one backstop, and with no deadline for the CPU limit, as
+    /// a deploy does. A free slot starts at once.
     pub async fn acquire_lazy(self: &Arc<Self>, deadline: Option<Duration>) -> Option<Lease> {
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
-        let wait = deadline.map_or(self.backstop(), |d| d.saturating_sub(cpu).min(self.backstop()));
+        let wait = deadline.map_or(cpu, |d| d.saturating_sub(cpu).min(self.backstop()));
         self.acquire_priority_within(wait).await
     }
 
     async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
+        #[cfg(debug_assertions)]
+        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
         let (rx, id) = {
             let mut st = self.state.lock_safe();
             if st.running < self.slots && st.priority.is_empty() {
@@ -446,6 +449,8 @@ impl LazyNegativeCache {
         LazyNegativeCache { entries: HashMap::new(), streaks: HashMap::new() }
     }
 
+    /// Note a refusal. Any outcome but a CPU refusal ends a CPU streak, and a stored CPU entry starts the
+    /// next streak from zero, so each stored minute follows two fresh refusals in a row.
     pub(crate) fn record(&mut self, tuple: [u8; 32], class: Class, now: Instant) {
         let ttl = match class {
             Class::Refused | Class::Memory => LAZY_TTL,
@@ -456,9 +461,13 @@ impl LazyNegativeCache {
                     self.trim(now);
                     return;
                 }
+                self.streaks.remove(&tuple);
                 LAZY_CPU_TTL
             }
-            _ => return,
+            _ => {
+                self.streaks.remove(&tuple);
+                return;
+            }
         };
         self.trim(now);
         self.entries.insert(tuple, (class, now + ttl));
@@ -510,6 +519,20 @@ mod tests {
     use std::future::Future;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
+
+    /// A lazy waiter with no deadline waits the compile's CPU limit for a slot, as a deploy does, not the backstop.
+    #[test]
+    fn a_lazy_waiter_with_no_deadline_gives_up_after_the_cpu_limit() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let sched = Scheduler::new(1, 1);
+            let _held = sched.acquire("k", None).await.expect("a free slot");
+            let t = std::time::Instant::now();
+            assert!(sched.acquire_lazy(None).await.is_none(), "the one slot stays held");
+            let took = t.elapsed();
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "gave up at the CPU limit (1 s), not the 3 s backstop: {took:?}");
+        });
+    }
 
     /// A dropped waiter whose turn comes in the gap before its guard takes the lock must not free a slot
     /// it never held (ADR-0164 D4: running never undercounts, or more children run than the slots allow).

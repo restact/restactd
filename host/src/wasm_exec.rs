@@ -663,6 +663,11 @@ impl ExecCtx {
             lead.finish(Some(Shared::Built));
             return Ok(p);
         }
+        // A remembered refusal answers before the blob is read.
+        if let Some(f) = digest_of_hex(sha).and_then(|d| lazy.remembered(&d)) {
+            lead.finish(Shared::of_failure(&f));
+            return Err(lazy_invoke_error(&f).into());
+        }
         let bytes = match self.load_blob(sha) {
             Ok(b) => b,
             Err(e) => {

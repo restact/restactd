@@ -581,7 +581,13 @@ impl RestactMcpServer {
         match name {
             INVOKE_VERB_TOOL => {
                 let origin = request_origin(&headers);
-                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin).await
+                // The timeout layer's deadline for this POST, so a first-use compile ends with the request.
+                let deadline = context
+                    .extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
+                    .map(|d| d.0);
+                self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
             LIST_VERBS_TOOL => Ok(self.list_verbs(&principal)),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
@@ -593,6 +599,7 @@ impl RestactMcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_verb(
         &self,
         args: JsonObject,
@@ -601,6 +608,7 @@ impl RestactMcpServer {
         deleg: Option<crate::delegation::Delegation>,
         version: Option<&ProtocolVersion>,
         origin: &str,
+        deadline: Option<std::time::Instant>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -665,11 +673,11 @@ impl RestactMcpServer {
                 crate::Preconditions::default(),
                 header_vec,
                 deleg.as_ref().map(|d| d.actor.clone()),
-                None,
+                deadline,
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone()), None).await
+            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone()), deadline).await
         };
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }

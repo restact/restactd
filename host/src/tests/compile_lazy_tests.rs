@@ -89,7 +89,10 @@ struct Seed {
 impl Seed {
     /// Deploy each `(route, bytes, compose child)` in-process, with the disk cache on or off.
     fn new(cache: bool, verbs: &[(&str, Vec<u8>, Option<&str>)]) -> Seed {
-        let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+        Seed::over(Arc::new(MemStore::new()), cache, verbs)
+    }
+
+    fn over(store: Arc<dyn crate::store::Store>, cache: bool, verbs: &[(&str, Vec<u8>, Option<&str>)]) -> Seed {
         let home = tempfile::tempdir().unwrap();
         let cfg = cache.then(|| cache_cfg(home.path()));
         let exec = WasmtimeExecutor::new_with_compile_cache(store.clone(), cfg).expect("seed executor");
@@ -156,6 +159,7 @@ fn restart(seed: Seed, cache: bool) -> Host {
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(256));
+    st.mcp_enabled = true;
     Host { st: Arc::new(st), dir, sched, seed }
 }
 
@@ -175,6 +179,30 @@ impl Host {
 
     async fn invoke(&self, route: &str, deadline: Option<Duration>) -> Reply {
         call(&self.st, "alice", "POST", &format!("/v1/{route}"), "application/octet-stream", Vec::new(), deadline).await
+    }
+
+    /// One `/mcp` `tools/call` of `invoke_verb`, with the request deadline the timeout layer would set.
+    async fn mcp_invoke(&self, route: &str, deadline: Duration) -> (StatusCode, String) {
+        use tower::ServiceExt;
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "invoke_verb", "arguments": {"route": route}}
+        });
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-11-25")
+            .header(header::AUTHORIZATION, format!("Bearer {}", crate::tests::grants_tests::token("alice")))
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        req.extensions_mut().insert(crate::compile_cache::sched::RequestDeadline(Instant::now() + deadline));
+        let resp = crate::build_router(self.st.clone(), Vec::new()).oneshot(req).await.expect("response");
+        let status = resp.status();
+        let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&b).into_owned())
     }
 
     fn start(&self, route: &str, deadline: Option<Duration>) -> tokio::task::JoinHandle<(Reply, Duration)> {
@@ -454,6 +482,10 @@ async fn a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_mos
         let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
         assert_eq!(h.spawned(), want, "the first two cpu refusals each compile (load may pass)");
+        if want == 2 {
+            let secs: u64 = r.headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).expect("Retry-After in seconds");
+            assert!((50..=60).contains(&secs), "the refusal that creates the entry answers with the entry's life, not 1: {secs}");
+        }
     }
     let third = h.invoke(&a, Some(Duration::from_secs(60))).await;
     assert_eq!(third.status, StatusCode::SERVICE_UNAVAILABLE, "{}", third.text);
@@ -504,6 +536,35 @@ fn lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple() {
 }
 
 #[test]
+fn lazy_negative_cache_cpu_streak_resets_on_any_non_cpu_outcome() {
+    let t0 = Instant::now();
+    for between in [Class::Busy, Class::Deadline, Class::OomKilled, Class::Crash, Class::Refused] {
+        let k = [3u8; 32];
+        let mut c = LazyNegativeCache::new();
+        c.record(k, Class::Cpu, t0);
+        c.record(k, between, t0);
+        c.record(k, Class::Cpu, t0);
+        assert!(!c.lookup(k, t0) || between == Class::Refused, "{between:?} between two cpu refusals breaks the streak");
+    }
+}
+
+#[test]
+fn lazy_negative_cache_needs_a_fresh_streak_after_a_cpu_entry_expires() {
+    let t0 = Instant::now();
+    let k = [4u8; 32];
+    let mut c = LazyNegativeCache::new();
+    c.record(k, Class::Cpu, t0);
+    c.record(k, Class::Cpu, t0);
+    assert!(c.lookup(k, t0));
+    let later = t0 + Duration::from_secs(62);
+    assert!(!c.lookup(k, later), "the entry has expired");
+    c.record(k, Class::Cpu, later);
+    assert!(!c.lookup(k, later), "one cpu refusal after expiry is not stored again at once");
+    c.record(k, Class::Cpu, later);
+    assert!(c.lookup(k, later), "two in a row are");
+}
+
+#[test]
 fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
     let t0 = Instant::now();
     let mut c = LazyNegativeCache::new();
@@ -513,6 +574,102 @@ fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
         c.record(k, class, t0);
         assert!(!c.lookup(k, t0), "{class:?} depends on load or is not about the bytes, so it is never remembered");
     }
+}
+
+// ------------------------------------------------------------------------ the review's fixes
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline() {
+    let a = route("a");
+    let seed = Seed::new(false, &[(&a, wat_unique(41), None)]);
+    let h = restart(seed, false);
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(6), h.mcp_invoke(&a, Duration::from_millis(1500))).await;
+    h.flag("go.1", "");
+    let (status, text) = r.expect("the /mcp call answered at the request deadline; its compile outlived the request");
+    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("isError") && text.contains("timeout"), "the tool call reports the timeout: {text}");
+    assert_eq!(h.spawned(), 1);
+    let pid = pids(h.dir.path())[0];
+    until("the /mcp call's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadline() {
+    let hook = format!("lzhk{}/{{id}}:onCreate", uniq("v").replace('-', ""));
+    let object = hook.split('/').next().unwrap().to_string();
+    let mut o = opts(60_000, None);
+    o.policy = crate::policy::Policy::default_for("alice");
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let seed_exec = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).expect("seed executor");
+    seed_exec.deploy(&hook, &wat_unique(42), o).expect("seed the hook");
+    let h = restart(Seed { store, home: tempfile::tempdir().unwrap() }, false);
+    h.flag("gate.1", "");
+    let uri = format!("/v1/{object}/o1");
+    let t = Instant::now();
+    let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"v"}"#.to_vec(), Some(Duration::from_millis(1500)));
+    let r = tokio::time::timeout(Duration::from_secs(6), put).await;
+    h.flag("go.1", "");
+    r.expect("the write answered at the request deadline; its hook's compile outlived the request");
+    assert!(t.elapsed() < Duration::from_secs(3), "the hook's compile was cut at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    h.child_spawned(1, "the hook's first use").await;
+    let pid = pids(h.dir.path())[0];
+    until("the hook's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_no_caller_bytes() {
+    use crate::telemetry::test_capture::CaptureLayer;
+    use tracing_subscriber::layer::SubscriberExt;
+    for (mode, status) in [("refused", "exit:"), ("abrt", "sig:6")] {
+        let a = route("a");
+        let bytes = wat_unique(43);
+        let seed = Seed::new(false, &[(&a, bytes.clone(), None)]);
+        let h = restart(seed, false);
+        h.flag("mode", mode);
+        crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
+        let layer = CaptureLayer::new();
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        let r = h.invoke(&a, Some(Duration::from_secs(60))).await;
+        drop(guard);
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{mode}] {}", r.text);
+        let lines: Vec<String> = layer
+            .events()
+            .into_iter()
+            .filter_map(|e| e.fields.get("message").cloned())
+            .filter(|m| m.starts_with("compile refused:"))
+            .collect();
+        assert_eq!(lines.len(), 1, "[{mode}] one line per refused compile: {lines:?}");
+        let line = &lines[0];
+        let sha12 = &crate::store::sha256_hex(&bytes)[..12];
+        let want_class = if mode == "refused" { "class=refused" } else { "class=memory" };
+        for part in [want_class, "origin=lazy", &format!("sha256={sha12} "), "limit_mb=128", "cpu_s=2", "elapsed_ms=", &format!("status={status}")] {
+            assert!(line.contains(part), "[{mode}] the line names `{part}`: {line}");
+        }
+        for caller in [a.as_str(), "alice", "bad"] {
+            assert!(!line.contains(caller), "[{mode}] no caller or child bytes in the line (`{caller}`): {line}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remembered_refusal_does_no_blob_read() {
+    let a = route("a");
+    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let seed = Seed::over(fs.clone(), false, &[(&a, wat_unique(44), None)]);
+    let h = restart(seed, false);
+    h.flag("mode", "refused");
+    let first = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(first.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", first.text);
+    let reads = fs.blob_reads();
+    assert!(reads >= 1, "the first use read the blob");
+    let again = h.invoke(&a, Some(Duration::from_secs(60))).await;
+    assert_eq!(again.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", again.text);
+    assert_eq!(fs.blob_reads(), reads, "the remembered refusal answered without loading the module");
+    assert_eq!(h.spawned(), 1);
 }
 
 // ---------------------------------------------------------------------------------- the priority

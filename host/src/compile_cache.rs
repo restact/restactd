@@ -747,13 +747,13 @@ pub(crate) fn child_compile(
 ) -> Result<Component, CompileFailure> {
     let crash = |what: &str| {
         tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
-        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None }
     };
     // The tag verified, so an artifact this engine refuses is the upload's shape (the child's engine does not
     // run the pooling allocator's checks), not a host fault (ADR-0164 D6).
     let opened = |e: restact_cwasm::Error| match e {
         restact_cwasm::Error::Artifact(detail) => {
-            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail }
+            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail, status: None }
         }
         other => crash(&other.to_string()),
     };
@@ -1024,7 +1024,7 @@ impl DeployCompiler {
         let remembered = self.negative.lock_safe().get(tuple, std::time::Instant::now());
         if let Some(detail) = remembered {
             charge.arm();
-            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail }), Some(digest));
+            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail, status: None }), Some(digest));
         }
         // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
         let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
@@ -1109,7 +1109,7 @@ impl DeployCompiler {
 }
 
 fn crash_failure() -> CompileFailure {
-    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string() }
+    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None }
 }
 
 /// Debug builds only: a script-driven pause in the deploy's cache-hit hop, so a black-box suite can hold

@@ -466,8 +466,10 @@ async fn handle_v1_inner(
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 let _slot = slot;
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
-                delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                crate::wasm_exec::with_request_deadline(deadline.map(|d| d.0), || {
+                    delegation::with_request_actor(actor, || {
+                        data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
+                    })
                 })
             })
             .await

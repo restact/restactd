@@ -5,6 +5,7 @@ sources:
   - path: host/src/compile_cache.rs
   - path: host/src/compile_child.rs
   - path: host/src/compile_cache/sched.rs
+  - path: host/src/compile_cache/lazy.rs
   - path: host/src/compile_cache/charge.rs
   - path: host/src/compile_cache/bound.rs
   - path: host/cwasm/src/lib.rs

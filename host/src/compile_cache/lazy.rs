@@ -97,6 +97,15 @@ impl LazyCompiler {
         h.finalize().into()
     }
 
+    /// The refusal this host remembers for the bytes with this digest, if any. Asked before the blob is read, so
+    /// a remembered refusal costs no store read and no hashing.
+    pub(crate) fn remembered(&self, digest: &[u8; 32]) -> Option<LazyFailure> {
+        let (_, cpu_s, _) = self.cfg.limits();
+        let r = self.negative.lock_safe().get(self.tuple(digest), Instant::now())?;
+        let detail = if r.class == Class::Cpu { cpu_detail(cpu_s) } else { STORED_DETAIL.to_string() };
+        Some(LazyFailure { class: r.class, detail, retry_after: r.retry_after })
+    }
+
     /// Compile `bytes`: a verified cache entry, else a slot in the priority class and a child. The entry a
     /// child produced comes back unwritten so the caller stores it after dropping its own locks.
     pub(crate) fn compile(
@@ -116,19 +125,17 @@ impl LazyCompiler {
             }
             entry_path = Some(path);
         }
-        let (_, cpu_s, _) = self.cfg.limits();
-        let tuple = self.tuple(&digest);
-        if let Some(r) = self.negative.lock_safe().get(tuple, Instant::now()) {
-            let detail = if r.class == Class::Cpu { cpu_detail(cpu_s) } else { STORED_DETAIL.to_string() };
-            return Err(LazyFailure { class: r.class, detail, retry_after: r.retry_after });
+        if let Some(f) = self.remembered(&digest) {
+            return Err(f);
         }
+        let tuple = self.tuple(&digest);
         let left = |d: Instant| d.saturating_duration_since(Instant::now());
         if deadline.is_some_and(|d| left(d).is_zero()) {
             return Err(LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0 });
         }
         let started = Instant::now();
         let Some(lease) = block_on(self.sched.acquire_lazy(deadline.map(left))).flatten() else {
-            self.log(Class::Busy, &hex, bytes.len(), started);
+            self.log(Class::Busy, &hex, bytes.len(), started, None);
             return Err(if deadline.is_some_and(|d| left(d).is_zero()) {
                 LazyFailure { class: Class::Deadline, detail: String::new(), retry_after: 0 }
             } else {
@@ -162,9 +169,19 @@ impl LazyCompiler {
                 Ok((c, pending))
             }
             Err(f) => {
-                self.negative.lock_safe().record(tuple, f.class, Instant::now());
-                self.log(f.class, &hex, bytes.len(), started);
-                Err(self.failure_of(f))
+                let now = Instant::now();
+                let remembered = {
+                    let mut neg = self.negative.lock_safe();
+                    neg.record(tuple, f.class, now);
+                    neg.get(tuple, now)
+                };
+                self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
+                let mut failure = self.failure_of(f);
+                // The refusal that creates a stored entry tells the caller how long it will last.
+                if let (Class::Cpu, Some(r)) = (failure.class, remembered) {
+                    failure.retry_after = r.retry_after;
+                }
+                Err(failure)
             }
         }
     }
@@ -180,15 +197,17 @@ impl LazyCompiler {
         }
     }
 
-    /// One warn line per outcome other than ok: no subject, route, stderr or engine text.
-    fn log(&self, class: Class, hex: &str, bytes: usize, started: Instant) {
+    /// One warn line per outcome other than ok: no subject, route, stderr or engine text. `status` is the
+    /// child's own `sig:N` or `exit:N`.
+    fn log(&self, class: Class, hex: &str, bytes: usize, started: Instant, status: Option<&str>) {
         let (mem, cpu, _) = self.cfg.limits();
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_WASM,
-            "compile refused: class={} origin=lazy sha256={} bytes={bytes} limit_mb={mem} cpu_s={cpu} elapsed_ms={}",
+            "compile refused: class={} origin=lazy sha256={} bytes={bytes} limit_mb={mem} cpu_s={cpu} elapsed_ms={} status={}",
             class_name(class),
             &hex[..12],
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            status.unwrap_or("none")
         );
     }
 }
