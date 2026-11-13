@@ -526,8 +526,8 @@ async fn each_step_4_reason_is_a_403_and_never_reaches_the_backend() {
             ("github with a repeated signature field", &gh, two_sigs, "malformed-header"),
             ("github without the sha256= prefix", &gh, vec![("x-hub-signature-256".into(), mac(KEY.as_bytes(), body))], "malformed-header"),
             ("slack with a non-numeric timestamp", &sl, vec![("x-slack-request-timestamp".into(), "soon".into()), ("x-slack-signature".into(), "v0=00".into())], "malformed-header"),
-            ("slack signed 301 s ago", &sl, slack(KEY, now - 301, body), "stale-timestamp"),
-            ("slack signed 301 s ahead", &sl, slack(KEY, now + 301, body), "future-timestamp"),
+            ("slack signed 360 s ago", &sl, slack(KEY, now - 360, body), "stale-timestamp"),
+            ("slack signed 360 s ahead", &sl, slack(KEY, now + 360, body), "future-timestamp"),
         ];
         for (label, g, headers, reason) in cases {
             let r = deliver(&rig.st, &g.route, body, &headers).await;
@@ -1085,7 +1085,8 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
 }
 
 /// The same refusal when the composing verb is native: it reaches the entry gate through `invoke_core` too,
-/// the callee does not run and no claim is taken.
+/// the callee does not run and no claim is taken. In-process only: the isolation worker is the restactd binary, which
+/// does not carry this test's native verb.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_native_compose_to_a_verify_gated_verb_is_refused() {
     let Some(rig) = Rig::open(Opts { native_caller: true, ..Opts::new(Be::InProc) }) else { return };

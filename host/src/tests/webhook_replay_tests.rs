@@ -461,6 +461,26 @@ fn fs_github_retention_runs_from_acceptance() {
     github_retention_runs_from_acceptance(&FsRig::new());
 }
 
+/// The log holds the accept-time expiry, so a reopened store ages a github identity from acceptance, not from its claim.
+#[test]
+fn fs_github_retention_from_acceptance_survives_a_reopen() {
+    const RETAIN: u64 = 72 * 3600;
+    let rig = FsRig::new();
+    let root = rig.fresh_root();
+    let ret = Retention::For(RETAIN);
+    {
+        let g = open_fs(&root, &rig.clock, cfg(100, None));
+        let t = token_of(g.webhook_claim(&id(1), &owner(0), ret), "claim");
+        rig.advance(60);
+        assert!(g.webhook_accept(&id(1), &t));
+    }
+    let g = open_fs(&root, &rig.clock, cfg(100, None));
+    rig.advance(RETAIN - 30);
+    assert_eq!(g.webhook_claim(&id(1), &owner(0), ret), WebhookClaim::Accepted, "72 h less 30 s after acceptance is still a replay");
+    rig.advance(31);
+    token_of(g.webhook_claim(&id(1), &owner(0), ret), "72 h and 1 s after acceptance the identity is claimable again");
+}
+
 #[test]
 fn fs_cap_semantics_and_claim_table() {
     run_shared_cases(&FsRig::new());
