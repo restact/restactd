@@ -679,18 +679,20 @@ fn calibrate_anchors() {
     };
     let read = |rel: &str| std::fs::read(fixtures::repo_root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
     let mut points: Vec<(String, usize, f64)> = Vec::new();
-    let mut validate = |name: &str, wasm: &[u8]| {
+    let mut validate = |name: &str, wasm: &[u8], accepted: bool| {
         wait_for_memory();
         let (m, t) = samples(&compiler, &frame::validate_frame(wasm));
-        assert!(m.result.is_ok(), "{name}: VALIDATE refused");
+        assert_eq!(m.result.is_ok(), accepted, "{name}: VALIDATE {}", if accepted { "refused" } else { "was expected to trap at the declared maximum" });
+        assert!(accepted || (!m.denied && pages(m.peak) <= 1024 * MIB / (64 * KIB)), "{name}: the peak is past the declared maximum");
         points.push((format!("VALIDATE {name}"), m.peak, t));
     };
-    validate("trivial verb", &fixtures::verb_component(""));
-    validate("code-heavy 10 MiB", &shapes::scaled(&shapes::code_heavy, 10 * MIB - 100 * KIB).0);
-    validate("nested_br_table_one depth 10000", &shapes::nested_br_table_one(10_000));
-    validate("nested_br_table_one depth 15000", &shapes::nested_br_table_one(15_000));
-    validate("js_runner", &read("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"));
-    validate("py_runner", &read("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"));
+    validate("trivial verb", &fixtures::verb_component(""), true);
+    validate("code-heavy 10 MiB", &shapes::scaled(&shapes::code_heavy, 10 * MIB - 100 * KIB).0, true);
+    validate("nested_br_table_one depth 10000", &shapes::nested_br_table_one(10_000), true);
+    // Past the compiler's declared 1024 MiB maximum: the allocation fails, the instance traps, and the peak is the maximum.
+    validate("nested_br_table_one depth 15000", &shapes::nested_br_table_one(15_000), false);
+    validate("js_runner", &read("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), true);
+    validate("py_runner", &read("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"), true);
     // The echo verb under a 32 MiB inner cap with a 12 MiB input (the D13 case).
     let (echo, _) = shapes::scaled(&|n| shapes::echo_verb(n, None), MIB);
     let env = Envelope::parse(&call(&engine, &compiler, &frame::validate_frame(&echo)).result.expect("echo validates")).expect("envelope");

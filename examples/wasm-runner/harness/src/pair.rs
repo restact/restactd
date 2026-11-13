@@ -7,12 +7,36 @@ use wasmtime::Engine;
 
 use crate::artifact;
 use crate::doubles::Doubles;
-use crate::engine::{self, Env, Inv, Reply};
+use crate::engine::{self, Env, Inv, Reply, OUTER_TRAP};
+use crate::validate_trap;
 use crate::frame::{self, Envelope, RunHeader};
 
 /// What the outer store may grow to. The runner declares its own linear-memory maximum; this only
 /// keeps a runaway runner from taking the test machine.
 const OUTER_MEMORY: usize = 2112 * 1024 * 1024;
+
+/// What one VALIDATE call can be told about its host.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ValidateOpts {
+    /// The outer store's memory cap; the default is the runner's whole declared maximum.
+    pub memory: Option<usize>,
+    /// The outer engine's wasm stack limit, for a trap that is not about memory. This compiles the
+    /// compiler build on a second engine, so it is slow.
+    pub max_wasm_stack: Option<usize>,
+}
+
+/// A VALIDATE's answer and what the host saw around it.
+pub struct Validated {
+    /// The envelope, or the refusal: a trapped call is mapped as ADR-0162 H14 says.
+    pub result: Result<Envelope, Inv>,
+    /// The compiler's stderr, the first `validate_trap::CAPTURE_BYTES` of it.
+    pub capture: Vec<u8>,
+    /// The outer limiter refused a growth, so the declared maximum did not stop the compile.
+    pub denied: bool,
+    pub peak_pages: u64,
+    /// The raw trap, kept for diagnosis.
+    pub trap: Option<String>,
+}
 
 pub struct Pair {
     engine: Engine,
@@ -30,14 +54,7 @@ impl Pair {
     }
 
     fn load() -> Result<Pair, String> {
-        let mut c = engine::restactd_config();
-        // The runners are wasm built for the host's own use, not untrusted uploads: fuel is off,
-        // and a deep native stack is provided by the call thread.
-        c.consume_fuel(false);
-        c.allocation_strategy(wasmtime::InstanceAllocationStrategy::OnDemand);
-        c.async_stack_size(32 * 1024 * 1024);
-        c.max_wasm_stack(16 * 1024 * 1024);
-        let engine = engine::ticking(Engine::new(&c).map_err(|e| format!("outer engine: {e:#}"))?);
+        let engine = engine::ticking(Engine::new(&outer_config(16 * 1024 * 1024)).map_err(|e| format!("outer engine: {e:#}"))?);
         let comp = |file: &str| -> Result<Component, String> {
             let bytes = artifact::load(file)?;
             Component::new(&engine, &bytes).map_err(|e| format!("{file} does not compile as a component: {e:#}"))
@@ -62,8 +79,31 @@ impl Pair {
     }
 
     pub fn validate_in(&self, component: &[u8], env: &Env) -> Result<Envelope, Inv> {
-        let reply = self.compiler_call(&frame::validate_frame(component), env, Doubles::default());
-        reply.result.map(|b| Envelope::parse(&b).unwrap_or_else(|e| panic!("VALIDATE answered a malformed envelope: {e}")))
+        self.validate_traced(component, env, ValidateOpts::default()).result
+    }
+
+    /// VALIDATE with the compiler's stderr captured. A trap that is not the host's own deadline is
+    /// answered by `validate_trap::classify`, as a host without a frame to read would.
+    pub fn validate_traced(&self, component: &[u8], env: &Env, opts: ValidateOpts) -> Validated {
+        let frame = frame::validate_frame(component);
+        let memory = opts.memory.unwrap_or(OUTER_MEMORY);
+        let called = match opts.max_wasm_stack {
+            None => engine::invoke_called(&self.engine, &self.compiler, &frame, env, Doubles::default(), memory, None, false, Some(validate_trap::CAPTURE_BYTES)),
+            Some(stack) => {
+                let engine = engine::ticking(Engine::new(&outer_config(stack)).unwrap_or_else(|e| panic!("outer engine: {e:#}")));
+                let bytes = artifact::load(artifact::COMPILER_FILE).unwrap_or_else(|e| panic!("{e}"));
+                let compiler = Component::new(&engine, &bytes).unwrap_or_else(|e| panic!("the compiler does not compile: {e:#}"));
+                engine::invoke_called(&engine, &compiler, &frame, env, Doubles::default(), memory, None, false, Some(validate_trap::CAPTURE_BYTES))
+            }
+        };
+        let trap = called.trap.as_ref().map(|e| format!("{e:#}"));
+        let host_deadline = called.trap.as_ref().and_then(|e| e.downcast_ref::<wasmtime::Trap>()).is_some_and(|t| matches!(t, wasmtime::Trap::Interrupt | wasmtime::Trap::OutOfFuel));
+        let result = match called.reply.result {
+            Ok(b) => Ok(Envelope::parse(&b).unwrap_or_else(|e| panic!("VALIDATE answered a malformed envelope: {e}"))),
+            Err(e) if e.code == OUTER_TRAP && !host_deadline => Err(validate_trap::classify(&called.stderr, false)),
+            Err(e) => Err(e),
+        };
+        Validated { result, capture: called.stderr, denied: called.denied, peak_pages: called.peak as u64 / 65_536, trap }
     }
 
     /// RUN `artifact` with a header built from `header`, in a fresh runner instance.
@@ -87,4 +127,16 @@ impl Pair {
     pub fn run_frames_on_one_instance(&self, frames: &[Vec<u8>]) -> Vec<Result<Vec<u8>, Inv>> {
         engine::invoke_many(&self.engine, &self.runner, frames, Doubles::default(), OUTER_MEMORY)
     }
+}
+
+/// The outer engine the runner components run in: the harness's own, not restactd's.
+fn outer_config(max_wasm_stack: usize) -> wasmtime::Config {
+    let mut c = engine::restactd_config();
+    // The runners are wasm built for the host's own use, not untrusted uploads: fuel is off,
+    // and a deep native stack is provided by the call thread.
+    c.consume_fuel(false);
+    c.allocation_strategy(wasmtime::InstanceAllocationStrategy::OnDemand);
+    c.async_stack_size(32 * 1024 * 1024);
+    c.max_wasm_stack(max_wasm_stack);
+    c
 }

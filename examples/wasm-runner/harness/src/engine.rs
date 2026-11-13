@@ -1,11 +1,14 @@
 //! Engine configurations, the per-store state and the call helper shared by the outer host (which
 //! runs the runner components) and the direct mode (which runs a verb the way restactd does).
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use wasmtime::component::{HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, Trap};
+use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
+use wasmtime_wasi::p2::{OutputStream, Pollable, StreamError};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::bindings::{rest_act::plugin, PluginObjectComposeEventLlmPre};
@@ -61,9 +64,84 @@ pub fn ticking(engine: Engine) -> Engine {
 /// the store's component handles.
 pub const RESTACTD_HANDLES: usize = 10_000;
 
+/// The first `cap` bytes of a guest's stderr. A write past the cap is accepted and dropped, never
+/// failed: `MemoryOutputPipe` traps one, which would let a guest's own output trap the instance.
+#[derive(Clone)]
+pub struct Capture {
+    cap: usize,
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Capture {
+    pub fn new(cap: usize) -> Self {
+        Self { cap, buf: Default::default() }
+    }
+
+    pub fn contents(&self) -> Vec<u8> {
+        self.buf.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+
+    fn take(&self, bytes: &[u8]) {
+        if let Ok(mut b) = self.buf.lock() {
+            let room = self.cap.saturating_sub(b.len());
+            b.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+    }
+}
+
+impl IsTerminal for Capture {
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl StdoutStream for Capture {
+    fn async_stream(&self) -> Box<dyn tokio::io::AsyncWrite + Send + Sync> {
+        Box::new(self.clone())
+    }
+    fn p2_stream(&self) -> Box<dyn OutputStream> {
+        Box::new(self.clone())
+    }
+}
+
+impl tokio::io::AsyncWrite for Capture {
+    fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        self.take(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl OutputStream for Capture {
+    fn write(&mut self, bytes: bytes::Bytes) -> Result<(), StreamError> {
+        self.take(&bytes);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), StreamError> {
+        Ok(())
+    }
+    fn check_write(&mut self) -> Result<usize, StreamError> {
+        Ok(usize::MAX >> 1)
+    }
+}
+
+#[async_trait::async_trait]
+impl Pollable for Capture {
+    async fn ready(&mut self) {}
+}
+
 pub struct Caps {
     pub memory: usize,
     pub denied: bool,
+    /// The most committed memory the store reached.
+    pub peak: usize,
+    /// `total` and `peak` before the grow in flight, so a grow Wasmtime then refuses is not counted.
+    before: (usize, usize),
     /// Committed bytes across every memory of the store, as restactd's limiter counts them.
     total: usize,
     /// Elements across every table of the store, held to one cap as restactd does.
@@ -72,7 +150,7 @@ pub struct Caps {
 
 impl Caps {
     pub fn new(memory: usize) -> Self {
-        Self { memory, denied: false, total: 0, tables: 0 }
+        Self { memory, denied: false, peak: 0, before: (0, 0), total: 0, tables: 0 }
     }
 }
 
@@ -83,8 +161,14 @@ impl ResourceLimiter for Caps {
             self.denied = true;
             return Ok(false);
         }
+        self.before = (self.total, self.peak);
         self.total = total;
+        self.peak = self.peak.max(total);
         Ok(true)
+    }
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        (self.total, self.peak) = self.before;
+        Ok(())
     }
     fn table_growing(&mut self, current: usize, desired: usize, _max: Option<usize>) -> wasmtime::Result<bool> {
         let tables = self.tables.saturating_add(desired.saturating_sub(current));
@@ -144,8 +228,16 @@ impl HostMonotonicClock for FixedMono {
 }
 
 pub fn wasi_ctx(env: &Env) -> WasiCtx {
-    WasiCtxBuilder::new()
-        .wall_clock(FixedWall(env.wall_ns, env.tick_ns, Default::default()))
+    wasi_ctx_capturing(env, None)
+}
+
+/// The outer WASI, with the guest's stderr kept in `stderr` when one is given (a sink otherwise).
+pub fn wasi_ctx_capturing(env: &Env, stderr: Option<&Capture>) -> WasiCtx {
+    let mut b = WasiCtxBuilder::new();
+    if let Some(c) = stderr {
+        b.stderr(c.clone());
+    }
+    b.wall_clock(FixedWall(env.wall_ns, env.tick_ns, Default::default()))
         .monotonic_clock(FixedMono(env.mono_ns, env.tick_ns, env.mono_resolution_ns, Default::default()))
         .secure_random(StdRng::seed_from_u64(env.seed))
         .insecure_random(StdRng::seed_from_u64(env.seed ^ 0x9e37_79b9))
@@ -256,6 +348,16 @@ impl Reply {
 pub const OUTER_TRAP: &str = "harness-outer-trap";
 pub const OUTER_SETUP: &str = "harness-setup";
 
+/// A call's reply plus what the store saw: the guest's captured stderr, whether the limiter refused a
+/// growth, the most memory the store committed, and the raw error when the call trapped.
+pub struct Called {
+    pub reply: Reply,
+    pub stderr: Vec<u8>,
+    pub denied: bool,
+    pub peak: usize,
+    pub trap: Option<wasmtime::Error>,
+}
+
 /// Run one frame. With `classify`, the store gets restactd's handle caps and a trap is mapped as
 /// restactd maps it: a limiter denial first, then fuel, then any other trap.
 #[allow(clippy::too_many_arguments)]
@@ -269,12 +371,28 @@ pub fn invoke(
     fuel: Option<u64>,
     classify: bool,
 ) -> Reply {
+    invoke_called(engine, component, input, env, doubles, memory, fuel, classify, None).reply
+}
+
+/// `invoke`, keeping the guest's stderr (the first `capture` bytes) and the store's own facts.
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_called(
+    engine: &Engine,
+    component: &wasmtime::component::Component,
+    input: &[u8],
+    env: &Env,
+    doubles: Doubles,
+    memory: usize,
+    fuel: Option<u64>,
+    classify: bool,
+    capture: Option<usize>,
+) -> Called {
     // The guest stack must fit the thread's: run on one sized for the largest stack tests ask for.
     let (engine, component, input) = (engine.clone(), component.clone(), input.to_vec());
     let env = *env;
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || invoke_here(&engine, &component, &input, &env, doubles, memory, fuel, classify))
+        .spawn(move || invoke_here(&engine, &component, &input, &env, doubles, memory, fuel, classify, capture.map(Capture::new)))
         .expect("spawn")
         .join()
         .expect("the call thread panicked")
@@ -290,15 +408,28 @@ fn invoke_here(
     memory: usize,
     fuel: Option<u64>,
     classify: bool,
-) -> Reply {
-    let setup = |m: String| Reply { result: Err(Inv { code: OUTER_SETUP.into(), message: m }), trace: Trace::default() };
+    capture: Option<Capture>,
+) -> Called {
+    let setup = |m: String| Called {
+        reply: Reply { result: Err(Inv { code: OUTER_SETUP.into(), message: m }), trace: Trace::default() },
+        stderr: Vec::new(),
+        denied: false,
+        peak: 0,
+        trap: None,
+    };
     let linker = match linker(engine) {
         Ok(l) => l,
         Err(e) => return setup(format!("{e:#}")),
     };
     let mut store = Store::new(
         engine,
-        State { wasi: wasi_ctx(env), table: ResourceTable::new(), doubles, caps: Caps::new(memory), wait_clamp_ns: env.wait_clamp_ns },
+        State {
+            wasi: wasi_ctx_capturing(env, capture.as_ref()),
+            table: ResourceTable::new(),
+            doubles,
+            caps: Caps::new(memory),
+            wait_clamp_ns: env.wait_clamp_ns,
+        },
     );
     store.limiter(|s| &mut s.caps);
     if classify {
@@ -319,13 +450,23 @@ fn invoke_here(
         inst.call_invoke(&mut store, &input.to_vec())
     });
     let trace = std::mem::take(&mut store.data_mut().doubles.trace);
+    let (denied, peak) = (store.data().caps.denied, store.data().caps.peak);
+    let mut trap = None;
     let result = match run {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(e)) => Err(Inv { code: e.code, message: e.message }),
-        Err(e) if classify => Err(classify_trap(&store, &e)),
-        Err(e) => Err(Inv { code: OUTER_TRAP.into(), message: format!("{e:#}") }),
+        Err(e) if classify => {
+            let inv = classify_trap(&store, &e);
+            trap = Some(e);
+            Err(inv)
+        }
+        Err(e) => {
+            let inv = Inv { code: OUTER_TRAP.into(), message: format!("{e:#}") };
+            trap = Some(e);
+            Err(inv)
+        }
     };
-    Reply { result, trace }
+    Called { reply: Reply { result, trace }, stderr: capture.map(|c| c.contents()).unwrap_or_default(), denied, peak, trap }
 }
 
 /// Instantiate once and call `invoke` with each input in turn on that one instance. Only a test of

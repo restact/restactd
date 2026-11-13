@@ -6,7 +6,8 @@
 use sha2::{Digest, Sha256};
 use wasm_runner_harness::calibration_shapes as shapes;
 use wasm_runner_harness::fixtures::repo_root;
-use wasm_runner_harness::{artifact, Pair};
+use wasm_runner_harness::validate_trap::{CAPTURE_BYTES, CRASH_TEXT, MARKERS, MEMORY_TEXT};
+use wasm_runner_harness::{artifact, Env, Pair, ValidateOpts};
 use wasmparser::{Parser, Payload};
 
 const PAGE: u64 = 65_536;
@@ -50,9 +51,17 @@ fn the_runtime_build_keeps_its_2112_mib_maximum_not_the_compilers() {
     assert_ne!(RUNNER_MAX_PAGES, COMPILER_MAX_PAGES);
 }
 
+fn has_marker(capture: &[u8]) -> bool {
+    MARKERS.iter().any(|m| capture.windows(m.len()).any(|w| w == m.as_bytes()))
+}
+
 fn memory_refusal(what: &str, wasm: &[u8]) {
-    let e = Pair::get().validate(wasm).err().unwrap_or_else(|| panic!("{what}: VALIDATE accepted a component that outgrows the declared maximum"));
+    let v = Pair::get().validate_traced(wasm, &Env::default(), ValidateOpts::default());
+    let e = v.result.err().unwrap_or_else(|| panic!("{what}: VALIDATE accepted a component that outgrows the declared maximum"));
     assert_eq!((e.code.as_str(), e.message.as_str()), ("invalid-component", COMPILE_MEMORY), "{what}");
+    assert!(has_marker(&v.capture), "{what}: the compiler's stderr holds no marker: {:?}", String::from_utf8_lossy(&v.capture));
+    assert!(!v.denied, "{what}: the harness limiter refused the growth, so the declared maximum did not stop it");
+    assert!(v.peak_pages <= COMPILER_MAX_PAGES, "{what}: the compiler committed {} pages, past its declared maximum", v.peak_pages);
 }
 
 /// 75,216 bytes, under the 10 MiB size cap and the function count, yet it drives Cranelift past
@@ -78,4 +87,44 @@ fn a_component_just_under_the_maximum_is_accepted() {
     let env = Pair::get().validate(&wasm).unwrap_or_else(|e| panic!("refused a component under the maximum: {}: {}", e.code, e.message));
     let sha: [u8; 32] = Sha256::digest(&env.artifact).into();
     assert_eq!(env.sha256, sha);
+}
+
+/// A VALIDATE that traps for a reason other than memory is restactd's crash answer: no marker is on
+/// stderr, so the host must not claim a memory breach. A 4 KiB outer wasm stack cannot hold even the
+/// compiler's call chain on a 2,000-deep component.
+#[test]
+fn a_trap_that_is_not_about_memory_is_the_crash_answer() {
+    let wasm = shapes::nested_br_table_one(2_000);
+    let v = Pair::get().validate_traced(&wasm, &Env::default(), ValidateOpts { max_wasm_stack: Some(4 * 1024), ..Default::default() });
+    let trap = v.trap.as_deref().unwrap_or_else(|| panic!("the outer stack limit did not trap the compile: {:?}", v.result.as_ref().map(|e| e.artifact.len())));
+    assert!(trap.contains("call stack exhausted"), "the trap is not the stack limit: {trap}");
+    let e = v.result.expect_err("a trapped VALIDATE is refused");
+    assert_eq!((e.code.as_str(), e.message.as_str()), ("internal", CRASH_TEXT));
+    assert_ne!(e.message, COMPILE_MEMORY);
+    assert!(!has_marker(&v.capture), "{:?}", String::from_utf8_lossy(&v.capture));
+}
+
+/// A host whose own limiter stops the compile below the declared maximum gets the same fixed text,
+/// which names 1024 though 256 tripped: the documented residual.
+#[test]
+fn a_hosts_lower_limit_gets_the_same_memory_refusal() {
+    let wasm = shapes::nested_br_table_one(10_000);
+    let v = Pair::get().validate_traced(&wasm, &Env::default(), ValidateOpts { memory: Some(256 * 1024 * 1024), ..Default::default() });
+    let e = v.result.expect_err("a compile over the host's limit is refused");
+    assert_eq!((e.code.as_str(), e.message.as_str()), ("invalid-component", COMPILE_MEMORY));
+    assert!(v.denied, "the host's limiter did not refuse the growth");
+    assert!(has_marker(&v.capture), "{:?}", String::from_utf8_lossy(&v.capture));
+}
+
+/// The harness's classifier and wasm-runner.json, the consumer's contract, say the same thing.
+#[test]
+fn the_harness_trap_mapping_is_the_one_wasm_runner_json_records() {
+    let j = json();
+    let t = &j["validate_trap"];
+    assert_eq!(t["stderr_capture_bytes"].as_u64(), Some(CAPTURE_BYTES as u64));
+    assert_eq!(t["markers"], serde_json::json!(MARKERS));
+    assert_eq!(t["out_of_memory"]["message"], MEMORY_TEXT);
+    assert_eq!(t["other"]["message"], CRASH_TEXT);
+    assert_eq!(t["recompile"]["message"], CRASH_TEXT);
+    assert_eq!(MEMORY_TEXT, COMPILE_MEMORY);
 }
