@@ -25,7 +25,9 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > segment is refused, never encoded. `deploy_verb` also takes `runs_as`
 > (`owner` or `caller`; offered only with `RESTACT_MCP_ALLOW_VERB_ADMIN`) and, on a
 > host advertising `verb-http-handler`, `http`, `request_headers`, `http_produces`
-> and `redirects` for an HTTP verb (own status, `Location`, header fields). A
+> and `redirects` for an HTTP verb (own status, `Location`, header fields), and `verify` and
+> `verify_secret` for a signed webhook receiver (feature `webhook-verification`; `references/verifiers.md`;
+> the deploy result says it is reachable by signed deliveries only). A
 > redeploy keeps the HTTP declaration, with or without other options; `http: false` drops it.
 > An HTTP verb's tool result is `{status, location?, body?}`: read what it returned
 > at `structuredContent.body`; a status of 400 or more is a tool error. The
@@ -93,7 +95,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
    `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`, and the
-   HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`; `runs_as` is `owner|caller`, default `caller`):
+   HTTP-verb `http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret` (`references/verifiers.md`); `runs_as` is `owner|caller`, default `caller`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `restact call`). A `422` at deploy names the

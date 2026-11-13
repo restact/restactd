@@ -37,6 +37,8 @@ function handle(input) {
   return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" },
            body: lang === null ? "created" : "created (" + lang + ")" };
 }
+// A signed webhook receiver is the same shape plus verify=<scheme> and verify_secret=<ref> (references/verifiers.md):
+// it derives a work-item key from signed payload fields, writes the item and answers 202; a schedule drains the items.
 // deploy: an action on `demo` with http=true, request_headers=accept-language, http_produces=text/plain
 ```
 

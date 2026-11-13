@@ -269,6 +269,30 @@ A verb deployed with `http=true` set a response the host's rules refuse: a statu
 
 Under `RESTACT_ISOLATION=process` the parent checks the worker's response again against its own copy of the verb's record. A response that fails that check answers the same `500` and writes the line `webhook-audit: reason=worker-integrity route=<route>`. The verb's own rules cannot produce that mismatch by themselves: it means the worker returned a response its frame would have refused, or none, which points at a bug in the worker or an escape from its sandbox. The worker may already have committed, so the host drops the worker's events and answers a retry with the same `Idempotency-Key` with `409` `conflict` instead of running the verb again. Treat the line as an incident: keep the log line and the request, and report it.
 
+### Webhook deliveries fail
+
+A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
+
+| Reason | Status | Cause and fix |
+|---|---|---|
+| `too-large` | `413` | The body is over [`RESTACT_WEBHOOK_MAX_BODY_BYTES`](../configuration.md#quotas--rate-limiting). |
+| `wrong-route` | `403` | The request reached the verb by inheritance and not at its own route. Point the sender at the route's own URL. |
+| `missing-header` | `403` | A header field the scheme signs with is absent. A proxy that strips it, or Svix without its `webhook-` white label, are the usual causes. |
+| `malformed-header` | `403` | The field does not have the scheme's shape. Check the scheme name in `verify` against the sender. |
+| `stale-timestamp`, `future-timestamp` | `403` | The signed timestamp is more than 300 seconds from the host's clock. Check NTP on both ends. |
+| `mismatch` | `403` | The signature differs. The key stored at the reference is not the sender's, or the body was changed on the way (a proxy that re-encodes it). |
+| `not-bound` | `503` | The reference's `verifiers` no longer lists this route and owner. Add the entry. |
+| `secret-denied` | `503` | The owner can no longer read the reference. |
+| `secret-unavailable` | `503` | The secrets backend did not answer. Senders that retry recover on their own. |
+| `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and write it to the reference again. |
+| `owner-changed` | `503` | The verb's owner changed after the deploy. Redeploy it as the new owner and list that owner in `verifiers`. |
+| `replay`, `in-flight` | `200`, `409` | An earlier delivery with the same signature was accepted, or still runs. Not a fault. |
+| `guard-full` | `503` | The replay guard is full. The audit line's `scope` and the response detail say which: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. |
+| `quota` | `429` | The owner's webhook account is spent for the window, or has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share; the detail says which). |
+| `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
+
+Every `503` for a key problem looks the same to the sender, by design; the audit line has the reason.
+
 ### `405` when invoking a verb
 
 ```json
