@@ -150,6 +150,20 @@ error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — th
 
 Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` exists for test harnesses only.
 
+### Webhook verification is not offered
+
+```text
+warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)
+```
+
+The secrets mount is open, but the store is in-memory and `RESTACT_WEBHOOK_VERIFICATION` is unset. The replay guard has to survive a restart, so the host starts without `webhook-verification` and a deploy with `verify` is refused. Set `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, or set `RESTACT_WEBHOOK_VERIFICATION=off` if you do not want the feature and the line.
+
+```text
+fatal: RESTACT_WEBHOOK_VERIFICATION needs a durable store to keep accepted deliveries across restarts: set RESTACT_WEBHOOK_VERIFICATION=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)
+```
+
+The same configuration with `RESTACT_WEBHOOK_VERIFICATION` set to on is refused, because an operator who asks for verification gets it or an error. Use a durable store, or set the variable to `off`. See [Receive signed webhooks](../guides/webhooks.md#prerequisites).
+
 ### Refuses to start over a connection setting
 
 `RESTACT_MAX_CONNECTIONS`, `RESTACT_HEADER_READ_TIMEOUT_MS` and `RESTACT_SEND_TIMEOUT_MS` refuse boot on a value that is not a whole number or `off`, and the two timeouts refuse a value under 1000 (a milliseconds mistake) or over 86400000 (24 hours). `RESTACT_PROBE_BIND` refuses a non-loopback address, a host name, port 0, the port of `RESTACT_BIND`, and an address it cannot bind. Each message names the variable and the value. Fix the value, or set `off` to remove the limit (`RESTACT_PROBE_BIND=off` turns the probe listener off). In the image the probe listener takes port 8081, so a `--network host` run or a `RESTACT_BIND` on that port needs `RESTACT_PROBE_BIND=off` or another port.
@@ -268,6 +282,40 @@ The stored component imports an interface this host no longer provides, or provi
 A stored component compiles on its first call after a restart, unless the compile cache holds it. That compile runs in the same memory-capped child as a deploy, under `RESTACT_COMPILE_MAX_MEMORY_MB` and `RESTACT_COMPILE_CPU_SECONDS`. The `500` means it was refused: the limits were lowered since the deploy, or an upgrade made it need more. The host writes `compile refused: class=<class> origin=lazy sha256=<12 hex> ...` to stderr with the limits, and answers the same for ten minutes without compiling again. Raise the limit, or redeploy a smaller component.
 
 A `503 unavailable` with `Retry-After` means the compile needed more CPU time than allowed (usually a loaded host; it is remembered for a minute only after two refusals in a row) or no compile slot came free before the request deadline. Retry. Calls that arrive together for the same component share one compile, and a cached verb's first call never waits for another verb's compile. A `504` means the request deadline passed while the compile ran.
+
+### `500 invalid-verb-response` from an HTTP verb
+
+```json
+{"detail":"response.setStatus(429): status 429 is refused: it claims the server's own quota or failure","restact_code":"invalid-verb-response","status":500,…}
+```
+
+A verb deployed with `http=true` set a response the host's rules refuse: a status outside its table, a header field it may not set, a `Location` that leaves the origin, a content type it did not declare, or a `handle` that returned something other than `{status, headers, body}`. The detail names the rule and the field, never the value the verb gave. Nothing it buffered was committed. Fix the verb; the rules are in [Authoring verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
+
+Under `RESTACT_ISOLATION=process` the parent checks the worker's response again against its own copy of the verb's record. A response that fails that check answers the same `500` and writes the line `webhook-audit: reason=worker-integrity route=<route>`. The verb's own rules cannot produce that mismatch by themselves: it means the worker returned a response its frame would have refused, or none, which points at a bug in the worker or an escape from its sandbox. The worker may already have committed, so the host drops the worker's events and answers a retry with the same `Idempotency-Key` with `409` `conflict` instead of running the verb again. Treat the line as an incident: keep the log line and the request, and report it.
+
+### Webhook deliveries fail
+
+A sender reports failed deliveries to a verb deployed with `verify`. The host logs one `webhook-audit:` line per refusal with a `reason`; the line shapes are in [Observability](observability.md#webhook-deliveries), and the receiver itself in [Receive signed webhooks](../guides/webhooks.md).
+
+| Reason | Status | Cause and fix |
+|---|---|---|
+| `too-large` | `413` | The body is over [`RESTACT_WEBHOOK_MAX_BODY_BYTES`](../configuration.md#quotas--rate-limiting). |
+| `wrong-route` | `403` | The request reached the verb by inheritance and not at its own route. Point the sender at the route's own URL. |
+| `missing-header` | `403` | A header field the scheme signs with is absent. A proxy that strips it, or Svix without its `webhook-` white label, are the usual causes. |
+| `malformed-header` | `403` | The field does not have the scheme's shape. Check the scheme name in `verify` against the sender. |
+| `stale-timestamp`, `future-timestamp` | `403` | The signed timestamp is more than 300 seconds from the host's clock. Check NTP on both ends. |
+| `mismatch` | `403` | The signature differs. The key stored at the reference is not the sender's, or the body was changed on the way (a proxy that re-encodes it). |
+| `not-bound` | `503` | The reference's `verifiers` no longer lists this route and owner. Add the entry. |
+| `secret-denied` | `503` | The owner can no longer read the reference. |
+| `secret-unavailable` | `503` | The secrets backend did not answer. Senders that retry recover on their own. |
+| `key-too-short` | `503` | The stored key is under 16 bytes. Generate a longer one at the sender (`openssl rand -hex 32`) and write it to the reference again. |
+| `owner-changed` | `503` | The verb's owner changed after the deploy. Redeploy it as the new owner and list that owner in `verifiers`. |
+| `replay`, `in-flight` | `200`, `409` | An earlier delivery with the same signature was accepted, or still runs. Not a fault. |
+| `guard-full` | `503` | The replay guard is full. The audit line's `scope` and the response detail say which: for `owner`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER` or move the receiver to an owner of its own; for `host`, raise `RESTACT_WEBHOOK_MAX_REPLAY_IDS`. No `Retry-After` is sent, since identities last up to 72 hours. |
+| `quota` | `429` | The owner's webhook account is spent for the window, or has too many deliveries in flight on this node (`RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL` sets that share; the detail says which). |
+| `rate-limited` | `403`, `503` | A repeated mismatch or key load within the host's limit for protecting the secrets backend. |
+
+Every `503` for a key problem looks the same to the sender, by design; the audit line has the reason.
 
 ### `405` when invoking a verb
 

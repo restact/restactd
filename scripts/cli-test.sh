@@ -3007,19 +3007,19 @@ assert [e["event"] for e in ev] == ["onChange", "onChange"] and all(int(e["id"])
 }
 
 # ---- 4c. HTTP verbs against restactd, both backends ---------------------------------------------
-# A default host does not offer the token, so the flags are refused locally. The staging switch turns
-# verb-http-handler on for a debug build; the deploy is then stored and discovery reports its httpVerb.
+# A host with the switch off does not offer the token, so the flags are refused locally. With it on (the default),
+# the deploy is stored and discovery reports its httpVerb.
 t27_real() {
   local L="$1" doc
   [ -n "$JS_RUNNER" ] || { need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; return; }
   printf 'function invoke(i){ return "x"; }\n' > "$T7/hv.js"
-  say "[$L] HTTP verbs on a default host: refused locally, and --runs-as caller deploys"
-  start_host "${@:2}" || return
+  say "[$L] HTTP verbs on a host with the switch off: refused locally, and --runs-as caller deploys"
+  start_host RESTACT_VERB_HTTP_HANDLERS=0 "${@:2}" || return
   cli --context real discover --raw
-  case "$OUT" in *verb-http-handler*) bad "[$L] a default host advertises verb-http-handler (the refusal cells would be vacuous)" ;; *) ok "[$L] a default host does not advertise verb-http-handler" ;; esac
+  case "$OUT" in *verb-http-handler*) bad "[$L] a host with the switch off advertises verb-http-handler (the refusal cells would be vacuous)" ;; *) ok "[$L] a host with the switch off does not advertise verb-http-handler" ;; esac
   cli --context real put t27a "$T7/data.json"
   cli --context real deploy "$T7/hv.js" --verb t27a:hv --kind function --exec public --http
-  rc_is "[$L] --http on a default host is exit 3" 3
+  rc_is "[$L] --http with the switch off is exit 3" 3
   err_has "[$L] ...naming the feature" verb-http-handler
   cli --context real ls verbs t27a
   case "$OUT" in *t27a:hv*) bad "[$L] the refused deploy left a verb behind" ;; *) ok "[$L] ...nothing was deployed" ;; esac
@@ -3029,7 +3029,7 @@ t27_real() {
   rc_is "[$L] ...and it runs" 0
   out_has "[$L] ...answering" x
 
-  say "[$L] HTTP verbs with the staging switch on: deploy stores the declaration, discovery reports it"
+  say "[$L] HTTP verbs with the switch on: deploy stores the declaration, discovery reports it"
   start_host RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_VERB_HTTP_REQUEST_HEADERS=x-event-type "${@:2}" || return
   doc="$(curl -s "localhost:$P/.well-known/restact")"
   case "$doc" in *verb-http-handler*) ok "[$L] the switch is on (verb-http-handler is advertised)" ;; *) bad "[$L] verb-http-handler is not advertised with RESTACT_VERB_HTTP_HANDLERS=1"; return ;; esac

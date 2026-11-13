@@ -97,6 +97,16 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<Vec<u8>, InvokeError> {
         WasmtimeExecutor::invoke(self, route, required, principal, input)
     }
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> std::result::Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        WasmtimeExecutor::invoke_http(self, route, required, principal, input, entry)
+    }
     fn descriptors(&self) -> Vec<VerbInfo> {
         WasmtimeExecutor::descriptors(self)
     }

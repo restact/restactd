@@ -158,8 +158,18 @@ pub struct Resp {
     /// (the core reserves both names for servers advertising `targeted-invalidation`).
     pub read_set: Option<String>,
     pub body: String,
+    /// Every response header as `(lowercase name, value)`, one entry per field line, for checks that read fields
+    /// the typed members above do not carry.
+    pub headers: Vec<(String, String)>,
     /// The raw response body, for payloads that are not UTF-8 (`body` is its lossy UTF-8 decoding).
     pub body_bytes: Vec<u8>,
+}
+
+impl Resp {
+    /// The values of the header field `name` (compared case-insensitively), one per field line.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
+    }
 }
 
 impl Client {
@@ -168,8 +178,8 @@ impl Client {
         // variables by default; ureq 2 never did.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            // Follow up to 5 redirects, then hand back the last response rather than erroring.
-            .max_redirects(5)
+            // A redirect is handed back as sent: checks judge the status and Location a server answered with.
+            .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
             .timeout_global(Some(Duration::from_secs(30)))
@@ -209,10 +219,15 @@ impl Client {
         if let Some(t) = &self.token {
             req = req.header("authorization", format!("Bearer {t}"));
         }
+        let mut seen: Vec<&str> = Vec::new();
         for (k, v) in headers {
-            // `set` semantics: a repeated name replaces the earlier value.
-            if let Some(h) = req.headers_mut() {
-                h.remove(*k);
+            // `set` semantics against what the client itself added (the bearer); a name the caller lists more
+            // than once is sent on that many field lines.
+            if !seen.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+                if let Some(h) = req.headers_mut() {
+                    h.remove(*k);
+                }
+                seen.push(k);
             }
             req = req.header(*k, *v);
         }
@@ -311,9 +326,11 @@ impl Client {
             .map(|n| format!("{n}: {}", String::from_utf8_lossy(resp.headers()[*n].as_bytes())))
             .collect();
         let read_set = if rs.is_empty() { None } else { Some(rs.join(", ")) };
+        let headers: Vec<(String, String)> =
+            resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
         let body_bytes = resp.body_mut().read_to_vec().unwrap_or_default();
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, body_bytes })
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, vary, read_set, body, headers, body_bytes })
     }
 }
 

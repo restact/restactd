@@ -30,6 +30,11 @@ fn verb_wasi_ctx_presents_an_empty_environment_and_no_arguments() {
 /// Run the built JS runner with `wasi` as its guest context and return the invocation result.
 /// None when the runner is not built (the caller skips through `require_artifact`).
 fn run_runner(wasi: WasiCtx, script: &str) -> Option<std::result::Result<Vec<u8>, InvokeError>> {
+    run_runner_in_mode(wasi, script, frame::FRAME_RUN)
+}
+
+/// [`run_runner`] with the frame's mode byte chosen, so an HTTP verb's frame (mode 0x03) can be driven.
+fn run_runner_in_mode(wasi: WasiCtx, script: &str, mode: u8) -> Option<std::result::Result<Vec<u8>, InvokeError>> {
     let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(js) else {
@@ -44,7 +49,7 @@ fn run_runner(wasi: WasiCtx, script: &str) -> Option<std::result::Result<Vec<u8>
     state.wasi = wasi;
     let fuel = 100_000_000_000;
     state.pool = Arc::new(AtomicU64::new(fuel));
-    let payload = frame::frame(frame::FRAME_RUN, script.as_bytes(), b"");
+    let payload = frame::frame(mode, script.as_bytes(), b"");
     let deadline = (30_000 / ctx.tick_ms).max(1);
     let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
     let left = store.get_fuel().unwrap_or(0);
@@ -86,5 +91,20 @@ fn the_built_runner_fails_closed_on_a_malformed_environment_cap() {
             assert!(message.contains("RESTACT_JS_MAX_TICKS"), "{message}");
         }
         other => panic!("a malformed cap must fail the frame with internal, got {other:?}"),
+    }
+}
+
+/// An HTTP verb's frame (mode 0x03) runs under the embedder's cap too: the same script that finishes
+/// under the built-in cap is cut with `cpu-budget` at `RESTACT_JS_MAX_TICKS=20`.
+#[test]
+fn the_built_runner_honours_the_environment_cap_in_http_mode() {
+    let Some(control) = run_runner_in_mode(clocks::verb_wasi_ctx(&limits()), BUSY, frame::FRAME_HTTP) else { return };
+    assert_eq!(control.expect("control: an HTTP frame under the built-in cap runs"), BUSY_OUT);
+
+    let capped = WasiCtxBuilder::new().env("RESTACT_JS_MAX_TICKS", "20").max_random_size(limits().random_bytes).build();
+    let Some(r) = run_runner_in_mode(capped, BUSY, frame::FRAME_HTTP) else { return };
+    match r {
+        Err(InvokeError::Guest { code, message }) => assert_eq!(code, "cpu-budget", "{message}"),
+        other => panic!("an HTTP frame must honour RESTACT_JS_MAX_TICKS=20, got {other:?}"),
     }
 }

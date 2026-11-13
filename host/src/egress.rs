@@ -1848,8 +1848,8 @@ pub(crate) fn resolve_secret_refs<'a>(
             ));
         }
     }
-    // D4.6: resolve every declared reference, or send nothing. One of the two callers of
-    // `SecretsBackend::resolve()` (the other is the deploy-time verify check, ADR-0161 D22).
+    // D4.6: resolve every declared reference, or send nothing. One of the three callers of
+    // `SecretsBackend::resolve()` (the others are the deploy-time verify check, ADR-0161 D22, and the webhook key cache, D17).
     let backend = secrets_backend.ok_or_else(|| {
         EgressError::new(
             SECRET_UNRESOLVABLE,
