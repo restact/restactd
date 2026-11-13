@@ -13,7 +13,7 @@ from the compile-limits review's measurements (peak compile memory with the pre-
   plive_12     4.1 MB  twelve live_10k_40k functions in one module                                ~4.9 GiB, >60 s
   honest       <1 KB   an empty component plus a custom section named by the seed
   padded       ~130 MB charged  a real verb (the file named by CEILING_BASE) plus one unused core module of `seed`
-                        distinct 16-parameter types; the seed is the pad count, not a byte changer (#1393 B5)
+                        distinct 16-parameter types; the seed is the pad count, not a byte changer
 
 The remaining shapes of the review (impn, hide, a2slu, ms24 and the demo-embedded variants) need component-model
 constructs (instantiation and canonical-ABI trees) that this generator does not build.

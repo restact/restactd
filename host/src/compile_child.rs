@@ -3,7 +3,7 @@
 //! compiled.
 //!
 //! The parent side is [`drive`] (spawn, feed, read, kill, reap, [`classify`]) and the
-//! [`CompileMode`] seam `compile_cache::load_component_with` takes. The child side is [`child_main`],
+//! [`CompileMode`] seam `compile_cache::load_component_under` takes. The child side is [`child_main`],
 //! entered first thing in `run()` when `RESTACT_COMPILE_CHILD` is set. The child sets its own limits
 //! before it reads a byte of the module, compiles through `compile_cache`'s one compile function, and
 //! writes one frame: the artifact sealed under a key made for this compile, a refusal, or a probe

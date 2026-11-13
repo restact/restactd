@@ -18,7 +18,7 @@ use zeroize::{Zeroizing, ZeroizeOnDrop};
 /// Magic and format version. Any other leading bytes are refused.
 const HEADER: &[u8; 8] = b"RACWCC2\n";
 /// The HMAC label (ADR-0119 D4).
-const LABEL: &[u8] = b"restact-compile-cache-v1";
+const LABEL: &[u8] = b"restact-compile-cache-v2";
 /// Bumped when the host's use of the compatibility hash changes.
 const FORMAT: &[u8] = b"restact-cwasm-fingerprint-1";
 const TAG_LEN: usize = 32;
@@ -161,6 +161,7 @@ impl fmt::Debug for Fingerprint {
 
 fn mac_for(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], len: [u8; LEN_LEN], census: &[u8], artifact: &[u8]) -> Hmac<Sha256> {
     let mut mac = key.mac.clone();
+    mac.update(HEADER);
     mac.update(LABEL);
     mac.update(&fp.0);
     mac.update(digest);
@@ -184,7 +185,12 @@ fn split(entry: &[u8]) -> Result<(&[u8], Body<'_>), Error> {
     }
     let tag = &entry[HEADER.len()..HEADER.len() + TAG_LEN];
     let len = [entry[HEADER.len() + TAG_LEN], entry[HEADER.len() + TAG_LEN + 1]];
-    let end = fixed + u16::from_le_bytes(len) as usize;
+    let census_len = u16::from_le_bytes(len) as usize;
+    // open enforces the bound itself; a longer field cannot belong to an entry this crate sealed.
+    if census_len > MAX_CENSUS_LEN {
+        return Err(Error::Tag);
+    }
+    let end = fixed + census_len;
     // A length running past the entry cannot carry a valid tag; report it as one.
     let (census, artifact) = entry[fixed..].split_at_checked(end - fixed).ok_or(Error::Tag)?;
     Ok((tag, Body { len, census, artifact }))
@@ -259,9 +265,10 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // SAFETY: `Component::deserialize` requires bytes produced by a compatible
     // `Component::serialize`. The only caller is `open`, which reaches this line only after
     // `verify_slice` succeeded: the artifact carries a valid HMAC under the host's key, bound to
-    // this engine's fingerprint and to the digest of the component it was compiled from. The
-    // only functions here that compute such a tag are `seal`, which takes a `Component` and
-    // calls `Component::serialize` itself, and `reseal`, which re-tags only an entry whose tag
+    // this engine's fingerprint and to the digest of the component it was compiled from, with the
+    // format header and a versioned label under the same tag, so an entry tagged in another format
+    // cannot verify as this one by a rewritten header. The only functions here that compute such a
+    // tag are `seal`, which takes a `Component` and calls `Component::serialize` itself, and `reseal`, which re-tags only an entry whose tag
     // already verified under the per-compile key `seal` used, so no caller can tag other bytes
     // through this crate. A holder of the raw key can forge a tag by hand and is inside the trust
     // boundary (ADR-0119 Residual risk), and so is the compile child, which holds the per-compile

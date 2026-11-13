@@ -21,7 +21,7 @@ sources:
 
 **The sealed cache.** `restact-cwasm` (`host/cwasm`) seals a serialized artifact under an HMAC key and opens it
 only after the tag verifies; it holds the workspace's one `unsafe` call. An entry is `RACWCC2\n`, the tag, a
-two-byte census length, the census (at most 1,024 bytes) and the artifact. The tag covers the label, an engine
+two-byte census length, the census (at most 1,024 bytes) and the artifact. The tag covers the header, a versioned label, an engine
 fingerprint, the SHA-256 of the component bytes, the length, the census and the artifact. `seal` hands its own
 serialization to a census closure and refuses the entry when the closure refuses; `open` runs an admit closure on the
 verified census before it deserializes anything. An entry in the old format has another header and is rejected, so it

@@ -717,8 +717,13 @@ pub(crate) fn component_charge(component: &Component, census: &Census) -> u64 {
 }
 
 /// True when the charge is above [`CEILING`]; such a compile is refused.
+#[cfg(test)]
 pub(crate) fn exceeds_ceiling(image_len: u64, census: &Census) -> bool {
-    charge(image_len, census) > CEILING
+    exceeds(CEILING, image_len, census)
+}
+
+fn exceeds(ceiling: u64, image_len: u64, census: &Census) -> bool {
+    charge(image_len, census) > ceiling
 }
 
 /// The fixed `invalid-component` detail for a component charged above `ceiling`; the parent writes it from its own
@@ -772,9 +777,8 @@ impl CensusPolicy {
     }
 
     fn within(&self, image_len: u64, census: Census) -> Result<Census, String> {
-        let charged = charge(image_len, &census);
-        if charged > self.ceiling {
-            return Err(format!("charged {charged} bytes, over the ceiling of {}", self.ceiling));
+        if exceeds(self.ceiling, image_len, &census) {
+            return Err(format!("charged {} bytes, over the ceiling of {}", charge(image_len, &census), self.ceiling));
         }
         Ok(census)
     }

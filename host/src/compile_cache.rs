@@ -1,7 +1,7 @@
 //! ADR-0119: the host-owned, HMAC-verified compile cache.
 //!
 //! wasmtime's own cache is never configured (D1). Every component compile goes through
-//! [`load_component`], the only place in the host crate that calls `Component::from_binary`.
+//! [`load_component_under`], the only place in the host crate that calls `Component::from_binary`.
 //! With a disk cache configured it first looks for a sealed entry at
 //! `<root>/v1/<fingerprint prefix>/<component sha256>.cwasm`, checks it in memory through
 //! `restact-cwasm` and loads those same bytes; an entry that fails any check is recompiled,
@@ -684,7 +684,7 @@ fn compile_censused(
     }
 }
 
-/// [`load_component_with`] under `policy`: the ceiling a compile or an open is held to.
+/// A load held to `policy`'s ceiling, in this process or a compile child (ADR-0164, ADR-0168).
 pub(crate) fn load_component_under(
     policy: &CensusPolicy,
     mode: &CompileMode,
@@ -771,7 +771,7 @@ impl PendingEntry {
     }
 }
 
-/// [`load_component`] for a call: a miss compiles in this process and returns the entry unwritten, so the
+/// [`load_component_under`] for a call: a miss compiles in this process and returns the entry unwritten, so the
 /// executor writes it after dropping its own locks (ADR-0172 B5).
 #[cfg(test)]
 pub fn load_component_deferred(
@@ -952,7 +952,7 @@ pub(crate) enum Resolved {
 
 /// The sha256 of a stored blob, read from a deployment record or a history entry and never from a request:
 /// the by-digest paths open a cache entry or read a blob only for a value of this type, so no request value
-/// reaches them (ADR-0164 D4). It restates [`load_component_with`]'s invariant that the digest is taken from
+/// reaches them (ADR-0164 D4). It restates [`load_component_under`]'s invariant that the digest is taken from
 /// the bytes it names.
 #[derive(Clone, Copy)]
 pub(crate) struct StoredDigest([u8; 32]);

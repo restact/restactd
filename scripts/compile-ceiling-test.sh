@@ -209,7 +209,7 @@ host_b() {
   no_core "host B"
 }
 
-# ------------------------------------------------------------------------------- the charge ceiling (B5)
+# ------------------------------------------------------------------------------- the charge ceiling
 # A deploy whose loaded-component charge exceeds the ceiling is a 400 invalid-component with the fixed detail and
 # no cache entry; the same verb padded to just under it deploys 201. The pair is the demo component plus an unused
 # core module of 32,514 (charged at the ceiling) or 32,516 (one 64 KiB step over) distinct 16-parameter types.

@@ -1,6 +1,5 @@
-//! The charge ceiling at a deploy, the entry overhead and the old entry format (#1393 T-A3), written against
-//! the API that exists today: every cell here compiles now and fails for the behaviour it names. The cells
-//! that need T-A3's new names live in `compile_charge_census_tests.rs`.
+//! The charge ceiling at a deploy, the entry overhead and the old entry format. The cells that use the census
+//! API live in `compile_charge_census_tests.rs`.
 //!
 //! The over and under shapes are a verb padded with one unused core module of distinct 16-parameter types,
 //! so the upload is a real verb (it passes the verb-world check) and its charge is set by the pad count. The
@@ -318,6 +317,23 @@ fn c4_an_artifact_of_exactly_the_cap_is_compiled_stored_and_opened_and_one_byte_
     assert!(cwasm_files(&tmp2.path().join("cc")).is_empty());
 }
 
+/// The same exact-cap load with the cache's own entry cap at the artifact's length: the store and the open's read
+/// both allow the artifact plus the entry overhead, so the entry is written and then read back as a hit.
+#[test]
+fn c4_the_stores_and_the_opens_entry_caps_allow_the_artifact_plus_the_overhead() {
+    let wasm = padded_verb(3);
+    let (engine, len) = parent_engine_and_len(&wasm);
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = cache_in(tmp.path()).with_max_entry_bytes(len);
+    let cache = crate::compile_cache::CompileCache::for_engine(cfg.clone(), &engine);
+    let mode = CompileMode::Child(ChildConfig::new(real_exe()).memory_mb(1024).artifact_cap(len).deadline(Duration::from_secs(60)));
+    crate::compile_cache::load_component_with(&mode, Some(&cache), &engine, &wasm).expect("compiles at the exact cap");
+    assert_eq!(cwasm_files(cfg.root()).len(), 1, "the store wrote the entry past the artifact cap by the overhead");
+    let again = crate::compile_cache::load_component_with(&mode, Some(&cache), &engine, &wasm);
+    assert!(again.is_ok(), "{:?}", again.err());
+    assert_eq!(cache.stats().hits, 1, "the open's read accepted it: {:?}", cache.stats());
+}
+
 // ------------------------------------------------------- C3: the old entry format recompiles
 
 fn stats(e: &WasmtimeExecutor) -> CompileCacheStats {
@@ -362,7 +378,8 @@ fn c3_an_entry_in_the_old_format_is_rejected_recompiled_and_rewritten() {
     std::fs::write(&path, &old).unwrap();
 
     let e2 = mk();
-    let _ = e2.invoke("c3:old", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+    let r = e2.invoke("c3:old", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+    assert!(r.is_ok(), "the verb still runs after the recompile: {:?}", r.err());
     let s = stats(&e2);
     assert_eq!((s.hits, s.rejected), (0, 1), "the old format is a rejected entry, not a hit: {s:?}");
     let now = std::fs::read(&path).unwrap();
@@ -394,7 +411,7 @@ fn the_black_box_suites_padded_demo_pair_straddles_the_ceiling() {
         assert!(st.success());
         charged(&std::fs::read(&out).unwrap())
     };
-    // `scripts/compile-ceiling-test.sh` row B5 uses these two counts.
+    // `scripts/compile-ceiling-test.sh` uses these two counts.
     let (under, over) = (make(32_514), make(32_516));
     assert!(under <= CEILING, "the under shape is charged {under}");
     assert!(over > CEILING, "the over shape is charged {over}");

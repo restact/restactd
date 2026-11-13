@@ -1,5 +1,5 @@
-//! #1393 T-A3, the cells that need the API this change introduces (compile-red until it exists). The cells that
-//! compile against today's API are in `compile_charge_ceiling_tests.rs`.
+//! The census sealed into the entry, the refusal reason for a charge, the open's admit and the real artifacts. The
+//! cells that need no census API are in `compile_charge_ceiling_tests.rs`.
 //!
 //! The names, fixed here:
 //! - `crate::compile_cache::load_component(Option<&CompileCache>, &Engine, &[u8]) -> anyhow::Result<(Component, Census)>`
@@ -105,7 +105,8 @@ fn c3_an_entry_with_another_census_version_is_rejected_and_recompiled() {
     std::fs::write(&path, &sealed).unwrap();
 
     let e2 = mk();
-    let _ = e2.invoke("c3:ver", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+    let r = e2.invoke("c3:ver", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+    assert!(r.is_ok(), "the verb still runs after the recompile: {:?}", r.err());
     assert_eq!(stats(&e2).rejected, 1, "{:?}", stats(&e2));
     assert_ne!(std::fs::read(&path).unwrap(), sealed, "recompiled and rewritten with the real census");
 }

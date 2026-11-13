@@ -387,21 +387,29 @@ fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
         use hmac::{Hmac, KeyInit, Mac};
         let garbage = b"not a serialized component";
         let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(cfg.key().as_bytes()).unwrap();
-        mac.update(b"restact-compile-cache-v1");
+        // A census the host admits, so wasmtime is what refuses the artifact.
+        let census = crate::wasm_exec::component_charge::census_of(&comp.serialize().unwrap()).unwrap().encode();
+        let len = (census.len() as u16).to_le_bytes();
+        mac.update(b"RACWCC2\n");
+        mac.update(b"restact-compile-cache-v2");
         mac.update(fpr.as_bytes());
         mac.update(&sha_raw(&wasm));
-        mac.update(&[0, 0]); // an empty census
+        mac.update(&len);
+        mac.update(&census);
         mac.update(garbage);
         let mut v = b"RACWCC2\n".to_vec();
         v.extend_from_slice(&mac.finalize().into_bytes());
-        v.extend_from_slice(&[0, 0]);
+        v.extend_from_slice(&len);
+        v.extend_from_slice(&census);
         v.extend_from_slice(garbage);
         v
     };
-    // Prove the forgery is what the test claims: the tag verifies and only the artifact is refused.
+    // Prove the forgery is what the test claims: the tag verifies, the host's admit accepts the census, and only
+    // the artifact is refused.
+    let admit = crate::wasm_exec::component_charge::CensusPolicy::default();
     assert!(
         matches!(
-            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed, |_, _| Ok::<_, String>(())),
+            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed, |c, n| admit.admit(c, n).map(|_| ())),
             Err(restact_cwasm::Error::Artifact(_))
         ),
         "the hand-forged entry must pass the tag check and fail in wasmtime"

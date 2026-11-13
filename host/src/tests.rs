@@ -54,10 +54,10 @@ pub(crate) mod wasi_alloc_tests;
 /// The loaded-component charge holds against hostile component shapes.
 #[cfg(test)]
 pub(crate) mod component_charge_w1_tests;
-/// #1393 T-A3: the charge ceiling at a deploy, the entry overhead and the old entry format.
+/// The charge ceiling at a deploy, the entry overhead and the old entry format.
 #[cfg(test)]
 pub(crate) mod compile_charge_ceiling_tests;
-/// #1393 T-A3: the census sealed under the entry tag, `Refusal::Charge`, the open's admit and the real artifacts.
+/// The census sealed under the entry tag, `Refusal::Charge`, the open's admit and the real artifacts.
 #[cfg(test)]
 pub(crate) mod compile_charge_census_tests;
 #[cfg(test)]

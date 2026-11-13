@@ -54,7 +54,8 @@ mod types;
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
 mod ancestry;
 mod clocks;
-// Charged-bytes rule for the loaded-component cache; no caller until the cache uses it.
+// Charged-bytes rule for the loaded-component cache (ADR-0168). The bound's configuration items are read only by
+// tests until the cache applies them.
 #[allow(dead_code)]
 pub(crate) mod component_charge;
 mod data;
@@ -596,7 +597,13 @@ impl ExecCtx {
                             self.compile_negative.lock_safe().record_with(t, f.class, f.detail.clone(), std::time::Instant::now());
                         }
                     }
-                    return Err(InvokeError::Trap(f.detail).into());
+                    // An invoker gets the compile's top-level message only, not the cause chain a deploy shows its uploader.
+                    let detail = if f.reason == Some(crate::compile_child::Refusal::Engine) {
+                        f.detail.split(": ").next().unwrap_or_default().to_string()
+                    } else {
+                        f.detail
+                    };
+                    return Err(InvokeError::Trap(detail).into());
                 }
             };
         let built = match self.linker.instantiate_pre(&component) {

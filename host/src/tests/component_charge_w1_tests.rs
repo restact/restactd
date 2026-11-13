@@ -539,7 +539,8 @@ fn parse_figure(out: &str, tag: &str, field: &str) -> Option<u64> {
 /// Returns the measured heap and the census's component type bytes.
 pub(crate) fn run_cell(s: &Shape, dir: &Path) -> Option<(u64, u64)> {
     let engine = engine();
-    let (component, _) = crate::compile_cache::load_component(None, &engine, &s.wasm)
+    // Compiled without the ceiling: a refusal cell's predicate is asserted below on its own census.
+    let component = crate::compile_cache::compile(&engine, &s.wasm)
         .unwrap_or_else(|e| panic!("cell {}: compile failed: {e:#}", s.name));
     let image_len = {
         let r = component.image_range();
