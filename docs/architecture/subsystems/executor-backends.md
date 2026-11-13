@@ -114,7 +114,7 @@ own cap is tested before the host's, and an identity already present answers bef
 - **Fs:** the same table plus `webhook-replay.log` (`host/src/webhook_replay_fs.rs`), loaded and
   compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
   Pending claims are not written, so a restart forgets them.
-- **PostgreSQL:** the `webhook_replay` table (migration 0019). Every time is the database's `now()`:
+- **PostgreSQL:** the `webhook_replay` table (migrations 0019 and 0020). Every time is the database's `now()`:
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.
