@@ -2619,7 +2619,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "url",
- "wasmparser 0.261.0",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
