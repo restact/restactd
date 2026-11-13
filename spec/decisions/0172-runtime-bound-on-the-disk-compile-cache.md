@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0172 — A runtime bound on the disk compile cache
 
-**Status.** Accepted 2026-11-12 by Christopher Byrd. **Amends:** ADR-0119, in four places: D4's write (and its "a
+**Status.** Accepted 2026-11-12 by Christopher Byrd. D9 was amended on 2026-11-13 by Christopher Byrd: a lazy miss compiles in the compile child (ADR-0164), outside the component-cache guard. **Amends:** ADR-0119, in four places: D4's write (and its "a
 failed write is logged at debug level"), D6's boot sweep, D8's account of what a worker does to the directory, and the
 residual-risk bullet on growth between boots. **Feature token:** none; this is a host resource limit, with no discovery
 change. **Driven by:** restactd#1406. **Relates to:** ADR-0164 (the compile child, whose hand-off stores an entry) and
