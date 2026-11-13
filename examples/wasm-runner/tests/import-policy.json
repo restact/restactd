@@ -34,13 +34,13 @@
       "import": "rest-act:plugin/request@0.1.0",
       "runner": "disallowed-import",
       "restactd_deploy": "disallowed-import",
-      "known_gap": "restactd's static allowlist accepts it, and its deploy then refuses the import as disallowed unless the host runs HTTP-shaped verbs (RESTACT_VERB_HTTP_HANDLERS, off today); the runner serves only the invoke verb worlds, so it refuses the import always."
+      "known_gap": "restactd's static allowlist accepts it and its deploy refuses it (ADR-0161: the host grants no HTTP-shaped verb imports); the runner serves only the invoke verb worlds."
     },
     {
       "import": "rest-act:plugin/response@0.1.0",
       "runner": "disallowed-import",
       "restactd_deploy": "disallowed-import",
-      "known_gap": "restactd's static allowlist accepts it, and its deploy then refuses the import as disallowed unless the host runs HTTP-shaped verbs (RESTACT_VERB_HTTP_HANDLERS, off today); the runner serves only the invoke verb worlds, so it refuses the import always."
+      "known_gap": "restactd's static allowlist accepts it and its deploy refuses it (ADR-0161: the host grants no HTTP-shaped verb imports); the runner serves only the invoke verb worlds."
     },
     {
       "import": "rest-act:plugin/host",
