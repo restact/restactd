@@ -21,7 +21,7 @@ RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 restactd
 ```
 
-Mint a token for `alice` in another shell with the same `RESTACT_JWT_SECRET`: `TOKEN=$(restactd token mint --sub alice)` (see [Add authentication](authentication.md)). The examples use `http://localhost:8080`.
+In another shell, export the same `RESTACT_JWT_SECRET` value and mint a token for `alice`: `TOKEN=$(restactd token mint --sub alice)` (see [Add authentication](authentication.md)). The examples use `http://localhost:8080`.
 
 The examples store secrets under `ws/1/secrets/`, which is the mount pattern `ws/{ws}/secrets/{name}` from the egress guide. Use your own mount.
 
@@ -49,7 +49,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   -d '{"purpose":"github work items"}' http://localhost:8080/v1/work/acme
 ```
 
-The second object is the parent of the work items the receiver writes; the receiver works without it, but you cannot read the parent or list under it until it exists.
+The second object is the parent of the work items the receiver writes; the receiver works without it, but you cannot read the parent itself until it exists.
 
 The receiver turns each event into a work item and answers `202`. It never does the work itself. Save this as `recv.js`:
 
@@ -89,7 +89,7 @@ The deploy is refused when a rule is not met. The detail names the rule:
 
 | Refusal | Cause |
 |---|---|
-| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (true of any HTTP verb), or it is granted `llm`. A script verb is granted `llm` by default on a host with mediated egress, so deploy a receiver with `llm=deny` |
+| `400` `invalid-input` | `exec` is not public, `http` is missing, the verb is a function, its route has a pattern segment or ends in an accessor or lifecycle name, `redirects` is not none, the owner is `anonymous`, `requires` names `object-cas` (refused for every HTTP verb, not only receivers), or it is granted `llm`. A script verb is granted `llm` by default on a host with mediated egress, so deploy a receiver with `llm=deny` |
 | `403` `secret-not-mount` | `verify_secret` is not under the secrets mount |
 | `403` `secret-denied` | the reference does not exist or you may not read it, answered alike |
 | `403` `secret-not-bound` | the reference's `verifiers` member does not list this route and owner; the detail gives the entry to add |
