@@ -12,6 +12,8 @@ from the compile-limits review's measurements (peak compile memory with the pre-
   live_16k_64k 544 KB  16,000 values held live across 64,000 empty blocks in one function         ~1.2 GiB, ~50 s
   plive_12     4.1 MB  twelve live_10k_40k functions in one module                                ~4.9 GiB, >60 s
   honest       <1 KB   an empty component plus a custom section named by the seed
+  padded       ~130 MB charged  a real verb (the file named by CEILING_BASE) plus one unused core module of `seed`
+                        distinct 16-parameter types; the seed is the pad count, not a byte changer (#1393 B5)
 
 The remaining shapes of the review (impn, hide, a2slu, ms24 and the demo-embedded variants) need component-model
 constructs (instantiation and canonical-ABI trees) that this generator does not build.
@@ -104,7 +106,19 @@ def honest(seed):
     return component(core_module([]), seed + 1)
 
 
+def padded(count):
+    """The component in $CEILING_BASE with one unused core module of `count` distinct 16-parameter types."""
+    import os
+    base = open(os.environ["CEILING_BASE"], "rb").read()
+    def ty(i):
+        params = bytes(0x7F if (i >> b) & 1 else 0x7E for b in range(16))
+        return b"\x60" + leb(16) + params + b"\x00"
+    mod = core_module([section(1, vec([ty(i) for i in range(count)]))])
+    return base + section(1, mod)
+
+
 SHAPES = {
+    "padded": padded,
     "tbl_100x1": lambda s: tbl(100, s),
     "img_100x1": lambda s: img(100, s),
     "live_16k_64k": lambda s: live(1, 16000, 64000, s),

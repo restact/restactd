@@ -40,19 +40,19 @@ fn full() -> bool {
 
 /// What the charge must do with a shape.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// Accepted: measured, and within its charge.
     Accept,
     /// Over the artifact cap or the ceiling: the refusal predicate fires and nothing is measured.
     Refuse,
 }
 
-struct Shape {
-    name: String,
-    wasm: Vec<u8>,
-    outcome: Outcome,
+pub(crate) struct Shape {
+    pub(crate) name: String,
+    pub(crate) wasm: Vec<u8>,
+    pub(crate) outcome: Outcome,
     /// For a refusal cell, the name of its accepted twin.
-    twin: Option<String>,
+    pub(crate) twin: Option<String>,
 }
 
 fn shape(name: impl Into<String>, wat: String) -> Shape {
@@ -535,7 +535,7 @@ fn parse_figure(out: &str, tag: &str, field: &str) -> Option<u64> {
 
 /// Compile and seal in the parent, measure in a child, and assert the charge covers the total.
 /// Returns the measured heap and the census's component type bytes.
-fn run_cell(s: &Shape, dir: &Path) -> Option<(u64, u64)> {
+pub(crate) fn run_cell(s: &Shape, dir: &Path) -> Option<(u64, u64)> {
     let engine = engine();
     let component = crate::compile_cache::load_component(None, &engine, &s.wasm)
         .unwrap_or_else(|e| panic!("cell {}: compile failed: {e:#}", s.name));

@@ -11,6 +11,8 @@
 #               201 or a 400 naming the limit, leaves no child and no cache entry when refused, and the host's own
 #               peak memory shows it held no compile's memory
 #   host B      the defaults: both runners register, the demo and a JS verb deploy, the boot line names the limits
+#   ceiling     a deploy charged over the loaded-component ceiling is 400 invalid-component with D8's detail and no
+#               cache entry; one charged at it deploys 201 (padded demo, both backends)
 #   deadline    a 504 at the request deadline leaves no child
 #   queue       per-principal queues, the open host's shared queue, a refused deploy answered from memory, the charge,
 #               contention being free, abandoned requests, and cache hits that never stall the host
@@ -205,6 +207,32 @@ host_b() {
   [ "$(st "$(dep "$DEMO" hb:demo)")" = 201 ] && ok "the demo deploys 201 under the defaults" || bad "the demo did not deploy: $(body hb:demo)"
   [ "$(curl -gs -o /dev/null -w '%{http_code}' -H 'Content-Type: text/javascript' --data-binary 'export default () => 1' "$B/v1/modules?verb=hb:js&kind=action&lang=text/javascript")" = 201 ] && ok "a JS verb deploys 201" || bad "a JS verb did not deploy"
   no_core "host B"
+}
+
+# ------------------------------------------------------------------------------- the charge ceiling (B5)
+# A deploy whose loaded-component charge exceeds the ceiling is a 400 invalid-component with the fixed detail and
+# no cache entry; the same verb padded to just under it deploys 201. The pair is the demo component plus an unused
+# core module of 32,514 (charged at the ceiling) or 32,516 (one 64 KiB step over) distinct 16-parameter types.
+ceiling_row() {
+  say "ceiling${ISO:+ (isolation)}: a component charged over the loaded-component ceiling is refused"
+  AUTH=0
+  start_host cl || { bad "ceiling host did not boot"; tail -5 "$LOG"; return; }
+  local under over r
+  under="$FX/ceil_under.wasm"; over="$FX/ceil_over.wasm"
+  CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$under" 32514 && CEILING_BASE="$DEMO" python3 -I "$GEN" padded "$over" 32516 || { echo "fixture generator failed for padded" >&2; exit 2; }
+  r=$(dep "$over" cl:over)
+  if [ "$(st "$r")" = 400 ]; then
+    ok "the over-ceiling shape answers 400"
+    body cl:over | grep -q '"restact_code":"invalid-component"' && ok "its code is invalid-component" || bad "its code is not invalid-component: $(body cl:over)"
+    body cl:over | grep -qF 'the compiled component needs more memory to keep loaded than this host allows (134217728 bytes)' && ok "it carries D8's detail naming the ceiling" || bad "no D8 detail: $(body cl:over)"
+  else
+    bad "the over-ceiling shape answered $(st "$r"), not 400: $(body cl:over)"
+  fi
+  [ -z "$(entry_of "$over")" ] && ok "the refused shape left no cache entry" || bad "the refused shape has a cache entry"
+  r=$(dep "$under" cl:under)
+  [ "$(st "$r")" = 201 ] && ok "the shape charged at the ceiling deploys 201" || bad "the under-ceiling shape answered $(st "$r"), not 201: $(body cl:under)"
+  [ -n "$(entry_of "$under")" ] && ok "and its entry is cached, so the refusal was the charge's" || bad "the accepted shape has no cache entry"
+  no_child_within 2 && ok "no compile child left" || bad "a compile child is still running"
 }
 
 # ------------------------------------------------------------------------------------------ deadline
@@ -633,6 +661,7 @@ if [ -z "$PG_ONLY" ]; then
   for ISO in "" process; do
     want host_a && { host_a; hit_row; }
     want host_b && host_b
+    want ceiling && ceiling_row
     want deadline && deadline_row
     want queue && queue_rows
     want property && { property_rows; property_burst_rows; property_nocache_rows; }
