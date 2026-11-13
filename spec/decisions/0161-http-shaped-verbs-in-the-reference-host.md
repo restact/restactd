@@ -88,8 +88,10 @@ Several of the draft's rules meet the engine as it stands:
   - `AppState.http_verbs: Option<HttpVerbsConfig>` is `Some` exactly when the first switch is on.
   - Its `webhooks: Option<WebhookConfig>` is `Some` exactly when both are on and a secrets mount is
     configured.
-  - Verification is offered only over a filesystem or PostgreSQL store (D21); the switch on with the
-    in-memory store refuses boot.
+  - Verification is offered only over a filesystem or PostgreSQL store (D21). The refusal applies to an
+    explicit `RESTACT_WEBHOOK_VERIFICATION=on` with the in-memory store, which refuses boot. At the
+    default, a host with a mount and no durable store does not offer verification and logs `warning:
+    webhook verification needs a durable store, so it is not offered`, as for the no-mount case.
   - Discovery advertises the two tokens from those fields, as for `secrets-management` and
     `mediated-egress`; every gate below reads them.
   - Webhook verification switched on with no mount is not an error. The token is not advertised, and
