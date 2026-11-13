@@ -349,13 +349,25 @@ pub(crate) async fn serve(
         }
     };
     // ADR-0161 D1: the replay guard must outlive a restart, so verification is offered only on a store that keeps identities.
+    // An operator's explicit `on` is refused; the unset default is not their setting, so the token is left out with one line.
+    let mut http_verbs = http_verbs;
     if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) && data_dir.is_none() && !(cfg!(feature = "postgres") && pg_url.is_some()) {
-        let msg = format!(
-            "{} needs a durable store to keep accepted deliveries across restarts: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL), or turn it off",
-            crate::http_verb::ENV_WEBHOOK
+        if crate::env_set(crate::http_verb::ENV_WEBHOOK).map_err(BootError::refused)?.is_some() {
+            let msg = format!(
+                "{} needs a durable store to keep accepted deliveries across restarts: set {}=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)",
+                crate::http_verb::ENV_WEBHOOK,
+                crate::http_verb::ENV_WEBHOOK
+            );
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+            return Err(BootError::refused(msg));
+        }
+        if let Some(c) = http_verbs.as_mut() {
+            c.webhooks = None;
+        }
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)"
         );
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
-        return Err(BootError::refused(msg));
     }
     crate::webhook_replay::warn_inert_caps(http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
     // One startup line echoing the resolved quota posture + a warning on an

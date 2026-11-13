@@ -48,7 +48,7 @@ pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
 
 /// Whether `verb-http-handler` is finished on both backends. Its switch defaults to this, and the
 /// switch's documentation row exists exactly when it is true (ADR-0161 D2).
-pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;
+pub(crate) const VERB_HTTP_HANDLER_READY: bool = true;
 /// The same for `webhook-verification`.
 pub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;
 

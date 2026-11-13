@@ -213,7 +213,13 @@ smoke_bad "a slim image that tries to connect (postgres compiled in) is reported
 smoke_bad "a slim refusal that does not point at -full is reported" 'full' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse-nohint
 smoke_bad "a full image that refuses the database url (postgres not compiled in) is reported" 'database|postgres' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse
 smoke_bad "a full image whose log merely mentions a connection is not a database failure" 'database|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=noise
+# The smoke's gate leg runs only for a token whose readiness constant is false (ADR-0161 D2); with every token finished
+# it has nothing to refuse, so an image that ignores the gate passes.
+if grep -Eq 'const[[:space:]]+(VERB_HTTP_HANDLER|WEBHOOK_VERIFICATION)_READY[[:space:]]*:[[:space:]]*bool[[:space:]]*=[[:space:]]*false' "$ROOT/host/src/http_verb/mod.rs"; then
 smoke_bad "an image that boots with an unfinished switch on is reported (the release gate)" 'gate|finished' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse FAKE_GATE=ignore
+else
+smoke_ok "no gate leg runs once every token is finished" slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse FAKE_GATE=ignore
+fi
 smoke_bad "a full image that ignores the database url is reported" 'database|postgres|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=ignore
 
 # -- usage ----------------------------------------------------------------------------------------------

@@ -33,8 +33,10 @@ fn cfg(v: &EnvValues<'_>) -> HttpVerbsConfig {
 }
 
 #[test]
-fn both_switches_default_off() {
-    assert!(config_from_values(&EnvValues::default()).expect("parses").is_none());
+fn the_handlers_switch_defaults_on_and_webhook_needs_a_mount() {
+    assert!(config_from_values(&EnvValues::default()).expect("parses").is_some());
+    let cfg = config_from_values(&EnvValues { secrets_mount: true, ..Default::default() }).expect("parses").expect("on");
+    assert!(cfg.webhooks.is_some());
 }
 
 #[test]
@@ -100,7 +102,8 @@ fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
     assert!(got(mk(Some("1"), None, false)).expect("on").webhooks.is_none());
     // Webhooks without the first switch leave no configuration at all.
     assert!(got(mk(Some("0"), Some("1"), true)).is_none());
-    assert!(got(mk(None, Some("1"), true)).is_none());
+    // The first switch unset is on, so the second still decides.
+    assert!(got(mk(None, Some("1"), true)).expect("on").webhooks.is_some());
 }
 
 #[test]
@@ -811,7 +814,8 @@ fn the_switches_and_lists_are_read_from_their_own_variables() {
     assert_eq!(ENV_WEBHOOK, "RESTACT_WEBHOOK_VERIFICATION");
     assert_eq!(ENV_REQUEST_HEADERS, "RESTACT_VERB_HTTP_REQUEST_HEADERS");
     assert_eq!(ENV_REDIRECT_ORIGINS, "RESTACT_VERB_HTTP_REDIRECT_ORIGINS");
-    assert!(with_env(&[], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_none(), "unset is off");
+    assert!(with_env(&[], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_some(), "unset is on");
+    assert!(with_env(&[(ENV_HANDLERS, "0")], || crate::http_verb::config_from_env(true, Vec::new())).expect("parses").is_none());
 }
 
 /// A deployment may not declare the header the OIDC token travels in, said in the shared words.

@@ -705,6 +705,7 @@ fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refu
     // Valid values with the first switch off: no effect, said once each.
     let (cfg, lines) = logged(|| {
         config_from_values(&EnvValues {
+            handlers: Some("0"),
             request_headers: Some("x-event-type"),
             redirect_origins: Some("https://a.example"),
             ..Default::default()
@@ -718,7 +719,7 @@ fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refu
     }
 
     // The webhook switch on with HTTP verbs off.
-    let (_, lines) = logged(|| config_from_values(&EnvValues { webhook: Some("1"), ..Default::default() }).expect("boots"));
+    let (_, lines) = logged(|| config_from_values(&EnvValues { handlers: Some("0"), webhook: Some("1"), ..Default::default() }).expect("boots"));
     assert!(has_warning(&lines, "warning: RESTACT_WEBHOOK_VERIFICATION has no effect while RESTACT_VERB_HTTP_HANDLERS is off"), "{lines:?}");
 
     // With the switch on, the variable has its effect and draws no such warning.
@@ -726,8 +727,8 @@ fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refu
     assert!(!lines.iter().any(|(_, m)| m.contains("has no effect")), "{lines:?}");
 
     // An invalid value refuses boot with the switch off, so a typo shows today.
-    let e = config_from_values(&EnvValues { request_headers: Some("not a name"), ..Default::default() }).expect_err("refuses");
+    let e = config_from_values(&EnvValues { handlers: Some("0"), request_headers: Some("not a name"), ..Default::default() }).expect_err("refuses");
     assert!(e.contains("RESTACT_VERB_HTTP_REQUEST_HEADERS"), "{e}");
-    let e = config_from_values(&EnvValues { redirect_origins: Some("http://a.example"), ..Default::default() }).expect_err("refuses");
+    let e = config_from_values(&EnvValues { handlers: Some("0"), redirect_origins: Some("http://a.example"), ..Default::default() }).expect_err("refuses");
     assert!(e.contains("RESTACT_VERB_HTTP_REDIRECT_ORIGINS"), "{e}");
 }

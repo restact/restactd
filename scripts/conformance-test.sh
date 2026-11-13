@@ -11,9 +11,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 LEGS="$(printf '%s' "${RESTACT_CONFORMANCE_LEGS:-all}" | tr -d '[:space:]')"
 leg() { case ",$LEGS," in *,all,*|*",$1,"*) return 0 ;; *) return 1 ;; esac; }
-[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook or all)"; exit 2; }
+[ -n "$(printf '%s' "$LEGS" | tr -d ',')" ] || { echo "RESTACT_CONFORMANCE_LEGS names no leg (want inproc, iso, objbind, webhook, httpoff or all)"; exit 2; }
 for l in $(echo "$LEGS" | tr ',' ' '); do
-  case "$l" in all|inproc|iso|objbind|webhook) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook or all)"; exit 2 ;; esac
+  case "$l" in all|inproc|iso|objbind|webhook|httpoff) ;; *) echo "RESTACT_CONFORMANCE_LEGS: unknown leg '$l' (want inproc, iso, objbind, webhook, httpoff or all)"; exit 2 ;; esac
 done
 # MIN-16: the active stable toolchain's bin (any host triple), not a hardcoded macOS-arm64 path.
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
@@ -110,9 +110,12 @@ if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && [ ! -f "$PYRUNNER" ]; then
   echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable"; exit 2
 fi
 
-# Whether the host under test has HTTP verbs switched on: the suite then requires the token, so its checks
-# cannot pass by skipping.
-http_verbs_on() { case "${RESTACT_VERB_HTTP_HANDLERS:-}" in 1|on|true|yes) return 0 ;; *) return 1 ;; esac; }
+# Whether the host under test has HTTP verbs on (the default): the suite then requires the token, so its checks
+# cannot pass by skipping. The `httpoff` leg covers a host with the switch off.
+http_verbs_on() { case "${RESTACT_VERB_HTTP_HANDLERS:-1}" in 1|on|true|yes|On|ON|True|TRUE|Yes|YES) return 0 ;; *) return 1 ;; esac; }
+# The tokens the legs that boot the full HTTP-verb surface require; a leg that boots no MCP facet (core-minimal,
+# object binding) clears it with `HV_REQ=`.
+HV_DEFAULT=; http_verbs_on && HV_DEFAULT=verb-http-handler,mcp-facet
 # The MCP facet rides along with the switch, so the facet's HTTP-verb checks run rather than skip (ADR-0161 D15).
 MCP_ON=; http_verbs_on && MCP_ON=RESTACT_MCP=1
 
@@ -123,7 +126,7 @@ conf() {
     RESTACT_FIX_HTTP="$HTTP" RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),$(http_verbs_on && echo verb-http-handler,mcp-facet),${CONF_REQUIRE:-}" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="atomic-conditional,verb-schemas,$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${HV_REQ-$HV_DEFAULT},${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" RESTACT_TOKEN_DELEGATED_AUD="$DELEG_AUD" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -220,7 +223,7 @@ core_minimal() {
   case "$disc" in *'"targeted-invalidation"'*|*'"delegated-tokens"'*) echo "FAIL ($label core-minimal): discovery still advertises targeted-invalidation or delegated-tokens"; RC=1; bad=1 ;; esac
   out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-coremin.XXXXXX")"
   # RESTACT_REQUIRE_JS=0 drops the delegation-era tokens from the REQUIRE list (this host withdraws some of them).
-  RESTACT_REQUIRE_JS=0 conf --profile core >"$out" 2>&1 || { echo "FAIL ($label core-minimal): --profile core exited non-zero"; bad=1; }
+  RESTACT_REQUIRE_JS=0 HV_REQ= conf --profile core >"$out" 2>&1 || { echo "FAIL ($label core-minimal): --profile core exited non-zero"; bad=1; }
   sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
   for id in CORE/RESERVED-READSET-01 CORE/RESERVED-DELEG-AUD-01; do
     grep -qE "^ +PASS $id " "$out" || { echo "FAIL ($label core-minimal): $id did not PASS:"; grep "$id" "$out"; RC=1; bad=1; }
@@ -268,14 +271,14 @@ fi
 # strict runs in-process and auto-create under process isolation: each mode and each backend once.
 if [ -n "$ALICE" ] && leg objbind; then
   export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
-  CONF_REQUIRE=object-binding,ancestor-creation-guard
+  CONF_REQUIRE=object-binding,ancestor-creation-guard HV_REQ=
   run_against "strict binding, in-process executor" \
     env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
   run_against "auto-create binding, process-isolation worker" \
     env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   rm -rf "$DATA"
-  unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE
+  unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE HV_REQ
 fi
 
 # Webhook verification (HTTP Verbs extension). The other legs boot no secrets mount, so the webhook checks cannot run
@@ -308,6 +311,31 @@ webhook_leg() {
 if [ -n "$ALICE" ] && leg webhook; then
   webhook_leg "in-process executor" ""
   webhook_leg "process-isolation worker" 1
+fi
+
+# A host with the switch off (ADR-0161 D1): the token is not advertised, so OPT/HTTPV-ABSENT runs instead of skipping. The
+# default hosts above offer the token, so this leg is the only place the absent-token refusals are exercised. It requires
+# that check to PASS, so a host that starts advertising the token fails the leg rather than skipping.
+httpoff_leg() {
+  local label="$1" iso="$2" out data
+  say "HTTP verbs off ($label)"
+  data="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-httpoff.XXXXXX")"
+  start_host "httpoff $label" \
+    env RESTACT_VERB_HTTP_HANDLERS=0 RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
+    RESTACT_DATA_DIR="$data" ${iso:+RESTACT_ISOLATION=process} RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  out="$(mktemp "${TMPDIR:-/tmp}/restact-conf-httpoffout.XXXXXX")"
+  HV_REQ= RESTACT_CONFORMANCE_ONLY='OPT/HTTPV-ABSENT' RESTACT_CONFORMANCE_NO_SETUP=1 conf >"$out" 2>&1 || echo "FAIL ($label httpoff): the absent-token check failed"
+  sed -i.bak 's/\x1b\[[0-9;]*m//g' "$out"; rm -f "$out.bak"
+  grep -E '^ +(PASS|FAIL|SKIP|WARN) ' "$out"
+  grep -qE '^ +PASS OPT/HTTPV-ABSENT ' "$out" || { echo "FAIL ($label httpoff): OPT/HTTPV-ABSENT must PASS (a SKIP means the token is advertised)"; RC=1; }
+  grep -E '^(fatal|error)' "$out" || true
+  rm -f "$out"
+  stop_host
+  rm -rf "$data"
+}
+if leg httpoff; then
+  httpoff_leg "in-process executor" ""
+  httpoff_leg "process-isolation worker" 1
 fi
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"
