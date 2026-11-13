@@ -32,7 +32,7 @@ tree() {
 }
 # ready handlers|webhook: give the tree the suite and the guide section that token's constant needs.
 ready() {
-  mkdir -p "$D/cli/scripts/mcp" "$D/docs/guides"; : > "$D/cli/scripts/mcp/m13-http-verbs.sh"
+  mkdir -p "$D/cli/scripts/mcp" "$D/docs/guides"; : > "$D/cli/scripts/mcp/m14-http-verbs.sh"
   case "$1" in
     handlers) printf '# Authoring\n\n## HTTP verbs\n' > "$D/docs/authoring-verbs.md" ;;
     *) : > "$D/docs/guides/webhooks.md" ;;
@@ -76,9 +76,9 @@ tree false with-wit; printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = fa
 ready webhook; run --tag; expect fail "tag: the webhook constant true does not release verb-http-handler's WIT" "wit/http.wit"
 
 # ---- (c) a set constant needs its suite and its guide section ----
-tree true; run; expect fail "handlers constant true, no suite and no section" "m13-http-verbs.sh"
+tree true; run; expect fail "handlers constant true, no suite and no section" "m14-http-verbs.sh"
 tree true; run; expect fail "handlers constant true, no section" "authoring-verbs.md"
-tree true; mkdir -p "$D/cli/scripts/mcp"; : > "$D/cli/scripts/mcp/m13-http-verbs.sh"; run; expect fail "handlers constant true, a suite but no section" "authoring-verbs.md"
+tree true; mkdir -p "$D/cli/scripts/mcp"; : > "$D/cli/scripts/mcp/m14-http-verbs.sh"; run; expect fail "handlers constant true, a suite but no section" "authoring-verbs.md"
 tree true; ready handlers; run; expect pass "handlers constant true, with its suite and its section"
 tree true; ready handlers; printf '# Authoring\n\n## Request headers\n' > "$D/docs/authoring-verbs.md"; run; expect fail "an authoring guide without an HTTP section" "authoring-verbs.md"
 tree false; printf 'pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;\npub(crate) const WEBHOOK_VERIFICATION_READY: bool = true;\n' > "$D/host/src/http_verb/mod.rs"
