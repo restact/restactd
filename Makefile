@@ -461,6 +461,14 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one
 	./scripts/quota-deploy-test.sh
 
+.PHONY: component-limits-test
+component-limits-test: ## Deploy refuses a component over the function cap before compiling, and GC types (externref), both backends
+	./scripts/component-limits-test.sh
+
+.PHONY: compile-ceiling-test
+compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and CPU limit: scheduler, charge, deadline, abandoned requests, boot probe, both backends
+	./scripts/compile-ceiling-test.sh
+
 .PHONY: isolation-test
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh

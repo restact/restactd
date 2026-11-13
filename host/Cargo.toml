@@ -109,6 +109,8 @@ wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow",
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.1"
+# Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
+wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
 # Upload content addressing.
@@ -150,6 +152,10 @@ rmcp = { version = "3.7", default-features = false, features = [
 # `flock` for cross-process write locks (ADR-0072) through a safe wrapper; unix only, else the coordinator fails closed.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+# The type-walk tests time the walking thread's CPU, which load does not inflate.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.

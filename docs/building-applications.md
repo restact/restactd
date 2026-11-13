@@ -106,6 +106,12 @@ custom-route territory for your own `register_route` calls.
 the same registrations the parent did). Reading env vars to decide what to register is fine (the
 worker inherits them); registering based on a random seed or wall-clock is not.
 
+Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
+`RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that
+cannot do that (a test harness, for example) names one that can with `HostBuilder::compile_child_exe(path)`, such as the
+stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
+answer refuses boot.
+
 ### Native verbs
 
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
