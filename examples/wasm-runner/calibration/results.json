@@ -9929,6 +9929,7 @@
    "a_bytes": 1769472,
    "b_bound_bytes_per_byte": 35.950768546908385,
    "b_bound_at": "js_runner",
+   "b_bound_code_heavy": 23.176468779310238,
    "bound_over": [
     "code-heavy 64 KiB",
     "code-heavy 256 KiB",
@@ -9951,6 +9952,7 @@
    "c_ms": 1.537121,
    "d_bound_ms_per_byte": 0.0022769614893090404,
    "d_bound_at": "js_runner",
+   "d_bound_code_heavy": 0.0018297239782495641,
    "d_ms_per_function": {
     "empty_funcs": 0.10265247017522804,
     "empty_funcs_escaped": 0.20482070121820903
@@ -10440,7 +10442,7 @@
     ]
    },
    {
-    "name": "Node, 512 MiB",
+    "name": "Node 512 MiB",
     "mib": 512,
     "pairs": [
      {
@@ -10471,7 +10473,7 @@
     ]
    },
    {
-    "name": "Node, 1024 MiB (RESTACT_COMPILE_MAX_MEMORY_MB default)",
+    "name": "Node 1024 MiB, the default compile memory ceiling",
     "mib": 1024,
     "pairs": [
      {
@@ -10502,7 +10504,7 @@
     ]
    },
    {
-    "name": "Node, 2048 MiB",
+    "name": "Node 2048 MiB",
     "mib": 2048,
     "pairs": [
      {
@@ -10566,7 +10568,7 @@
     ]
    },
    {
-    "name": "Node, 512 MiB",
+    "name": "Node 512 MiB",
     "mib": 512,
     "pairs": [
      {
@@ -10597,7 +10599,7 @@
     ]
    },
    {
-    "name": "Node, 1024 MiB (RESTACT_COMPILE_MAX_MEMORY_MB default)",
+    "name": "Node 1024 MiB, the default compile memory ceiling",
     "mib": 1024,
     "pairs": [
      {
@@ -10628,7 +10630,7 @@
     ]
    },
    {
-    "name": "Node, 2048 MiB",
+    "name": "Node 2048 MiB",
     "mib": 2048,
     "pairs": [
      {
@@ -13387,6 +13389,209 @@
     }
    ]
   }
+ },
+ "facts": {
+  "node_vs_native_peak_mib": {
+   "highest": {
+    "name": "code-heavy 4 MiB",
+    "mib": 6.8,
+    "node_mib": 75.5,
+    "native_mib": 68.7
+   },
+   "lowest": {
+    "name": "py_runner",
+    "mib": -0.8
+   },
+   "compared": 15
+  },
+  "peak_disagreements_between_runs": 1,
+  "unresolved_timings": [
+   {
+    "point": "empty_funcs_escaped x16384",
+    "path": "node-validate/14/cold_ms",
+    "run1": 14967.584249000007,
+    "run2": 13489.524337999988,
+    "run3": 10965.971022999998
+   }
+  ],
+  "native_child_rss_vs_peak": {
+   "max_pct": 1.97,
+   "points_with": 11,
+   "points_without": [
+    "nested_br_table 4 KiB",
+    "nested_br_table 8 KiB",
+    "nested_br_table 16 KiB",
+    "nested_br_table_one depth 2000"
+   ]
+  },
+  "nesting_bytes_per_depth_squared": 6.03,
+  "largest_need": {
+   "name": "table_filled 2 MiB",
+   "peak_mib": 3256.8,
+   "outer_cap_hit": true
+  },
+  "above_1024": {
+   "total": 10,
+   "accepted": [
+    "nested_br_table 256 KiB",
+    "nested_br_table 512 KiB",
+    "nested_br_table 1 MiB",
+    "nested_br_table 2 MiB",
+    "nested_br_table_one depth 15000",
+    "nested_br_table_one depth 20000",
+    "nested_br_table_one depth 25000"
+   ],
+   "refused": [
+    "memories_one_module 512 KiB",
+    "table_filled 2 MiB",
+    "tables_hostile x100"
+   ]
+  }
+ },
+ "past_bound": {
+  "line_b": 35.950768546908385,
+  "shapes": [
+   {
+    "shape": "tables_hostile",
+    "bytes_per_byte": 782449.9,
+    "at": "tables_hostile x100",
+    "bytes": 2337,
+    "peak_mib": 1745.6
+   },
+   {
+    "shape": "nested_br_table_one",
+    "bytes_per_byte": 28135.6,
+    "at": "nested_br_table_one depth 25000",
+    "bytes": 133834,
+    "peak_mib": 3592.8
+   },
+   {
+    "shape": "nested_br_table",
+    "bytes_per_byte": 15736,
+    "at": "nested_br_table 64 KiB",
+    "bytes": 65511,
+    "peak_mib": 984.8
+   },
+   {
+    "shape": "data_segments",
+    "bytes_per_byte": 3904.2,
+    "at": "30k data segments x1",
+    "bytes": 180331,
+    "peak_mib": 673.1
+   },
+   {
+    "shape": "memories_one_module",
+    "bytes_per_byte": 2912.6,
+    "at": "memories_one_module 64 KiB",
+    "bytes": 64938,
+    "peak_mib": 182.1
+   },
+   {
+    "shape": "table_filled",
+    "bytes_per_byte": 1627.6,
+    "at": "table_filled 2 MiB",
+    "bytes": 2097160,
+    "peak_mib": 3256.8
+   },
+   {
+    "shape": "empty_funcs_escaped",
+    "bytes_per_byte": 1567.9,
+    "at": "empty_funcs_escaped x16384",
+    "bytes": 98519,
+    "peak_mib": 149
+   },
+   {
+    "shape": "escaped_funcs",
+    "bytes_per_byte": 1410.4,
+    "at": "escaped functions x1, largest accepted",
+    "bytes": 213101,
+    "peak_mib": 288.3
+   },
+   {
+    "shape": "empty_funcs",
+    "bytes_per_byte": 1159.1,
+    "at": "empty_funcs x16384",
+    "bytes": 65869,
+    "peak_mib": 74.5
+   },
+   {
+    "shape": "instance_tree",
+    "bytes_per_byte": 806.6,
+    "at": "instance_tree depth 10",
+    "bytes": 975,
+    "peak_mib": 2.4
+   },
+   {
+    "shape": "adapters_opaque_alias",
+    "bytes_per_byte": 717.5,
+    "at": "adapters_opaque_alias 64 KiB",
+    "bytes": 65127,
+    "peak_mib": 46.3
+   },
+   {
+    "shape": "live_values",
+    "bytes_per_byte": 480.2,
+    "at": "live_values 8 KiB",
+    "bytes": 8189,
+    "peak_mib": 5.4
+   },
+   {
+    "shape": "adapters_latin1_wide",
+    "bytes_per_byte": 314.1,
+    "at": "adapters_latin1_wide 64 KiB",
+    "bytes": 65304,
+    "peak_mib": 21.3
+   },
+   {
+    "shape": "memories_many_modules",
+    "bytes_per_byte": 149,
+    "at": "memories_many_modules 256 KiB",
+    "bytes": 260820,
+    "peak_mib": 38.8
+   },
+   {
+    "shape": "adapters_utf16_to_utf8",
+    "bytes_per_byte": 131.8,
+    "at": "adapters_utf16_to_utf8 64 KiB",
+    "bytes": 65133,
+    "peak_mib": 9.9
+   },
+   {
+    "shape": "many_locals",
+    "bytes_per_byte": 111,
+    "at": "many_locals 64 KiB",
+    "bytes": 65535,
+    "peak_mib": 8.6
+   },
+   {
+    "shape": "import_list",
+    "bytes_per_byte": 52.4,
+    "at": "import_list 64 KiB",
+    "bytes": 65090,
+    "peak_mib": 4.9
+   },
+   {
+    "shape": "nested_globals",
+    "bytes_per_byte": 51.5,
+    "at": "nested_globals 256 KiB",
+    "bytes": 262142,
+    "peak_mib": 14.6
+   },
+   {
+    "shape": "nested",
+    "bytes_per_byte": 49.6,
+    "at": "nested 6000 globals x11, one over",
+    "bytes": 30406,
+    "peak_mib": 3.1
+   },
+   {
+    "shape": "globals",
+    "bytes_per_byte": 42.6,
+    "at": "globals x0, largest accepted",
+    "bytes": 327945,
+    "peak_mib": 15
+   }
+  ]
  },
  "published": {
   "rule": "lower of two agreeing runs; a third run only where the first two disagree; workerd runs count only below a 1-minute load of 4",

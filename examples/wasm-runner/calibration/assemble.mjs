@@ -174,9 +174,11 @@ const perFn = (shape, k) => { const r = funcRows(shape); const l = r[r.length - 
 const ordinary = compiled.filter((p) => (p.shape === 'code_heavy' || p.shape === 'real') && p.accepted === true);
 const bound = (key, base) => ordinary.reduce((m, p) => { const v = (p[key] - base) / p.bytes; return v > m.v ? { v, at: p.name } : m; }, { v: 0 });
 const bPeak = bound('peak_bytes', a0), dTime = bound('time_ms', c0);
+const codeHeavyOnly = ordinary.filter((p) => p.shape === 'code_heavy');
+const bCode = codeHeavyOnly.reduce((m, p) => Math.max(m, (p.peak_bytes - a0) / p.bytes), 0), dCode = codeHeavyOnly.reduce((m, p) => Math.max(m, (p.time_ms - c0) / p.bytes), 0);
 const fits = {
-  peak_bytes: { a_bytes: a0, b_bound_bytes_per_byte: bPeak.v, b_bound_at: bPeak.at, bound_over: ordinary.map((p) => p.name), f_bytes_per_function: { empty_funcs: perFn('empty_funcs', 'peak_bytes'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'peak_bytes') }, note: 'b_bound is the largest (peak - a) / bytes over bound_over, so a + b x bytes is at or above each of those points; it does not bound the function-dense or nesting shapes, which f and the adversarial table cover. per_shape holds the steepest step between two sizes of each shape, for reading only' },
-  time_ms: { c_ms: c0, d_bound_ms_per_byte: dTime.v, d_bound_at: dTime.at, d_ms_per_function: { empty_funcs: perFn('empty_funcs', 'time_ms'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'time_ms') } },
+  peak_bytes: { a_bytes: a0, b_bound_bytes_per_byte: bPeak.v, b_bound_at: bPeak.at, b_bound_code_heavy: bCode, bound_over: ordinary.map((p) => p.name), f_bytes_per_function: { empty_funcs: perFn('empty_funcs', 'peak_bytes'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'peak_bytes') }, note: 'b_bound is the largest (peak - a) / bytes over bound_over, so a + b x bytes is at or above each of those points; it does not bound the function-dense or nesting shapes, which f and the adversarial table cover. per_shape holds the steepest step between two sizes of each shape, for reading only' },
+  time_ms: { c_ms: c0, d_bound_ms_per_byte: dTime.v, d_bound_at: dTime.at, d_bound_code_heavy: dCode, d_ms_per_function: { empty_funcs: perFn('empty_funcs', 'time_ms'), empty_funcs_escaped: perFn('empty_funcs_escaped', 'time_ms') } },
   per_shape: perShape,
 };
 
@@ -186,7 +188,7 @@ const SIZES = [4, 8, 16, 32, 64, 256, 512, 1024, 2048, 4096, 8192, 10240].map((k
 const FNS = [4096, 8192, 16384, 32752, 49992];
 const envelopeOf = (rows) => (size, fn) => Math.max(a0, ...rows.filter((p) => p.bytes <= size && p.functions <= fn).map((p) => p.peak_bytes));
 const envelopeCompiled = envelopeOf(compiled), envelopeAccepted = envelopeOf(compiled.filter((p) => p.accepted === true));
-const BUDGETS = [{ name: 'workerd 128 MB isolate (122.1 MiB) less the restact-js runner\'s 13 MiB baseline; the compiler\'s own code is not counted', mib: 128e6 / MIB - 13 }, { name: 'Node, 512 MiB', mib: 512 }, { name: 'Node, 1024 MiB (RESTACT_COMPILE_MAX_MEMORY_MB default)', mib: 1024 }, { name: 'Node, 2048 MiB', mib: 2048 }];
+const BUDGETS = [{ name: 'workerd 128 MB isolate (122.1 MiB) less the restact-js runner\'s 13 MiB baseline; the compiler\'s own code is not counted', mib: 128e6 / MIB - 13 }, { name: 'Node 512 MiB', mib: 512 }, { name: 'Node 1024 MiB, the default compile memory ceiling', mib: 1024 }, { name: 'Node 2048 MiB', mib: 2048 }];
 const pairsFor = (envelope) => BUDGETS.map((b) => ({ ...b, pairs: FNS.map((fn) => { const ok = SIZES.filter((s) => envelope(s, fn) <= b.mib * MIB); return { function_cap: fn, size_cap_bytes: ok.length ? ok[ok.length - 1] : null, worst_peak_mib_at_that_size: ok.length ? +(envelope(ok[ok.length - 1], fn) / MIB).toFixed(1) : null }; }) }));
 // Over every point the count accepts (null: a tiny hostile component already exceeds the budget, so no size cap bounds the peak),
 // and over the points VALIDATE finally accepts.
@@ -305,6 +307,43 @@ function published() {
 const publishedValues = published();
 const unresolvedPublished = Object.entries(publishedValues).flatMap(([k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.entries(v) : []).filter(([, x]) => x && x.agrees === false).map(([n]) => `${k}/${n}`));
 
+// Figures the page's prose states, computed here so the page renders them instead of carrying them by hand.
+function factsOf() {
+  const mibOf = (n) => +(n / MIB).toFixed(1);
+  const nodeRows = (A['node-validate']?.data ?? []).map((n) => ({ n, nat: merged.find((m) => m.name === n.name) })).filter((x) => x.nat);
+  const diffs = nodeRows.map((x) => ({ name: x.n.name, mib: (x.n.linear_bytes - x.nat.peak_bytes) / MIB }));
+  const hi = diffs.reduce((m, d) => (d.mib > m.mib ? d : m)), lo = diffs.reduce((m, d) => (d.mib < m.mib ? d : m));
+  const nodeAt = (name) => mibOf(nodeRows.find((x) => x.n.name === name).n.linear_bytes), natAt = (name) => mibOf(merged.find((m) => m.name === name).peak_bytes);
+  const nest = pts(A, 'adversarial_shapes').filter((p) => /^nested_br_table/.test(p.shape) && p.accepted === true);
+  const withNative = nest.filter((p) => p.native?.rss_growth_bytes);
+  const pct = withNative.map((p) => ({ name: p.name, pct: Math.abs(p.native.rss_growth_bytes / p.peak_bytes - 1) * 100 }));
+  // A point that hit the outer cap needed more than its recorded peak, so it is the largest need.
+  const largest = compiled.find((p) => p.outer_cap_hit) ?? compiled.reduce((m, p) => (p.peak_bytes > m.peak_bytes ? p : m));
+  const peakDisagree = Object.values(agreement).reduce((t, a) => t + (a.peaks_off_by_a_page ?? 0), 0);
+  const coefficient = (() => { const p = nest.find((x) => x.name === 'nested_br_table_one depth 25000'); return p ? p.peak_bytes / (p.param ** 2) : null; })();
+  return {
+    node_vs_native_peak_mib: { highest: { ...hi, mib: +hi.mib.toFixed(1), node_mib: nodeAt(hi.name), native_mib: natAt(hi.name) }, lowest: { ...lo, mib: +lo.mib.toFixed(1) }, compared: diffs.length },
+    peak_disagreements_between_runs: peakDisagree,
+    unresolved_timings: reruns.filter((r) => r.agrees === false).map((r) => ({ point: r.point, path: r.path, run1: r.run1, run2: r.run2, run3: r.run3 })),
+    native_child_rss_vs_peak: { max_pct: +Math.max(...pct.map((x) => x.pct)).toFixed(2), points_with: pct.length, points_without: nest.filter((p) => !p.native?.rss_growth_bytes).map((p) => p.name) },
+    nesting_bytes_per_depth_squared: coefficient && +coefficient.toFixed(2),
+    largest_need: { name: largest.name, peak_mib: mibOf(largest.peak_bytes), outer_cap_hit: !!largest.outer_cap_hit },
+    above_1024: { total: above.length, accepted: above.filter((p) => p.final.startsWith('accepted')).map((p) => p.name), refused: above.filter((p) => !p.final.startsWith('accepted')).map((p) => p.name) },
+  };
+}
+const facts = factsOf();
+// Every shape family that goes past the line a + b x bytes (b over the code-heavy points and the two runners): its worst
+// (peak - a) / bytes over all count-accepted points.
+const pastBound = (() => {
+  const by = {};
+  for (const p of compiled) {
+    if (p.shape === 'code_heavy' || p.shape === 'real' || !p.bytes) continue;
+    const v = (p.peak_bytes - a0) / p.bytes;
+    if (!by[p.shape] || v > by[p.shape].bytes_per_byte) by[p.shape] = { shape: p.shape, bytes_per_byte: +v.toFixed(1), at: p.name, bytes: p.bytes, peak_mib: +(p.peak_bytes / MIB).toFixed(1) };
+  }
+  return Object.values(by).filter((x) => x.bytes_per_byte > bPeak.v).sort((x, y) => y.bytes_per_byte - x.bytes_per_byte);
+})();
+
 const results = {
   generated: new Date().toISOString().slice(0, 10),
   runs: { first: r1, second: r2 },
@@ -333,6 +372,8 @@ const results = {
   anchors_reference: reference,
   anchors: Object.keys(anchors).length ? { ...anchors, ...anchorsAgreement(anchors) } : undefined,
   workerd: workerdSection(),
+  facts,
+  past_bound: { line_b: bPeak.v, shapes: pastBound },
   published: publishedValues,
   published_unresolved: unresolvedPublished,
 };
