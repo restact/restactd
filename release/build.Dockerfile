@@ -60,6 +60,8 @@ RUN rustup target add wasm32-wasip2
 WORKDIR /src
 COPY wit ./wit
 COPY examples/wasm-runner ./examples/wasm-runner
+# The runner includes restactd's count source by `#[path]`, so the stage needs that one file at its tree path.
+COPY host/src/wasm_exec/component_count.rs ./host/src/wasm_exec/component_count.rs
 COPY scripts/release/wasm-runner-inner.sh /usr/local/bin/wasm-runner-inner.sh
 RUN wasm-runner-inner.sh /out/wasm-runner
 

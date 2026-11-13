@@ -180,7 +180,9 @@ fn the_vectors_refusal_text_is_the_one_every_management_site_sends() {
     );
     let source = include_str!("../management.rs");
     let sites = source.matches("forbidden_interface_detail(").count();
-    assert!(sites >= 3, "found {sites} management.rs calls to forbidden_interface_detail, there were three");
+    let refusals = source.matches("DeployError::DisallowedImport(").count();
+    assert_eq!(sites, 3, "management.rs has {sites} calls to forbidden_interface_detail, the vector was written against three: check the new site words its refusal through it and that the runner's text still matches, then update this count");
+    assert_eq!(refusals, sites, "management.rs maps {refusals} DisallowedImport errors but only {sites} go through forbidden_interface_detail: a site words its refusal by hand");
     assert!(!source.contains(head), "a management.rs site words the refusal by hand instead of through forbidden_interface_detail");
 }
 
@@ -193,5 +195,23 @@ fn marked_entries_are_refused_by_restactd_as_invalid_names() {
     for e in marked {
         assert!(!e.runner_accepts, "{}: the runner must refuse it", e.import);
         assert!(!restactd_accepts(&e.import), "{}: restactd accepted it", e.import);
+    }
+}
+
+/// The vector's `restactd_deploy` marker names exactly the imports restactd's deploy refuses on its own
+/// (the HTTP interfaces, which the host grants to no verb), so the harness's direct mode may expect a
+/// refusal there and nowhere else.
+#[test]
+fn the_deploy_marker_names_exactly_the_imports_restactd_deploys_refuse() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/wasm-runner/tests/import-policy.json");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for e in doc["entries"].as_array().unwrap() {
+        let name = e["import"].as_str().unwrap();
+        let marker = e.get("restactd_deploy");
+        assert!(
+            marker.is_none() || marker.and_then(Value::as_str) == Some("disallowed-import"),
+            "{name}: restactd_deploy must be absent or the string \"disallowed-import\""
+        );
+        assert_eq!(marker.is_some(), crate::wasm_exec::is_http_import(name), "{name}: the marker and restactd's deploy rule disagree");
     }
 }

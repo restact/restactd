@@ -36,6 +36,38 @@ WS="$(stage wasm-runner)"
 if printf '%s' "$WS" | grep -q 'wasm32-wasip2' && printf '%s' "$WS" | grep -q 'rustup target add'; then ok "wasm-runner stage adds the wasm32-wasip2 target"; else bad "wasm-runner stage adds the wasm32-wasip2 target"; fi
 printf '%s' "$WS" | grep -q 'COPY wit' && ok "wasm-runner stage copies wit/" || bad "wasm-runner stage copies wit/"
 printf '%s' "$WS" | grep -q 'examples/wasm-runner' && ok "wasm-runner stage copies examples/wasm-runner" || bad "wasm-runner stage copies examples/wasm-runner"
+# Every `#[path]` target under the crate's src, resolved from the declaring file, must be copied by the stage to the
+# same path under its WORKDIR (/src), on its own or inside a copied directory, or the build fails only at release time.
+path_targets_copied() {  # ROOT STAGE_TEXT
+  python3 -I - "$1" "$2" <<'PY'
+import os, re, sys
+root, stage = sys.argv[1], sys.argv[2]
+def dest(d):
+    d = d.rstrip("/")
+    return d[len("/src/"):] if d.startswith("/src/") else d[2:] if d.startswith("./") else d
+copies = [l.split() for l in stage.splitlines() if l.startswith("COPY ")]
+copied = [c[1].rstrip("/") for c in copies if len(c) == 3 and not c[1].startswith("--") and dest(c[2]) == c[1].rstrip("/")]
+srcdir = os.path.join(root, "examples/wasm-runner/src")
+found = 0
+for d, _, files in os.walk(srcdir):
+    for f in files:
+        if not f.endswith(".rs"):
+            continue
+        here = os.path.join(d, f)
+        for m in re.finditer(r'#\[path\s*=\s*"([^"]+)"\]', open(here).read()):
+            found += 1
+            rel = os.path.relpath(os.path.normpath(os.path.join(d, m.group(1))), root)
+            if not any(rel == c or rel.startswith(c + "/") for c in copied):
+                print("not copied by the stage: " + rel)
+                sys.exit(1)
+sys.exit(0 if found else 1)
+PY
+}
+chk "wasm-runner stage copies every #[path] target of the runner's sources" path_targets_copied "$R" "$WS"
+stub="$(printf '%s\n' "$WS" | grep -v 'component_count')"
+if path_targets_copied "$R" "$stub" >/dev/null 2>&1; then bad "self-test: a #[path] target the stage does not copy is refused"; else ok "self-test: a #[path] target the stage does not copy is refused"; fi
+moved="$(printf '%s\n' "$WS" | sed 's#\./host/src/wasm_exec/component_count\.rs$#./component_count.rs#')"
+if [ "$moved" != "$WS" ] && ! path_targets_copied "$R" "$moved" >/dev/null 2>&1; then ok "self-test: a #[path] target copied to the wrong path is refused"; else bad "self-test: a #[path] target copied to the wrong path is refused"; fi
 printf '%s' "$WS" | grep -q 'wasm-runner-inner.sh' && ok "wasm-runner stage runs wasm-runner-inner.sh" || bad "wasm-runner stage runs wasm-runner-inner.sh"
 printf '%s' "$WS" | grep -q '/out/wasm-runner' && ok "wasm-runner stage writes /out/wasm-runner" || bad "wasm-runner stage writes /out/wasm-runner"
 RX="$(stage runners-export)"

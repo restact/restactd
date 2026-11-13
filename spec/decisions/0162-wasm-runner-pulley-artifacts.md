@@ -74,7 +74,7 @@ workerd's, can stop a runaway instance.
 
 **D3 — Validation order and parity with restactd.**
 
-- The order is: the size cap (10 MiB); a top-level parse; restactd's import allowlist
+- The order is: the size cap (10 MiB); the compiled-unit count and instance cap; a top-level parse; restactd's import allowlist
   (`ALLOWED_IMPORT_PREFIXES`, `HOST_INTERFACES`), applied before any compile; a compile; a typed world
   check against the superset world; serialize; hash.
 - The refusals are restactd's: `invalid-component` and `disallowed-import`.

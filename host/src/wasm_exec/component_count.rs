@@ -408,7 +408,8 @@ pub(crate) fn count_compiled_units(bytes: &[u8]) -> std::result::Result<CompileU
                         ComponentAlias::Outer { kind: ComponentOuterAliasKind::Component, count, index } => {
                             let found = stack
                                 .len()
-                                .checked_sub(1 + count as usize)
+                                .checked_sub(count as usize)
+                                .and_then(|d| d.checked_sub(1))
                                 .and_then(|d| stack.get(d))
                                 .and_then(|f| f.as_ref())
                                 .and_then(|f| f.comps.get(index as usize).copied());
@@ -419,7 +420,8 @@ pub(crate) fn count_compiled_units(bytes: &[u8]) -> std::result::Result<CompileU
                         ComponentAlias::Outer { kind: ComponentOuterAliasKind::Type, count, index } => {
                             let found = stack
                                 .len()
-                                .checked_sub(1 + count as usize)
+                                .checked_sub(count as usize)
+                                .and_then(|d| d.checked_sub(1))
                                 .and_then(|d| stack.get(d))
                                 .and_then(|f| f.as_ref())
                                 .and_then(|f| f.types.get(index as usize).copied());

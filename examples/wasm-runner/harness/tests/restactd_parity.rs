@@ -513,6 +513,18 @@ mod compile_count {
         both_refuse_with("2049 instances", &fixtures::wat(&w), "component instantiates 2049 nested component instances; the limit is 2048");
     }
 
+    // The verb's root plus the depth-10 chain below it flatten to exactly 2048 instances, the cap itself.
+    #[test]
+    fn exactly_the_instance_cap_is_accepted_by_both() {
+        let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
+        let mut w = format!("(component (component $m0 {leaf})");
+        for k in 1..=10 {
+            w += &format!(" (component $m{k} (instance (instantiate $m{p})) (instance (instantiate $m{p})))", p = k - 1);
+        }
+        w += &format!(" (instance (instantiate $m10)) {INVOKE_FIELDS})");
+        both_accept("2048 instances", &fixtures::wat(&w));
+    }
+
     #[test]
     fn a_component_typed_import_is_refused_like_restactd() {
         let wasm = fixtures::wat("(component (import \"c\" (component $c)) (instance (instantiate $c)))");
