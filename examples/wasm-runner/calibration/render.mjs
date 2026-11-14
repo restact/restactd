@@ -5,7 +5,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { aboveText, coefficientText, largestText } from './trapped.mjs';
+import { aboveText, agreementText, coefficientText, crashText, largestText, nativeText } from './trapped.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -44,7 +44,7 @@ const regions = {
   },
   budgetfacts() {
     const caps = R.budget_pairs.count_accepted_points;
-    const l = caps.map((b) => { const last = b.pairs[b.pairs.length - 1]; return `${mibN(b.mib)}: ${last.size_cap_bytes ? `${kib(last.size_cap_bytes)}, worst peak ${mibN(last.worst_peak_mib_at_that_size)}` : 'no size cap fits'}`; });
+    const l = caps.map((b) => { const last = b.pairs[b.pairs.length - 1]; return `${mibN(b.mib)}: ${last.size_cap_bytes ? `${kib(last.size_cap_bytes)}, worst peak ${last.worst_is_lower_bound ? 'at least ' : ''}${mibN(last.worst_peak_mib_at_that_size)}` : 'no size cap fits'}`; });
     return `Over every shape the compiled-unit count accepts, including those VALIDATE refuses after compiling, the largest size cap by budget is (\`budget_pairs.count_accepted_points\`): ${l.join('; ')}. A host that can neither preempt nor cap memory is therefore not protected by a size cap alone.`;
   },
   builds() {
@@ -87,24 +87,27 @@ const regions = {
       `d = ${tm.d_bound_ms_per_byte.toFixed(4)} ms per byte       (fits.time_ms.d_bound_ms_per_byte; ${tm.d_bound_code_heavy.toFixed(4)} over the code-heavy points alone), ${tm.d_ms_per_function.empty_funcs.toFixed(2)} ms per plain function, ${tm.d_ms_per_function.empty_funcs_escaped.toFixed(2)} ms per escaped function`, '```'].join('\n');
   },
   pastbound() {
-    const rows = R.past_bound.shapes.map((x) => [`\`${x.shape}\``, n0(x.bytes_per_byte), `${x.at}, ${n0(x.bytes)} bytes, ${mibN(x.peak_mib)}`]);
+    const lb = (x) => (x.at_least ? 'at least ' : '');
+    const rows = R.past_bound.shapes.map((x) => [`\`${x.shape}\``, lb(x) + n0(x.bytes_per_byte), `${x.at}, ${n0(x.bytes)} bytes, ${lb(x)}${mibN(x.peak_mib)}`]);
     return `Every other measured shape the compiler accepts goes past the line. The worst rate of each family, as (peak minus \`a\`) divided by bytes (\`past_bound\`):\n\n${table(['Shape', 'Bytes per byte', 'At'], ['l', 'r', 'l'], rows)}`;
   },
   nesting() {
     const t = P.adversarial_time_ms, items = byName(R.items.adversarial_shapes.first);
-    const rows = Object.keys(items).filter((nm) => /^nested_br_table_one depth/.test(nm)).map((nm) => { const p = items[nm]; return [n0(p.param), n0(p.bytes), mib(p.peak_bytes), val(t[nm])]; });
+    const peak = (p) => (p.refused_at_maximum ? `refused at the maximum, above 1,024 MiB${nativeText(p) ? ` (restactd's compile child: ${nativeText(p)})` : ''}` : mib(p.peak_bytes));
+    const rows = Object.keys(items).filter((nm) => /^nested_br_table_one depth/.test(nm)).map((nm) => { const p = items[nm]; return [n0(p.param), n0(p.bytes), peak(p), val(t[nm])]; });
     return table(['Depth', 'Bytes', 'Peak', 'Native time'], ['r', 'r', 'r', 'r'], rows);
   },
   nestingfacts() {
     const f = R.facts, items = byName(R.items.adversarial_shapes.first);
-    const grid = Object.values(items).filter((p) => p.shape === 'nested_br_table' && p.accepted);
+    const grid = Object.values(items).filter((p) => p.shape === 'nested_br_table' && (p.accepted || p.refused_at_maximum));
     const ref = (n) => `\`${n}\``;
     const l = [
-      coefficientText(f.nesting_bytes_per_depth_squared),
-      `- \`nested_br_table\` (a few functions): ${grid.map((p) => `${p.name.replace('nested_br_table ', '')} ${mibN(p.peak_bytes / MIB)}`).join(', ')}.`,
-      `- A native compile child on the same Wasmtime with restactd's engine configuration (not the compile-child binary) stays within ${f.native_child_rss_vs_peak.max_pct}% of those peaks at the ${f.native_child_rss_vs_peak.points_with} nesting points that have a native figure; ${f.native_child_rss_vs_peak.points_without.map(ref).join(', ')} have none.`,
+      coefficientText(f.nesting_bytes_per_depth_squared, f.nesting_coefficient_from_native_child, f.nesting_coefficient_missing),
+      `- \`nested_br_table\` (a few functions): ${grid.map((p) => `${p.name.replace('nested_br_table ', '')} ${p.refused_at_maximum ? 'refused at the maximum' : mibN(p.peak_bytes / MIB)}`).join(', ')}.`,
+      `- ${agreementText(f.native_child_rss_vs_peak)}`,
       `- ${aboveText(f.above_1024)}`,
       `- ${largestText(f.largest_need)}`,
+      ...(f.crashes?.length ? [`- ${crashText(f.crashes)}`] : []),
     ];
     return l.join('\n');
   },
