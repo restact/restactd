@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
+import { isTrap, trappedRecord } from '../trapped.mjs';
 import { here, load, frame, runScript, parseEnvelope, MODE_RUN, MODE_VALIDATE, MIB } from './lib.mjs';
 
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
@@ -36,7 +37,7 @@ function call(comp, f) {
   const t = performance.now();
   const x = comp.fresh();
   let out;
-  try { out = { ok: x.invoke(f) }; } catch (e) { out = { err: e.payload ? `${e.payload.code}: ${String(e.payload.message).slice(0, 80)}` : String(e).slice(0, 120) }; }
+  try { out = { ok: x.invoke(f) }; } catch (e) { out = { trapped: isTrap(e), err: e.payload ? `${e.payload.code}: ${String(e.payload.message).slice(0, 80)}` : String(e).slice(0, 120) }; }
   const wall = performance.now() - t;
   const m1 = process.memoryUsage();
   return { out, wall, linear: x.linearBytes(), mem: { heapUsed: m1.heapUsed - m0.heapUsed, external: m1.external - m0.external, arrayBuffers: m1.arrayBuffers - m0.arrayBuffers, rss: m1.rss - m0.rss } };
@@ -66,7 +67,7 @@ const items = {
       if (r.first.out.ok) {
         const e = parseEnvelope(r.first.out.ok);
         Object.assign(row, { accepted: true, artifact_bytes: e.artifact.length, sha256: Buffer.from(e.sha256).toString('hex') });
-      } else Object.assign(row, { accepted: false, error: r.first.out.err });
+      } else Object.assign(row, { accepted: false, error: r.first.out.err }, r.first.out.trapped && trappedRecord(undefined)); // no stderr is captured here, so no host answer
       console.error(`  validate ${m.name}: ${JSON.stringify(row).slice(0, 300)}`);
       return row;
     });

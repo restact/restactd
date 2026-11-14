@@ -1,7 +1,7 @@
 // node --test trapped.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MIB, needOf, aboveLimit, largestNeed, nestingCoefficient, aboveText, largestText, coefficientText, classifyStderr } from './trapped.mjs';
+import { MIB, needOf, aboveLimit, largestNeed, nestingCoefficient, aboveText, largestText, coefficientText, classifyStderr, isTrap, trappedRecord } from './trapped.mjs';
 
 const LIM = 1024 * MIB;
 const acc = (name, peak_mib, extra = {}) => ({ name, shape: 'nested_br_table_one', accepted: true, peak_bytes: peak_mib * MIB, ...extra });
@@ -51,6 +51,17 @@ test('the largest need never silently picks a trapped point', () => {
 test('the largest need of an outer-cap point keeps its old sentence', () => {
   const l = largestNeed([acc('a', 900), acc('cap', 3000, { outer_cap_hit: true })]);
   assert.match(largestText(l), /4 GiB limit of a wasm32 memory/);
+});
+
+test('a trap is told from an error the component returned', () => {
+  assert.equal(isTrap(new WebAssembly.RuntimeError('unreachable')), true);
+  assert.equal(isTrap(Object.assign(new Error('x'), { payload: { code: 'invalid-component' } })), false);
+  assert.equal(isTrap(new RangeError('Maximum call stack size exceeded')), false);
+});
+
+test('a trapped record without stderr carries the label and no host answer', () => {
+  assert.deepEqual(trappedRecord(undefined), { accepted: false, refused_at_maximum: true });
+  assert.equal(trappedRecord('capacity overflow').refusal.code, 'invalid-component');
 });
 
 test('stderr is classified as the host classifies it', () => {

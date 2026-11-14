@@ -51,5 +51,8 @@ export function classifyStderr(stderr) {
   return MARKERS.some((m) => seen.includes(m)) ? { code: 'invalid-component', message: MEMORY_TEXT } : { code: 'internal', message: CRASH_TEXT };
 }
 
+/** True for a trap (an `unreachable` from the compiler's allocation-failure path), false for an error the component returned. */
+export const isTrap = (e) => e instanceof WebAssembly.RuntimeError && !e.payload;
+
 /** The record fields for a VALIDATE that trapped: the label, and the host's answer when stderr was captured. */
 export const trappedRecord = (stderr) => ({ accepted: false, refused_at_maximum: true, ...(stderr == null ? {} : { refusal: classifyStderr(stderr) }) });
