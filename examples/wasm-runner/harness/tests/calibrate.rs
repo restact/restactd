@@ -234,14 +234,62 @@ fn validate_point(engine: &Engine, compiler: &Component, name: &str, shape: &str
             v["artifact_bytes"] = json!(e.artifact.len());
             v["sha256"] = json!(hex(&e.sha256));
         }
-        Err((code, message)) => {
-            v["accepted"] = json!(false);
-            v["compiled"] = json!(!refused_by_count(&message));
-            v["refusal"] = json!({ "code": code, "message": message.chars().take(160).collect::<String>() });
-        }
+        Err((code, message)) => record_refusal(&mut v, &code, &message, m.denied, &m.stderr),
     }
     eprintln!("  {name} @ {}: {}", wasm.len(), v);
     v
+}
+
+/// Writes a VALIDATE that returned no envelope into `v`. A trap short of the harness's own cap is the compiler's declared
+/// maximum, so it is labelled so and carries the answer a host gives (ADR-0162 H14) read from the compiler's stderr, never the raw trap text.
+fn record_refusal(v: &mut Value, code: &str, message: &str, denied: bool, stderr: &[u8]) {
+    v["accepted"] = json!(false);
+    v["compiled"] = json!(!refused_by_count(message));
+    if code == "trap" && !denied {
+        let h14 = validate_trap::classify(stderr, false);
+        v["refused_at_maximum"] = json!(true);
+        v["refusal"] = json!({ "code": h14.code, "message": h14.message });
+    } else {
+        v["refusal"] = json!({ "code": code, "message": message.chars().take(160).collect::<String>() });
+    }
+}
+
+#[cfg(test)]
+mod record_refusal_tests {
+    use super::*;
+
+    fn record(code: &str, message: &str, denied: bool, stderr: &[u8]) -> Value {
+        let mut v = json!({});
+        record_refusal(&mut v, code, message, denied, stderr);
+        v
+    }
+
+    #[test]
+    fn a_trap_with_the_allocation_line_is_the_memory_refusal_at_the_maximum() {
+        let v = record("trap", "error while executing at wasm backtrace: unreachable", false, b"memory allocation of 134217728 bytes failed\n");
+        assert_eq!(v["accepted"], json!(false));
+        assert_eq!(v["compiled"], json!(true));
+        assert_eq!(v["refused_at_maximum"], json!(true));
+        assert_eq!(v["refusal"], json!({ "code": "invalid-component", "message": validate_trap::MEMORY_TEXT }));
+    }
+
+    #[test]
+    fn the_label_does_not_depend_on_the_trap_text() {
+        let a = record("trap", "unreachable", false, b"");
+        let b = record("trap", "wasm trap: something else entirely", false, b"");
+        assert_eq!(a, b);
+        assert_eq!(a["refusal"], json!({ "code": "internal", "message": validate_trap::CRASH_TEXT }));
+    }
+
+    #[test]
+    fn a_trap_at_the_harness_cap_and_a_compiler_refusal_keep_their_own_record() {
+        let capped = record("trap", "unreachable", true, b"out of memory");
+        assert!(capped.get("refused_at_maximum").is_none());
+        assert_eq!(capped["refusal"]["code"], json!("trap"));
+        let refused = record("invalid-component", "instance state over 1 MiB", false, b"out of memory");
+        assert!(refused.get("refused_at_maximum").is_none());
+        assert_eq!(refused["refusal"], json!({ "code": "invalid-component", "message": "instance state over 1 MiB" }));
+    }
 }
 
 fn hex(b: &[u8]) -> String {
