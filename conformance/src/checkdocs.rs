@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 
-/// A document of the specification. No check yet is defined by Connectors or Presentation.
+/// A document of the specification. No check yet is defined by Connectors or Presentation. `HttpVerbs` is the HTTP Verbs extension
+/// (`draft-byrd-restact-http-verbs-00`).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Doc {
@@ -16,6 +17,7 @@ pub enum Doc {
     Delegation,
     Connectors,
     Presentation,
+    HttpVerbs,
     /// Behavior of the reference host that no draft defines yet; the section is the feature token.
     Restactd,
 }
@@ -29,6 +31,7 @@ impl Doc {
             Doc::Delegation => "delegation",
             Doc::Connectors => "connectors",
             Doc::Presentation => "presentation",
+            Doc::HttpVerbs => "http-verbs",
             Doc::Restactd => "restactd",
         }
     }
@@ -326,7 +329,32 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/HOOK-NO-FAIL-TRIGGER" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-ONCREATE" Events "Events, Triggers, and Scheduling";
     "OPT/HOOK-READ-GATE" Events "Events, Triggers, and Scheduling";
+    "OPT/HTTPV-ABSENT" HttpVerbs "Feature tokens and absent servers";
+    "OPT/HTTPV-ASYNC" HttpVerbs "Other entries";
+    "OPT/HTTPV-CACHING" HttpVerbs "Caching and validators";
+    "OPT/HTTPV-COMMIT" HttpVerbs "The commit predicate";
+    "OPT/HTTPV-COMPOSE" HttpVerbs "Other entries";
+    "OPT/HTTPV-CONTENT-TYPE" HttpVerbs "Content type and body";
+    "OPT/HTTPV-DEPLOY-PARAMS" HttpVerbs "Deployment parameters";
+    "OPT/HTTPV-DISCOVERY-SERVICE" HttpVerbs "Discovery";
+    "OPT/HTTPV-DISCOVERY-VERB" HttpVerbs "Discovery";
+    "OPT/HTTPV-GUEST-DECL" HttpVerbs "The guest contract";
+    "OPT/HTTPV-HEADERS" HttpVerbs "Response header fields";
+    "OPT/HTTPV-IDEMPOTENCY" HttpVerbs "Other entries";
+    "OPT/HTTPV-LOCATION" HttpVerbs "The Location field";
+    "OPT/HTTPV-LOCATION-GRANT" HttpVerbs "The Location field";
+    "OPT/HTTPV-MCP-BINARY" HttpVerbs "Other entries";
+    "OPT/HTTPV-MCP-RESPONSE" HttpVerbs "Other entries";
+    "OPT/HTTPV-REQUEST-ACCESS" HttpVerbs "Request access";
+    "OPT/HTTPV-REQUEST-FRAMES" HttpVerbs "Request access";
+    "OPT/HTTPV-SETTER-STICKY" HttpVerbs "The guest contract";
+    "OPT/HTTPV-STATUS-BASELINE" HttpVerbs "Status";
+    "OPT/HTTPV-STATUS-REFUSED" HttpVerbs "Status";
     "OPT/JS-COMPOSE-DENY" Core "Composition";
+    "OPT/WEBHOOK-GITHUB" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-SLACK" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STANDARD" HttpVerbs "Scheme rules";
+    "OPT/WEBHOOK-STRIPE" HttpVerbs "Scheme rules";
     "OPT/JS-OBJECT-DENY" Core "Capability Model";
     "OPT/LIM-03" Core "Resource Limits";
     "OPT/OBJBIND-01" Objects "Object Binding";

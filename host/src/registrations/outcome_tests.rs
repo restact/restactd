@@ -776,7 +776,7 @@ fn the_in_process_root_quota_gate_marks_its_refusal_pre_run() {
 #[test]
 fn the_classifier_skips_only_pre_run_quota_and_delegation_bound() {
     use crate::wasm_exec::InvokeError as E;
-    let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false };
+    let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false, webhook_account: false };
     let gate = crate::quota::QuotaHit { pre_run: true, ..hit() };
     assert_eq!(super::outcome_of_error(E::Quota(gate)), ("skipped", "quota"));
     assert_eq!(super::outcome_of_error(E::Quota(hit())), ("error", "quota"), "a quota met while running counts");

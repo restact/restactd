@@ -545,3 +545,24 @@ fn verify_returns_the_computed_mac_not_a_candidate() {
     let tag = verify(&k, &[&p.prefix, b"Hello, World!"], &p.candidates).unwrap();
     assert_eq!(hex(&tag), GH_SIG["sha256=".len()..]);
 }
+
+/// The name a variant answers to, by an exhaustive match so a new variant fails to compile until it is listed here.
+fn name_of(s: Scheme) -> &'static str {
+    match s {
+        Scheme::Github => "github",
+        Scheme::Stripe => "stripe",
+        Scheme::Slack => "slack",
+        Scheme::StandardWebhooks => "standard-webhooks",
+    }
+}
+
+#[test]
+fn names_and_from_name_list_the_same_schemes() {
+    for n in Scheme::NAMES {
+        let s = Scheme::from_name(n).unwrap_or_else(|| panic!("{n} is advertised but does not parse"));
+        assert_eq!(name_of(s), n, "{n} parses to a variant that answers to another name");
+    }
+    for s in [Scheme::Github, Scheme::Stripe, Scheme::Slack, Scheme::StandardWebhooks] {
+        assert!(Scheme::NAMES.contains(&name_of(s)), "{s:?} parses but discovery does not list it");
+    }
+}

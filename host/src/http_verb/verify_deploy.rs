@@ -33,7 +33,7 @@ fn refuse(code: &'static str, detail: String) -> Result<Vec<String>, Refusal> {
 /// The entries a reference's `verifiers` member lists, parsed as `connectors` is: a string
 /// holding a JSON array. `Err` says why the member is malformed, so a malformed member lists
 /// nothing.
-fn listed(record: &crate::store::Attrs) -> Result<Vec<(String, String)>, &'static str> {
+pub(crate) fn listed(record: &crate::store::Attrs) -> Result<Vec<(String, String)>, &'static str> {
     let raw = match record.get("verifiers") {
         None => return Ok(Vec::new()),
         Some(serde_json::Value::String(raw)) => raw,
