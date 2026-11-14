@@ -2365,3 +2365,184 @@ mod builtin_abort_tests {
         typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array(1 << 19).fill(1))";
     }
 }
+
+/// Results that must not change when a builtin gains interrupt polling (ADR-0173): sizes that sit on
+/// either side of a chunk boundary, the fast array path against the same contents as an array-like
+/// (the spec makes them equal), BigInt identities, and string search against a naive search.
+#[cfg(test)]
+mod builtin_boundary_tests {
+    use super::run;
+
+    fn eval(script: &str) -> String {
+        match run(script.as_bytes(), b"") {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(e) => panic!("script failed: {} {}", e.code, e.message),
+        }
+    }
+
+    /// Seeded xorshift, so a failure reproduces.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Chunk edges of the poll interval (2048) and the compare chunk (64), plus their neighbours.
+    fn edge_sizes() -> Vec<usize> {
+        let mut v = vec![0, 1, 2, 63, 64, 65, 127, 128, 129];
+        for k in 1..=3 {
+            v.extend([k * 2048 - 1, k * 2048, k * 2048 + 1]);
+        }
+        v
+    }
+
+    #[test]
+    fn string_search_agrees_at_every_chunk_edge() {
+        // 8-bit and 16-bit (wide) haystacks; the needle's mismatch is its last char.
+        for (a, b) in [("a", "b"), ("\\u4e2d", "\\u4e2e")] {
+            let sizes = edge_sizes();
+            let list = sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            let script = format!(
+                "function invoke(i){{ var out = []; [{list}].forEach(function(n){{ \
+                   var h = '{a}'.repeat(n) + '{b}'; var m = Math.min(n, 64); \
+                   out.push([h.indexOf('{b}'), h.lastIndexOf('{a}'), h.indexOf('{a}'.repeat(m) + '{b}'), \
+                             h.lastIndexOf('{a}'.repeat(m) + '{b}'), h.indexOf('{a}'.repeat(m + 1) + '{b}'), \
+                             h.split('{b}').length, h.replace('{a}'.repeat(m) + '{b}', '').length].join(' ')); }}); \
+                   return out.join('|'); }}"
+            );
+            let want = sizes
+                .iter()
+                .map(|&n| {
+                    let m = n.min(64);
+                    let last_a = if n == 0 { -1 } else { n as i64 - 1 };
+                    let needle_at = (n - m) as i64;
+                    let longer = if n >= m + 1 { needle_at - 1 } else { -1 };
+                    format!("{n} {last_a} {needle_at} {needle_at} {longer} 2 {}", n + 1 - (m + 1))
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            assert_eq!(eval(&script), want, "haystack char {a:?}");
+        }
+    }
+
+    #[test]
+    fn long_needles_straddle_the_compare_chunk() {
+        // A needle of 63, 64 or 65 chars that matches at the start, or mismatches only at its last char.
+        let script = "function invoke(i){ var h = 'a'.repeat(5000), out = []; \
+            [1, 63, 64, 65, 127, 128, 129].forEach(function(L){ \
+              out.push(h.indexOf('a'.repeat(L)), h.indexOf('a'.repeat(L - 1) + 'b'), h.lastIndexOf('a'.repeat(L))); }); \
+            return out.join(','); }";
+        let want = [1usize, 63, 64, 65, 127, 128, 129]
+            .iter()
+            .map(|&l| format!("0,-1,{}", 5000 - l))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(eval(script), want);
+    }
+
+    #[test]
+    fn index_of_agrees_with_a_naive_search_on_seeded_strings() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut cases = Vec::new();
+        for _ in 0..150 {
+            let hay: String = (0..1 + rng.below(5000)).map(|_| if rng.below(10) == 0 { 'b' } else { 'a' }).collect();
+            let needle: String = if rng.below(2) == 0 {
+                // A real substring, so a match exists.
+                let start = rng.below(hay.len());
+                let len = 1 + rng.below((hay.len() - start).min(200));
+                hay[start..start + len].to_string()
+            } else {
+                (0..1 + rng.below(200)).map(|_| if rng.below(10) == 0 { 'b' } else { 'a' }).collect()
+            };
+            cases.push((hay, needle));
+        }
+        let literal = cases.iter().map(|(h, n)| format!("['{h}','{n}']")).collect::<Vec<_>>().join(",");
+        let script = format!(
+            "function invoke(i){{ return [{literal}].map(function(c){{ return c[0].indexOf(c[1]) + ' ' + c[0].lastIndexOf(c[1]); }}).join(','); }}"
+        );
+        let want = cases
+            .iter()
+            .map(|(h, n)| {
+                let f = h.find(n.as_str()).map_or(-1, |p| p as i64);
+                let l = h.rfind(n.as_str()).map_or(-1, |p| p as i64);
+                format!("{f} {l}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(eval(&script), want);
+    }
+
+    /// The fast array path and the generic array-like path run different loops; the spec makes their
+    /// results equal at every size, including the sizes that straddle a poll chunk.
+    #[test]
+    fn fast_arrays_and_array_likes_agree_at_chunk_edges() {
+        let sizes = [0, 1, 2047, 2048, 2049, 4095, 4096, 4097].map(|n: usize| n.to_string()).join(",");
+        let script = format!(
+            "function mk(n){{ var a = []; for (var i = 0; i < n; i++) a.push((i * 7 + 3) % 11); return a; }} \
+             function like(a){{ var o = {{ length: a.length }}; for (var i = 0; i < a.length; i++) o[i] = a[i]; return o; }} \
+             var ops = [['copyWithin',[1,0]], ['copyWithin',[0,1]], ['copyWithin',[3,1,2040]], ['reverse',[]], ['splice',[1,2]], \
+               ['splice',[2,0,9,9,9]], ['sort',[]], ['fill',[9,2]], ['join',['-']], ['indexOf',[5,3]], ['lastIndexOf',[5]], \
+               ['includes',[10]], ['slice',[1,-1]]]; \
+             function invoke(i){{ var bad = []; [{sizes}].forEach(function(n){{ ops.forEach(function(op){{ \
+               var a = mk(n), o = like(a); \
+               var ra = Array.prototype[op[0]].apply(a, op[1]), ro = Array.prototype[op[0]].apply(o, op[1]); \
+               var sa = ra === a ? 'self' : JSON.stringify(ra), so = ro === o ? 'self' : JSON.stringify(ro); \
+               if (sa !== so || JSON.stringify(Array.from(a)) !== JSON.stringify(Array.from(o))) bad.push(op[0] + '@' + n); }}); }}); \
+               return 'bad:' + bad.join(','); }}"
+        );
+        assert_eq!(eval(&script), "bad:");
+    }
+
+    #[test]
+    fn typed_array_set_agrees_for_arrays_and_array_likes_at_chunk_edges() {
+        let script = "function invoke(i){ var bad = []; \
+            ['Int8Array','Uint8Array','Uint8ClampedArray','Int16Array','Uint16Array','Int32Array','Uint32Array',\
+             'Float32Array','Float64Array','BigInt64Array','BigUint64Array'].forEach(function(T){ \
+              [0, 1, 2047, 2048, 2049, 4097].forEach(function(n){ \
+                var big = T.indexOf('Big') === 0, a = [], o = { length: n }; \
+                for (var i = 0; i < n; i++) { var v = big ? BigInt((i * 7 + 3) % 11) : (i * 7 + 3) % 11 - 5; a.push(v); o[i] = v; } \
+                var x = new globalThis[T](n + 1), y = new globalThis[T](n + 1); x.set(a, 1); y.set(o, 1); \
+                if (Array.prototype.join.call(x) !== Array.prototype.join.call(y)) bad.push(T + '@' + n); }); }); \
+            return 'bad:' + bad.join(','); }";
+        assert_eq!(eval(script), "bad:");
+    }
+
+    /// `(a*b)/b == a`, a division remainder check and a decimal round trip, for sizes around the
+    /// basecase and limb boundaries. QuickJS caps a BigInt at 2^20 bits, so the operands stay below it.
+    #[test]
+    fn bigint_identities_hold_for_seeded_operands() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut hex = |limbs: usize| -> String {
+            let mut s = format!("{:x}", 1 + rng.next() % 15); // a nonzero top digit
+            for _ in 0..limbs * 16 - 1 {
+                s.push(char::from_digit((rng.next() % 16) as u32, 16).unwrap());
+            }
+            s
+        };
+        let limbs = [1usize, 2, 3, 7, 8, 9, 31, 32, 33, 64, 65, 129, 700];
+        let pairs = limbs
+            .iter()
+            .zip(limbs.iter().rev())
+            .map(|(&la, &lb)| format!("['{}','{}']", hex(la), hex(lb)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let script = format!(
+            "function invoke(i){{ var bad = []; [{pairs}].forEach(function(p, k){{ \
+               var a = BigInt('0x' + p[0]), b = BigInt('0x' + p[1]); \
+               if ((a * b) / b !== a) bad.push('mul-div@' + k); \
+               if ((a * b + (b - 1n)) % b !== b - 1n || (a * b + (b - 1n)) / b !== a) bad.push('rem@' + k); \
+               if (BigInt(a.toString()) !== a || BigInt((-a).toString()) !== -a) bad.push('dec@' + k); \
+               if (a.toString(16) !== p[0] || BigInt('0x' + a.toString(16)) !== a) bad.push('hex@' + k); \
+               if (BigInt('0b' + a.toString(2)) !== a) bad.push('bin@' + k); }}); \
+             return 'bad:' + bad.join(','); }}"
+        );
+        assert_eq!(eval(&script), "bad:");
+    }
+}
