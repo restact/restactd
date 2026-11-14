@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [24, 167]
 summary: >-
   The JS runner builds against a committed copy of rquickjs-sys 0.14.0 whose QuickJS carries a reviewed patch
@@ -9,9 +9,7 @@ summary: >-
 ---
 # ADR-0173 — A patched QuickJS whose native builtins honour the interrupt
 
-**Status.** Proposed 2026-11-14 (architect draft). Implements the maintainer ruling of 2026-11-14 (Nathan Byrd):
-option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The
-decisions listed under "Approval needed" below still need a maintainer's yes. **Amends:** ADR-0024 sub-decision 4
+**Status.** Accepted 2026-11-14 by Nathan Byrd, who also made the ruling it implements: option 1 of #1349, a vendored, patched QuickJS, before release; not documentation only, not operand caps. The approval covers every decision listed under "Approval" below, with one condition on D8. **Amends:** ADR-0024 sub-decision 4
 (the sentence that builtins looping natively never reach the handler, so a fuel-less host keeps its own
 wall-clock bound) and ADR-0167 (the residual risk "builtins that loop natively without polling still escape", and
 D1's unit: a tick now also counts native work, still deterministic for a script, an input and a runner build).
@@ -154,14 +152,15 @@ Facts the decision rests on:
   series, rebased at each bump, with its reason in the README. When the series is empty, the vendored tree, the
   `[patch]` and the exclude go, and the check fails until they do.
 
-## Approval needed
+## Approval
 
-A maintainer approves before task B starts:
+Approved 2026-11-14 by Nathan Byrd, before task B:
 
 1. D1/D2: about 6 MB of MIT third-party source committed under `examples/js-runner/quickjs/`, and the check in the
    static gates.
 2. D8: backports of open, third-party upstream PRs (#1756, #1791, #1857) in the trusted base before upstream
-   merges them.
+   merges them, on one condition: only the hunks the acceptance, abort and reentrancy cells need, each reviewed as
+   our own code.
 3. D6: changing QuickJS so an uncatchable error never calls `Error.prepareStackTrace`.
 4. D3: native work now counts toward ticks, so an embedder's `RESTACT_JS_MAX_TICKS` (ADR-0167) trips sooner on
    builtin-heavy scripts than before, at the same work per tick as interpreted code.
