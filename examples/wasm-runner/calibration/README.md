@@ -12,7 +12,7 @@ The measured costs behind H6 and H12 of [the reference page](../../../docs/refer
 
 The raw runs are in `runs/`, which git ignores.
 
-The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unbounded peak is above it traps in the native leg and the anchors: the recorded peak is the maximum, and the point counts as refused, not accepted.
+The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unbounded peak is above it traps in the native leg and the anchors: the recorded peak is the last growth that succeeded, at or below the maximum, and the point counts as refused, not accepted.
 
 ## One pair for every figure
 

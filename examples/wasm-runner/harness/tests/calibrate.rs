@@ -22,7 +22,7 @@ use wasm_runner_harness::bindings::{rest_act::plugin, PluginObjectComposeEventLl
 use wasm_runner_harness::calibration_shapes::{self as shapes, Burn, Pair as Adapt};
 use wasm_runner_harness::engine::{self, Env};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader};
-use wasm_runner_harness::{artifact, fixtures, pool_shapes, Doubles};
+use wasm_runner_harness::{artifact, fixtures, pool_shapes, validate_trap, Doubles};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Engine, InstanceAllocationStrategy, ResourceLimiter, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
@@ -127,6 +127,7 @@ struct Meas {
     peak: usize,
     denied: bool,
     wall: Duration,
+    stderr: Vec<u8>,
 }
 
 /// One frame into a fresh instance of `component`.
@@ -136,9 +137,10 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
         .stack_size(64 * MIB)
         .spawn(move || {
             let l = linker(&engine);
+            let capture = engine::Capture::new(validate_trap::CAPTURE_BYTES);
             let mut store = Store::new(
                 &engine,
-                St { wasi: engine::wasi_ctx(&Env::default()), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
+                St { wasi: engine::wasi_ctx_capturing(&Env::default(), Some(&capture)), table: ResourceTable::new(), doubles: Doubles::default(), peaks: Peaks { total: 0, peak: 0, denied: false, before: (0, 0) } },
             );
             store.limiter(|s| &mut s.peaks);
             let pre = l.instantiate_pre(&component).and_then(PluginObjectComposeEventLlmPre::new).expect("link");
@@ -150,7 +152,7 @@ fn call(engine: &Engine, component: &Component, frame: &[u8]) -> Meas {
                 Ok(Err(e)) => Err((e.code, e.message)),
                 Err(e) => Err(("trap".to_string(), format!("{e:#}").chars().take(200).collect())),
             };
-            Meas { result, peak: store.data().peaks.peak, denied: store.data().peaks.denied, wall }
+            Meas { result, peak: store.data().peaks.peak, denied: store.data().peaks.denied, wall, stderr: capture.contents() }
         })
         .expect("spawn")
         .join()
@@ -684,12 +686,16 @@ fn calibrate_anchors() {
         let (m, t) = samples(&compiler, &frame::validate_frame(wasm));
         assert_eq!(m.result.is_ok(), accepted, "{name}: VALIDATE {}", if accepted { "refused" } else { "was expected to trap at the declared maximum" });
         assert!(accepted || (!m.denied && pages(m.peak) <= 1024 * MIB / (64 * KIB)), "{name}: the peak is past the declared maximum");
+        if !accepted {
+            let a = validate_trap::classify(&m.stderr, false);
+            assert_eq!((a.code.as_str(), a.message.as_str()), ("invalid-component", validate_trap::MEMORY_TEXT), "{name}: the trap is not the memory refusal: {:?}", m.result);
+        }
         points.push((format!("VALIDATE {name}"), m.peak, t));
     };
     validate("trivial verb", &fixtures::verb_component(""), true);
     validate("code-heavy 10 MiB", &shapes::scaled(&shapes::code_heavy, 10 * MIB - 100 * KIB).0, true);
     validate("nested_br_table_one depth 10000", &shapes::nested_br_table_one(10_000), true);
-    // Past the compiler's declared 1024 MiB maximum: the allocation fails, the instance traps, and the peak is the maximum.
+    // Past the compiler's declared 1024 MiB maximum: the allocation fails and the instance traps with a memory marker; the peak is the last growth that succeeded, at or below the maximum.
     validate("nested_br_table_one depth 15000", &shapes::nested_br_table_one(15_000), false);
     validate("js_runner", &read("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"), true);
     validate("py_runner", &read("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"), true);

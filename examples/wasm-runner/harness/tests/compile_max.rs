@@ -90,12 +90,12 @@ fn a_component_just_under_the_maximum_is_accepted() {
 }
 
 /// A VALIDATE that traps for a reason other than memory is restactd's crash answer: no marker is on
-/// stderr, so the host must not claim a memory breach. A 4 KiB outer wasm stack cannot hold even the
-/// compiler's call chain on a 2,000-deep component.
+/// stderr, so the host must not claim a memory breach. A 1 KiB outer wasm stack cannot hold the
+/// compiler's startup chain, so the trap is the stack limit, not the component's depth.
 #[test]
 fn a_trap_that_is_not_about_memory_is_the_crash_answer() {
-    let wasm = shapes::nested_br_table_one(2_000);
-    let v = Pair::get().validate_traced(&wasm, &Env::default(), ValidateOpts { max_wasm_stack: Some(4 * 1024), ..Default::default() });
+    let wasm = shapes::nested_br_table_one(2);
+    let v = Pair::get().validate_traced(&wasm, &Env::default(), ValidateOpts { max_wasm_stack: Some(1024), ..Default::default() });
     let trap = v.trap.as_deref().unwrap_or_else(|| panic!("the outer stack limit did not trap the compile: {:?}", v.result.as_ref().map(|e| e.artifact.len())));
     assert!(trap.contains("call stack exhausted"), "the trap is not the stack limit: {trap}");
     let e = v.result.expect_err("a trapped VALIDATE is refused");
