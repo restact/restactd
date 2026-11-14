@@ -18,10 +18,16 @@ fn invalid(e: impl std::fmt::Display) -> Failure {
 /// A Wasmtime error from compile or serialize: a failed allocation is restactd's memory refusal, as
 /// its compile child answers a returned `OutOfMemory`; anything else keeps Wasmtime's own text.
 fn compile_error(e: wasmtime::Error) -> Failure {
+    or_memory(e, invalid)
+}
+
+/// The memory refusal when `e` is a failed allocation, else `otherwise(e)`; the link step allocates
+/// fallibly too.
+fn or_memory(e: wasmtime::Error, otherwise: impl FnOnce(wasmtime::Error) -> Failure) -> Failure {
     if e.downcast_ref::<wasmtime::OutOfMemory>().is_some() {
         return err(INVALID_COMPONENT, COMPILE_MEMORY);
     }
-    invalid(e)
+    otherwise(e)
 }
 
 /// restactd's `unlinked_import`: the instance (and member) Wasmtime's linker error names.
@@ -62,8 +68,8 @@ pub fn validate(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     // naming the instance, a component without the world's `invoke` is `invalid-component`, as in
     // restactd's `link_check`.
     let linker = stub_host::world_linker(&engine).map_err(invalid)?;
-    let pre = linker.instantiate_pre(&component).map_err(|e| forbidden(&unlinked_import(&format!("{e:#}"))))?;
-    crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| invalid_with("the component does not implement the verb world: ", e))?;
+    let pre = linker.instantiate_pre(&component).map_err(|e| or_memory(e, |e| forbidden(&unlinked_import(&format!("{e:#}")))))?;
+    crate::inner::PluginObjectComposeEventLlmPre::new(pre).map_err(|e| or_memory(e, |e| invalid_with("the component does not implement the verb world: ", e)))?;
 
     let artifact = component.serialize().map_err(compile_error)?;
     drop(component);
@@ -87,6 +93,20 @@ mod compile_error_tests {
     fn an_out_of_memory_error_under_context_is_still_the_memory_refusal() {
         let f = compile_error(Error::from(OutOfMemory::new(1 << 20)).context("x"));
         assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
+    }
+
+    #[test]
+    fn the_link_steps_out_of_memory_is_the_memory_refusal_whatever_its_fallback() {
+        for e in [Error::from(OutOfMemory::new(1 << 20)), Error::from(OutOfMemory::new(1 << 20)).context("x")] {
+            let f = or_memory(e, |_| forbidden("an import"));
+            assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
+        }
+    }
+
+    #[test]
+    fn a_link_error_that_is_not_out_of_memory_keeps_its_own_answer() {
+        let f = or_memory(Error::msg("boom"), |_| forbidden("an import"));
+        assert_ne!(f.message, COMPILE_MEMORY);
     }
 
     #[test]
