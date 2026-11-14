@@ -6,6 +6,7 @@ import { execSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { needOf, aboveLimit, largestNeed, nestingCoefficient } from './trapped.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const runsArg = process.argv.indexOf('--runs');
@@ -158,6 +159,8 @@ const allValidate = (R) => ['validate_code_heavy', 'per_function', 'adversarial_
 const best = (name, key, f) => { const x = [A, B].map((R) => allValidate(R).find((p) => p.name === name)).filter(Boolean); return x.length ? f(...x.map((p) => p[key])) : null; };
 const merged = allValidate(A).map((p) => ({ ...p, time_ms: best(p.name, 'time_ms', Math.min), peak_bytes: Math.max(p.peak_bytes, best(p.name, 'peak_bytes', Math.max) ?? 0) }));
 const compiled = merged.filter((p) => p.compiled !== false && p.name && p.peak_bytes);
+// A point the compiler's declared maximum stopped records the maximum as its peak; its native growth is what it needed.
+const bytesOf = (p) => needOf(p) ?? p.peak_bytes;
 
 // Fits. a, c: the trivial verb. b, d: the largest (value - a) / bytes over the ordinary-code points, so the line
 // a + b x bytes is at or above every one of them, the real runners included. f: slope per function.
@@ -186,7 +189,7 @@ const fits = {
 // peak among the count-accepted points inside both caps stays within it.
 const SIZES = [4, 8, 16, 32, 64, 256, 512, 1024, 2048, 4096, 8192, 10240].map((k) => k * 1024);
 const FNS = [4096, 8192, 16384, 32752, 49992];
-const envelopeOf = (rows) => (size, fn) => Math.max(a0, ...rows.filter((p) => p.bytes <= size && p.functions <= fn).map((p) => p.peak_bytes));
+const envelopeOf = (rows) => (size, fn) => Math.max(a0, ...rows.filter((p) => p.bytes <= size && p.functions <= fn).map(bytesOf));
 const envelopeCompiled = envelopeOf(compiled), envelopeAccepted = envelopeOf(compiled.filter((p) => p.accepted === true));
 const BUDGETS = [{ name: 'workerd 128 MB isolate (122.1 MiB) less the restact-js runner\'s 13 MiB baseline; the compiler\'s own code is not counted', mib: 128e6 / MIB - 13 }, { name: 'Node 512 MiB', mib: 512 }, { name: 'Node 1024 MiB, the default compile memory ceiling', mib: 1024 }, { name: 'Node 2048 MiB', mib: 2048 }];
 const pairsFor = (envelope) => BUDGETS.map((b) => ({ ...b, pairs: FNS.map((fn) => { const ok = SIZES.filter((s) => envelope(s, fn) <= b.mib * MIB); return { function_cap: fn, size_cap_bytes: ok.length ? ok[ok.length - 1] : null, worst_peak_mib_at_that_size: ok.length ? +(envelope(ok[ok.length - 1], fn) / MIB).toFixed(1) : null }; }) }));
@@ -197,10 +200,10 @@ const pairs = { count_accepted_points: pairsFor(envelopeCompiled), validate_acce
 // The 1024 MiB table: every shape's largest compiler-instance peak, and what became of it.
 const LIM = 1024 * MIB;
 const shapes = Object.entries(Object.groupBy(compiled, (p) => p.shape)).map(([shape, rows]) => {
-  const top = rows.reduce((m, p) => (p.peak_bytes > m.peak_bytes ? p : m));
-  return { shape, max_peak_mib: +(top.peak_bytes / MIB).toFixed(1), at: top.name, bytes: top.bytes, functions: top.functions, above_1024_mib: top.peak_bytes > LIM, final_outcome: top.accepted === true ? 'accepted' : `refused: ${top.refusal?.message?.slice(0, 80) ?? 'trap'}`, outer_cap_hit: !!top.outer_cap_hit };
+  const top = rows.reduce((m, p) => (bytesOf(p) > bytesOf(m) ? p : m));
+  return { shape, max_peak_mib: +(bytesOf(top) / MIB).toFixed(1), at: top.name, bytes: top.bytes, functions: top.functions, above_1024_mib: bytesOf(top) > LIM, final_outcome: top.accepted === true ? 'accepted' : top.refused_at_maximum ? 'refused at the maximum' : `refused: ${top.refusal?.message?.slice(0, 80) ?? 'trap'}`, outer_cap_hit: !!top.outer_cap_hit };
 }).sort((x, y) => y.max_peak_mib - x.max_peak_mib);
-const above = compiled.filter((p) => p.peak_bytes > LIM).map((p) => ({ name: p.name, bytes: p.bytes, functions: p.functions, peak_mib: +(p.peak_bytes / MIB).toFixed(1), count_accepted: true, final: p.accepted === true ? 'accepted (an artifact is produced)' : `refused after compiling: ${(p.refusal?.message ?? '').slice(0, 90)}`, outer_cap_hit: !!p.outer_cap_hit }));
+const above = aboveLimit(compiled, LIM);
 const notCompiled = merged.filter((p) => p.compiled === false).map((p) => ({ name: p.name, refusal: p.refusal?.message?.slice(0, 90) }));
 const verdict = {
   limit_mib: 1024,
@@ -314,21 +317,21 @@ function factsOf() {
   const diffs = nodeRows.map((x) => ({ name: x.n.name, mib: (x.n.linear_bytes - x.nat.peak_bytes) / MIB }));
   const hi = diffs.reduce((m, d) => (d.mib > m.mib ? d : m)), lo = diffs.reduce((m, d) => (d.mib < m.mib ? d : m));
   const nodeAt = (name) => mibOf(nodeRows.find((x) => x.n.name === name).n.linear_bytes), natAt = (name) => mibOf(merged.find((m) => m.name === name).peak_bytes);
-  const nest = pts(A, 'adversarial_shapes').filter((p) => /^nested_br_table/.test(p.shape) && p.accepted === true);
+  const nest = pts(A, 'adversarial_shapes').filter((p) => /^nested_br_table/.test(p.shape) && (p.accepted === true || p.refused_at_maximum));
   const withNative = nest.filter((p) => p.native?.rss_growth_bytes);
-  const pct = withNative.map((p) => ({ name: p.name, pct: Math.abs(p.native.rss_growth_bytes / p.peak_bytes - 1) * 100 }));
-  // A point that hit the outer cap needed more than its recorded peak, so it is the largest need.
-  const largest = compiled.find((p) => p.outer_cap_hit) ?? compiled.reduce((m, p) => (p.peak_bytes > m.peak_bytes ? p : m));
+  const pct = withNative.filter((p) => p.accepted === true).map((p) => ({ name: p.name, pct: Math.abs(p.native.rss_growth_bytes / p.peak_bytes - 1) * 100 }));
+  // A point that hit the outer cap needed more than its recorded peak, so it is the largest need; one stopped at the compiler's maximum counts at its native growth.
+  const largest = largestNeed(compiled);
   const peakDisagree = Object.values(agreement).reduce((t, a) => t + (a.peaks_off_by_a_page ?? 0), 0);
-  const coefficient = (() => { const p = nest.find((x) => x.name === 'nested_br_table_one depth 25000'); return p ? p.peak_bytes / (p.param ** 2) : null; })();
+  const coefficient = nestingCoefficient(nest);
   return {
     node_vs_native_peak_mib: { highest: { ...hi, mib: +hi.mib.toFixed(1), node_mib: nodeAt(hi.name), native_mib: natAt(hi.name) }, lowest: { ...lo, mib: +lo.mib.toFixed(1) }, compared: diffs.length },
     peak_disagreements_between_runs: peakDisagree,
     unresolved_timings: reruns.filter((r) => r.agrees === false).map((r) => ({ point: r.point, path: r.path, run1: r.run1, run2: r.run2, run3: r.run3 })),
-    native_child_rss_vs_peak: { max_pct: +Math.max(...pct.map((x) => x.pct)).toFixed(2), points_with: pct.length, points_without: nest.filter((p) => !p.native?.rss_growth_bytes).map((p) => p.name) },
+    native_child_rss_vs_peak: { max_pct: +Math.max(...pct.map((x) => x.pct)).toFixed(2), points_with: pct.length, points_without: nest.filter((p) => p.accepted === true && !p.native?.rss_growth_bytes).map((p) => p.name) },
     nesting_bytes_per_depth_squared: coefficient && +coefficient.toFixed(2),
-    largest_need: { name: largest.name, peak_mib: mibOf(largest.peak_bytes), outer_cap_hit: !!largest.outer_cap_hit },
-    above_1024: { total: above.length, accepted: above.filter((p) => p.final.startsWith('accepted')).map((p) => p.name), refused: above.filter((p) => !p.final.startsWith('accepted')).map((p) => p.name) },
+    largest_need: largest,
+    above_1024: { total: above.length, accepted: above.filter((p) => p.final.startsWith('accepted')).map((p) => p.name), refused: above.filter((p) => p.final.startsWith('refused after')).map((p) => p.name), at_maximum: above.filter((p) => p.final.startsWith('refused at the maximum')).map((p) => p.name) },
   };
 }
 const facts = factsOf();
@@ -338,8 +341,8 @@ const pastBound = (() => {
   const by = {};
   for (const p of compiled) {
     if (p.shape === 'code_heavy' || p.shape === 'real' || !p.bytes) continue;
-    const v = (p.peak_bytes - a0) / p.bytes;
-    if (!by[p.shape] || v > by[p.shape].bytes_per_byte) by[p.shape] = { shape: p.shape, bytes_per_byte: +v.toFixed(1), at: p.name, bytes: p.bytes, peak_mib: +(p.peak_bytes / MIB).toFixed(1) };
+    const v = (bytesOf(p) - a0) / p.bytes;
+    if (!by[p.shape] || v > by[p.shape].bytes_per_byte) by[p.shape] = { shape: p.shape, bytes_per_byte: +v.toFixed(1), at: p.name, bytes: p.bytes, peak_mib: +(bytesOf(p) / MIB).toFixed(1) };
   }
   return Object.values(by).filter((x) => x.bytes_per_byte > bPeak.v).sort((x, y) => y.bytes_per_byte - x.bytes_per_byte);
 })();

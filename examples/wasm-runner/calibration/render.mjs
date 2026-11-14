@@ -5,6 +5,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { aboveText, coefficientText, largestText } from './trapped.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -99,11 +100,11 @@ const regions = {
     const grid = Object.values(items).filter((p) => p.shape === 'nested_br_table' && p.accepted);
     const ref = (n) => `\`${n}\``;
     const l = [
-      `- The peak grows with the square of the nesting depth, about ${f.nesting_bytes_per_depth_squared} bytes times depth squared at the deepest point; a size cap holds it only on the sizes measured.`,
+      coefficientText(f.nesting_bytes_per_depth_squared),
       `- \`nested_br_table\` (a few functions): ${grid.map((p) => `${p.name.replace('nested_br_table ', '')} ${mibN(p.peak_bytes / MIB)}`).join(', ')}.`,
       `- A native compile child on the same Wasmtime with restactd's engine configuration (not the compile-child binary) stays within ${f.native_child_rss_vs_peak.max_pct}% of those peaks at the ${f.native_child_rss_vs_peak.points_with} nesting points that have a native figure; ${f.native_child_rss_vs_peak.points_without.map(ref).join(', ')} have none.`,
-      `- Peaks above 1024 MiB, the default of restactd's compile memory ceiling: ${f.above_1024.total}, of which the compiler accepts ${f.above_1024.accepted.length} (${f.above_1024.accepted.map(ref).join(', ')}) and refuses after compiling ${f.above_1024.refused.length} (${f.above_1024.refused.map(ref).join(', ')}).`,
-      `- The largest need measured is ${ref(f.largest_need.name)}: it reached ${mibN(f.largest_need.peak_mib)}${f.largest_need.outer_cap_hit ? ' and was refused its next growth at the 4 GiB limit of a wasm32 memory' : ''}.`,
+      `- ${aboveText(f.above_1024)}`,
+      `- ${largestText(f.largest_need)}`,
     ];
     return l.join('\n');
   },
