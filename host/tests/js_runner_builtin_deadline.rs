@@ -36,6 +36,8 @@ struct St {
     marker: Option<usize>,
     /// End the call at this many reads after the marker.
     deadline_after_marker: Option<u64>,
+    /// Calls of `log('cb')`, the marker a script's hook callbacks use.
+    callbacks: u32,
 }
 impl WasiView for St {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -67,6 +69,9 @@ impl std::fmt::Display for Outcome {
     }
 }
 struct Run {
+    /// How the call ended: the component's return value (`{:?}`) or the trap.
+    answer: String,
+    callbacks: u32,
     outcome: Outcome,
     reads: Vec<u64>,
     marker: Option<usize>,
@@ -100,6 +105,11 @@ fn shared() -> Option<&'static Shared> {
 }
 
 fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
+    run_with_ticks(sh, script, deadline_after_marker, None)
+}
+
+/// `run` under an embedder's interrupt-tick cap (`RESTACT_JS_MAX_TICKS`, the runner's own bound).
+fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, ticks: Option<u32>) -> Run {
     let mut linker = Linker::<St>::new(&sh.engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
     linker.allow_shadowing(true);
@@ -122,20 +132,29 @@ fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
     linker
         .instance("rest-act:plugin/host@0.1.0")
         .unwrap()
-        .func_new("log", |mut c, _ty, _args, _res| {
+        .func_new("log", |mut c, _ty, args, _res| {
             let st = c.data_mut();
-            st.marker = Some(st.reads.len());
+            if matches!(args.last(), Some(Val::String(s)) if s == "cb") {
+                st.callbacks += 1;
+            } else {
+                st.marker = Some(st.reads.len());
+            }
             Ok(())
         })
         .unwrap();
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
 
+    let mut wasi = WasiCtxBuilder::new();
+    if let Some(t) = ticks {
+        wasi.env("RESTACT_JS_MAX_TICKS", &t.to_string());
+    }
     let st = St {
-        wasi: WasiCtxBuilder::new().build(),
+        wasi: wasi.build(),
         table: ResourceTable::new(),
         reads: Vec::new(),
         marker: None,
         deadline_after_marker,
+        callbacks: 0,
     };
     let mut store = Store::new(&sh.engine, st);
     store.set_fuel(FUEL).unwrap();
@@ -147,7 +166,7 @@ fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
     let payload = Val::List(frame.into_iter().map(Val::U8).collect());
     let mut out = [Val::Bool(false)];
     let outcome = match invoke.call(&mut store, &[payload], &mut out) {
-        Ok(()) => Outcome::Other("returned".into()),
+        Ok(()) => Outcome::Other(format!("returned {:?}", out[0])),
         Err(e) if e.downcast_ref::<Deadline>().is_some() => Outcome::Deadline,
         Err(e) => match e.downcast_ref::<Trap>() {
             Some(Trap::OutOfFuel) => Outcome::OutOfFuel,
@@ -155,7 +174,8 @@ fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
         },
     };
     let st = store.into_data();
-    Run { outcome, reads: st.reads, marker: st.marker }
+    let answer = outcome.to_string();
+    Run { answer, callbacks: st.callbacks, outcome, reads: st.reads, marker: st.marker }
 }
 
 /// Largest fuel gap between consecutive reads, plus the tail from the last read to the end of the
@@ -264,4 +284,66 @@ deadline_cases! {
     deadline_ends_string_indexof_quadratic => "('a'.repeat(1 << 22)).indexOf('a'.repeat((1 << 21) - 1) + 'b');";
     deadline_ends_bigint_multiply => "var a = (1n << 480000n) - 1n; for (;;) { a * a; }";
     deadline_ends_arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1);";
+}
+
+/// Building the runner's interrupt error must not run script. A hook that shrinks the array or
+/// detaches the buffer a builtin is walking would otherwise run in the middle of it, so the callbacks
+/// (each logs `cb`) must never run and the call must answer `cpu-budget`.
+const HOOKS: [(&str, &str); 2] = [
+    ("prepareStackTrace", "Error.prepareStackTrace = function(){ log('cb'); shrink(); return ''; };"),
+    ("stackTraceLimit", "Error.stackTraceLimit = { valueOf(){ log('cb'); shrink(); return 5; } };"),
+];
+
+fn reentrancy(name: &str, victim: &str, shrink: &str, call: &str) {
+    let Some(sh) = shared() else { return };
+    for (hook_name, hook) in HOOKS {
+        let script = format!(
+            "var v = {victim}; function shrink(){{ {shrink}; }} {hook} function invoke(i){{ {call}; return 'done'; }}"
+        );
+        let r = run_with_ticks(sh, &script, None, Some(3));
+        assert!(
+            r.answer.contains("cpu-budget"),
+            "{name} ({hook_name}): a 3-tick cap must end the builtin with cpu-budget, got: {}",
+            r.answer
+        );
+        assert_eq!(r.callbacks, 0, "{name} ({hook_name}): the interrupt error ran script");
+    }
+}
+
+macro_rules! reentrancy_cases {
+    ($($name:ident => $victim:expr, $shrink:expr, $call:expr;)*) => {$(
+        #[test]
+        fn $name() { reentrancy(stringify!($name), $victim, $shrink, $call); }
+    )*};
+}
+
+reentrancy_cases! {
+    reentrancy_copywithin => "Array(1 << 19).fill(1)", "v.length = 0", "v.copyWithin(0, 1)";
+    reentrancy_reverse => "Array(1 << 19).fill(1)", "v.length = 0", "v.reverse()";
+    reentrancy_sort => "Array(1 << 16).fill(1)", "v.length = 0", "v.sort()";
+    reentrancy_indexof => "Array(1 << 19).fill(1)", "v.length = 0", "v.indexOf(2)";
+    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array(1 << 19).fill(1))";
+}
+
+/// The intercept is live: the same hooks do run when an ordinary error is built, so a zero count in
+/// the cells above means the interrupt error ran no script, not that the hooks never fire.
+#[test]
+fn the_reentrancy_hooks_fire_for_an_ordinary_error() {
+    let Some(sh) = shared() else { return };
+    for (hook_name, hook) in HOOKS {
+        let script = format!(
+            "function shrink(){{}} {hook} function invoke(i){{ try {{ null.x; }} catch (e) {{}} return 'done'; }}"
+        );
+        let r = run_with_ticks(sh, &script, None, Some(3));
+        assert!(r.callbacks >= 1, "{hook_name}: the hook never ran for an ordinary error ({})", r.answer);
+    }
+}
+
+/// The cap reaches the runner: a plain loop under the same environment ends with `cpu-budget`, so the
+/// reentrancy cells' answer reflects the builtin, not a cap that was never applied.
+#[test]
+fn the_tick_cap_environment_reaches_the_runner() {
+    let Some(sh) = shared() else { return };
+    let r = run_with_ticks(sh, "function invoke(i){ for (;;) {} }", None, Some(3));
+    assert!(r.answer.contains("cpu-budget"), "a 3-tick cap must end an empty loop with cpu-budget, got: {}", r.answer);
 }
