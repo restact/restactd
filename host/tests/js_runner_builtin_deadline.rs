@@ -17,6 +17,11 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 const FUEL: u64 = 1_500_000_000;
 /// The fuel allowed between two consecutive clock reads (the bound `js_runner_clock_poll.rs` uses).
 const MAX_GAP_FUEL: u64 = 10_000_000;
+/// The runner's `MIN_FUEL_PER_TICK` (examples/js-runner/src/lib.rs): the fuel a tick must cost on the
+/// cheapest legitimate workload, so the tick cap cannot cut a verb off before its fuel.
+const MIN_FUEL_PER_TICK: u64 = 250_000;
+/// Steady-state gaps the floor check needs; fewer means the run proved nothing about it.
+const MIN_STEADY_GAPS: usize = 20;
 /// Reads after the `log('hot')` marker at which the deadline tests end the instance.
 const DEADLINE_READS: u64 = 20;
 /// Runs the clock-poll warm-up so today's runner has read the clock before the hot code starts.
@@ -163,9 +168,17 @@ fn max_gap(r: &Run) -> u64 {
     gaps.into_iter().max().unwrap_or(0)
 }
 
+/// Smallest fuel gap between consecutive reads once the hot code is running: the gap that spans the
+/// `log('hot')` marker (it mixes warm-up fuel) and the tail are excluded.
+fn steady_gaps(r: &Run) -> Vec<u64> {
+    let from = r.marker.unwrap_or(0);
+    r.reads.windows(2).skip(from).map(|w| w[0] - w[1]).collect()
+}
+
 fn hot(name: &str, body: &str) {
     let Some(sh) = shared() else { return };
-    let r = run(sh, &format!("function invoke(i){{ {WARMUP}{body} }}"), None);
+    let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), None);
+    assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
     assert!(
         matches!(r.outcome, Outcome::OutOfFuel),
         "{name}: expected the script to run until the fuel safety net, got: {}",
@@ -178,6 +191,19 @@ fn hot(name: &str, body: &str) {
         "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",
         r.reads.len(),
         r.outcome
+    );
+    // An over-charging patch passes the bound above; the floor catches it.
+    let gaps = steady_gaps(&r);
+    assert!(
+        gaps.len() >= MIN_STEADY_GAPS,
+        "{name}: only {} steady-state gaps, too few to check the floor",
+        gaps.len()
+    );
+    let low = gaps.iter().min().copied().unwrap_or(0);
+    assert!(
+        low >= MIN_FUEL_PER_TICK,
+        "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor \
+         (legitimate builtin work is charged faster than interpreted work)"
     );
 }
 
