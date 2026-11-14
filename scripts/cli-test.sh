@@ -305,10 +305,32 @@ def disc_doc():
         if v == var:
             feats.remove(tok)
     fn = lambda r, k, d="d": {"route": r, "verb": {"name": r.rsplit(":", 1)[1], "kind": k, "description": d}}
-    return {"service": {"version": "1.0.0", "objectBinding": "strict", "features": feats, "acceptedSourceLanguages": langs},
-            "verbs": [fn("docs:summarize", "function", "Summarize a document"), fn("jobs:run", "action"),
-                      fn("docs/{id}:read", "function"), fn("docs/{id}:rebuild", "action"),
-                      fn("amb/{id}:go", "function"), fn("amb/{a}:go", "action")]}
+    doc = {"service": {"version": "1.0.0", "objectBinding": "strict", "features": feats, "acceptedSourceLanguages": langs},
+           "verbs": [fn("docs:summarize", "function", "Summarize a document"), fn("jobs:run", "action"),
+                     fn("docs/{id}:read", "function"), fn("docs/{id}:rebuild", "action"),
+                     fn("amb/{id}:go", "function"), fn("amb/{a}:go", "action")]}
+    if v == "http":
+        # HTTP-shaped verbs on: the token, the host's header ceiling, and one verb of each kind with its httpVerb.
+        feats.append("verb-http-handler")
+        doc["service"]["httpVerbs"] = {"requestHeaders": ["x-delivery-id", "x-event-type"]}
+        recv, feed = fn("hooks:recv", "action"), fn("hooks:feed", "function")
+        recv["verb"]["httpVerb"] = {"requestHeaders": ["x-event-type", "x-delivery-id"], "produces": ["text/plain"], "redirects": "same-origin"}
+        feed["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["application/json"], "redirects": "same-origin"}
+        # quiet admits no redirect; form declares the two fields the CLI also sets itself.
+        quiet, form = fn("hooks:quiet", "action"), fn("hooks:form", "action")
+        quiet["verb"]["httpVerb"] = {"requestHeaders": [], "produces": ["text/plain"], "redirects": "none"}
+        form["verb"]["httpVerb"] = {"requestHeaders": ["content-type", "accept", "idempotency-key"], "produces": ["text/plain"], "redirects": "none"}
+        doc["verbs"] += [recv, feed, quiet, form]
+    return doc
+def resp_spec():
+    # $CTRL.resp: STATUS<TAB>CONTENT-TYPE<TAB>LOCATION<TAB>BODY for the next verb calls; a content type of "-"
+    # sends none, as hyper's own 400 does. Absent: the default answer.
+    try:
+        f = open(ctrl + ".resp").read().rstrip("\n").split("\t", 3)
+    except OSError:
+        return None
+    # The header goes out as raw UTF-8 bytes: send_header encodes latin-1, so map each byte to one char.
+    return (int(f[0]), f[1], f[2].encode("utf-8").decode("latin-1"), f[3]) if len(f) == 4 else None
 def read_body(h):
     if h.headers.get("Transfer-Encoding", "").lower() == "chunked":
         out = b""
@@ -324,7 +346,8 @@ def read_body(h):
 def record(h, port, body):
     u = urlsplit(h.path)
     rec = {"port": port, "method": h.command, "path": u.path, "query": parse_qs(u.query, keep_blank_values=True),
-           "headers": {k.lower(): v for k, v in h.headers.items()}, "len": len(body),
+           "headers": {k.lower(): v for k, v in h.headers.items()},
+           "hn": {k.lower(): sum(1 for x, _ in h.headers.items() if x.lower() == k.lower()) for k in h.headers.keys()}, "len": len(body),
            "sha": hashlib.sha256(body).hexdigest(), "body": base64.b64encode(body).decode()}
     with lock:
         with open(rlog, "a") as f:
@@ -380,7 +403,8 @@ class H(BaseHTTPRequestHandler):
         pass
     def reply(self, code, body, ctype="application/json", extra=()):
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
+        if ctype != "-":
+            self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         for k, v in extra:
@@ -556,7 +580,13 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, json.dumps({"objects": [{"path": "a/1", "properties": 1}, {"path": "a/2", "properties": 1}],
                                                    "nextPageToken": "T1"}).encode())
             if u.path == "/v1/modules" and self.command == "POST":
+                if os.path.exists(ctrl + ".deploywarn"):
+                    return self.reply(201, json.dumps({"warnings": ["WARNMARK1 two verbs share a secret", "WARNMARK2 \x1b[31mred\x07\u202e end"]}).encode())
                 return self.reply(201, b"{}")
+            rs = resp_spec()
+            if rs and u.path.startswith("/v1/") and ":" in u.path and self.command in ("GET", "POST"):
+                st, ct, loc, rb = rs
+                return self.reply(st, rb.encode(), ct, [("Location", loc)] if loc else [])
             if self.command in ("PUT", "DELETE"):
                 return self.reply(204, b"", "text/plain")
             if ":" in u.path.rsplit("/", 1)[-1] or ":" in u.path:
@@ -1110,6 +1140,7 @@ r = recs[0] if op == "first" else recs[-1]
 if field == "path": v = r["path"]
 elif field.startswith("q:"): v = (r["query"].get(field[2:]) or [None])[0]
 elif field.startswith("h:"): v = r["headers"].get(field[2:])
+elif field.startswith("hn:"): v = r["hn"].get(field[3:], 0)
 elif field == "body": v = base64.b64decode(r["body"]).decode("utf-8", "replace")
 else: v = r.get(field)
 print("<none>" if v is None else v)' "$RLOG" "$P1" "$@"
@@ -2239,6 +2270,379 @@ rc_is "GUARD (M9): the row number still resolves one of the two" 0
 rm -f "$CTRL.hist"; fmode ok; fdisc full
 
 
+# ---- 3f. HTTP-shaped verbs in the CLI: deploy flags, Location, --header, whose error it is -------
+# The `http` discovery variant advertises verb-http-handler, the host's header ceiling and two verbs
+# with an httpVerb (hooks:recv, an action; hooks:feed, a function). $CTRL.resp scripts the verb's answer.
+fresp() { printf '%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4" > "$CTRL.resp"; }
+fresp_clear() { rm -f "$CTRL.resp"; }
+# The verb's own error opens with the host's sentence; anything else keeps "HTTP NNN".
+own_error() { # own_error LABEL STATUS
+  rc_is "$1: exit 1" 1
+  err_has "$1: the verb answered $2" "the verb answered $2"
+}
+not_own_error() { # not_own_error LABEL STATUS [EXIT]; a 401 is the host's authentication exit, 4
+  rc_is "$1: exit ${3:-1}" "${3:-1}"
+  err_has "$1: HTTP $2" "HTTP $2"
+  all_hasnt "$1: not presented as the verb's own error" "the verb answered"
+}
+
+say "HTTP verbs: each deploy flag is refused locally, naming the feature, when discovery lacks its token"
+fmode rec; fdisc full; fresp_clear; : > "$FLOG"; : > "$RLOG"
+n0="$(rcount POST /v1/modules)"
+cli deploy "$T7/v.js" --verb docs:hv --http
+rc_is "--http without the token is exit 3" 3
+err_has "--http: the refusal names the feature" verb-http-handler
+cli deploy "$T7/v.js" --verb docs:hv --http --request-header x-event-type
+rc_is "--request-header without the token is exit 3" 3
+err_has "--request-header: the refusal names the feature" verb-http-handler
+cli deploy "$T7/v.js" --verb docs:hv --http --http-produces text/csv
+rc_is "--http-produces without the token is exit 3" 3
+err_has "--http-produces: the refusal names the feature" verb-http-handler
+cli deploy "$T7/v.js" --verb docs:hv --http --redirects same-origin
+rc_is "--redirects without the token is exit 3" 3
+err_has "--redirects: the refusal names the feature" verb-http-handler
+cli deploy "$T7/v.js" --verb docs:hv --request-header x-event-type
+rc_is "--request-header alone, without the token, is exit 3" 3
+err_has "--request-header alone: the refusal names the feature" verb-http-handler
+unsent "none of the refused deploys sent a module" POST /v1/modules "$n0"
+[ "$(rcount GET /.well-known/restact)" -ge 1 ] && ok "the gate read a discovery document without the token (the refusal came from it)" || bad "discovery was never read"
+cli --json deploy "$T7/v.js" --verb docs:hv --http
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 3 and "verb-http-handler" in d["message"]'; then ok "--json: the refusal is an envelope with exit 3 naming the feature"; else bad "--json refusal: $(printf '%s' "$OUT" | head -c 200)"; fi
+
+say "HTTP verbs: --runs-as caller needs no token"
+cli deploy "$T7/v.js" --verb docs:rc --runs-as caller
+rc_is "deploy --runs-as caller" 0
+eq "--runs-as caller is sent as runs_as=caller" caller "$(rlast POST /v1/modules q:runs_as)"
+cli deploy "$T7/v.js" --verb docs:ro --runs-as owner
+eq "--runs-as owner still sends runs_as=owner" owner "$(rlast POST /v1/modules q:runs_as)"
+cli deploy "$T7/v.js" --verb docs:rb --runs-as bogus
+own_usage "--runs-as bogus is refused locally"
+cli deploy "$T7/v.js" --verb docs:rb --update --runs-as caller
+own_usage "--update with --runs-as caller is refused (an update replaces only the code)"
+
+say "HTTP verbs: the deploy flags map to the wire"
+fdisc http
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http
+rc_is "deploy --http" 0
+eq "--http is http=true" true "$(rlast POST /v1/modules q:http)"
+eq "--http alone declares no request headers" "<none>" "$(rlast POST /v1/modules q:request_headers)"
+eq "--http alone declares no produces" "<none>" "$(rlast POST /v1/modules q:http_produces)"
+eq "--http alone declares no redirects" "<none>" "$(rlast POST /v1/modules q:redirects)"
+cli deploy "$T7/v.js" --verb hooks:recv --kind action --http --request-header x-event-type --request-header x-delivery-id \
+  --http-produces text/csv --http-produces application/xml --redirects same-origin
+rc_is "deploy with every HTTP flag" 0
+eq "--request-header (repeated) is one comma list" x-event-type,x-delivery-id "$(rlast POST /v1/modules q:request_headers)"
+eq "--http-produces (repeated) is one comma list" text/csv,application/xml "$(rlast POST /v1/modules q:http_produces)"
+eq "--redirects" same-origin "$(rlast POST /v1/modules q:redirects)"
+eq "http=true rides along" true "$(rlast POST /v1/modules q:http)"
+cli deploy "$T7/v.js" --verb hooks:recv --http --redirects none
+eq "--redirects none" none "$(rlast POST /v1/modules q:redirects)"
+n0="$(rcount POST /v1/modules)"
+cli deploy "$T7/v.js" --verb hooks:recv --http --redirects bogus;                own_usage "--redirects bogus is refused locally"
+cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'not a name';    own_usage "--request-header with a space is refused locally"
+cli deploy "$T7/v.js" --verb hooks:recv --http --request-header $'x-a\r\nx-b: 1'; own_usage "--request-header with a line break is refused locally"
+cli deploy "$T7/v.js" --verb hooks:recv --http --http-produces 'text/csv,text/html'; own_usage "--http-produces takes one media type per flag"
+cli deploy "$T7/v.js" --verb hooks:recv --http --request-header 'x-*';            own_usage "--request-header with a '*' is refused locally, as the host does"
+cli deploy "$T7/v.js" --verb hooks:recv --update --http;                         own_usage "--update with --http is refused (an update replaces only the code)"
+unsent "none of the refused deploys sent a module" POST /v1/modules "$n0"
+
+say "HTTP verbs: a human-mode deploy prints the host's warnings to stderr"
+touch "$CTRL.deploywarn"
+cli deploy "$T7/v.js" --verb docs:warn
+rc_is "deploy answered with warnings" 0
+err_has "the first warning is on stderr" WARNMARK1
+err_has "the second warning is on stderr" WARNMARK2
+case "$OUT" in *WARNMARK*) bad "a warning reached stdout: $OUT" ;; *) ok "no warning on stdout" ;; esac
+clean_of "the warnings are sanitized (no control, C1 or bidi characters)"
+rm -f "$CTRL.deploywarn"
+cli deploy "$T7/v.js" --verb docs:nowarn
+rc_is "deploy with no warnings" 0
+case "$ERR" in *WARNMARK*|*"warning"*) bad "stderr had a warning on a clean deploy: $ERR" ;; *) ok "a clean deploy prints no warning" ;; esac
+
+say "HTTP verbs: call prints a Location and exits 0 on a 201, 302 or 303 (never follows it)"
+fdisc http; : > "$FLOG"; : > "$RLOG"
+fresp 201 text/plain /v1/things/7 ""
+cli call hooks:recv --input x
+rc_is "a 201 with a Location" 0
+err_has "the Location is on stderr" /v1/things/7
+case "$OUT" in *"/v1/things/7"*) bad "the Location was printed on stdout: $OUT" ;; *) ok "the Location is not on stdout" ;; esac
+fresp 303 text/plain /v1/jobs/9 ""
+cli call hooks:recv --input x
+rc_is "a 303 (an action's redirect) with a Location" 0
+err_has "the 303 Location is on stderr" /v1/jobs/9
+fresp 302 text/plain /v1/feed/2 ""
+cli call hooks:feed
+rc_is "a 302 (a function's redirect) with a Location" 0
+err_has "the 302 Location is on stderr" /v1/feed/2
+cli --json call hooks:feed
+rc_is "--json on a 302 with a Location" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["location"] == "/v1/feed/2" and d["status"] == 302, d'; then ok "--json carries status and location"; else bad "--json redirect: $(printf '%s' "$OUT" | head -c 300)"; fi
+fresp 201 text/plain "" ""
+cli --json call hooks:recv --input x
+rc_is "--json on a 201 without a Location" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == 201 and not d.get("location"), d'; then ok "--json: no location member when the host sent none"; else bad "--json 201: $(printf '%s' "$OUT" | head -c 300)"; fi
+cli call hooks:recv --input x
+rc_is "a 201 without a Location" 0
+case "$ERR" in *ocation*) bad "stderr named a Location the host never sent: $ERR" ;; *) ok "...and prints no Location line" ;; esac
+fresp 302 text/plain "" ""
+cli call hooks:feed
+rc_is "a 302 without a Location is not a success" 1
+n2="$(hits "$P2")"
+fresp 303 text/plain "http://127.0.0.1:$P2/landing" ""
+cli call hooks:recv --input x
+rc_is "a 303 to another origin" 0
+err_has "the cross-origin Location is printed" "http://127.0.0.1:$P2/landing"
+eq "...and not followed (the landing server got nothing)" "$n2" "$(hits "$P2")"
+# hyper refuses a response with a raw C0 byte in a header, so that fixture only has to fail cleanly.
+fresp 303 text/plain $'/x\x1b[31mred\x07\x7f/end' ""
+cli call hooks:recv --input x
+[ "$RC" -ne 0 ] && ok "a Location holding raw C0 bytes is not a success (exit $RC)" || bad "a Location holding raw C0 bytes exited 0"
+case "$OUT$ERR" in *$'\x1b'*|*$'\x07'*|*$'\x7f'*) bad "raw C0 bytes reached stdout or stderr" ;; *) ok "no raw 0x1b, 0x07 or 0x7f on stdout or stderr" ;; esac
+# Bytes hyper passes through: U+009B (CSI) and U+202E (a bidi override) must not reach the terminal raw.
+loc_clean() { # loc_clean LABEL
+  has_ctl "$OUT$ERR" && bad "$1: a control character reached the output raw" || ok "$1: no raw control character"
+  case "$OUT$ERR" in *$'\xe2\x80\xae'*) bad "$1: a raw U+202E reached the output" ;; *) ok "$1: no raw U+202E" ;; esac
+}
+fresp 303 text/plain $'/x\xc2\x9b31m/a\xe2\x80\xaeb/end' ""
+cli call hooks:recv --input x
+rc_is "a Location holding U+009B and U+202E" 0
+loc_clean "Location (human)"
+cli --json call hooks:recv --input x
+rc_is "--json on a Location holding U+009B and U+202E" 0
+loc_clean "Location (--json)"
+fresp_clear
+
+say "HTTP verbs: call --header is checked against the declared list when discovery lists the verb"
+: > "$RLOG"
+cli call hooks:recv --input x --header x-event-type=push
+rc_is "a declared header" 0
+eq "...is sent as given" push "$(rlast POST /v1/hooks:recv h:x-event-type)"
+cli call hooks:recv --input x --header x-event-type=push --header x-delivery-id=d-1
+eq "...a second declared header is sent too" d-1 "$(rlast POST /v1/hooks:recv h:x-delivery-id)"
+cli call hooks:recv --input x --header X-Event-Type=Push
+eq "a declared name matches in any case" Push "$(rlast POST /v1/hooks:recv h:x-event-type)"
+cli call hooks:recv --input x --header 'x-event-type=a=b'
+eq "a header value keeps its own '='" 'a=b' "$(rlast POST /v1/hooks:recv h:x-event-type)"
+n0="$(rcount POST /v1/hooks:recv)"
+cli call hooks:recv --input x --header x-other=1
+own_usage "an undeclared header is refused locally"
+err_has "...the refusal lists the declared names (x-event-type)" x-event-type
+err_has "...the refusal lists the declared names (x-delivery-id)" x-delivery-id
+cli call hooks:recv --input x --header x-event-type=push --header x-other=1
+own_usage "one undeclared header refuses the whole call"
+unsent "nothing was sent for the refused calls" POST /v1/hooks:recv "$n0"
+n2="$(rcount GET /v1/hooks:feed)"
+cli call hooks:feed --header x-event-type=push
+own_usage "a verb that declares no header refuses any"
+n1="$(rcount POST /v1/jobs:run)"
+cli call jobs:run --input x --header x-event-type=push
+own_usage "a listed verb with no httpVerb refuses any header"
+unsent "nothing was sent for the verb that declares none" GET /v1/hooks:feed "$n2"
+unsent "nothing was sent for the plain verb" POST /v1/jobs:run "$n1"
+cli call hooks:recv --input x --header 'authorization=Bearer evil'
+own_usage "a credential header is never sent from --header"
+cli call hooks:recv --input x --header $'x-event-type=a\r\nx-evil: 1'
+own_usage "a header value with a line break is refused"
+cli call hooks:recv --input x --header 'no-equals-sign'
+own_usage "a --header without NAME=VALUE is refused"
+unsent "none of those reached the verb" POST /v1/hooks:recv "$n0"
+eq "no request carried the injected header" "<none>" "$(rlast POST /v1/hooks:recv h:x-evil)"
+
+say "HTTP verbs: --header is sent as given for a verb the caller's discovery does not list"
+cli call nosuch:thing --post --input x --header x-any=1
+rc_is "--post to an unlisted verb with a header" 0
+eq "...the header is sent as given" 1 "$(rlast POST /v1/nosuch:thing h:x-any)"
+eq "...once, with the stored token and no other credential" "Bearer $TOK_FX" "$(rlast POST /v1/nosuch:thing h:authorization)"
+n1="$(rcount POST /v1/nosuch:thing)"
+cli call nosuch:thing --post --input x --header 'authorization=Bearer evil'
+own_usage "a credential header is never sent from --header, listed or not"
+unsent "...nothing was sent" POST /v1/nosuch:thing "$n1"
+cli call nosuch:thing --header x-any=1
+own_usage "an unlisted verb without --get or --post is still refused for its method"
+
+say "HTTP verbs: --get/--post does not change the --header rule for a verb discovery lists"
+n0="$(rcount POST /v1/hooks:recv)"; n1="$(rcount GET /v1/hooks:feed)"
+cli call hooks:recv --post --input x --header x-other=1
+own_usage "--post with an undeclared header on a listed verb is refused"
+err_has "...the refusal lists the declared names" x-event-type
+cli call hooks:feed --get --header x-event-type=push
+own_usage "--get with an undeclared header on a listed verb is refused"
+unsent "nothing was sent for either refused call (POST)" POST /v1/hooks:recv "$n0"
+unsent "nothing was sent for either refused call (GET)" GET /v1/hooks:feed "$n1"
+cli call hooks:recv --post --input x --header x-event-type=pushed
+rc_is "--post with a declared header on a listed verb" 0
+eq "...the declared header is sent" pushed "$(rlast POST /v1/hooks:recv h:x-event-type)"
+
+say "HTTP verbs: --get/--post gives the same answer with and without --header (a 3xx needs the verb's entry)"
+fdisc http; : > "$RLOG"
+fresp 303 text/plain /v1/jobs/9 ""
+cli call hooks:recv --post --input x
+rc_is "--post: a 303 from an HTTP action" 0
+err_has "--post: the Location is on stderr" /v1/jobs/9
+e1="$ERR"
+cli call hooks:recv --post --input x --header x-event-type=a
+rc_is "--post --header: the same 303" 0
+eq "...with the same stderr" "$e1" "$ERR"
+fresp 302 text/plain /v1/feed/2 ""
+cli call hooks:feed --get
+rc_is "--get: a 302 from an HTTP function" 0
+err_has "--get: the Location is on stderr" /v1/feed/2
+fresp 302 text/plain /v1/x ""
+cli call jobs:run --post --input x
+rc_is "--post: a 302 from a plain verb is not a success" 1
+cli call nosuch:thing --post --input x
+rc_is "--post: a 302 from an unlisted verb is not a success" 1
+fresp 409 text/plain "" "already queued"
+cli call hooks:recv --post --input x
+own_error "--post: the verb's own 409" 409
+e1="$ERR"
+cli call hooks:recv --post --input x --header x-event-type=a
+own_error "--post --header: the verb's own 409" 409
+eq "...with the same stderr" "$e1" "$ERR"
+fresp 502 text/plain "" "bad gateway"
+d0="$(rcount GET /.well-known/restact)"
+cli call hooks:recv --post --input x
+not_own_error "--post: a 502" 502
+eq "a status no verb can answer reads no discovery document" "$d0" "$(rcount GET /.well-known/restact)"
+fresp_clear
+
+say "HTTP verbs: a 302 is for a function and a 303 for an action, and only where redirects are admitted"
+fresp 302 text/plain /v1/x ""
+cli call hooks:recv --input x
+rc_is "a 302 from an action is not a success" 1
+fresp 303 text/plain /v1/x ""
+cli call hooks:feed
+rc_is "a 303 from a function is not a success" 1
+cli call hooks:quiet --input x
+rc_is "a 303 from a verb with redirects none is not a success" 1
+fresp 302 text/plain /v1/x ""
+cli call hooks:quiet --input x
+rc_is "a 302 from a verb with redirects none is not a success" 1
+fresp_clear
+
+say "HTTP verbs: --json -o FILE carries the Location"
+fresp 303 text/plain /v1/jobs/9 ""
+cli --json call hooks:recv --input x -o "$T7/loc.out"
+rc_is "--json -o on a 303 with a Location" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["location"] == "/v1/jobs/9", d'; then ok "--json -o carries location"; else bad "--json -o: $(printf '%s' "$OUT" | head -c 300)"; fi
+fresp_clear
+
+say "HTTP verbs: each header field goes out once"
+: > "$RLOG"
+cli call hooks:form --input a=1 --header content-type=application/x-www-form-urlencoded
+rc_is "--header content-type with an input" 0
+eq "one Content-Type goes out" 1 "$(rlast POST /v1/hooks:form hn:content-type)"
+eq "...and it is the --header value" application/x-www-form-urlencoded "$(rlast POST /v1/hooks:form h:content-type)"
+cli call nosuch:thing --post --input a=1 --header content-type=application/x-www-form-urlencoded
+eq "an unlisted verb: one Content-Type" 1 "$(rlast POST /v1/nosuch:thing hn:content-type)"
+eq "...the --header value" application/x-www-form-urlencoded "$(rlast POST /v1/nosuch:thing h:content-type)"
+cli call hooks:form --input a=1 --header accept=text/csv
+eq "--header accept alone: one Accept" 1 "$(rlast POST /v1/hooks:form hn:accept)"
+eq "...the --header value" text/csv "$(rlast POST /v1/hooks:form h:accept)"
+n0="$(rcount POST /v1/hooks:form)"
+cli call hooks:form --input a=1 --accept text/plain --header accept=text/csv
+own_usage "--header accept with --accept is refused"
+err_has "...naming --accept" "--accept"
+err_has "...and --header" "--header"
+cli call hooks:form --input a=1 --idempotency-key k1 --header idempotency-key=k2
+own_usage "--header idempotency-key with --idempotency-key is refused"
+cli call nosuch:thing --post --input a=1 --accept text/plain --header Accept=text/csv
+own_usage "the same refusal for an unlisted verb, in any letter case"
+unsent "none of the conflicting calls was sent" POST /v1/hooks:form "$n0"
+
+say "HTTP verbs: --header refuses the framing names and a repeated name"
+n0="$(rcount POST /v1/hooks:form)"; n1="$(rcount POST /v1/nosuch:thing)"
+for fh in content-length transfer-encoding host connection te upgrade expect trailer; do
+  cli call hooks:form --input a=1 --header "$fh=x"
+  own_usage "--header $fh is refused"
+  cli call nosuch:thing --post --input a=1 --header "$(printf '%s' "$fh" | tr a-z A-Z)=x"
+  own_usage "--header $(printf '%s' "$fh" | tr a-z A-Z) is refused for an unlisted verb, in any letter case"
+done
+cli call hooks:form --input a=1 --header content-type=a/b --header Content-Type=c/d
+own_usage "a repeated --header name is refused"
+case "$ERR" in *[Cc]ontent-[Tt]ype*) ok "...the refusal names the field" ;; *) bad "the refusal does not name the field: $ERR" ;; esac
+cli call nosuch:thing --post --input a=1 --header x-a=1 --header X-A=2
+own_usage "a repeated --header name is refused for an unlisted verb too"
+unsent "none of the framing or repeated-name calls was sent (hooks:form)" POST /v1/hooks:form "$n0"
+unsent "none of the framing or repeated-name calls was sent (nosuch:thing)" POST /v1/nosuch:thing "$n1"
+
+say "HTTP verbs: the verb's own error body is capped"
+big="$(head -c 5000 /dev/zero | tr '\0' a)"
+fresp 409 text/plain "" "$big"
+cli call hooks:recv --input x
+own_error "a 5000-byte verb error" 409
+err_has "...says it was cut" "(truncated)"
+[ "${#ERR}" -lt 1600 ] && ok "...and stderr holds at most about 1 KiB of it (${#ERR})" || bad "stderr holds ${#ERR} characters"
+cli --json call hooks:recv --input x
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; m=json.loads(sys.stdin.read())["error"]["message"]; assert len(m) < 1600 and "(truncated)" in m, len(m)'; then ok "--json: the message is capped too"; else bad "--json message not capped"; fi
+fresp_clear
+
+say "HTTP verbs: whose error it is (three tests: httpVerb present, one of the kind's statuses, a type in produces)"
+fdisc http; : > "$RLOG"
+fresp 409 text/plain "" "already queued"
+cli call hooks:recv --input x
+own_error "a verb's own text/plain 409" 409
+err_has "...its body is shown" "already queued"
+fresp 409 "text/plain; charset=utf-8" "" "already queued"
+cli call hooks:recv --input x
+own_error "the same with a charset parameter" 409
+fresp 409 "TEXT/Plain" "" "already queued"
+cli call hooks:recv --input x
+own_error "the same in another letter case" 409
+fresp 400 text/plain "" "bad event"
+cli call hooks:recv --input x
+own_error "a verb's own 400 in a declared type" 400
+fresp 400 application/json "" '{"error":"no"}'
+cli call hooks:feed
+own_error "a function's own JSON 400 in a declared type" 400
+fresp 409 text/plain "" $'oops \x1b[31mred\x07 end'
+cli call hooks:recv --input x
+own_error "a verb's own error with control bytes" 409
+clean_of "the verb's own error body is sanitized"
+fresp 400 - "" ""
+cli call hooks:recv --input x
+not_own_error "a 400 with no content type, as hyper sends" 400
+fresp 502 text/plain "" "bad gateway"
+cli call hooks:recv --input x
+not_own_error "a proxy's 502 in a declared type" 502
+fresp 500 text/plain "" "boom"
+cli call hooks:recv --input x
+not_own_error "a 500 in a declared type" 500
+for st in 401 412 429; do
+  fresp "$st" text/plain "" "nope"
+  cli call hooks:recv --input x
+  not_own_error "a $st in a declared type (the host's, not one of the verb's statuses)" "$st" "$([ "$st" = 401 ] && echo 4 || echo 1)"
+done
+fresp 409 text/html "" "<p>conflict</p>"
+cli call hooks:recv --input x
+not_own_error "a 409 in a type the verb does not declare" 409
+fresp 400 application/json "" '{"a":1}'
+cli call hooks:recv --input x
+not_own_error "a 400 JSON for a verb that declares only text/plain" 400
+fresp 409 application/problem+json "" '{"type":"about:blank","title":"conflict","status":409,"detail":"HOSTMARK"}'
+cli call hooks:recv --input x
+rc_is "the host's own problem+json 409 (not a declared type): exit 1" 1
+all_has "...it keeps the host's problem" HOSTMARK
+all_hasnt "...and is not presented as the verb's own error" "the verb answered"
+fresp 409 text/plain "" "plain verb"
+cli call jobs:run --input x
+not_own_error "a text/plain 409 from a verb with no httpVerb" 409
+cli call nosuch:thing --post --input x
+not_own_error "a text/plain 409 from a verb the caller's discovery does not list" 409
+fdisc full
+fresp 409 text/plain "" "no token"
+cli call hooks:recv --post --input x
+not_own_error "a text/plain 409 when discovery has no HTTP verbs at all" 409
+fdisc http
+fresp 409 text/plain "" "already queued"
+cli --json call hooks:recv --input x
+rc_is "--json on the verb's own error" 1
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["status"] == 409 and "the verb answered 409" in d["message"], d'; then ok "--json: the envelope carries status 409 and the verb's sentence"; else bad "--json own error: $(printf '%s' "$OUT" | head -c 300)"; fi
+fresp 502 text/plain "" "bad gateway"
+cli --json call hooks:recv --input x
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["status"] == 502 and "the verb answered" not in d["message"], d'; then ok "--json: a proxy's 502 is not the verb's sentence"; else bad "--json proxy 502: $(printf '%s' "$OUT" | head -c 300)"; fi
+fresp_clear; fdisc full
+
 # ---- 4. discover against restactd, both backends ---------------------------------------------
 start_host() { # start_host [extra env...]
   stop_host
@@ -2602,6 +3006,54 @@ assert [e["event"] for e in ev] == ["onChange", "onChange"] and all(int(e["id"])
   rc_is "[$L] the host still checkpoints after a reset" 0
 }
 
+# ---- 4c. HTTP verbs against restactd, both backends ---------------------------------------------
+# A host with the switch off does not offer the token, so the flags are refused locally. With it on (the default),
+# the deploy is stored and discovery reports its httpVerb.
+t27_real() {
+  local L="$1" doc
+  [ -n "$JS_RUNNER" ] || { need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; return; }
+  printf 'function invoke(i){ return "x"; }\n' > "$T7/hv.js"
+  say "[$L] HTTP verbs on a host with the switch off: refused locally, and --runs-as caller deploys"
+  start_host RESTACT_VERB_HTTP_HANDLERS=0 "${@:2}" || return
+  cli --context real discover --raw
+  case "$OUT" in *verb-http-handler*) bad "[$L] a host with the switch off advertises verb-http-handler (the refusal cells would be vacuous)" ;; *) ok "[$L] a host with the switch off does not advertise verb-http-handler" ;; esac
+  cli --context real put t27a "$T7/data.json"
+  cli --context real deploy "$T7/hv.js" --verb t27a:hv --kind function --exec public --http
+  rc_is "[$L] --http with the switch off is exit 3" 3
+  err_has "[$L] ...naming the feature" verb-http-handler
+  cli --context real ls verbs t27a
+  case "$OUT" in *t27a:hv*) bad "[$L] the refused deploy left a verb behind" ;; *) ok "[$L] ...nothing was deployed" ;; esac
+  cli --context real deploy "$T7/hv.js" --verb t27a:rc --kind function --exec public --runs-as caller
+  rc_is "[$L] deploy --runs-as caller on the real host" 0
+  cli --context real call t27a:rc
+  rc_is "[$L] ...and it runs" 0
+  out_has "[$L] ...answering" x
+
+  say "[$L] HTTP verbs with the switch on: deploy stores the declaration, discovery reports it"
+  start_host RESTACT_VERB_HTTP_HANDLERS=1 RESTACT_VERB_HTTP_REQUEST_HEADERS=x-event-type "${@:2}" || return
+  doc="$(curl -s "localhost:$P/.well-known/restact")"
+  case "$doc" in *verb-http-handler*) ok "[$L] the switch is on (verb-http-handler is advertised)" ;; *) bad "[$L] verb-http-handler is not advertised with RESTACT_VERB_HTTP_HANDLERS=1"; return ;; esac
+  cli --context real put t27b "$T7/data.json"
+  cli --context real deploy "$T7/hv.js" --verb t27b:feed --kind function --exec public --http \
+    --request-header x-event-type --http-produces text/csv --redirects same-origin
+  rc_is "[$L] deploy with every HTTP flag" 0
+  cli --context real --json discover
+  if printf '%s' "$OUT" | python3 -I -c '
+import sys, json
+d = json.loads(sys.stdin.read())
+v = [x for x in d["verbs"] if x["route"] == "t27b:feed"][0]["verb"]["httpVerb"]
+assert v["requestHeaders"] == ["x-event-type"], v
+assert "text/csv" in v["produces"], v
+assert v["redirects"] == "same-origin", v'; then ok "[$L] discovery reports the flags as deployed"; else bad "[$L] httpVerb in discovery: $(printf '%s' "$OUT" | head -c 300)"; fi
+  cli --context real deploy "$T7/hv.js" --verb t27b:out --kind function --exec public --http --request-header x-not-in-the-ceiling
+  rc_is "[$L] a header outside the host's ceiling is the host's 400 (exit 1)" 1
+  cli --context real ls verbs t27b
+  case "$OUT" in *t27b:out*) bad "[$L] a deploy the host refused is listed" ;; *) ok "[$L] ...and nothing was deployed" ;; esac
+  cli --context real call t27b:feed --header x-event-type=push --header x-other=1
+  own_usage "[$L] call: an undeclared header is refused from the host's own discovery"
+  err_has "[$L] ...listing the declared name" x-event-type
+}
+
 host_section() { # host_section LABEL [extra env...]
   local label="$1"; shift
   say "restactd [$label]: HS256 auth on, strict binding"
@@ -2645,6 +3097,7 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
 
   t7_real "$label"
   t8_real "$label" "$@"
+  t27_real "$label" "$@"
 }
 
 host_section in-process

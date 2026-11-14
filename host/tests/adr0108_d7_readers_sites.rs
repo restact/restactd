@@ -22,9 +22,10 @@
 //!    non-`Owner` `Subject::X.matches(` outside `policy.rs`, so there is one
 //!    evaluation path to wire, not several.
 //!
-//! The verified inventory (10 sites), by `git grep -n 'allows(' -- host/src`:
-//!   management.rs        x3  verb-replacement `write` gate (and its pre-validation 401 shortcut); `deny()` (every management read/write gate)
-//!   process_exec.rs      x1  observability pre-check (real enforcement runs in the worker's wasm_exec.rs)
+//! The verified inventory (13 sites), by `git grep -n 'allows(' -- host/src`:
+//!   invoke.rs            x1  HTTP-verb route selection (webhook step 3): the real caller's `execute` check before the verb runs as anonymous
+//!   management.rs        x4  verb-replacement `write` gate (and its pre-validation 401 shortcut) x3; `deny()` (every management read/write gate) x1
+//!   process_exec.rs      x2  observability pre-check (real enforcement runs in the worker's wasm_exec.rs); the HTTP-verb header-selection gate (`HttpRun::new`)
 //!   registrations.rs     x1  `validate_target` (registrant's attenuated authority, create time)
 //!   wasm_exec.rs         x2  `invoke_core` execute gate (direct + every compose hop + firings); observability pre-check
 //!   wasm_exec/data.rs    x3  object-DELETE cascade `manage` precheck; `accessor_read_advisory` read-or-manage gate on the verb's policy (x2)
@@ -37,9 +38,10 @@ const MARKERS: [&str; 2] = ["readers_resolver", "ReadersResolver"];
 const WINDOW: usize = 25;
 
 /// The exact, pinned inventory: (path under host/src, number of `.allows(` sites).
-const PINNED: [(&str, usize); 5] = [
-    ("management.rs", 3),
-    ("process_exec.rs", 1),
+const PINNED: [(&str, usize); 6] = [
+    ("invoke.rs", 1),
+    ("management.rs", 4),
+    ("process_exec.rs", 2),
     ("registrations.rs", 1),
     ("wasm_exec.rs", 2),
     ("wasm_exec/data.rs", 3),

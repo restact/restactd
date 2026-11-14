@@ -30,7 +30,8 @@ WORKDIR /src
 COPY wit ./wit
 COPY examples/js-runner ./examples/js-runner
 COPY examples/py-runner ./examples/py-runner
-RUN cd examples/js-runner && cargo component build --locked --release --target wasm32-wasip2
+# Build root and CARGO_HOME mapped as scripts/build-js-runner.sh does, so these bytes match a local build.
+RUN cd examples/js-runner && CFLAGS_wasm32_wasip2="-ffile-prefix-map=/src=." RUSTFLAGS="--remap-path-prefix=/usr/local/cargo=/cargo" cargo component build --locked --release --target wasm32-wasip2
 RUN cd examples/py-runner && cargo component build --locked --release --target wasm32-wasip2
 RUN mkdir /out \
     && cp examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
@@ -43,6 +44,7 @@ RUN rustup target add wasm32-wasip1
 COPY examples/demo ./examples/demo
 COPY examples/word-count ./examples/word-count
 COPY examples/netizen ./examples/netizen
+COPY examples/http-probe ./examples/http-probe
 COPY scripts/release/fixtures-inner.sh /usr/local/bin/fixtures-inner.sh
 RUN fixtures-inner.sh /fixtures
 

@@ -168,6 +168,77 @@ rm -f "$BADF"
 [ "$MANY" -le $(( BASE * 2 + 100 )) ] && ok "call with 60 more verbs deployed ${MANY}ms vs ${BASE}ms before (within 2x)" \
   || bad "call with 60 more verbs deployed took ${MANY}ms vs ${BASE}ms before: cost grows with deployed verbs"
 
+# ADR-0172: the cache directory holds at most RESTACT_COMPILE_CACHE_MAX_BYTES while the host runs, whichever
+# process (the host, or a per-request worker) writes into it. Runs once in-process and once isolated.
+say "ADR-0172: the disk compile cache stays under its cap, in-process and under process isolation"
+BBBASE="$(mktemp -d "${TMPDIR:-/tmp}/restact-bound.XXXXXX")"
+trap 'cleanup; rm -rf "$CCBASE" "$BBBASE"' EXIT
+bb_entries() { find "$BBCC/v1" -name '*.cwasm' 2>/dev/null | sort; }
+# The directory's size the way the bound counts it: every entry rounded up to a whole 4 KiB block.
+bb_sum() { find "$BBCC/v1" -name '*.cwasm' -printf '%s\n' 2>/dev/null | awk '{ s += int(($1 + 4095) / 4096) * 4096 } END { print s + 0 }'; }
+bb_start() { # MODE [CAP]
+  local -a e=(RESTACT_COMPILE_CACHE_DIR="$BBCC" RESTACT_DATA_DIR="$BBDATA" RESTACT_EXAMPLES=0)
+  [ "$1" = process ] && e+=(RESTACT_ISOLATION=process)
+  [ -n "${2:-}" ] && e+=(RESTACT_COMPILE_CACHE_MAX_BYTES="$2")
+  env "${e[@]}" ./target/debug/restactd >"$BBLOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+}
+bb_stop() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
+# A unique trailing custom section makes each upload new bytes, so each deploy is a real compile.
+bb_variant() { # N -> a copy of the demo component with a distinct trailing custom section
+  local f="$BBBASE/variant-$1.wasm"
+  cp "$DEMO" "$f"
+  python3 -c 'import sys;n=sys.argv[1].encode();name=b"bound";body=bytes([len(name)])+name+n;sys.stdout.buffer.write(bytes([0,len(body)])+body)' "$1-$MODE" >>"$f"
+  echo "$f"
+}
+# The earlier sections leave their host up on this port.
+[ -n "$HOST" ] && bb_stop
+for MODE in inproc process; do
+  BBCC="$BBBASE/$MODE/cc"; BBDATA="$BBBASE/$MODE/data"; BBLOG="$RUN_DIR/bound-$MODE.log"
+  mkdir -p "$BBDATA"
+  say "  $MODE: boot with a fresh cache, record the runners' entries"
+  bb_start "$MODE" 1073741824 # a roomy cap, so the measuring boot is not itself refused
+  RUNNERS="$(bb_entries)"
+  RUNNER_BYTES="$(bb_sum)"
+  [ -n "$RUNNERS" ] && ok "$MODE: the runners' entries were written at boot ($(echo "$RUNNERS" | wc -l | tr -d ' ') entries, $RUNNER_BYTES bytes)" \
+    || bad "$MODE: no entry after boot: the runner registration did not reach the cache"
+  code "$MODE: deploy the measuring variant" 201 -X POST --data-binary @"$(bb_variant 0)" "$B/v1/modules?verb=bb:v0&kind=action&$WALL"
+  VARIANT_FILE="$(comm -13 <(echo "$RUNNERS") <(bb_entries) | head -1)"
+  [ -n "$VARIANT_FILE" ] && VARIANT_BYTES="$(( ( $(file_size "$VARIANT_FILE") + 4095 ) / 4096 * 4096 ))" || VARIANT_BYTES=0
+  [ "$VARIANT_BYTES" -gt 0 ] && ok "$MODE: the variant's entry measures $VARIANT_BYTES bytes" || bad "$MODE: the variant wrote no entry"
+  bb_stop
+
+  CAP=$(( RUNNER_BYTES + 4 * VARIANT_BYTES ))
+  say "  $MODE: restart under a cap of $CAP bytes (the runners plus four variants) and deploy twelve more"
+  bb_start "$MODE" "$CAP"
+  OVER=; GONE=; BADCODE=
+  for i in $(seq 1 12); do
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$(bb_variant "$i")" "$B/v1/modules?verb=bb:v$i&kind=action&$WALL")"
+    [ "$c" = 201 ] || BADCODE="$BADCODE v$i:$c"
+    [ "$(bb_sum)" -le "$CAP" ] || OVER="$OVER v$i:$(bb_sum)"
+    for r in $RUNNERS; do [ -f "$r" ] || GONE="$GONE ${r##*/}"; done
+  done
+  [ -z "$BADCODE" ] && ok "$MODE: every deploy answered 201" || bad "$MODE: deploys that did not answer 201:$BADCODE"
+  [ -z "$OVER" ] && ok "$MODE: the directory never passed the $CAP-byte cap during the deploys" || bad "$MODE: over the $CAP-byte cap after:$OVER"
+  [ -z "$GONE" ] && ok "$MODE: the runners' entries were never evicted" || bad "$MODE: runner entries evicted:$GONE"
+
+  say "  $MODE: invoke every variant (evicted ones are recompiled)"
+  BADCODE=; OVER=
+  for i in $(seq 0 12); do
+    c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary 'echo hi' "$B/v1/bb:v$i")"
+    [ "$c" = 200 ] || BADCODE="$BADCODE v$i:$c"
+    [ "$(bb_sum)" -le "$CAP" ] || OVER="$OVER v$i:$(bb_sum)"
+  done
+  [ -z "$BADCODE" ] && ok "$MODE: all thirteen variants answer 200" || bad "$MODE: variants that did not answer 200:$BADCODE"
+  [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap while they ran" || bad "$MODE: over the $CAP-byte cap after:$OVER"
+  bb_stop
+  grep -qE 'least recently used.*RESTACT_COMPILE_CACHE_MAX_BYTES' "$BBLOG" \
+    && ok "$MODE: the log names the eviction and the variable" || bad "$MODE: no eviction line naming RESTACT_COMPILE_CACHE_MAX_BYTES in $BBLOG"
+  LEFT="$(find "$BBCC/v1" -path '*/inflight/*' -type f 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$LEFT" = 0 ] && ok "$MODE: nothing is left in flight" || bad "$MODE: $LEFT files left in an inflight directory"
+done
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

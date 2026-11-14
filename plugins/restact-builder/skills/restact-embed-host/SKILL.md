@@ -110,6 +110,9 @@ The host rejects a presented-but-invalid credential with `401` before the handle
   Native verbs must resolve identically in parent and worker. Reading env vars to decide what
   to register is fine (the worker inherits them); registering on a random seed or wall-clock
   is **not** — it would make the worker diverge.
+- **Call `restactd::run` before `main` writes to stdout.** Compiles of uploaded Wasm run in your binary re-executed with
+  `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
+  `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.
 - **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
   loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
   default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are

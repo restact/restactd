@@ -51,6 +51,14 @@ fn build_worker_executor(
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key, wasi_limits)
 }
 
+/// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
+/// reply can tell the parent (ADR-0161 D21).
+pub(crate) fn run_in_request_context<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let ctx = Arc::new(request::RequestContext::new("", Vec::new()));
+    let r = request::with_request(ctx.clone(), f);
+    (r, ctx.unknown_outcome())
+}
+
 /// Worker process (ADR-0019): read one request from stdin, run it in this
 /// process against the shared durable store, write the response to stdout
 /// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
@@ -105,7 +113,13 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _worker_root = telemetry::enter_worker_root();
         // ADR-0119 D3: root and key come from the parent's request, never from the environment.
         let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
-            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent_with(
+                root,
+                key.as_str(),
+                req.compile_cache_max_bytes,
+                &req.compile_cache_pins,
+                req.compile_cache_read_only,
+            ),
             _ => None,
         };
         if let Some(ms) = req.deadline_unix_ms {
@@ -116,6 +130,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
         exec.set_ancestry_guard(ancestry_guard);
+        if let Some(ms) = req.deadline_unix_ms {
+            exec.set_compile_cache_deadline(ms);
+        }
         if let Some(f) = &req.advertised_features {
             exec.set_advertised_features(Arc::new(f.iter().cloned().collect()));
         }
@@ -149,9 +166,33 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
         // ADR-0109 D6 a: the root frame carries the actor the parent sent.
-        let (result, consumed_fuel, ran_produces) = delegation::with_invoke_actor(req.actor, || {
-            exec.invoke_metered(&req.root, required, &principal, input)
-        });
+        let ((result, consumed_fuel, ran_produces, http, superseded), unknown_outcome) = run_in_request_context(|| delegation::with_invoke_actor(req.actor, || match &req.http_entry {
+            None => {
+                let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
+                (r, f, p, None, false)
+            }
+            Some(h) => {
+                // The pin is checked before any guest code: a record that changed since the parent resolved
+                // it runs nothing and commits nothing (ADR-0161 D13).
+                match process_exec::deployment_pin(&exec, &req.root) {
+                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true),
+                    Err(e) => (Err(e), 0, None, None, false),
+                    Ok(_) => match http_verb::frame::HttpEntry::from_wire(&h.method, &h.kind, &h.fields) {
+                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false),
+                        Ok(mut entry) => {
+                            if let Some(a) = &h.cost_account {
+                                entry = entry.with_account(a.clone());
+                            }
+                            if h.mark.as_deref() == Some(process_exec::VERIFIED_MARK) {
+                                entry = entry.with_verified();
+                            }
+                            let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
+                            (r, f, p, http, false)
+                        }
+                    },
+                }
+            }
+        }));
         let events = bus.drain_captured();
         let pending_marks = bus.take_pending();
         let hook_usage = exec.take_hook_usage();
@@ -180,6 +221,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 hook_usage,
                 unlinkable: exec.take_unlinkable_reports(),
                 ran_produces,
+                http,
+                superseded: false,
+                unknown_outcome,
             },
             Err(e) => {
                 let unlinkable = exec.take_unlinkable_reports();
@@ -200,6 +244,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     hook_usage,
                     unlinkable,
                     ran_produces,
+                    http: None,
+                    superseded,
+                    unknown_outcome,
                 }
             }
         };
@@ -215,4 +262,17 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_in_request_context;
+
+    #[test]
+    fn a_mark_set_during_the_invocation_reaches_the_reply_flag() {
+        let (_, marked) = run_in_request_context(crate::request::mark_unknown_outcome);
+        assert!(marked, "a commit fault inside the worker must reach the reply");
+        let (_, marked) = run_in_request_context(|| ());
+        assert!(!marked, "an unmarked invocation reports a known outcome");
+    }
 }

@@ -84,7 +84,7 @@
 //! | `data.rs:918` `"{} scan_cap_hit plane={} scanned={scanned} returned={}"` (args `crate::telemetry::facade::LOG_QUERY, out.len()`) | WARN | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: `plane=listing|query`, no prefix.) `{prefix:?}` was guest-chosen (verb tier, live-probed) or `""`; the rest host counts. **n-2: same recorded Debug-quote choice as `:839` above** -- the `scanned=`/`returned=` fields that follow are host-computed numbers, not guest content a leading space in `prefix` could impersonate. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
 //! | `quota.rs:186` `"warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"` | WARN | `TARGET_BOOT` | NO | `{raw}` the OPERATOR's env value; `MAX_WINDOW_SECS` a const -- host. | Degraded (window off). Parent-only (`serve`). **`\`-continued in source today; the pin's fragment is the FLATTENED literal (the c6/c7a convention) -- the implementer flattens it; the byte pin proves the runtime bytes do not move.** |
-//! | `quota.rs:193` `"quota: fuel={} calls={} storage_bytes={} objects={} window={}"` | INFO | `TARGET_BOOT` | NO | numbers/`off`/`lifetime` from operator env -- host. | Posture notice. Parent-only. |
+//! | `quota.rs:193` `"quota: fuel={} calls={} storage_bytes={} objects={} window={}{}"` | INFO | `TARGET_BOOT` | NO | numbers/`off`/`lifetime` from operator env -- host. | Posture notice. Parent-only. |
 //! | `policy.rs:302` `"warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"` | WARN | `TARGET_BOOT` | NO | `{env_key}` a hardcoded `"RESTACT_ADMIN_RESET"`/`"RESTACT_ADMIN_CHECKPOINT"`; `{raw}` operator env -- host. | Degraded (feature off). Parent-only. **`\`-continued today; fragment is flattened, as above.** |
 //!
 //! ## Worker stdout (rule 6)
@@ -1155,10 +1155,10 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/quota.rs",
-        fragment: "quota: fuel={} calls={} storage_bytes={} objects={} window={}",
+        fragment: "quota: fuel={} calls={} storage_bytes={} objects={} window={}{}",
         level: "info",
         target: "TARGET_BOOT",
-        args: r#"show(self.max_fuel), show(self.max_calls), show(storage_cap), show(object_cap), self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs()))"#,
+        args: r#"show(self.max_fuel), show(self.max_calls), show(storage_cap), show(object_cap), self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs())), self.webhook_posture(webhook_account)"#,
     },
     // -- policy.rs (1) -- `\`-continued today; flattened fragment, as above.
     site_pin::SitePin {

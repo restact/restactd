@@ -12,7 +12,8 @@
 #   RESTACT_DATABASE_URL: slim refuses naming restactd-full, full tries to connect (the driver is in);
 #   slim on Linux: ldd lists no libpq or ssl; the conformance tarball passes in-process and under
 #   RESTACT_ISOLATION=process.
-# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`.
+# A `*-dev` tarball (built without RESTACT_RELEASE_VERSION) reports the version token `dev`; a `X.Y.Z-nightly.D[.N]` one
+# reports X.Y.Z, the crate version it was stamped with.
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
 set -u
 
@@ -75,7 +76,9 @@ vline="$("$bin" --version 2>&1)"
 echo "version line: $vline"
 vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
+nightly_re='^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$'
 case "$version" in *-dev) want_tok=dev ;; esac
+if [[ "$version" =~ $nightly_re ]]; then want_tok="${version%%-nightly.*}"; fi
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
 got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
 case "$version" in
@@ -179,31 +182,6 @@ else
   fi
 fi
 kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
-
-# ---- the release gate ----------------------------------------------------------------------------
-# A release build refuses an unfinished token's switch (ADR-0161 D2). A token is unfinished while its
-# readiness constant is false; once the constant is deleted with the gate, nothing is checked.
-gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
-for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
-  gvar="${pair%%:*}"; gconst="${pair##*:}"
-  # Skipped only when the gate is deleted (the constant is gone) or the token is finished; a constant that is present but unreadable fails.
-  if [ ! -f "$gate_src" ]; then bad "cannot read $gate_src to decide whether $gvar is unfinished"; continue; fi
-  gline="$(grep -E "const[[:space:]]+$gconst[[:space:]]*:[[:space:]]*bool[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*;" "$gate_src")"
-  case "$gline" in
-    *true*) continue ;;
-    "") if grep -Eq "const[[:space:]]+$gconst\b" "$gate_src"; then bad "cannot parse $gconst in $gate_src"; fi; continue ;;
-  esac
-  start_host "gate-$gvar" "$prefix" "$gvar=on"
-  i=0; while kill -0 "$cur" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
-  if kill -0 "$cur" 2>/dev/null; then
-    bad "$gvar=on: the release binary kept running (the release gate did not refuse it)"
-  else
-    wait "$cur" 2>/dev/null; grc=$?
-    is "$grc" 1; chk $? "$gvar=on exits 1 (got $grc)"
-    grep -q "^fatal: $gvar=on, but .* not finished in this release" "$curlog"; chk $? "$gvar=on prints the release gate's fatal line"
-  fi
-  kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
-done
 
 # ---- slim: no libpq or ssl ----------------------------------------------------------------------
 if [ "$flavour" = slim ] && [ "$(uname -s)" = Linux ] && command -v ldd >/dev/null 2>&1; then

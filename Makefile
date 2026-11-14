@@ -22,7 +22,7 @@ PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -231,7 +231,7 @@ run-dir-selftest: ## Selftest of scripts/lib/run-dir.sh: success removes the run
 	./scripts/ci/test-run-dir.sh
 
 .PHONY: check-release-gate
-check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions, and wit/http.wit is not taggable while verb-http-handler is unfinished (self-test first)
+check-release-gate: ## Guard: no release-artifact Cargo profile sets debug-assertions (self-test first)
 	./scripts/check-release-gate-selftest.sh
 	./scripts/check-release-gate.sh
 
@@ -323,7 +323,7 @@ check-static-gates: ## Self-test of the drift guard, then the guard: every STATI
 	bash scripts/ci/test-static-gates.sh
 	./scripts/ci/check-static-gates.sh
 
-.PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
+.PHONY: package-test release-runners js-runner-repro check-actions-pinned-test check-image-pins-test check-playwright-image-test check-no-apt-test sync-image-pins check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -375,6 +375,9 @@ release-local: ## Build the release tarballs into dist/, smoke them and run the 
 release-images: ## Build the slim and -full release images (linux/amd64, Docker, Linux x86_64) from the tarballs `make release-local` left in dist/; VERSION=x.y.z; nothing is pushed
 	@test -n "$(VERSION)" || { echo "usage: make release-images VERSION=x.y.z"; exit 2; }
 	bash scripts/release/images-local.sh "$(VERSION)"
+
+js-runner-repro: ## SLOW (two cold QuickJS builds): js_runner.wasm is byte-identical from two checkout paths (different lengths, one through a symlink) with hostile host CFLAGS; KEEP=1 keeps the copies
+	bash scripts/js-runner-repro-test.sh
 
 release-runners-test: ## Pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
 	bash scripts/release/build-runners-test.sh
@@ -458,6 +461,14 @@ quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one
 	./scripts/quota-deploy-test.sh
 
+.PHONY: component-limits-test
+component-limits-test: ## Deploy refuses a component over the function cap before compiling, and GC types (externref), both backends
+	./scripts/component-limits-test.sh
+
+.PHONY: compile-ceiling-test
+compile-ceiling-test: ## Deploy compiles in a child under a memory ceiling and CPU limit: scheduler, charge, deadline, abandoned requests, boot probe, both backends
+	./scripts/compile-ceiling-test.sh
+
 .PHONY: isolation-test
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
 	./scripts/isolation-test.sh
@@ -465,6 +476,14 @@ isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=proc
 .PHONY: object-binding-test
 object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
+
+.PHONY: http-verbs-test
+http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
+	./scripts/http-verbs-test.sh
+
+.PHONY: webhook-test
+webhook-test: ## Webhook verification (ADR-0161): signed deliveries, replay, claims, refusals, limits, key rotation, both backends; needs the JS runner
+	./scripts/webhook-test.sh
 
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
@@ -545,6 +564,10 @@ connection-limit-test: build ## Connection bounds: open-connection cap (reset at
 body-budget-test: build ## Per-node request-body byte budget (RESTACT_MAX_INFLIGHT_BODY_BYTES): 503 when full, bodiless requests exempt, async inputs stay charged, off switch, boot refusal of malformed limit variables, both backends
 	./scripts/body-budget-test.sh
 
+.PHONY: response-budget-test
+response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
+	./scripts/response-budget-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
@@ -579,7 +602,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m13-prefix.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m14-http-verbs.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 

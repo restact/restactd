@@ -132,7 +132,7 @@ Choose process isolation when untrusted tenants share the host. Choose in-proces
 Details of process isolation:
 
 - The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000).
-- Workers cache compiled components on disk so they do not recompile on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
+- Workers cache compiled components on disk so they do not recompile on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it while the host runs, least recently used first, keeping the runners. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
 - Workers write diagnostics to stderr only; the parent captures the response from stdout.
 
 ## Limits that bound storage and load
@@ -149,6 +149,7 @@ Details of process isolation:
 | `RESTACT_MAX_INFLIGHT_ANONYMOUS` | half of `RESTACT_MAX_INFLIGHT` | Under authentication, the requests without a verified identity that may be in flight at once; past it they get `429` `quota`. `off` or `0` removes it. |
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES` | 268435456 (256 MiB) | Bytes of request bodies buffered at once on one node, not shared across nodes. A body that does not fit gets `503` with `Retry-After: 1` and is not acted on. At least 12582912; `off` or `0` removes it. |
 | `RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS` | half of the budget | Under authentication, the part of the budget that requests without a verified identity may hold; past it they get `429` `quota`. At least 12582912; `off` or `0` removes it. |
+| `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES` | 268435456 (256 MiB) | Bytes of response bodies over 64 KiB held at once on one node for clients that have not read them. A `GET` that does not fit gets `503` with `Retry-After: 1`; a write waits for room. At least 12582912; `off` or `0` removes it. |
 | `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408` for a body still arriving, `504` otherwise). |
 | `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
@@ -231,6 +232,8 @@ RESTACT_CHECKPOINT_KEEP=24 \
 `RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8, `0` keeps all). The command applies the same retention when it writes into the checkpoint directory, but not when you use `--out`.
 
 Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A stopping host finishes a checkpoint that is already copying, with no cap; see [Containers and Kubernetes](#containers-and-kubernetes) for the grace period. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots, and each prunes the other's snapshots.
+
+A snapshot carries `webhook-replay.log`, the webhook replay guard, so a delivery accepted before the checkpoint is still a replay after a restore. A restore of a snapshot without the file starts an empty guard. `POST /admin/reset` leaves the file in place.
 
 #### Copy by hand
 

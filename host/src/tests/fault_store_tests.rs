@@ -65,6 +65,7 @@ pub(crate) struct FaultStore {
     force_probe_bound: std::sync::atomic::AtomicBool,
     fail_blob: Mutex<HashSet<String>>,
     hide_blob: Mutex<HashSet<String>>,
+    corrupt_blob: Mutex<HashSet<String>>,
     fail_routes: std::sync::atomic::AtomicBool,
     on_deployment_read: Mutex<Option<(String, std::sync::mpsc::Sender<()>)>>,
     route_scans: AtomicUsize,
@@ -75,7 +76,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), fail_nth: Mutex::new(None), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), fail_list: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), before_query: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false), fail_blob: Mutex::new(HashSet::new()), hide_blob: Mutex::new(HashSet::new()), corrupt_blob: Mutex::new(HashSet::new()), fail_routes: std::sync::atomic::AtomicBool::new(false), on_deployment_read: Mutex::new(None), route_scans: AtomicUsize::new(0), deployment_reads: AtomicUsize::new(0), park_routes: Mutex::new(None), fail_deployment_reads: Mutex::new(HashSet::new()) })
     }
     /// Arm (restact#1167): the next `deployment(route)` read of exactly `route` signals the receiver
     /// (after the read), proving a code path ran.
@@ -122,6 +123,10 @@ impl FaultStore {
     /// (a dangling reference: damaged data, or a blob collected early).
     pub(crate) fn hide_blob(&self, sha: &str) {
         self.hide_blob.lock().unwrap().insert(sha.to_string());
+    }
+    /// Arm: `get_blob(sha)` now returns the integrity error a blob whose stored bytes fail verification gets.
+    pub(crate) fn corrupt_get_blob(&self, sha: &str) {
+        self.corrupt_blob.lock().unwrap().insert(sha.to_string());
     }
     /// Arm: `Store::list_objects` now returns `Err` (a failed key listing; counted by `injected()`).
     pub(crate) fn fail_list_objects(&self) {
@@ -171,6 +176,7 @@ impl FaultStore {
         self.fail_put_attrs.lock().unwrap().clear();
         self.fail_blob.lock().unwrap().clear();
         self.hide_blob.lock().unwrap().clear();
+        self.corrupt_blob.lock().unwrap().clear();
     }
     /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
     /// must make none).
@@ -239,6 +245,10 @@ impl Store for FaultStore {
         if self.fail_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected transient get_blob failure"));
+        }
+        if self.corrupt_blob.lock().unwrap().contains(a) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(crate::store::blob_integrity_error(format!("blob {a} failed content-address verification")));
         }
         if self.hide_blob.lock().unwrap().contains(a) {
             self.injected.fetch_add(1, Ordering::SeqCst);

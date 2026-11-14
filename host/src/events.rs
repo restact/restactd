@@ -129,7 +129,7 @@ struct Topic {
     /// Shared with the global eviction queue so an entry costs a pointer, not a copy of the name.
     name: std::sync::Arc<str>,
     /// Created on the first subscribe, never by a publish: two 256-slot channels cost tens of KB.
-    tx: Option<broadcast::Sender<Event>>,
+    tx: Option<broadcast::Sender<std::sync::Weak<Event>>>,
     ring: VecDeque<Event>,
     /// Arrival ids of the ring's events, in step with `ring`: the eviction queue is ordered by these,
     /// since a seq can arrive out of order.
@@ -150,7 +150,7 @@ struct Topic {
     /// (this topic's OWN exact-match events) so an exact subscriber's stream is
     /// completely unaffected by whether anyone, anywhere, opted into subtree
     /// delivery — zero cost while nothing has opted in, per the ADR's own framing.
-    subtree_tx: Option<broadcast::Sender<Event>>,
+    subtree_tx: Option<broadcast::Sender<std::sync::Weak<Event>>>,
     /// Highest seq of an event this topic lost, kept for [`Rings::dropped_watermark`] when the topic leaves the map.
     evicted_max: u64,
     /// The bus-wide dropped watermark when this topic was created: a cursor below it may have missed
@@ -325,15 +325,28 @@ pub fn check_event_data_len(data: &str) -> Result<(), String> {
 
 /// What an empty topic entry costs: the struct, its map slot, its name held three times and the queue bookkeeping. Measured at about 1 KB of RSS per topic (100k one-event topics).
 const TOPIC_BASE_BYTES: usize = 1024;
-/// One slot of a broadcast channel: an `Event` plus the channel's per-slot lock and counters.
-const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 48;
+/// One slot of a broadcast channel: the slot itself, and the shared allocation its weak reference keeps alive
+/// (the `Event` struct and the `Arc`'s counts) until every receiver has read it or it is overwritten (ADR-0169).
+const CHANNEL_SLOT_BYTES: usize = std::mem::size_of::<Event>() + 72;
+
+/// What the shared allocation, the window entry and the strings' allocation headers cost beyond the ring's
+/// own measure.
+const LIVE_ALLOC_BYTES: usize = 256;
+
+/// What the live window charges an event (ADR-0169): the ring's measure, the allocation, and for an
+/// event that carries a read set sixteen times its encoding (an atom encodes to at least 12 bytes and holds at most
+/// about 160 bytes of heap, and the memoized encoding adds its own length).
+pub(crate) fn live_measure(ev: &Event) -> usize {
+    let set = ev.pre_delete_read.as_ref().map_or(0, |p| 16 * p.encode().len().max(8));
+    event_bytes(ev) + LIVE_ALLOC_BYTES + set
+}
 
 /// A fixed charge per retained event, for the ring slot and its queue entry.
 const EVENT_OVERHEAD: usize = 64;
 
 /// What an event costs against a byte budget: its data, name and topic plus a fixed charge, measured
 /// without serialising. All of it is immutable once stored, so running totals stay exact.
-fn event_bytes(ev: &Event) -> usize {
+pub(crate) fn event_bytes(ev: &Event) -> usize {
     event_charge(&ev.topic, &ev.name, &ev.data)
 }
 
@@ -440,6 +453,10 @@ struct Rings {
     bytes: usize,
     /// Memory held by live broadcast channels, bounded by `RESTACT_MAX_SSE_STREAMS`.
     chan_bytes: usize,
+    /// The live window (ADR-0169): the one strong copy of each recently published event, oldest first with
+    /// its measure. Channels hold only weak references, so this is all the event data the channels pin.
+    window: VecDeque<(std::sync::Arc<Event>, usize)>,
+    window_bytes: usize,
     live: usize,
     next_arrival: u64,
     /// The highest seq lost with a topic that left the map; a topic created later inherits it as its floor.
@@ -455,11 +472,32 @@ impl Rings {
             fifo: VecDeque::new(),
             bytes: 0,
             chan_bytes: 0,
+            window: VecDeque::new(),
+            window_bytes: 0,
             live: 0,
             next_arrival: 0,
             dropped_watermark: 0,
             channeled: VecDeque::new(),
         }
+    }
+
+    /// Take `ev` into the live window and evict the oldest entries past `max`. The newest always stays, so an
+    /// event larger than the window is still deliverable until the next publish.
+    fn hold(&mut self, ev: Event, max: usize) -> std::sync::Arc<Event> {
+        let m = live_measure(&ev);
+        let arc = std::sync::Arc::new(ev);
+        self.window.push_back((arc.clone(), m));
+        self.window_bytes += m;
+        while self.window_bytes > max && self.window.len() > 1 {
+            if let Some((_, m)) = self.window.pop_front() {
+                self.window_bytes -= m;
+            }
+        }
+        // A flood of small events grows the queue; give the capacity back once the window holds few.
+        if self.window.capacity() > 4 * self.window.len() + 1024 {
+            self.window.shrink_to_fit();
+        }
+        arc
     }
 
     fn topic(&mut self, name: &str) -> &mut Topic {
@@ -642,6 +680,80 @@ pub trait EventTransport: Send + Sync {
     }
 }
 
+/// A live receiver over weak references into the bus's window (ADR-0169). It has tokio's receiver's `recv`,
+/// `try_recv` and error types. A reference whose event the window let go is a lag, and a run of them, with
+/// any count tokio reports, comes back as one `Lagged(n)`. The owed count and the look-ahead live here, not
+/// in a `recv` future, so a cancelled `recv` loses nothing.
+pub struct LiveReceiver {
+    rx: broadcast::Receiver<std::sync::Weak<Event>>,
+    owed: u64,
+    /// The first live reference after a run, held weak so a reader that stops pins no event data.
+    ahead: Option<std::sync::Weak<Event>>,
+}
+
+impl LiveReceiver {
+    fn new(rx: broadcast::Receiver<std::sync::Weak<Event>>) -> Self {
+        Self { rx, owed: 0, ahead: None }
+    }
+
+    /// The receiver as a stream of `recv` results, ending when the channel closes.
+    pub fn into_stream(self) -> impl futures_util::Stream<Item = Result<Event, broadcast::error::RecvError>> {
+        futures_util::stream::unfold(self, |mut r| async move {
+            match r.recv().await {
+                Err(broadcast::error::RecvError::Closed) => None,
+                item => Some((item, r)),
+            }
+        })
+    }
+
+    /// The next event without waiting. While a count is owed it never reports `Empty`: the lag comes first.
+    pub fn try_recv(&mut self) -> Result<Event, broadcast::error::TryRecvError> {
+        use broadcast::error::TryRecvError as E;
+        loop {
+            let item = match self.ahead.take() {
+                Some(w) => Ok(w),
+                None => self.rx.try_recv(),
+            };
+            match item {
+                Ok(w) => match w.upgrade() {
+                    Some(a) if self.owed == 0 => return Ok((*a).clone()),
+                    Some(_) => {
+                        self.ahead = Some(w);
+                        return Err(E::Lagged(std::mem::take(&mut self.owed)));
+                    }
+                    None => self.owed += 1,
+                },
+                Err(E::Lagged(n)) => self.owed += n,
+                Err(e) if self.owed == 0 => return Err(e),
+                Err(_) => return Err(E::Lagged(std::mem::take(&mut self.owed))),
+            }
+        }
+    }
+
+    /// The next event, waiting for one. A count that is already owed is returned without waiting.
+    pub async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
+        use broadcast::error::{RecvError as R, TryRecvError as E};
+        loop {
+            if self.ahead.is_some() || self.owed > 0 {
+                match self.try_recv() {
+                    Ok(ev) => return Ok(ev),
+                    Err(E::Lagged(n)) => return Err(R::Lagged(n)),
+                    Err(E::Closed) => return Err(R::Closed),
+                    Err(E::Empty) => {}
+                }
+            }
+            match self.rx.recv().await {
+                Ok(w) => match w.upgrade() {
+                    Some(a) => return Ok((*a).clone()),
+                    None => self.owed += 1,
+                },
+                Err(R::Lagged(n)) => self.owed += n,
+                Err(R::Closed) => return Err(R::Closed),
+            }
+        }
+    }
+}
+
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
 pub struct EventBus {
     seq: AtomicU64,
@@ -689,7 +801,7 @@ pub struct HeadUnavailable;
 /// the receiver existed (`0` in-process).
 pub struct LiveSubscription {
     pub replay: Vec<Event>,
-    pub rx: broadcast::Receiver<Event>,
+    pub rx: LiveReceiver,
     pub missed: u64,
     pub head: u64,
     pub pre_head: u64,
@@ -1069,6 +1181,7 @@ impl EventBus {
     }
 
     fn fan_out_inner(&self, mut ev: Event, allocate: bool, checked: bool, unless_deleted_since: Option<u64>) -> (Event, bool) {
+        let held;
         {
             let mut rings = self.topics.lock_safe();
             if unless_deleted_since.is_some_and(|m| rings.deleted_since(&ev.topic, m)) {
@@ -1082,9 +1195,11 @@ impl EventBus {
                 return (ev, false);
             }
             rings.push(&ev, self.limits());
+            let held_arc = rings.hold(ev.clone(), self.live_window_max());
             if let Some(tx) = rings.map.get(&ev.topic).and_then(|t| t.tx.as_ref()) {
-                let _ = tx.send(ev.clone());
+                let _ = tx.send(std::sync::Arc::downgrade(&held_arc));
             }
+            held = held_arc;
         }
         // ADR-0100 D5, §6-5: one point per publish, classified object vs.
         // anchor (`@host/...`) topic. The subscriber GAUGE is NOT sampled
@@ -1113,7 +1228,7 @@ impl EventBus {
             for anc in ancestors_of(&ev.topic) {
                 if let Some(tx) = rings.map.get(&anc).and_then(|t| t.subtree_tx.as_ref()) {
                     if tx.receiver_count() > 0 {
-                        let _ = tx.send(ev.clone());
+                        let _ = tx.send(std::sync::Arc::downgrade(&held));
                     }
                 }
             }
@@ -1127,6 +1242,18 @@ impl EventBus {
         self.tap.subscribe()
     }
 
+    /// The live window's size: the larger of the two byte budgets, so at least the per-topic budget, which is
+    /// also the most one invocation may publish (ADR-0169).
+    fn live_window_max(&self) -> usize {
+        self.ring_max_bytes.max(self.total_max_bytes)
+    }
+
+    /// The bytes the live window holds now (ADR-0169).
+    #[cfg(test)]
+    pub fn live_bytes(&self) -> usize {
+        self.topics.lock_safe().window_bytes
+    }
+
     /// Tell every live subscriber, and the global tap, that up to `missed` events never reached this
     /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
     /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
@@ -1138,11 +1265,14 @@ impl EventBus {
         let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
         let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), trimmed_to, ..Default::default() };
         {
-            let rings = self.topics.lock_safe();
-            for (topic, t) in rings.map.iter() {
+            let max = self.live_window_max();
+            let mut rings = self.topics.lock_safe();
+            // A trim gap's topic is never read by a stream, so one window entry serves every channel.
+            let held = rings.hold(gap(""), max);
+            for t in rings.map.values() {
                 for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
                     if tx.receiver_count() > 0 {
-                        let _ = tx.send(gap(topic));
+                        let _ = tx.send(std::sync::Arc::downgrade(&held));
                     }
                 }
             }
@@ -1157,11 +1287,13 @@ impl EventBus {
     /// `late` cell, which marks it as a floor gap so a stream sends it only to a reader of the topic.
     pub fn signal_topic_gap(&self, topic: &str) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
-        let rings = self.topics.lock_safe();
-        if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
-            if tx.receiver_count() > 0 {
-                let late = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
-                let _ = tx.send(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, late, ..Default::default() });
+        let max = self.live_window_max();
+        let mut rings = self.topics.lock_safe();
+        if rings.map.get(topic).and_then(|t| t.tx.as_ref()).is_some_and(|tx| tx.receiver_count() > 0) {
+            let late = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
+            let held = rings.hold(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, late, ..Default::default() }, max);
+            if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
+                let _ = tx.send(std::sync::Arc::downgrade(&held));
             }
         }
     }
@@ -1172,9 +1304,9 @@ impl EventBus {
     /// `id:`-omission rule and its rationale). Creates `topic`'s [`Topic`] entry if
     /// this is the very first subscriber there (exact OR subtree) — mirroring
     /// [`Self::subscribe`].
-    pub fn subscribe_subtree(&self, topic: &str) -> broadcast::Receiver<Event> {
+    pub fn subscribe_subtree(&self, topic: &str) -> LiveReceiver {
         let chan_cap = self.chan_cap;
-        self.with_topic(topic, |t| t.subtree_tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe())
+        self.with_topic(topic, |t| LiveReceiver::new(t.subtree_tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()))
     }
 
     /// Subscribe to `topic`: returns the retained events with `seq > after` (for
@@ -1183,7 +1315,7 @@ impl EventBus {
     /// (cluster-wide history, so a node that just started still serves the backlog);
     /// the live receiver is the local broadcast, fed by the LISTEN loop.
     #[cfg(test)]
-    pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>) {
+    pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, LiveReceiver) {
         // Unfloored: tests use this to inspect the whole ring, including what precedes a deletion.
         let (replay, rx, _missed, _head, _pre) = self.subscribe_snapshot(topic, after, false, 0);
         (replay, rx)
@@ -1193,7 +1325,7 @@ impl EventBus {
     /// ring before the replay begins (zero without a cursor, and on a cross-node transport, whose
     /// replay comes from the shared log). The replay starts at the topic's last deletion.
     #[cfg(test)]
-    pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>, u64) {
+    pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, LiveReceiver, u64) {
         let pre_head = self.transport.get().map_or(0, |t| t.try_head().unwrap_or(0));
         let (replay, rx, missed, _head, _pre) = self.subscribe_snapshot(topic, after, true, pre_head);
         (replay, rx, missed)
@@ -1215,7 +1347,7 @@ impl EventBus {
         }
     }
 
-    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool, pre_head: u64) -> (Vec<Event>, broadcast::Receiver<Event>, u64, u64, u64) {
+    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool, pre_head: u64) -> (Vec<Event>, LiveReceiver, u64, u64, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
         let chan_cap = self.chan_cap;
@@ -1225,7 +1357,7 @@ impl EventBus {
         let (ring_replay, rx, ring_missed, floor) = self.with_topic(topic, |t| {
             let floor = if floored { t.deleted_at } else { 0 };
             let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after && e.seq >= floor).cloned().collect();
-            (replay, t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe(), t.missed_after(after), floor)
+            (replay, LiveReceiver::new(t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()), t.missed_after(after), floor)
         });
         match self.transport.get() {
             Some(t) => {
@@ -1265,7 +1397,7 @@ impl EventBus {
 
     /// The live receiver of a `?scope=subtree` stream and its snapshot head. The head is read before the
     /// receiver exists, so every row at or below it predates the stream.
-    pub fn subscribe_subtree_live(&self, topic: &str) -> Result<(broadcast::Receiver<Event>, u64), HeadUnavailable> {
+    pub fn subscribe_subtree_live(&self, topic: &str) -> Result<(LiveReceiver, u64), HeadUnavailable> {
         let head = self.head_now()?;
         Ok((self.subscribe_subtree(topic), head))
     }

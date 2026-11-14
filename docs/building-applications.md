@@ -106,6 +106,12 @@ custom-route territory for your own `register_route` calls.
 the same registrations the parent did). Reading env vars to decide what to register is fine (the
 worker inherits them); registering based on a random seed or wall-clock is not.
 
+Uploaded Wasm components are compiled in a child process, and the child is your binary re-executed with
+`RESTACT_COMPILE_CHILD` set. So `main` must call `restactd::run` before it writes anything to stdout. A binary that
+cannot do that (a test harness, for example) names one that can with `HostBuilder::compile_child_exe(path)`, such as the
+stock `restactd`. The path is resolved once at boot, and a path that does not resolve refuses boot. The boot probe runs the named binary exactly as it runs the default, and a binary that gives no
+answer refuses boot.
+
 ### Native verbs
 
 A native verb is the trusted analogue of an uploaded one. It is resolved, composed,
@@ -398,11 +404,6 @@ binary-blob cap (`RESTACT_MAX_BLOB_BYTES`). Run `RESTACT_DEMO_NATIVE=1` against 
 see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a demo custom route
 (`/.well-known/demo-webfinger`) before writing your own. These are the same registrations
 [`scripts/native-test.sh`](../scripts/native-test.sh) exercises on both backends.
-
-A feature that is not finished in a release is refused at boot when its switch is on, and the refusal
-keys on `debug_assertions`: a build without it is a release build. If your own release profile turns
-`debug-assertions` on, that build counts as a debug build and the refusal does not apply, so you
-decide for yourself which unfinished switches stay off.
 
 ## See also
 

@@ -41,8 +41,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
-  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
-  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  and the host-side splice — one of the three callers of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam; the others are the deploy-time verify check in `http_verb/verify_deploy.rs` and the webhook key cache in `http_verb/webhook/keys.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -163,4 +163,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
   compile cache's default key and the Fs page-token key (`page-token.key`).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
-  compiled, with the sealed entry format in the `host/cwasm` crate.
+  compiled, with the sealed entry format in the `host/cwasm` crate. Under it, `compile_cache/sched.rs` is the
+  deploy compile scheduler (slots are leases that outlive the request; a FIFO queue per principal key, keys in
+  turn; 8 waiting per key and 64 host-wide), the deploy negative cache and the `RequestDeadline` extension the
+  timeout layer sets; `compile_cache/charge.rs` is the one holder-counted charge a deploy debits once, however
+  its request ends (ADR-0164). The server probes the compile child at boot (`serve.rs`, `install_compile_ceiling`).

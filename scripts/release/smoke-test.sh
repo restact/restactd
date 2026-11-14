@@ -84,11 +84,49 @@ c="$(rc "$t5" --flavour slim)"; [ "$c" != 0 ] && grep -q '^FAIL - commit=' "$tmp
 # the good stub passes every --version check (only the unbootable host fails)
 rc "$t" --flavour slim >/dev/null; grep -q '^FAIL - \(commit\|version\|features\|runner\|js-\|py-\)' "$tmp/out" && bad "the good stub fails a --version check: $(grep '^FAIL' "$tmp/out" | head -3)" || ok "the good stub passes every --version check"
 
+# a nightly tarball is <X.Y.Z>-nightly.<D>[.N] but its binary is stamped with the crate version X.Y.Z
+tn="$(mk nightly 0.1.0-nightly.20261112 none 0.1.0)"
+c="$(rc "$tn" --flavour slim)"
+grep -q '^ok   - version token is 0.1.0$' "$tmp/out" && ok "a nightly tarball expects the version token 0.1.0 (the crate version)" || bad "a nightly tarball must expect the version token 0.1.0: $(grep -i 'version token' "$tmp/out" | head -2)"
+grep -q '^FAIL - version token' "$tmp/out" && bad "a nightly tarball whose binary reports 0.1.0 fails the version-token check" || ok "a nightly tarball whose binary reports the crate version passes the version-token check"
+grep -q "^ok   - commit=abc123f is 7 lowercase hex" "$tmp/out" && ok "a nightly keeps the 7-hex commit format check (no -dev exemption)" || bad "a nightly must run the commit format check: $(grep -i 'commit' "$tmp/out" | head -2)"
+tn2="$(mk nightly2 0.1.0-nightly.20261112.2 none 0.1.0)"
+c="$(rc "$tn2" --flavour slim)"
+grep -q '^ok   - version token is 0.1.0$' "$tmp/out" && ok "a numbered nightly tarball also expects the crate version token" || bad "a numbered nightly tarball must expect the version token 0.1.0: $(grep -i 'version token' "$tmp/out" | head -2)"
+tn3="$(mk nightlyfull 0.1.0-nightly.20261112 none 0.1.0-nightly.20261112)"
+c="$(rc "$tn3" --flavour slim)"
+grep -q '^FAIL - version token' "$tmp/out" && ok "a nightly binary that reports the whole nightly string fails the version-token check" || bad "a nightly binary reporting 0.1.0-nightly.20261112 must fail the version-token check"
+tn4="$(mk nightlybase 0.1.0-nightly.20261112 none 0.2.0)"
+c="$(rc "$tn4" --flavour slim)"
+grep -q '^FAIL - version token' "$tmp/out" && ok "a nightly binary reporting another base version fails the version-token check" || bad "a nightly binary reporting 0.2.0 must fail the version-token check"
+tn5="$(mk nightlycommit 0.1.0-nightly.20261112 none 0.1.0 NOTHEX1)"
+c="$(rc "$tn5" --flavour slim)"
+grep -q "^FAIL - commit='NOTHEX1' is not 7 lowercase hex" "$tmp/out" && ok "a nightly with a non-hex commit= fails the commit-format check" || bad "a nightly with a non-hex commit= must fail the commit-format check: $(grep -i 'commit' "$tmp/out" | head -2)"
+tn6="$(mk nightlydev 0.1.0-nightly.20261112 none dev)"
+c="$(rc "$tn6" --flavour slim)"
+grep -q '^FAIL - version token' "$tmp/out" && ok "a nightly binary reporting dev fails the version-token check (only *-dev tarballs report dev)" || bad "a nightly binary reporting dev must fail the version-token check"
+# Only the exact nightly shape (D = 8 digits, N >= 1 without a leading zero) has the crate-version token; anything else expects the full version.
+for badn in 0.0.0-nightly.garbage 0.0.0-nightly.2026111 0.0.0-nightly.20261112.0 0.0.0-nightly.20261112.01 0.0.0-nightly.20261112x 0.0-nightly.20261112; do
+  tg="$(mk "bad$badn" "$badn" none 0.0.0)"
+  c="$(rc "$tg" --flavour slim)"
+  grep -q '^FAIL - version token' "$tmp/out" && ok "[$badn] is not a nightly: a binary printing 0.0.0 fails the version token" || bad "[$badn] must not be treated as a nightly (the token must equal the full version): $(grep -i 'version token' "$tmp/out" | head -2)"
+done
+# the existing shapes keep their token: a final version is itself, a -dev version reports dev
+td="$(mk devtar 0.1.0-dev none dev abc123f)"
+c="$(rc "$td" --flavour slim)"
+grep -q '^ok   - version token is dev$' "$tmp/out" && ok "a -dev tarball still expects the version token dev" || bad "a -dev tarball must still expect dev: $(grep -i 'version token' "$tmp/out" | head -2)"
+
 # portability: no sha256sum on PATH (macOS) must not turn the run into a tool-missing crash (127) or message
 nb="$tmp/nobin"; mkdir -p "$nb"
 for d in /usr/bin /bin; do for f in "$d"/*; do b="${f##*/}"; [ "$b" = sha256sum ] || [ -e "$nb/$b" ] || ln -s "$f" "$nb/$b" 2>/dev/null || true; done; done
 c="$( ( cd "$tmp" && PATH="$nb" /usr/bin/env bash "$SMOKE" "$t" --flavour slim >"$tmp/out2" 2>&1 ); echo $? )"
 [ "$c" = 1 ] && ok "without sha256sum on PATH the smoke still fails cleanly (exit 1)" || bad "no-sha256sum run exited $c"
 grep -qi 'sha256sum.*not found' "$tmp/out2" && bad "smoke depends on sha256sum" || ok "no 'sha256sum: not found' in the output"
+
+# build-target.sh runs `bash scripts/release/smoke.sh` from the repo root, so $0 is relative; once smoke.sh has
+# changed directory, `dirname "$0"` no longer resolves. Every $0 lookup must come before the first top-level cd.
+first_cd="$(grep -n '^cd ' "$SMOKE" | head -1 | cut -d: -f1)"
+late0="$(awk -v n="${first_cd:-0}" 'NR>n && /dirname "\$0"/ {print NR}' "$SMOKE")"
+[ -n "$first_cd" ] && [ -z "$late0" ] && ok "smoke.sh resolves its own path before its first cd" || bad "smoke.sh reads \$0 after its first cd (line ${late0:-?}); a relative \$0 then breaks"
 
 [ "$fail" = 0 ] && echo "smoke-test: PASS" || { echo "smoke-test: FAIL"; exit 1; }

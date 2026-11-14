@@ -17,6 +17,9 @@ restact-sdk = { path = "…/sdk/rust", features = ["compose"] }   # pick the min
 | `compose,object` | `plugin-object-compose` | + `compose` |
 | `event` | `plugin-object-event` | `log`, `object`, `identity`, `event` (`event` implies `object`) |
 | `compose,event` | `plugin-object-compose-event` | all |
+| `http` | `plugin-http-handler` | `log`, `request`, `response` |
+| `http` with `object` | `plugin-object-http-handler` | + `object`, `identity` |
+| `http` with `compose` or `event` | `plugin-object-compose-event-http-handler` | `log`, `compose`, `object`, `identity`, `event` + `request`, `response` (no `llm`) |
 
 World selection is exact only when the verb crate is a **leaf** in its feature graph. Cargo
 unifies features across a build, so a transitive dep that enables `compose` widens this
@@ -66,6 +69,21 @@ let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Paylo
 use restact_sdk::publish;
 publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars, not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data is empty or a JSON object with no top-level `$` member (else `invalid-input`); the host adds `$publisher`; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large`
 ```
+
+`http` feature (feature `verb-http-handler`; the verb must be deployed with `http=true`, which a host without the token refuses):
+```rust
+use restact_sdk::http;
+http::request::method()                  -> String                   // the method of the request that started this frame
+http::request::header("accept-language") -> Result<Option<String>, Error>   // only names declared in `request_headers`; undeclared = invalid-input
+http::response::set_status(201)?;                                    // checked now and again at return; outside the verb's table = 500 invalid-verb-response
+http::response::set_header("Location", "/v1/notes/7")?;             // Content-Disposition, Cache-Control, Content-Language, Location only
+http::response::set_content_type("text/plain")?;                    // must be the verb's `produces` or one of its `http_produces`
+// then return the body as usual: Ok(b"created".to_vec())
+```
+Deploy with `http=true&produces=text/plain` (plus `request_headers`, `http_produces`, `redirects` as needed;
+`restact-publish-verbs/references/publish-options.md`). A component importing the setters is refused without
+`http=true`. Working crate: `examples/http-sdk`. The status table and header rules are in
+`restact-http-basics/references/http-cheatsheet.md`.
 
 `object` feature — bound-object data (`this`) and other objects:
 ```rust
@@ -119,9 +137,12 @@ Plain cargo — no `cargo-component`. The SDK generates its `bindings` module in
 componentizes the cdylib directly.
 
 A deploy refused `400 invalid-component` names the rejected wasm feature in `detail` (for example
-`exceptions proposal not enabled`). The host refuses exception handling, GC, wide arithmetic, threads
-and component-model async; build without them (no `-C target-feature=+exception-handling`,
-`+wide-arithmetic` or `+atomics`).
+`exceptions proposal not enabled`). The host refuses exception handling, GC (including `externref`, which
+wasm-bindgen emits), wide arithmetic, threads and component-model async; build without them (no
+`-C target-feature=+exception-handling`, `+wide-arithmetic` or `+atomics`). It also refuses a component
+that compiles more than `RESTACT_MAX_COMPONENT_FUNCTIONS` functions (default 50,000) or flattens to more than
+2048 component instances, or declares a component-typed import; the detail names which limit fired and both
+numbers, or the construct.
 
 ## Gotchas
 

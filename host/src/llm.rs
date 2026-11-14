@@ -74,6 +74,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::auth::Principal;
+use crate::http_verb::webhook::account::CostAccount;
 use crate::budget;
 use crate::egress::{
     self, EgressConfig, EgressError, MediatedResponse, Prepared, Scrubber, SplicedRequest,
@@ -212,10 +213,24 @@ pub(crate) struct CompletionResponse {
 /// runs only once that cap has already admitted the call, and its own
 /// `LLM_CALLS_EXCEEDED` constant exists so the caller and this module agree
 /// on one cap value.
+#[cfg(test)]
 pub(crate) fn complete(
     ctx: &ExecCtx,
     principal: &Principal,
     billed_principal: &Principal,
+    verb: &str,
+    req: CompletionRequest,
+) -> Result<CompletionResponse, LlmError> {
+    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req)
+}
+
+/// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
+/// reservation stays with the billed principal.
+pub(crate) fn complete_for(
+    ctx: &ExecCtx,
+    principal: &Principal,
+    billed_principal: &Principal,
+    account: &CostAccount,
     verb: &str,
     req: CompletionRequest,
 ) -> Result<CompletionResponse, LlmError> {
@@ -232,7 +247,7 @@ pub(crate) fn complete(
     };
     let requested_model = req.model.clone();
     let mut out = DispatchOut::default();
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, verb, &req, &mut out);
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, account, verb, &req, &mut out);
     let DispatchOut { plane, provider } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
@@ -243,7 +258,7 @@ pub(crate) fn complete(
         requested_model.as_deref(),
         &outcome,
     );
-    meter(ctx, billed_principal, &outcome);
+    meter(ctx, account, &outcome);
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
@@ -436,11 +451,13 @@ struct DispatchOut {
     provider: Option<&'static str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     ctx: &ExecCtx,
     cfg: &EgressConfig,
     principal: &Principal,
     billed_principal: &Principal,
+    account: &CostAccount,
     verb: &str,
     req: &CompletionRequest,
     out: &mut DispatchOut,
@@ -554,7 +571,7 @@ fn dispatch(
     };
     // D6: the caller's own egress quota, checked BEFORE the call — the SAME
     // ledger a mediated HTTP call debits (Tier 0, ADR-0095 D5's table).
-    if let Some(hit) = ctx.quotas().egress_exceeded(billed_principal.label()) {
+    if let Some(hit) = ctx.quotas().egress_exceeded_account(account) {
         return Err(EgressError::new(
             egress::QUOTA,
             format!("{}; rule quota", hit.detail()),
@@ -774,13 +791,13 @@ fn dispatch(
 /// per-tenant quota ledger a mediated HTTP call does — `ExecCtx::quotas()` is
 /// the identical `Arc<Quotas>` `AppState::exec`'s own `quota_debit_egress`
 /// trait method delegates to.
-fn meter(ctx: &ExecCtx, principal: &Principal, outcome: &Result<MediatedResponse, LlmError>) {
+fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse, LlmError>) {
     let m = match outcome {
         Ok(r) => r.metering.clone(),
         Err(e) => e.metering.clone(),
     };
-    ctx.quotas().debit_egress(
-        principal.label(),
+    ctx.quotas().debit_egress_account(
+        account,
         m.bytes_in.saturating_add(m.bytes_out),
         m.wall_ms,
     );
@@ -3142,7 +3159,7 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut out = DispatchOut::default();
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut out)
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8: assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,

@@ -2254,5 +2254,77 @@ else
 fi
 
 # ============================================================================
+say "Phase Y: webhook replay is shared across nodes (ADR-0161 D21)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "Phase Y: JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built: Phase Y"; fi
+else
+  truncate_all
+  Y_KEY="pg-webhook-key-padding-to-32-bytes-or-more"
+  Y_SEC="$RUN_DIR/y-sec"; mkdir -p "$Y_SEC"; chmod 700 "$Y_SEC"; printf '{}' > "$Y_SEC/secrets.json"; chmod 600 "$Y_SEC/secrets.json"
+  # One secrets file for both nodes: each resolves the key from it.
+  start_two RESTACT_SECRETS_URL="file:$Y_SEC/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
+    RESTACT_WEBHOOK_VERIFICATION=on RESTACT_VERB_HTTP_HANDLERS=on || exit 2
+  y_sig() { printf 'sha256=%s' "$(openssl dgst -sha256 -hmac "$Y_KEY" "$1" | sed 's/^.*= //')"; }
+  # y_deliver NODE ROUTE BODYFILE -> sets YS (status), YH (lowercased headers), YB (body)
+  y_deliver() {
+    local out; out=$(curl -gs -m 40 -D "$RUN_DIR/y.h" -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+      -H "x-hub-signature-256: $(y_sig "$3")" --data-binary @"$3" "$1/v1/$2")
+    YS=${out##*$'\n'}; YB=${out%$'\n'*}; YH=$(tr '[:upper:]' '[:lower:]' < "$RUN_DIR/y.h" | tr -d '\r')
+  }
+  y_deploy() { # ROUTE SOURCE [extra query] -> HTTP status, on node A
+    code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$2" \
+      "$A/v1/modules?verb=$1:recv&kind=action&exec=public&http=true&verify=github&verify_secret=ws/1/secrets/$1&lang=text/javascript&runs_as=owner&wall_ms=30000${3:-}"
+  }
+  y_secret() { # NAME: the key, listed for NAME:recv owned by alice, written through node A
+    code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+      --data-binary "{\"value\":\"$Y_KEY\",\"verifiers\":\"[{\\\"route\\\":\\\"$1:recv\\\",\\\"owner\\\":\\\"alice\\\"}]\"}" "$A/v1/ws/1/secrets/$1"
+  }
+  y_has_verb() { code_of -H "Authorization: Bearer $ALICE" "$B/v1/$1:recv/policy"; }
+  Y_RUN='function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }'
+  Y_SLOW='function handle(i){ for (;;) { if (String(obj.getAt(obj.path(), "release")) === "1") break; } obj.set("n", "1"); return {status: 200, body: "ran:1"}; }'
+
+  c=$(y_secret ydone); case "$c" in 2??) ok "Phase Y setup: key written ($c)";; *) bad "Phase Y setup: PUT key: HTTP $c";; esac
+  c=$(y_deploy ydone "$Y_RUN"); [ "$c" = 201 ] && ok "Phase Y setup: verb deployed ($c)" || bad "Phase Y setup: deploy: HTTP $c"
+  poll_eq 200 y_has_verb ydone && ok "Phase Y: node B holds the verb" || bad "Phase Y: node B never held the verb ($POLL_GOT)"
+  printf '{"pg":"accepted","run":"%s"}' "$$" > "$RUN_DIR/y.done"
+  y_deliver "$A" ydone:recv "$RUN_DIR/y.done"
+  [ "$YS" = 200 ] && ok "Phase Y: a github delivery on node A runs ($YS)" || bad "Phase Y: delivery on A: HTTP $YS $YB"
+  y_deliver "$B" ydone:recv "$RUN_DIR/y.done"
+  [ "$YS" = 200 ] && ok "Phase Y: the same delivery on node B answers 200" || bad "Phase Y: the same delivery on B: HTTP $YS $YB"
+  case "$YH" in *'restact-webhook-replay: 1'*) ok "Phase Y: ... as a replay (accepted on A, replayed on B)";; *) bad "Phase Y: node B ran a delivery node A accepted (no Restact-Webhook-Replay: 1 in: $YH / $YB)";; esac
+  [ -z "$YB" ] && ok "Phase Y: ... with an empty body" || bad "Phase Y: the replay's body must be empty, got '$YB'"
+  n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/ydone" | sed -n 's/.*"n":"\{0,1\}\([0-9][0-9]*\).*/\1/p')
+  [ "$n" = 1 ] && ok "Phase Y: the verb ran once across both nodes" || bad "Phase Y: the verb ran '$n' times (want 1)"
+
+  c=$(y_secret yflight); case "$c" in 2??) ;; *) bad "Phase Y setup: PUT key yflight: HTTP $c";; esac
+  c=$(y_deploy yflight "$Y_SLOW" '&fuel=100000000000'); [ "$c" = 201 ] && ok "Phase Y setup: the slow verb deployed ($c)" || bad "Phase Y setup: deploy slow: HTTP $c"
+  poll_eq 200 y_has_verb yflight || bad "Phase Y: node B never held the slow verb ($POLL_GOT)"
+  code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data-binary '{"release":"0"}' "$A/v1/yflight" >/dev/null
+  printf '{"pg":"flight","run":"%s"}' "$$" > "$RUN_DIR/y.flight"
+  ( y_deliver "$A" yflight:recv "$RUN_DIR/y.flight"; printf '%s' "$YS" > "$RUN_DIR/y.first" ) &
+  yfp=$!
+  sleep 3
+  [ ! -s "$RUN_DIR/y.first" ] && ok "Phase Y: the first delivery is still running on A (the hold is real)" || bad "Phase Y: the first delivery had already answered $(cat "$RUN_DIR/y.first"); the 409 proves nothing"
+  y_deliver "$B" yflight:recv "$RUN_DIR/y.flight"
+  [ "$YS" = 409 ] && ok "Phase Y: the same delivery on node B while A runs it is 409 ($YS)" || bad "Phase Y: the in-flight delivery on B: HTTP $YS $YB (want 409)"
+  code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data-binary '{"release":"1"}' "$A/v1/yflight" >/dev/null
+  wait "$yfp"
+  [ "$(cat "$RUN_DIR/y.first")" = 200 ] && ok "Phase Y: the first delivery commits once released" || bad "Phase Y: the first delivery answered '$(cat "$RUN_DIR/y.first")'"
+  stop_hosts
+fi
+
+# ============================================================================
+# The deploy path's compile charge is a database write here, and it must land without blocking a runtime worker.
+say "Phase: the compile ceiling's charge rows against this database (compile-ceiling-test.sh)"
+truncate_all
+stop_hosts
+if RESTACT_COMPILE_CEILING_PG_ONLY=1 RESTACT_TEST_PORT="$PORT_A" ./scripts/compile-ceiling-test.sh; then
+  ok "compile-ceiling charge rows on PostgreSQL"
+else
+  bad "compile-ceiling charge rows on PostgreSQL (see its output above)"
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -8,7 +8,7 @@
 //! in time run in real time with deadlines of at least 2 s.
 use crate::server::listen::{
     cap_below_limits_warning, headroom, nofile_plan, parse_deadline_ms, parse_max_connections, parse_probe_bind,
-    serve_listeners, serve_with_limits, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard,
+    probe_send_buffer, serve_listeners, serve_with_limits, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard,
     DEFAULT_HEADER_READ_TIMEOUT_MS, MAX_REQUEST_HEAD_BYTES,
 };
 use axum::body::{Body, Bytes};
@@ -315,7 +315,7 @@ fn router(h: Arc<Hooks>) -> Router {
 }
 
 fn limits(max: Option<usize>, header: Option<Duration>, send: Option<Duration>) -> ConnLimits {
-    ConnLimits { max_connections: max, header_read: header, send_stall: send, head_bytes: MAX_REQUEST_HEAD_BYTES }
+    ConnLimits { max_connections: max, header_read: header, send_stall: send, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None }
 }
 
 struct Srv {
@@ -998,4 +998,24 @@ async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
     assert_eq!(body.len(), 64);
     let ended = timeout(REAL_BOUND, &mut t.handle).await.expect("returns after the drain").unwrap();
     assert_eq!(ended.faulted, Some("main"));
+}
+
+/// ADR-0169: the boot read-back expects the kernel's doubled value on Linux and warns, naming the sysctl,
+/// when a request above `wmem_max` is clamped.
+#[cfg(target_os = "linux")]
+#[test]
+fn p9_send_buffer_read_back_expects_the_doubled_value_and_warns_when_clamped() {
+    let (got, warning) = probe_send_buffer(65_536).expect("probe");
+    assert_eq!((got, warning), (131_072, None));
+    let Some(max) = std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok().and_then(|s| s.trim().parse::<usize>().ok())
+    else {
+        return;
+    };
+    if max + 4096 > 1_073_741_824 {
+        return;
+    }
+    let (got, warning) = probe_send_buffer(max + 4096).expect("probe");
+    assert!(got < 2 * (max + 4096), "the kernel clamps a request above wmem_max: {got}");
+    let w = warning.expect("a clamped request warns");
+    assert!(w.contains("net.core.wmem_max"), "{w}");
 }

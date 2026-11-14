@@ -105,6 +105,7 @@ pub(crate) async fn handle_v1(
     path: Path<String>,
     params: Query<HashMap<String, String>>,
     headers: HeaderMap,
+    deadline: Option<axum::Extension<crate::compile_cache::sched::RequestDeadline>>,
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
@@ -116,11 +117,16 @@ pub(crate) async fn handle_v1(
     // spans a downstream branch goes on to create — see `authenticate_request`'s
     // doc comment for why the span lives here and not in the shared function.
     let auth_span = telemetry::facade::auth_span();
-    let resp = handle_v1_inner(eff_method, state, path, params, headers, body)
+    let resp = handle_v1_inner(eff_method, is_head, state, path, params, headers, deadline.map(|d| d.0), body)
         .instrument(auth_span)
         .await;
     if is_head {
-        let (parts, _) = resp.into_parts();
+        use http_body::Body as _;
+        let (mut parts, body) = resp.into_parts();
+        // The length the GET would have had (RFC 9110 §9.3.2); axum would otherwise measure the emptied body.
+        if let (Some(n), false) = (body.size_hint().exact(), parts.headers.contains_key(axum::http::header::CONTENT_LENGTH)) {
+            parts.headers.insert(axum::http::header::CONTENT_LENGTH, n.into());
+        }
         Response::from_parts(parts, Body::empty())
     } else {
         resp
@@ -130,12 +136,15 @@ pub(crate) async fn handle_v1(
 /// Dispatcher for `/v1/<obj>:<verb>[/<property>]`. A bare verb is invoked
 /// (GET function / POST action); a `/<property>` tail (code/policy/meta) is the
 /// management plane (GET/PUT/DELETE). OPTIONS reports the supported methods.
+#[allow(clippy::too_many_arguments)]
 async fn handle_v1_inner(
     method: Method,
+    is_head: bool,
     State(state): State<Arc<AppState>>,
     Path(path): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    deadline: Option<crate::compile_cache::sched::RequestDeadline>,
     body: Bytes,
 ) -> Response {
     // An object path with a `.` or `..` segment is not addressable: refused before any other
@@ -246,7 +255,7 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers));
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers), is_head);
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),
@@ -382,8 +391,13 @@ async fn handle_v1_inner(
                                     None => body,
                                 };
                                 let pre = Preconditions::from_headers_deferred(&headers);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
-                                    .await
+                                // An HTTP accessor sees the request's own method and answers with its own response (ADR-0161 D15).
+                                if invoke::is_http_route(&state, &route) {
+                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                } else {
+                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
+                                        .await
+                                }
                             }
                             VerbKind::Action => {
                                 let idem = match invoke::idempotency_key(&headers, &route) {
@@ -393,7 +407,11 @@ async fn handle_v1_inner(
                                         return *resp;
                                     }
                                 };
-                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                if invoke::is_http_route(&state, &route) {
+                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                } else {
+                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                }
                             }
                         };
                         let resp = accessor_undeployed_to_not_found(resp, &route);
@@ -592,6 +610,17 @@ async fn handle_v1_inner(
             } else {
                 None
             };
+            // ADR-0164 D4: a code replace, rollback or policy write on a component compiles under the
+            // scheduler here, before the permit and any lock; the commit below carries the result.
+            let charge = {
+                let (exec, tenant) = (state.exec.clone(), principal.label().to_string());
+                crate::compile_cache::ChargeHandle::new(move |fuel| exec.quota_debit(&tenant, fuel))
+            };
+            let planned = if validates {
+                management::plan_property_write(&state, &route, &prop, &method, &principal, &deleg, &headers, &body, deadline, &charge).await
+            } else {
+                None
+            };
             let permit = if validates {
                 match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
                     Some(p) => Some(p),
@@ -602,9 +631,11 @@ async fn handle_v1_inner(
             };
             let run = move || {
                 let _slot = slot;
+                let mut charge = charge;
+                charge.mark_inline();
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
-                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
+                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body, planned)
                 })
             };
             let joined = match permit {
@@ -644,7 +675,11 @@ async fn handle_v1_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                let resp = if invoke::is_http_route(&state, &route) {
+                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                } else {
+                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                };
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
@@ -658,13 +693,23 @@ async fn handle_v1_inner(
                     return precondition_refused(&format!("/v1/{route}"), &route);
                 }
                 // The cap is a validity check on the header, so it holds in async mode too.
+                // A verify-gated route ignores the header (draft, "Idempotency-Key"), so a malformed one is no refusal.
+                let ignore_key = invoke::verify_gate(&state, &route).is_some();
                 let idem = match invoke::idempotency_key(&headers, &route) {
+                    _ if ignore_key => None,
                     Ok(k) => k,
                     Err(resp) => {
                         log_invocation_access("POST", &route, principal.label(), resp.status());
                         return *resp;
                     }
                 };
+                // An HTTP verb answers with its own response, so `Prefer: respond-async` is ignored (ADR-0161 D14).
+                if invoke::is_http_route(&state, &route) {
+                    let who = principal.label().to_string();
+                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                    log_invocation_access("POST", &route, &who, resp.status());
+                    return resp;
+                }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")

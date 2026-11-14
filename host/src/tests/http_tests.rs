@@ -175,8 +175,10 @@ pub(crate) fn mk_state_bound(
         egress: None,
         http_verbs: None,
         secrets_backend: None,
+        webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
         ready_ping: Default::default(),
     })
 }
@@ -621,8 +623,10 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         egress: None,
         http_verbs: None,
         secrets_backend: None,
+        webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
         ready_ping: Default::default(),
     })
 }
@@ -1299,6 +1303,19 @@ async fn produces_bound_is_256_bytes() {
     assert!(body.contains("invalid-input"), "{body}");
     assert!(body.contains("produces exceeds 256 bytes (got 257)"), "{body}");
     assert_verb_not_deployed(&st, "bad:v").await;
+}
+
+#[test]
+fn parse_max_component_functions_default_and_refusals() {
+    use crate::wasm_exec::parse_max_component_functions as parse;
+    use std::ffi::OsStr;
+    assert_eq!(parse(None), Ok(50_000));
+    assert_eq!(parse(Some(OsStr::new("1"))), Ok(1));
+    assert_eq!(parse(Some(OsStr::new("1000000"))), Ok(1_000_000));
+    for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999"] {
+        let e = parse(Some(OsStr::new(bad))).expect_err(bad);
+        assert!(e.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{bad:?}: {e}");
+    }
 }
 
 /// #862 ruling 2: boot parsing of `RESTACT_MAX_ROUTE_BYTES`.
@@ -9403,6 +9420,8 @@ async fn js_runner_verb_globals_are_exactly_the_pinned_allowlist() {
         "ReferenceError",
         "Reflect",
         "RegExp",
+        "request",
+        "response",
         "Set",
         "SharedArrayBuffer",
         "String",
@@ -10047,10 +10066,22 @@ async fn wasm_proposal_surface_is_pinned() {
     // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
     // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 15] = [
+    let probes: [(&str, &str); 17] = [
         (
             "gc",
             "(core module (func (result anyref) unreachable))",
+        ),
+        // `anyref` above needs the gc proposal; `externref` needs only GC types, which wasmtime
+        // leaves on unless the pin turns them off, and it brings a GC heap into reach.
+        (
+            "gc-types-externref",
+            "(core module (table 1 externref))",
+        ),
+        // GC reference types are a GC-heap surface of their own: wasm_gc(false) leaves them on
+        // unless the engine's GC support is off too, and no component toolchain emits them.
+        (
+            "gc-reference-types",
+            "(core module (func (result externref) unreachable))",
         ),
         (
             "function-references",
@@ -10156,6 +10187,25 @@ async fn wasm_proposal_surface_is_pinned() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "control: a plain verb with no proposal feature must deploy: {body}");
+    // Control: the reference-types shapes toolchains emit (a funcref table, call_indirect,
+    // ref.func, table.get/table.set, ref.null func; the pool allows one table per instance, so a
+    // second table cannot be probed) still deploy, so refusing GC support does not reach funcref
+    // reference types.
+    let (s, body) = upload(
+        &st,
+        "verb=pinprobe:funcref",
+        Some("application/wasm"),
+        &crate::tests::link_at_deploy_tests::verb_component(
+            "(core module (type $t (func)) (table $a 1 funcref) (func $f) \
+             (elem (table $a) (i32.const 0) func $f) \
+             (func (call_indirect $a (type $t) (i32.const 0)) \
+                   (table.set $a (i32.const 0) (ref.func $f)) \
+                   (drop (table.get $a (i32.const 0))) \
+                   (table.set $a (i32.const 0) (ref.null func))))",
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "control: funcref reference-types code (call_indirect, ref.func, table.get/set, ref.null func) must deploy: {body}");
     for (proposal, extra) in probes {
         let bytes = crate::tests::link_at_deploy_tests::verb_component(extra);
         let (s, body) = upload(
@@ -10182,6 +10232,12 @@ async fn wasm_proposal_surface_is_pinned() {
             body.contains("failed to parse") || body.contains("failed to compile"),
             "{proposal} refusal should be a parse/compile failure: {body}"
         );
+        if proposal == "gc-reference-types" {
+            assert!(
+                body.contains("gc types are disallowed"),
+                "{proposal} refusal should name the engine's gc-types check: {body}"
+            );
+        }
     }
 }
 
@@ -10220,9 +10276,10 @@ fn assert_no_host_paths(detail: &str, ctx: &str) {
 async fn invalid_component_detail_names_the_refused_feature_on_every_route() {
     let st = fresh_state();
     // (probe, a substring wasmtime's validator chain carries for that proposal)
-    let probes: [(&str, &str, &str); 2] = [
+    let probes: [(&str, &str, &str); 3] = [
         ("exception-handling", "(core module (tag (param i32)))", "exception"),
         ("gc", "(core module (func (result anyref) unreachable))", "gc"),
+        ("externref", "(core module (table 1 externref))", "gc types are disallowed"),
     ];
     let (s, body) = upload(&st, "verb=dp:ok&kind=function", Some("application/wasm"), &crate::tests::link_at_deploy_tests::verb_component("")).await;
     assert_eq!(s, StatusCode::CREATED, "control deploy: {body}");
@@ -12907,8 +12964,10 @@ fn oidc_state() -> Arc<AppState> {
         egress: None,
         http_verbs: None,
         secrets_backend: None,
+        webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
+        response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
         ready_ping: Default::default(),
     })
 }
@@ -30995,11 +31054,11 @@ async fn adv_core(st: Arc<AppState>, t: &str) {
     let (s, h, b) = adv_deploy(&st, &format!("verb={t}docs/%7Bid%7D:get&kind=function"), a, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(adv_warn(&h).as_deref(), Some(ADV_INSTANCE_GET), "born-private get must warn");
-    // The 201 body is unchanged: no new member.
+    // The advisory is a header, not a body member: the body is the deploy's own members.
     let v: serde_json::Value = serde_json::from_str(&b).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["imports", "kind", "sha256", "verb"], "{b}");
+    assert_eq!(keys, ["imports", "kind", "sha256", "verb", "warnings"], "{b}");
     assert!(h.get(header::LOCATION).is_some());
 
     // Control: exec=public admits everyone the object read admits.

@@ -6,11 +6,12 @@
 #   build-target.sh --check TARGET VERSION  validate the arguments only, then exit 0
 #
 # TARGET must be this machine's own target: release binaries are built natively, never cross.
-# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it) or a
+# VERSION is the crate version (stamped in as RESTACT_RELEASE_VERSION, which the build requires to equal it), a
+# `<crate>-nightly.YYYYMMDD[.N]` label (stamped with the crate version; the tarballs carry the full label) or a
 # `*-dev` label (built without it, so the version token is `dev`).
 # Inputs, from the environment:
 #   RUNNERS_DIR   js_runner.wasm py_runner.wasm SHA256SUMS            (default dist/runners)
-#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm counter.js   (default dist/fixtures)
+#   FIXTURES_DIR  demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js   (default dist/fixtures)
 #   OUT           where the tarballs go; binaries are built into OUT/bin   (default dist)
 #   SKIP_SMOKE=1  skip the smoke;  RESTACT_TEST_PORT  the smoke's port (default 9351)
 # Steps: the binaries (Linux: build-linux.sh in the pinned manylinux_2_28 container, which also checks the glibc
@@ -44,6 +45,8 @@ relver=""
 case "$V" in
   *-dev) ;;
   "$crate") relver="$V" ;;
+  # A nightly is the crate version it was built from, so the binaries print the crate version.
+  "$crate"-nightly.*) [[ "$V" =~ ^"$crate"-nightly\.[0-9]{8}(\.[1-9][0-9]*)?$ ]] || die "VERSION $V is not <crate>-nightly.YYYYMMDD[.N]"; relver="$crate" ;;
   *) die "VERSION $V is neither the crate version ($crate) nor a *-dev label" ;;
 esac
 [ -z "$CHECK" ] || exit 0
@@ -51,7 +54,7 @@ esac
 RUNNERS_DIR="${RUNNERS_DIR:-$ROOT/dist/runners}"
 FIXTURES_DIR="${FIXTURES_DIR:-$ROOT/dist/fixtures}"
 for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || die "$RUNNERS_DIR/$f is missing"; done
-for f in demo.wasm word_count.wasm netizen.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
+for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm counter.js; do [ -s "$FIXTURES_DIR/$f" ] || die "$FIXTURES_DIR/$f is missing"; done
 OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 commit="$(git rev-parse HEAD 2>/dev/null | cut -c1-7 || true)"
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then commit="${commit}-dirty"; fi

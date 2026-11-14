@@ -16,7 +16,7 @@ fn refuse(env: &[(&str, &str)]) -> BootError {
     for (k, v) in env {
         std::env::set_var(k, v);
     }
-    let e = restactd::run(HostBuilder::new()).expect_err("the refusal must come back as an Err");
+    let e = restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd"))).expect_err("the refusal must come back as an Err");
     for (k, _) in env {
         std::env::remove_var(k);
     }

@@ -4,8 +4,8 @@ amends: [161]
 summary: >-
   A per-node byte budget for buffered request bodies, charged as bytes arrive and returned when the
   response head is produced or an async operation ends; a body that does not fit is refused 503
-  unavailable with Retry-After. The three request-limit variables beside it refuse boot on a malformed
-  value instead of falling back.
+  unavailable with Retry-After. Malformed request-limit variables refuse boot. A response to an
+  unread body announces Connection: close.
 ---
 # ADR-0165 — A byte budget for buffered request bodies
 
@@ -118,6 +118,13 @@ default in force without a word.
   large value fails with a clean line instead of a panic. Each variable has one reader: the parsed
   `RESTACT_MAX_WASM_INFLIGHT` is handed to the schedule and subscription pool rather than parsed again.
   `0` keeps its meaning (off) on all three.
+- **D11 — An unread request body ends the connection, and the response says so.** On an HTTP/1.x response
+  whose request declared a body the handler did not read to the end, the host sets `Connection: close`
+  (`host/src/unread_body.rs`, outermost in `serve()` and on the probe router, so the guards' refusals and
+  the host's own `408` and `504` are covered). hyper closes such a connection after one drain read, and
+  without the header a client that reused it lost its next request (RFC 9112 9.6). HTTP/2 and a bodiless
+  request are untouched. Rejected: draining the body, which reads attacker bytes after a refusal and gives
+  a refused write more hold time.
 
 ## Alternatives considered
 

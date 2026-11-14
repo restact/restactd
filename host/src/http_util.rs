@@ -66,9 +66,14 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         }
         _ => None,
     };
+    // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
+    let retry_hint = matches!(&e, InvokeError::Superseded(_));
     let (status, code, detail) = invoke_error_parts(e);
     let absent = code == "verb-not-deployed";
     let mut resp = problem(status, &code, detail, verb);
+    if retry_hint {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
     if absent {
         resp.extensions_mut().insert(VerbNotDeployedMarker);
     }
@@ -127,7 +132,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // never a fallback to storing the value. `unavailable` is minted under
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
-        Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        Unavailable(m) | Superseded(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
         // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
         Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
@@ -351,6 +356,18 @@ pub(crate) fn body_budget_full_problem() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
         "the server's buffer for request bodies is full; retry later".to_string(),
+        "",
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+/// The per-node response budget is full: 503 `unavailable` + `Retry-After`, nothing was changed.
+pub(crate) fn response_budget_full_problem() -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the server's buffer for responses is full; retry later".to_string(),
         "",
     );
     resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -797,7 +814,7 @@ mod tests {
 
     #[test]
     fn invoke_error_parts_maps_each_variant() {
-        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false };
+        let hit = crate::quota::QuotaHit { dimension: "calls", retry_after_secs: Some(60), pre_run: false, webhook_account: false };
         let (s, c, d) = invoke_error_parts(InvokeError::Quota(hit));
         assert_eq!((s, c.as_str()), (StatusCode::TOO_MANY_REQUESTS, "quota"));
         assert_eq!(d, "per-tenant calls quota exhausted; window resets in ~60s");
@@ -865,7 +882,7 @@ mod tests {
         assert_eq!(registration_error_code(InvokeError::Internal("i".into())), "internal");
         assert_eq!(registration_error_code(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() }), "invalid-input");
         // Every variant the host mints on its own lands in the vocabulary.
-        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false };
+        let hit = || crate::quota::QuotaHit { dimension: "calls", retry_after_secs: None, pre_run: false, webhook_account: false };
         for e in [
             InvokeError::OutOfMemory, InvokeError::OutOfFuel, InvokeError::BudgetExhausted,
             InvokeError::Composition("c".into()), InvokeError::NotFound, InvokeError::VerbNotDeployed,

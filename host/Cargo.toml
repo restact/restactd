@@ -48,6 +48,8 @@ otel = [
 ]
 
 [dependencies]
+# SO_SNDBUF on every accepted socket (ADR-0169); already in the tree, adds no crate.
+socket2 = "0.6"
 # Command line (restact#478): parsing, help, usage and suggestions only, in step with the restact client.
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # HTTP surface.
@@ -107,6 +109,8 @@ wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow",
 # Sealed compile-cache entries (ADR-0119 D7); holds the one reviewed `unsafe`, so this crate keeps `forbid`.
 restact-cwasm.workspace = true
 wasmtime-wasi = "50.0.1"
+# Counts an upload's defined functions before it is compiled (ADR-0082); the version wasmtime already pulls in.
+wasmparser = { version = "0.261", default-features = false, features = ["std", "component-model"] }
 anyhow = "1"
 
 # Upload content addressing.
@@ -149,6 +153,10 @@ rmcp = { version = "3.7", default-features = false, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+# The type-walk tests time the walking thread's CPU, which load does not inflate.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [dev-dependencies]
 # `oneshot` drives the router in integration tests; `tempfile` backs the FsStore tests.
 tower = { version = "0.5", features = ["util"] }
@@ -159,7 +167,5 @@ wat = "1"
 rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring"] }
 # The listener for that fixture, on the same rustls as ureq.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# Stable `set_linger`; already in the tree, adds no crate.
-socket2 = "0.6"
 # Paused time (`start_paused`) for the connection-deadline tests; dev-only, so a release build never links it.
 tokio = { version = "1", features = ["test-util"] }

@@ -8,9 +8,21 @@
 
 use super::types::Limits;
 
-/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs.
+/// Frame mode bytes — MUST stay in sync with examples/js-runner/src/lib.rs and
+/// examples/py-runner/src/lib.rs.
 pub(crate) const FRAME_RUN: u8 = 0x01;
 pub(crate) const FRAME_VALIDATE: u8 = 0x02;
+/// A run of a verb deployed with `http=true` (ADR-0161 D16).
+pub(crate) const FRAME_HTTP: u8 = 0x03;
+
+/// The mode a script verb's run frame carries.
+pub(crate) fn run_mode(dv: &crate::registry::DeployedVerb) -> u8 {
+    if dv.http.is_some() {
+        FRAME_HTTP
+    } else {
+        FRAME_RUN
+    }
+}
 
 /// The heap both script runners give a verb's interpreter (ADR-0126 D5). The runners pin the
 /// same value in their own `SCRIPT_HEAP_BYTES`; a host unit test fails if either drifts.
@@ -23,7 +35,7 @@ pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
 /// Codes the script runners mint themselves and refuse a script's hand-built tag for; the host
 /// trusts them from a script frame. Both runners declare the same list; a unit test pins them.
-pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal"];
+pub(crate) const RUNNER_CODES: &[&str] = &["cpu-budget", "memory-limit", "internal", "invalid-verb-response"];
 
 /// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
 /// `source_sha256`), `None` for a compiled or native verb.
@@ -218,10 +230,26 @@ mod tests {
             seam.contains("min(MAX_INTERRUPT_TICKS"),
             "`tick_cap` must bound the parsed value above by MAX_INTERRUPT_TICKS so it can only lower the cap"
         );
-        assert!(
-            JS.lines().any(|l| l.trim() == "FRAME_RUN => run_with_tick_cap(script, input, cap),"),
-            "js-runner `invoke` must run the frame under the cap from `tick_cap`, not the constant"
-        );
+        // Every run arm of `invoke` takes the cap from `tick_cap`; an HTTP verb's `handle` is no
+        // exception. Scoped to `invoke`'s body, so a guard arm, an extra arm or a shadowed `cap` shows.
+        let body = JS
+            .split_once("fn invoke(payload")
+            .unwrap_or_else(|| panic!("the js-runner must define `Guest::invoke`"))
+            .1;
+        let body = body.split("\n    }\n").next().unwrap_or(body);
+        assert_eq!(body.matches("let cap").count(), 1, "`invoke` must bind `cap` once");
+        assert!(body.contains("let cap = tick_cap("), "`invoke` must read `cap` from `tick_cap`");
+        assert!(!body.contains("MAX_INTERRUPT_TICKS"), "`invoke` must not run a frame under the constant");
+        let arms: Vec<&str> = body.lines().map(str::trim).filter(|l| l.contains("=> run")).collect();
+        for arm in &arms {
+            assert!(arm.contains("input, cap"), "js-runner `invoke` must run every frame under `cap`: {arm}");
+        }
+        for arm in [
+            "FRAME_RUN => run_with_limits(f.script, f.input, cap, heap),",
+            "FRAME_HTTP => run_mode(f.script, f.input, cap, heap, true),",
+        ] {
+            assert!(arms.contains(&arm), "js-runner `invoke` must keep the arm {arm}");
+        }
     }
 
     /// ADR-0126 D5: the script heap is decided in one place (the host), and both runners must
@@ -260,7 +288,7 @@ mod tests {
         assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
         // By value: the copies can agree on a list that has lost a code, and a lost code turns a
         // runner's own fault into a 422.
-        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal"]);
+        assert_eq!(RUNNER_CODES, ["cpu-budget", "memory-limit", "internal", "invalid-verb-response"]);
         let codes = format!(
             "const RUNNER_CODES: &[&str] = &[{}];",
             RUNNER_CODES.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")

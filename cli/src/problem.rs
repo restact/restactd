@@ -8,10 +8,10 @@ use serde_json::{json, Value};
 
 /// Truncate non-JSON error bodies before embedding them in a synthesized problem, so a
 /// misbehaving upstream returning megabytes of HTML doesn't get relayed whole to the
-/// caller. `pub(crate)` — `host::discover`'s own failure message
-/// reuses this exact limit for the same reason (a discovery fetch that fails with a
-/// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
-pub(crate) const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
+/// caller. `host::discover`'s failure message and the command line's own-verb error
+/// reuse this exact limit for the same reason (a failing fetch or a verb's error
+/// body shouldn't get embedded whole into an error either).
+pub const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
 
 // hyper's bodyless 414/431: each line is true of any hop, since a proxy answers them too (ADR-0166).
 const BARE_414_URL: &str = "the URL is longer than the server or a proxy in front of it accepts \
@@ -29,9 +29,15 @@ pub struct Problem {
     pub detail: Option<String>,
     pub restact_code: Option<String>,
     pub restact_verb: Option<String>,
-    /// `Location` of a 3xx answer (never followed), and its `Content-Type`.
+    /// `Location` of a 3xx answer (never followed).
     pub location: Option<String>,
+    /// `Content-Type` of the error or redirect answer, when it had one.
     pub content_type: Option<String>,
+    /// The error answer's body bytes as received (capped by the caller), set by `from_http`. A
+    /// verb's own error is not a problem document, so its body rides here for the bridge.
+    pub body: Vec<u8>,
+    /// `body` was cut at the caller's cap.
+    pub body_truncated: bool,
     /// The full Problem Details JSON object — either what the host sent, or (for a
     /// non-problem+json error) the synthesized equivalent. Kept around so a caller can
     /// hand it back verbatim (a front end can return it as structured content).
@@ -43,6 +49,13 @@ impl Problem {
     /// (ignoring any `; charset=...` parameter) against `application/problem+json`; a
     /// match parses `body` as RFC 9457 JSON, anything else synthesizes one.
     pub fn from_http(status: u16, content_type: Option<&str>, body: &[u8]) -> Problem {
+        let mut p = Problem::classify_http(status, content_type, body);
+        p.content_type = content_type.map(str::to_string);
+        p.body = body.to_vec();
+        p
+    }
+
+    fn classify_http(status: u16, content_type: Option<&str>, body: &[u8]) -> Problem {
         let is_problem_json = content_type
             .map(media_type)
             .is_some_and(|mt| mt == "application/problem+json");
@@ -101,6 +114,8 @@ impl Problem {
             restact_verb: str_field("restact_verb"),
             location: None,
             content_type: None,
+            body: Vec::new(),
+            body_truncated: false,
             raw,
         }
     }
