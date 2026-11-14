@@ -12,7 +12,7 @@ The measured costs behind H6 and H12 of [the reference page](../../../docs/refer
 
 The raw runs are in `runs/`, which git ignores.
 
-The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unbounded peak is above it traps in the native leg and the anchors: the recorded peak is the last growth that succeeded, at or below the maximum, and the point counts as refused, not accepted.
+The compiler build declares a 1024 MiB maximum, so a VALIDATE point whose unbounded peak is above it traps in every leg and the anchors, and counts as refused, not accepted. Each leg records it as `refused_at_maximum`, with the peak at or below the maximum (the last growth that succeeded). The native leg also records the answer a host gives (`refusal`, read from the compiler's stderr as ADR-0162 H14 reads it, so it does not depend on the trap text) and measures the unbounded need in its native child. The workerd leg keeps the compiler's stderr and records the same answer. The Node leg records the label only: it has no stderr capture, so `refusal` is absent. `assemble.mjs` takes the figures that name a point's need (the nesting coefficient, the largest need, the peaks above 1024 MiB, the budget pairs) from the native child's growth for such a point, and lists it apart from the points the compiler accepts or refuses after compiling.
 
 ## One pair for every figure
 
