@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { trappedRecord } from '../trapped.mjs';
 import { frame, runScript, parseEnvelope, MODE_RUN, MODE_VALIDATE, MIB } from '../node/lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -73,7 +74,7 @@ async function call(which, f) {
     return { capped: true, wall, error: `workerd died: ${String(e.cause?.code ?? e).slice(0, 60)}` };
   }
   const wall = performance.now() - t;
-  const out = res.status === 200 ? { ok: body } : { err: (() => { try { const j = JSON.parse(new TextDecoder().decode(body)); return `${j.code}: ${j.message}`.slice(0, 120); } catch { return `HTTP ${res.status}`; } })() };
+  const out = res.status === 200 ? { ok: body } : (() => { try { const j = JSON.parse(new TextDecoder().decode(body)); return { err: `${j.code}: ${j.message}`.slice(0, 120), ...(j.trap && { trapped: true, stderr: j.stderr }) }; } catch { return { err: `HTTP ${res.status}` }; } })();
   return { out, wall, linear: Number(res.headers.get('x-linear-bytes')), rss_peak_delta: status('VmHWM') - rss0, rss_after: status('VmRSS') };
 }
 
@@ -106,7 +107,7 @@ const items = {
       else {
         Object.assign(row, { linear_bytes: r.first.linear, linear_pages: Math.ceil(r.first.linear / 65536), linear_mib: mib(r.first.linear), rss_peak_delta_bytes: r.first.rss_peak_delta, rss_peak_delta_mib: mib(r.first.rss_peak_delta) });
         if (r.first.out.ok) { const e = parseEnvelope(r.first.out.ok); Object.assign(row, { accepted: true, artifact_bytes: e.artifact.length, sha256: Buffer.from(e.sha256).toString('hex') }); }
-        else Object.assign(row, { accepted: false, error: r.first.out.err });
+        else Object.assign(row, { accepted: false, error: r.first.out.err }, r.first.out.trapped && trappedRecord(r.first.out.stderr ?? ''));
       }
       console.error(`  validate ${m.name}: ${JSON.stringify(row).slice(0, 300)}`);
       rows.push(row);

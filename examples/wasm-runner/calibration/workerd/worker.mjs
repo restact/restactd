@@ -16,6 +16,19 @@ const family = (iface, names) => Object.fromEntries(names.map((n) => [n, refuse(
 class Resource { constructor() { throw new Error('calibration stub: resource constructed'); } }
 const resource = (...methods) => { const c = class extends Resource {}; for (const m of methods) c.prototype[m] = refuse(m); return c; };
 
+// The compiler's stderr, kept to the host's 4 KiB capture, so a compile that outgrows its maximum surfaces its own trap
+// (std writes its allocation-failure line here first) instead of a stub's throw.
+const CAPTURE = 4096;
+let stderrBytes = [];
+class Stderr {
+  checkWrite() { return BigInt(CAPTURE); }
+  write(bytes) { stderrBytes.push(...bytes.subarray(0, Math.max(0, CAPTURE - stderrBytes.length))); }
+  blockingWriteAndFlush(bytes) { this.write(bytes); }
+  flush() {}
+  blockingFlush() {}
+}
+const stderr = new Stderr();
+
 const imports = {
   'rest-act:plugin/compose': { invoke: (verb, input) => new TextEncoder().encode(`called:${verb}:${new TextDecoder().decode(input)}`) },
   'rest-act:plugin/host': { log: () => {} },
@@ -25,7 +38,7 @@ const imports = {
   'rest-act:plugin/object': family('object', ['get', 'getAt', 'getBytes', 'getBytesAt', 'path', 'query', 'remove', 'removeAt', 'set', 'setAt', 'setAtIf', 'setBytes', 'setBytesAt', 'shape', 'shapeAt']),
   'wasi:cli/environment': { getEnvironment: () => [] },
   'wasi:cli/exit': { exit: (s) => { throw new Error(`exit ${JSON.stringify(s)}`); } },
-  'wasi:cli/stderr': { getStderr: refuse('getStderr') },
+  'wasi:cli/stderr': { getStderr: () => stderr },
   'wasi:cli/stdin': { getStdin: refuse('getStdin') },
   'wasi:cli/stdout': { getStdout: refuse('getStdout') },
   'wasi:cli/terminal-input': { TerminalInput: resource() },
@@ -39,7 +52,7 @@ const imports = {
   'wasi:filesystem/types': { Descriptor: resource() },
   'wasi:io/error': { Error: resource() },
   'wasi:io/poll': { Pollable: resource(), poll: refuse('poll') },
-  'wasi:io/streams': { InputStream: resource(), OutputStream: resource() },
+  'wasi:io/streams': { InputStream: resource(), OutputStream: Stderr },
   'wasi:random/insecure': { getInsecureRandomBytes: (n) => new Uint8Array(Number(n)), getInsecureRandomU64: () => 0n },
   'wasi:random/insecure-seed': { insecureSeed: () => [0n, 0n] },
   'wasi:random/random': { getRandomBytes: (n) => crypto.getRandomValues(new Uint8Array(Number(n))), getRandomU64: () => 0n },
@@ -63,9 +76,10 @@ export default {
     const which = new URL(req.url).pathname.slice(1);
     if (!(which in cores)) return new Response('unknown', { status: 404 });
     const frame = new Uint8Array(await req.arrayBuffer());
+    stderrBytes = [];
     const x = fresh(which);
     let status = 200, body;
-    try { body = x.invoke(frame); } catch (e) { status = 422; body = JSON.stringify({ code: e.payload?.code, message: String(e.payload?.message ?? e).slice(0, 160) }); }
+    try { body = x.invoke(frame); } catch (e) { status = 422; body = JSON.stringify({ code: e.payload?.code, message: String(e.payload?.message ?? e).slice(0, 160), trap: e instanceof WebAssembly.RuntimeError && !e.payload, stderr: new TextDecoder().decode(new Uint8Array(stderrBytes)) }); }
     return new Response(body, { status, headers: { 'x-linear-bytes': String(x.linearBytes()) } });
   },
 };
