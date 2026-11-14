@@ -2218,3 +2218,150 @@ mod tick_env_tests {
         }
     }
 }
+
+/// A builtin that works for a long time inside one call must charge the interrupt counter and stop
+/// when the handler trips (ADR-0173). Each case runs in a child process with a wall timeout, so a
+/// builtin that ignores the interrupt fails by timeout instead of hanging the suite. The scripts do
+/// their setup with builtins only (no script loop), so the tick cap is spent inside the builtin
+/// under test and never by the interpreter.
+#[cfg(test)]
+mod builtin_abort_tests {
+    use super::run_with_tick_cap;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    /// A tick cap this low trips within a few thousand units of builtin work.
+    const CAP: u32 = 3;
+    const WALL: Duration = Duration::from_secs(10);
+
+    /// Child half: runs `ABORT_SCRIPT` and prints the outcome on a marked line. Returning from
+    /// `run_with_tick_cap` means the builtin unwound and the runtime was torn down without a crash.
+    #[test]
+    #[ignore]
+    fn abort_child() {
+        let Ok(script) = std::env::var("ABORT_SCRIPT") else { return };
+        let line = match run_with_tick_cap(script.as_bytes(), b"", CAP) {
+            Ok(b) => format!("ok\t{}", String::from_utf8_lossy(&b)),
+            Err(e) => format!("err\t{}\t{}", e.code, e.message),
+        };
+        println!("RESULT\t{line}");
+        std::process::exit(0);
+    }
+
+    /// The child's outcome line, or a failure naming the hang or crash.
+    pub(super) fn outcome(name: &str, script: &str) -> String {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "builtin_abort_tests::abort_child", "--ignored", "--nocapture"])
+            .env("ABORT_SCRIPT", script)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if start.elapsed() > WALL {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{name}: the builtin kept running for {WALL:?} under a {CAP}-tick cap: it never polled the interrupt");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        let line = out.lines().find_map(|l| l.strip_prefix("RESULT\t"));
+        let Some(line) = line else { panic!("{name}: the child died without an answer ({status}): {out:?}") };
+        assert!(status.success(), "{name}: the child answered but exited with {status}");
+        line.to_string()
+    }
+
+    pub(super) fn expect_abort(name: &str, script: &str) {
+        assert_eq!(outcome(name, script), "err\tcpu-budget", "{name}: the builtin must be cut off with cpu-budget");
+    }
+
+    /// Both forms: bare, and inside `try/catch`, which an uncatchable abort must skip.
+    macro_rules! abort_cases {
+        ($($name:ident => $body:expr;)*) => {$(
+            mod $name {
+                use super::expect_abort;
+                #[test]
+                fn bare() {
+                    expect_abort(concat!(stringify!($name), " bare"), &format!("function invoke(i){{ {}; return 'done'; }}", $body));
+                }
+                #[test]
+                fn caught() {
+                    expect_abort(
+                        concat!(stringify!($name), " caught"),
+                        &format!("function invoke(i){{ try {{ {}; }} catch (e) {{ return 'caught'; }} return 'done'; }}", $body),
+                    );
+                }
+            }
+        )*};
+    }
+
+    // One call each, sized to hang on a builtin that never polls (or to run far past a few ticks), and
+    // to fit the 24 MiB heap. A case that unwinds with a buffer, a fresh BigInt or a result array in
+    // hand frees it on the way out: a leak or a double free shows as a crash in the teardown.
+    abort_cases! {
+        string_indexof => "('a'.repeat(1 << 22)).indexOf('a'.repeat((1 << 21) - 1) + 'b')";
+        string_lastindexof => "('a'.repeat(1 << 22)).lastIndexOf('a'.repeat((1 << 21) - 1) + 'b')";
+        string_split => "('a'.repeat(1 << 22)).split('a'.repeat((1 << 21) - 1) + 'b')";
+        string_repeat => "'x'.repeat(1 << 23)";
+        array_join => "Array(1 << 19).fill(1).join(',')";
+        json_parse => "JSON.parse('[' + '{\"a\":[1,2]},'.repeat(1 << 15) + '1]')";
+        bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
+        bigint_divide => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; a / b";
+        bigint_to_string => "((1n << 1000000n) - 1n).toString()";
+        bigint_parse => "BigInt('9'.repeat(300000))";
+        arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1)";
+        arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
+        arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
+        arraylike_sort => "Array.prototype.sort.call({ length: 1 << 18 })";
+        fast_copywithin => "Array(1 << 19).fill(1).copyWithin(0, 1)";
+        fast_reverse => "Array(1 << 19).fill(1).reverse()";
+        fast_splice => "Array(1 << 18).fill(1).splice(0, 1)";
+        fast_indexof => "Array(1 << 19).fill(1).indexOf(2)";
+        typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
+        string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
+        sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); Array(4096).fill(s).sort()";
+    }
+
+    /// Building the interrupt error must not run script: an `Error.prepareStackTrace` or an
+    /// `Error.stackTraceLimit` getter could otherwise shrink the array or detach the buffer a builtin
+    /// is walking. The answer is `cpu-budget` and the process survives (the scripts' callbacks are
+    /// counted at the wasm level, in `host/tests/js_runner_builtin_deadline.rs`).
+    macro_rules! reentrancy_cases {
+        ($($name:ident => $victim:expr, $shrink:expr, $call:expr;)*) => {$(
+            mod $name {
+                use super::expect_abort;
+                fn script(hook: &str) -> String {
+                    format!(
+                        "var v = {}; var shrink = function(){{ {}; }}; {hook} function invoke(i){{ {}; return 'done'; }}",
+                        $victim, $shrink, $call
+                    )
+                }
+                #[test]
+                fn prepare_stack_trace() {
+                    expect_abort(concat!(stringify!($name), " prepareStackTrace"), &script("Error.prepareStackTrace = function(){ shrink(); return ''; };"));
+                }
+                #[test]
+                fn stack_trace_limit_valueof() {
+                    expect_abort(
+                        concat!(stringify!($name), " stackTraceLimit"),
+                        &script("Error.stackTraceLimit = { valueOf(){ shrink(); return 5; } };"),
+                    );
+                }
+            }
+        )*};
+    }
+
+    reentrancy_cases! {
+        copywithin => "Array(1 << 19).fill(1)", "v.length = 0", "v.copyWithin(0, 1)";
+        reverse => "Array(1 << 19).fill(1)", "v.length = 0", "v.reverse()";
+        sort => "Array(1 << 16).fill(1)", "v.length = 0", "v.sort()";
+        indexof => "Array(1 << 19).fill(1)", "v.length = 0", "v.indexOf(2)";
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array(1 << 19).fill(1))";
+    }
+}
