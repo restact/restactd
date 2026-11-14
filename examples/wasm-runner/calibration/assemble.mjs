@@ -6,7 +6,7 @@ import { execSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LIMIT as LIM, atLeast, aboveLimit, largestNeed, nestingCoefficient } from './trapped.mjs';
+import { LIMIT as LIM, atLeast, nativeText, aboveLimit, largestNeed, nestingCoefficient } from './trapped.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const runsArg = process.argv.indexOf('--runs');
@@ -333,7 +333,7 @@ function factsOf() {
     ...(coefficient.missing && { nesting_coefficient_missing: coefficient.missing }),
     crashes: compiled.filter((p) => p.trapped === true).map((p) => p.name),
     largest_need: largest,
-    above_1024: { total: above.length, accepted: above.filter((p) => p.final.startsWith('accepted')).map((p) => p.name), refused: above.filter((p) => p.final.startsWith('refused after')).map((p) => p.name), at_maximum: above.filter((p) => p.final.startsWith('refused at the maximum')).map((p) => p.name) },
+    above_1024: { total: above.length, accepted: above.filter((p) => p.final.startsWith('accepted')).map((p) => p.name), refused: above.filter((p) => p.final.startsWith('refused after')).map((p) => p.name), at_maximum: above.filter((p) => p.final.startsWith('refused at the maximum')).map((p) => p.name), native_compile_child: Object.fromEntries(above.filter((p) => p.native_compile_child).map((p) => [p.name, p.native_compile_child])) },
   };
 }
 const facts = factsOf();
@@ -344,7 +344,7 @@ const pastBound = (() => {
   for (const p of compiled) {
     if (p.shape === 'code_heavy' || p.shape === 'real' || !p.bytes) continue;
     const v = (bytesOf(p) - a0) / p.bytes;
-    if (!by[p.shape] || v > by[p.shape].bytes_per_byte) by[p.shape] = { shape: p.shape, bytes_per_byte: +v.toFixed(1), at: p.name, bytes: p.bytes, peak_mib: +(bytesOf(p) / MIB).toFixed(1), ...(p.refused_at_maximum && { at_least: true }) };
+    if (!by[p.shape] || v > by[p.shape].bytes_per_byte) by[p.shape] = { shape: p.shape, bytes_per_byte: +v.toFixed(1), at: p.name, bytes: p.bytes, peak_mib: +(bytesOf(p) / MIB).toFixed(1), ...(p.refused_at_maximum && { at_least: true, native_compile_child: nativeText(p) }) };
   }
   return Object.values(by).filter((x) => x.bytes_per_byte > bPeak.v).sort((x, y) => y.bytes_per_byte - x.bytes_per_byte);
 })();

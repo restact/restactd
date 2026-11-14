@@ -49,7 +49,7 @@ export function largestNeed(compiled) {
   const rank = (p) => (p.refused_at_maximum ? Math.max(nativeOf(p)?.bytes ?? 0, LIMIT) : p.peak_bytes);
   const p = capped ?? compiled.find((x) => x.outer_cap_hit) ?? compiled.reduce((m, x) => (rank(x) > rank(m) ? x : m));
   const n = nativeOf(p);
-  return { name: p.name, peak_mib: +(rank(p) / MIB).toFixed(1), outer_cap_hit: !!p.outer_cap_hit, refused_at_maximum: !!p.refused_at_maximum, ...(p.refused_at_maximum && { native_capped: !!n?.capped, native_mib: n?.bytes != null && n.bytes > LIMIT ? +(n.bytes / MIB).toFixed(1) : null }) };
+  return { name: p.name, outer_cap_hit: !!p.outer_cap_hit, refused_at_maximum: !!p.refused_at_maximum, ...(p.refused_at_maximum ? { native_capped: !!n?.capped, native_mib: n?.bytes != null && n.bytes > LIMIT ? +(n.bytes / MIB).toFixed(1) : null } : { peak_mib: +(p.peak_bytes / MIB).toFixed(1) }) };
 }
 
 export function largestText(l) {
@@ -64,7 +64,8 @@ export function largestText(l) {
 export function aboveText(a) {
   const at = a.at_maximum ?? [];
   const some = (l) => (l.length ? `${l.length} (${list(l)})` : 'none');
-  return `Peaks above 1024 MiB, the default of restactd's compile memory ceiling: ${a.total}, of which the compiler accepts ${some(a.accepted)} and refuses after compiling ${some(a.refused)}${at.length ? ` and refuses at its declared maximum ${some(at)}` : ''}.`;
+  const beside = (n) => (a.native_compile_child?.[n] ? `${ref(n)} (restactd's compile child: ${a.native_compile_child[n]})` : ref(n));
+  return `Peaks above 1024 MiB, the default of restactd's compile memory ceiling: ${a.total}, of which the compiler accepts ${some(a.accepted)} and refuses after compiling ${some(a.refused)}${at.length ? ` and refuses at its declared maximum ${at.length} (${at.map(beside).join(', ')})` : ''}.`;
 }
 
 /** The sentence on the native child's agreement with the compiler's peaks, naming the points it was computed on. */

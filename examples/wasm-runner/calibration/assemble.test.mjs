@@ -10,7 +10,7 @@ import { mibN } from './trapped.mjs';
 const MIB = 1024 * 1024;
 const golden = JSON.parse(readFileSync(new URL('./fixtures/regions-unprojected.json', import.meta.url), 'utf8'));
 
-test('data with no point stopped at the maximum renders the regions it always did', () => {
+test('data with no point stopped at the maximum renders the regions it was blessed with', () => {
   const { regions } = build();
   for (const n of REGIONS) assert.equal(regions[n], golden[n], n);
 });
@@ -40,7 +40,11 @@ test('the largest need is the capped native child, and no sentence prints an emp
 test('a native figure is never published as the compiler peak', () => {
   const grown = [...new Set(P.projected.map((n) => nativeOf(n)?.rss_growth_bytes).filter((b) => b > 1024 * MIB))].map((b) => mibN(b / MIB));
   assert.ok(grown.length);
-  for (const n of ['pastbound', 'budgetfacts', 'budget']) for (const g of grown) assert.ok(!P.regions[n].includes(g), `${n} carries ${g}`);
+  // Beside a refused point the native figure is allowed, under its own name; anywhere else it is a peak.
+  const unlabelled = (n) => P.regions[n].replace(/ \(restactd's compile child: [^)]*\)/g, '');
+  for (const n of ['pastbound', 'budgetfacts', 'budget']) for (const g of grown) assert.ok(!unlabelled(n).includes(g), `${n} carries ${g}`);
+  assert.match(P.regions.pastbound, /at least [\d.,]+ MiB \(restactd's compile child: /);
+  assert.match(P.regions.nestingfacts, /`table_filled 2 MiB` \(restactd's compile child: >8 GiB \(capped\)\)/);
   const peaks = [...P.results.vs_1024_mib.shapes, ...P.results.past_bound.shapes];
   assert.ok(peaks.every((s) => (s.max_peak_mib ?? s.peak_mib) <= 1024), 'a figure past the maximum is a native one');
   const refusedShapes = P.results.vs_1024_mib.shapes.filter((s) => s.final_outcome === 'refused at the maximum');
@@ -62,7 +66,7 @@ test('the agreement figure names the points it was computed on and the ones it w
   const f = P.results.facts.native_child_rss_vs_peak;
   assert.match(P.regions.nestingfacts, new RegExp(`at the ${f.points_with} nesting points the compiler completed`));
   assert.ok(f.refused_with_native.length);
-  for (const n of f.refused_with_native) assert.ok(P.regions.nestingfacts.includes(n));
+  assert.match(P.regions.nestingfacts, /have a native figure but no compiler peak to compare it with: [^\n]*`nested_br_table_one depth 25000`/);
 });
 
 test('a trap with no memory marker is listed as a crash, not as refused at the maximum', () => {
@@ -73,4 +77,10 @@ test('a trap with no memory marker is listed as a crash, not as refused at the m
 
 test('the coefficient comes from the native child at depth 25,000 and says what it is', () => {
   assert.match(P.regions.nestingfacts, /about [\d.]+ bytes times depth squared at the deepest point, as restactd's compile child measured it/);
+});
+
+test("the workerd section does not count a point stopped at the maximum as completed", () => {
+  const w = build({ project: true, workerd: true }).results.workerd.isolate_memory;
+  assert.equal(w.largest_completed_point.name, "small");
+  assert.equal(w.completed_above_128_mib, false);
 });

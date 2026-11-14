@@ -1,7 +1,9 @@
 // Runs assemble.mjs and render.mjs on synthetic runs rebuilt from fixtures/items.json, in a temp copy of the tooling,
-// so the tests do not need runs/ (gitignored) or a measured pair. `project` makes every compiler point whose old peak was
-// above the declared 1024 MiB maximum come back as the new compiler build records it: stopped at the maximum.
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+// so the tests do not need runs/ (gitignored) or a measured pair. `project` makes every compiler point whose fixture peak is
+// above the declared 1024 MiB maximum come back as the compiler build records it: stopped at the maximum.
+// The fixtures are frozen data of one measured pair; a calibration re-run does not refresh them. If a deliberate render change moves
+// the unprojected regions, rebuild fixtures/regions-unprojected.json from `build().regions` after checking the change by eye.
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -11,11 +13,14 @@ const here = dirname(fileURLToPath(import.meta.url));
 const MIB = 1024 * 1024, MAX = 1024 * MIB;
 const VALIDATE = new Set(['validate_code_heavy', 'per_function', 'adversarial_shapes', 'pool_parity_shapes']);
 const MEMORY = 'compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)';
+const made = [];
+process.on('exit', () => made.forEach((d) => rmSync(d, { recursive: true, force: true })));
 export const REGIONS = ['nestingfacts', 'nesting', 'pastbound', 'budget', 'budgetfacts'];
 
 /** `crash`: also add one point that trapped with no memory marker. */
-export function build({ project = false, crash = false } = {}) {
+export function build({ project = false, crash = false, workerd = false } = {}) {
   const out = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'calibration-synthetic.'));
+  made.push(out);
   const cal = join(out, 'calibration');
   mkdirSync(join(cal, 'node/node_modules/@bytecodealliance/preview2-shim'), { recursive: true });
   mkdirSync(join(out, 'harness'), { recursive: true });
@@ -44,7 +49,13 @@ export function build({ project = false, crash = false } = {}) {
       writeFileSync(join(cal, 'runs', run, `${item}.json`), JSON.stringify({ item, pair, load1_start: 0, data, ...(item.startsWith('node-') ? { meta: { node: 'v22', v8: '12.4.1', jco: '1.41.0', sha256: pair } } : {}) }));
     }
   }
-  execFileSync('node', [join(cal, 'assemble.mjs')], { cwd: cal, stdio: ['ignore', 'ignore', 'ignore'] });
+  // One workerd run: a completed point and one stopped at the maximum, which must not count as completed.
+  if (workerd) {
+    mkdirSync(join(cal, 'runs', 'w1'), { recursive: true });
+    const row = (name, mib, extra) => ({ name, linear_bytes: mib * MIB, linear_pages: mib * 16, linear_mib: mib, ...extra });
+    writeFileSync(join(cal, 'runs', 'w1', 'workerd-validate.json'), JSON.stringify({ item: 'workerd-validate', load1_start: 0, meta: { sha256: pair }, data: [row('small', 50, { accepted: true }), row('stopped', 1023, { accepted: false, refused_at_maximum: true })] }));
+  }
+  execFileSync('node', [join(cal, 'assemble.mjs'), ...(workerd ? ['--workerd', 'w1'] : [])], { cwd: cal, stdio: ['ignore', 'ignore', 'ignore'] });
   const results = JSON.parse(readFileSync(join(cal, 'results.json'), 'utf8'));
   const page = join(out, 'page.md');
   writeFileSync(page, REGIONS.map((n) => `<!-- calibration:begin ${n} -->\n<!-- calibration:end ${n} -->\n`).join('\n'));

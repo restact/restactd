@@ -58,7 +58,7 @@ test('the largest need ranks a capped native child first, then a measured one, a
   assert.match(largestText(none), /needed more than 1024 MiB.*no point refused at the maximum has a native figure above that/);
 });
 
-test('with no point refused at the maximum the largest need reads as before', () => {
+test('with no point refused at the maximum the largest need reads as a plain peak', () => {
   const l = largestNeed([acc('a', 900), acc('cap', 3000, { outer_cap_hit: true })]);
   assert.match(largestText(l), /reached 3,000 MiB and was refused its next growth at the 4 GiB limit of a wasm32 memory/);
   assert.match(largestText(largestNeed([acc('a', 900), acc('b', 100)])), /^The largest need measured is `a`: it reached 900 MiB\.$/);
