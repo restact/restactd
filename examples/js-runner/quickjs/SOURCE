@@ -1,0 +1,7 @@
+CRATE=rquickjs-sys
+VERSION=0.14.0
+SHA256=cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423
+URL=https://static.crates.io/crates/rquickjs-sys/rquickjs-sys-0.14.0.crate
+QUICKJS_NG_COMMIT=0fdea21ff1090084e91dad812b343d92e79ba9d9
+EXCLUDE=vendor/ quickjs/docs/ quickjs/.github/ Cargo.lock .cargo-ok .gitignore quickjs/.gitignore quickjs/.gitattributes quickjs/.gitmodules
+ALLOW_EMPTY_SERIES=1

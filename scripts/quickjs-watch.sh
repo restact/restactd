@@ -5,7 +5,7 @@
 # A newer upstream release is a non-fatal note. Missing, empty or malformed input fails closed.
 #
 # Inputs (each overridable so the selftest needs neither the registry nor the network):
-#   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the pinned rquickjs-sys)
+#   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the vendored rquickjs-sys)
 #   QUICKJS_WATCH_RQUICKJS    pinned rquickjs crate version (default: examples/js-runner/Cargo.lock)
 #   QUICKJS_WATCH_ADVISORIES  file with the advisories JSON (default: gh api .../security-advisories)
 #   QUICKJS_WATCH_LATEST      version of the latest upstream release (default: gh api .../releases/latest)
@@ -15,17 +15,8 @@ die() { echo "quickjs-watch: $*" >&2; exit 2; }
 
 vendored="${QUICKJS_WATCH_VENDORED:-}"
 if [ -z "$vendored" ]; then
-  lock="$root/examples/js-runner/Cargo.lock"
-  [ -f "$lock" ] || die "cannot read $lock"
-  sys="$(awk '/^name = "rquickjs-sys"$/ {getline; gsub(/version = |"/, ""); print; exit}' "$lock")"
-  [ -n "$sys" ] || die "rquickjs-sys is not in $lock"
-  find_hdr() { ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/rquickjs-sys-"$sys"/quickjs/quickjs.h 2>/dev/null | head -n1; }
-  hdr="$(find_hdr)"
-  if [ -z "$hdr" ]; then
-    cargo fetch --locked --manifest-path "$root/examples/js-runner/Cargo.toml" >/dev/null 2>&1
-    hdr="$(find_hdr)"
-  fi
-  [ -n "$hdr" ] || die "rquickjs-sys-$sys is not in the cargo registry"
+  hdr="$root/examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.h"
+  [ -f "$hdr" ] || die "cannot read the vendored $hdr"
   maj="$(awk '$2=="QJS_VERSION_MAJOR"{print $3}' "$hdr")"
   min="$(awk '$2=="QJS_VERSION_MINOR"{print $3}' "$hdr")"
   pat="$(awk '$2=="QJS_VERSION_PATCH"{print $3}' "$hdr")"

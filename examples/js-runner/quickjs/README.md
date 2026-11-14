@@ -1,0 +1,48 @@
+# Vendored rquickjs-sys
+
+The JS runner (ADR-0024) embeds QuickJS through `rquickjs-sys`. This directory holds that crate as a committed copy
+so the C that runs untrusted scripts is reviewed in this repository, and so a reviewed patch series can sit on top of
+it (ADR-0173). `examples/js-runner/Cargo.toml` wires it in with `[patch.crates-io]`, and lists it under the
+workspace `exclude` so clippy and the manifest guards never treat third-party code as a member.
+
+| Path | What |
+|---|---|
+| `rquickjs-sys/` | The crate named by `SOURCE`, minus `EXCLUDE`, with `patches/*.patch` applied. Never edited by hand. |
+| `SOURCE` | `key=value`: the crate, its version and sha256, the download URL, the quickjs-ng commit it vendors, the files left out, and `ALLOW_EMPTY_SERIES` while the series has no patch yet. |
+| `patches/NNNN-<slug>.patch` | The series: `git format-patch` output made in a quickjs-ng clone at `QUICKJS_NG_COMMIT`, paths relative to the quickjs-ng root, applied under `rquickjs-sys/quickjs/`. Each carries `Upstream:` and `License: MIT` trailers. |
+| `LICENSE-rquickjs` | The rquickjs MIT notice (the crate ships none). QuickJS's own licence stays at `rquickjs-sys/quickjs/LICENSE`. |
+
+Left out (`EXCLUDE`): the 2.8 MB prebuilt `vendor/wasi-libc/lib/libc.a` (the runner builds against the WASI SDK, never
+this), the docs site, upstream CI files, the crate's `Cargo.lock`, and the version-control metadata files, which would
+change what git tracks or ignores.
+
+## The check
+
+`make check-quickjs-vendor` (in CI's static job) runs `scripts/quickjs-vendor.sh --check`: it fetches the pristine
+`.crate` (cargo cache, else download; verified against `SHA256`, any mismatch fails closed), removes `EXCLUDE`,
+applies the series with `git apply`, and requires the result to equal the tracked, untracked and ignored files under
+`rquickjs-sys/`, byte for byte. It also checks the wiring: the `[patch]` entry, the workspace `exclude`, an `=`-pinned
+`rquickjs`, and a lock entry for `rquickjs-sys` that is the path crate at `VERSION`. The last two catch the silent
+fallback: after an `rquickjs` bump, a mismatched version makes cargo warn "patch was not used" and build the
+unpatched registry crate.
+
+`scripts/quickjs-vendor.sh --write` is the only way to change `rquickjs-sys/`.
+
+## Changing a patch
+
+Make the change in a quickjs-ng clone at `QUICKJS_NG_COMMIT`, regenerate the file with `git format-patch`, then
+`scripts/quickjs-vendor.sh --write` and `--check`. A patch touches only files the crate compiles (`quickjs.c`,
+`libunicode.c`/`.h`, `cutils.h`).
+
+## Bumping rquickjs
+
+1. Bump `rquickjs = "=0.X.Y"` in `examples/js-runner/Cargo.toml`, and `VERSION`, `SHA256` (from the crates.io index),
+   `URL` and `QUICKJS_NG_COMMIT` (the `sys/quickjs` submodule at the rquickjs release tag) in `SOURCE`.
+2. In a quickjs-ng clone, `git am` the series onto the new commit, drop patches upstream has merged, resolve the rest,
+   and regenerate with `git format-patch`.
+3. `scripts/quickjs-vendor.sh --write`, then `--check`. Refresh `Cargo.lock` so `rquickjs-sys` is the path crate at the
+   new version.
+4. Re-audit the loops added or changed in `quickjs.c`, `libunicode.c` and `libregexp.c` between the two upstream
+   commits, and run the runner's tests.
+5. When the series is empty, delete the vendored tree, `SOURCE`, the `[patch]` and the workspace `exclude`.
+   (`--check` fails on a tree with an empty series unless `SOURCE` says `ALLOW_EMPTY_SERIES=1`.)
