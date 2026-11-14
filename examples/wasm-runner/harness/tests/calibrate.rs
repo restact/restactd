@@ -240,16 +240,18 @@ fn validate_point(engine: &Engine, compiler: &Component, name: &str, shape: &str
     v
 }
 
-/// Writes a VALIDATE that returned no envelope into `v`. A trap short of the harness's own cap is the compiler's declared
-/// maximum, so it is labelled so and carries the answer a host gives (ADR-0162 H14) read from the compiler's stderr, never the raw trap text.
+/// Writes a VALIDATE that returned no envelope into `v`. A trap short of the harness's own cap carries the answer a host gives
+/// (ADR-0162 H14), read from the compiler's stderr and never from the trap text. Only a memory answer is the compiler's declared
+/// maximum; any other trap is a crash and is not counted as that refusal.
 fn record_refusal(v: &mut Value, code: &str, message: &str, denied: bool, stderr: &[u8]) {
     v["accepted"] = json!(false);
-    v["compiled"] = json!(!refused_by_count(message));
     if code == "trap" && !denied {
         let h14 = validate_trap::classify(stderr, false);
-        v["refused_at_maximum"] = json!(true);
+        v["compiled"] = json!(true);
+        v[if h14.code == "invalid-component" { "refused_at_maximum" } else { "trapped" }] = json!(true);
         v["refusal"] = json!({ "code": h14.code, "message": h14.message });
     } else {
+        v["compiled"] = json!(!refused_by_count(message));
         v["refusal"] = json!({ "code": code, "message": message.chars().take(160).collect::<String>() });
     }
 }
@@ -275,10 +277,26 @@ mod record_refusal_tests {
 
     #[test]
     fn the_label_does_not_depend_on_the_trap_text() {
-        let a = record("trap", "unreachable", false, b"");
-        let b = record("trap", "wasm trap: something else entirely", false, b"");
-        assert_eq!(a, b);
-        assert_eq!(a["refusal"], json!({ "code": "internal", "message": validate_trap::CRASH_TEXT }));
+        let marked = b"capacity overflow\n";
+        assert_eq!(record("trap", "unreachable", false, marked), record("trap", "wasm trap: something else entirely", false, marked));
+        assert_eq!(record("trap", "memory allocation of 8 bytes failed", false, b""), record("trap", "unreachable", false, b""));
+    }
+
+    #[test]
+    fn a_trap_with_no_memory_marker_is_a_crash_not_a_refusal_at_the_maximum() {
+        for stderr in [&b""[..], b"thread 'main' panicked at x.rs:1:1:\nindex out of bounds\n"] {
+            let v = record("trap", "unreachable", false, stderr);
+            assert!(v.get("refused_at_maximum").is_none(), "{v}");
+            assert_eq!(v["trapped"], json!(true));
+            assert_eq!(v["compiled"], json!(true));
+            assert_eq!(v["refusal"], json!({ "code": "internal", "message": validate_trap::CRASH_TEXT }));
+        }
+    }
+
+    #[test]
+    fn a_count_refusal_is_not_compiled_and_a_trap_always_is() {
+        assert_eq!(record("invalid-component", "compiles 60000 functions, types and trampolines", false, b"")["compiled"], json!(false));
+        assert_eq!(record("trap", "compiles 60000 functions, types and trampolines", false, b"")["compiled"], json!(true));
     }
 
     #[test]
