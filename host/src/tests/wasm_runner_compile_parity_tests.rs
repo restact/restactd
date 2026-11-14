@@ -19,15 +19,21 @@ fn restactd_memory_sentence(mem_mb: u64) -> String {
     failure(Class::Memory, None, String::new(), mem_mb, 0, 0).detail
 }
 
+/// The ceiling restactd serves by default: what `serve.rs` feeds to `ChildConfig::memory_mb`.
+fn served_default_mb() -> u64 {
+    crate::wasm_exec::CompileLimits::default().memory_mb
+}
+
 #[test]
 fn restactds_default_compile_ceiling_is_the_compilers_declared_maximum() {
-    let (mem_mb, _, _) = ChildConfig::new(PathBuf::from("restactd")).limits();
+    let mem_mb = served_default_mb();
+    assert_eq!(ChildConfig::new(PathBuf::from("restactd")).limits().0, mem_mb, "the two restactd defaults must not part");
     assert_eq!(mem_mb << 20, runner_json()["limits"]["compiler_max_memory"].as_u64().expect("limits.compiler_max_memory is in wasm-runner.json"));
 }
 
 #[test]
 fn the_runners_memory_refusal_is_restactds_memory_text_byte_for_byte() {
-    let (mem_mb, _, _) = ChildConfig::new(PathBuf::from("restactd")).limits();
+    let mem_mb = served_default_mb();
     let want = &runner_json()["validate_trap"]["out_of_memory"]["message"];
     assert_eq!(want.as_str(), Some(restactd_memory_sentence(mem_mb).as_str()));
 }
