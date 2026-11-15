@@ -2343,6 +2343,11 @@ mod builtin_abort_tests {
         // About 160 KiB of text: its conversion is charged 20k units, so only the values and bytes consumed by the
         // parse take it past the 30k a 3-tick cap allows (removing the byte charge turns this red).
         json_parse_long_strings => "var x = 'x'.repeat(16384), p = []; for (var i = 0; i < 10; i++) p.push('\"' + x + '\"'); JSON.parse('[' + p.join(',') + ']')";
+        // 7250 absent elements: their copy-out is charged 29000 units, under the 30k a 3-tick cap allows, so only the
+        // delete loop after it takes the call past the cap (removing its poll turns this red).
+        arraylike_splice_delete => "Array.prototype.splice.call({ length: 7250 }, 0)";
+        // The replacer list is deduplicated through includes, called from C: nothing else in the call polls.
+        json_stringify_replacer_keys => "var k = Array(2000).fill(0).map((v, i) => 'k' + i), o = Object.fromEntries(k.map(n => [n, 1])); JSON.stringify(o, k)";
         join_long_strings => "(function () { var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return a; })().join('')";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
         string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
