@@ -101,8 +101,7 @@ pub struct WireRequest {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct WireCompile {
     /// The compile child the parent resolved (`HostBuilder::compile_child_exe` or its own binary); a worker spawns it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exe: Option<std::path::PathBuf>,
+    pub exe: std::path::PathBuf,
     pub memory_mb: u64,
     pub cpu_seconds: u32,
     pub artifact_cap: u64,
@@ -631,7 +630,7 @@ impl ProcessExecutor {
 
     /// The fully-built worker command, before spawn: `RESTACT_WORKER=1`, the scrubbed
     /// environment, piped stdio. The cache key is never put in it (ADR-0119 D3).
-    fn worker_command(&self) -> Command {
+    pub(crate) fn worker_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
         // Test builds only (restact#1030): the lib test binary mutates its own environment in
         // parallel, so a test-spawned worker inherits no RESTACT_* or OpenTelemetry variable it is not
@@ -777,7 +776,7 @@ impl ProcessExecutor {
             blob_scope: blob_scope.clone(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
             compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
-                exe: Some(exe),
+                exe,
                 memory_mb,
                 cpu_seconds,
                 artifact_cap,

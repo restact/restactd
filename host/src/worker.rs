@@ -65,8 +65,7 @@ fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c
     let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
         return Err("compile hand-over names no valid instance".into());
     };
-    let exe = c.exe.clone().ok_or("compile hand-over names no compile child")?;
-    let cfg = compile_child::ChildConfig::new(exe).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
+    let cfg = compile_child::ChildConfig::new(c.exe.clone()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
     exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
     let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
     exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
