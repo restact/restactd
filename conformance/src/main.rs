@@ -7,7 +7,9 @@
 //! (the table in `checkdocs.rs`). Exit code is non-zero on any failure.
 //!
 //! `--profile core` runs only the checks whose defining document is the core, and requires the
-//! core tokens to be advertised. An unknown profile or flag exits 2 before any request.
+//! core tokens to be advertised. `--format json` prints one JSON object per check per line
+//! (`id`, `result`, `detail`) instead of the table. The table is uncoloured when stdout is not a
+//! terminal or `NO_COLOR` is set. An unknown profile, format or flag exits 2 before any request.
 //!
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
@@ -20,7 +22,7 @@ use std::time::Duration;
 
 mod checkdocs;
 mod client;
-use checkdocs::{check_label, missing_core_tokens, parse_args, skips_for_token, Profile};
+use checkdocs::{check_label, colour, missing_core_tokens, parse_args, skips_for_token, Format, Profile};
 #[cfg(test)]
 use checkdocs::{check_doc, CheckDoc, Doc, CHECK_DOCS, CORE_TOKENS};
 use client::{Client, Resp, UNAVAILABLE};
@@ -1008,7 +1010,7 @@ fn setup(c: &Client) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let profile = match parse_args(&args) {
+    let (profile, format) = match parse_args(&args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1053,7 +1055,7 @@ fn main() {
         });
     }
     checks(&mut r, &disc);
-    report_and_exit(&r.records);
+    report_and_exit(&r.records, format);
 }
 
 /// The path prefix of the base URL, without surrounding slashes; empty for a root server.
@@ -9264,33 +9266,46 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 
 // ---- reporting ------------------------------------------------------------
 
-fn report_and_exit(records: &[Record]) {
+fn report_and_exit(records: &[Record], format: Format) {
+    use std::io::IsTerminal as _;
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
-    let timing = std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
-    println!();
+    let text = format == Format::Text;
+    let timing = text && std::env::var("RESTACT_CONFORMANCE_TIMING").is_ok_and(|v| v == "1" || v == "true");
+    let color = colour(std::io::stdout().is_terminal(), std::env::var_os("NO_COLOR").as_deref());
+    if text {
+        println!();
+    }
     for rec in records {
-        let (tag, detail) = match &rec.outcome {
+        // (result, SGR colour, reason, the table's decoration of the reason)
+        let (name, sgr, detail, shown) = match &rec.outcome {
             Outcome::Pass => {
                 pass += 1;
-                ("\x1b[32mPASS\x1b[0m", String::new())
+                ("PASS", "32", None, String::new())
             }
             Outcome::Fail(m) => {
                 fail += 1;
-                ("\x1b[31mFAIL\x1b[0m", format!(" — {m}"))
+                ("FAIL", "31", Some(m), format!(" — {m}"))
             }
             Outcome::Skip(m) => {
                 skip += 1;
-                ("\x1b[90mSKIP\x1b[0m", format!(" ({m})"))
+                ("SKIP", "90", Some(m), format!(" ({m})"))
             }
             Outcome::Warn(m) => {
                 warn += 1;
-                ("\x1b[33mWARN\x1b[0m", format!(" — {m}"))
+                ("WARN", "33", Some(m), format!(" — {m}"))
             }
         };
+        if !text {
+            println!("{}", serde_json::json!({"id": rec.id, "result": name, "detail": detail}));
+            continue;
+        }
+        let tag = if color { format!("\x1b[{sgr}m{name}\x1b[0m") } else { name.to_string() };
         let took = if timing { format!(" [{} ms]", rec.ms) } else { String::new() };
-        println!("  {tag} {:<13} {:<22}{detail}{took}", rec.id, rec.label);
+        println!("  {tag} {:<13} {:<22}{shown}{took}", rec.id, rec.label);
     }
-    println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    if text {
+        println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    }
     if timing {
         let mut slow: Vec<&Record> = records.iter().collect();
         slow.sort_by_key(|r| std::cmp::Reverse(r.ms));
