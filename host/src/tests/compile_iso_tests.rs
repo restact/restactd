@@ -5,15 +5,14 @@
 //! A real `restactd` worker is spawned over a stub compile child. The stub records each spawn (`COUNT`), the request
 //! it was sent (`in.<n>`) and its own open descriptors (`fds.<n>`), parks while `gate.<n>` exists and `go.<n>` does
 //! not, and then runs the real child. The worker is started through a wrapper script that plays the part of an
-//! environment the parent did not scrub: it sets `RESTACT_COMPILE_*` limits the worker would obey if it read them, and
-//! names the stub as the worker's compile child. The parent's resolved limits (512 MiB, 9 s, pool of two) differ from
-//! every one of those, so the stub's recorded request shows which source the worker used.
+//! environment the parent did not scrub: it sets `RESTACT_COMPILE_*` limits the worker would obey if it read them. The
+//! parent's resolved limits (512 MiB, 9 s, pool of two) differ from every one of those, so the stub's recorded request
+//! shows which source the worker used. Only the parent is given the stub, so a spawn of it also shows the worker ran
+//! the binary the parent named.
 //!
 //! A cell that never sees a child spawned means the worker compiled the bytes itself, which is the gap.
 //!
 //! Seams these cells name:
-//! - `RESTACT_TEST_COMPILE_CHILD_EXE` (debug builds only): the executable a worker runs as its compile child instead
-//!   of `/proc/self/exe`. A release build must not read it.
 //! - `ProcessExecutor::new` is the isolation parent's boot: with a compile cache and a compile scheduler on its inner
 //!   executor it makes the host's instance directories and takes the `alive` lock, sweeping dead hosts' first. The
 //!   instance belongs to the executor, not to the process.
@@ -77,14 +76,15 @@ exec {r} < "$d/in.$n"
     exe
 }
 
-/// The worker executable: the real binary, started with a compile environment of its own and the stub as its child.
-fn wrapper_exe(dir: &Path, real: &Path, stub: &Path) -> PathBuf {
+/// The worker executable: the real binary, started with a compile environment of its own. It is never told the
+/// stub: a worker spawns the binary the parent named in its hand-over, so every cell that counts a spawn also
+/// proves a worker does not compile through its own binary.
+fn wrapper_exe(dir: &Path, real: &Path) -> PathBuf {
     let exe = dir.join("worker.sh");
     script(
         &exe,
         &format!(
-            "#!/bin/sh\nexport RESTACT_TEST_COMPILE_CHILD_EXE={s} RESTACT_COMPILE_MAX_MEMORY_MB=256 RESTACT_COMPILE_CPU_SECONDS=7 RESTACT_COMPILE_CONCURRENCY=3 RESTACT_COMPILE_ALLOW_UNENFORCED=1\nexec {r} \"$@\"\n",
-            s = stub.display(),
+            "#!/bin/sh\nexport RESTACT_COMPILE_MAX_MEMORY_MB=256 RESTACT_COMPILE_CPU_SECONDS=7 RESTACT_COMPILE_CONCURRENCY=3 RESTACT_COMPILE_ALLOW_UNENFORCED=1\nexec {r} \"$@\"\n",
             r = real.display()
         ),
     );
@@ -167,7 +167,7 @@ fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     ));
     inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
     let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
-    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real, &stub) } else { real });
+    pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
     Host { pe: Arc::new(pe), dir, cache: seed.cache() }
 }
 
@@ -306,7 +306,7 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         inner.set_compile_mode(CompileMode::Child(ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS)));
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
-        pe.set_exe(wrapper_exe(dir.path(), &real, &stub));
+        pe.set_exe(wrapper_exe(dir.path(), &real));
         Host { pe: Arc::new(pe), dir, cache: cache.clone() }
     };
     let (a, b) = (mk(&data_a), mk(&data_b));
@@ -347,7 +347,7 @@ fn whole(root: &Path, id: &str) -> bool {
 
 #[test]
 fn a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones() {
-    // N5: only a host whose owner has exited (its alive lock takes) AND whose alive file is over 60 s old is swept; the
+    // Only a host whose owner has exited (its alive lock takes) AND whose alive file is over 60 s old is swept; the
     // age rule covers a host that has opened its alive file but not yet locked it.
     let (r, b) = verb("a", 121);
     let seed = Seed::new(&[(&r, b)]);

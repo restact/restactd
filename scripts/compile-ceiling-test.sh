@@ -36,7 +36,7 @@
 #               the cache root's slots/<instance>/ is locked, and the entry comes back; a boot removes a dead host's slot and
 #               marker directories and leaves a live or a fresh one's
 #   isolation 500  a stored component that breaches a lowered ceiling answers 500 with the stored-component detail under
-#               isolation and a second use spawns no child; skipped when no fixture breaches (see the row)
+#               isolation and a second use spawns no child
 #   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
 # The probe rows use RESTACT_TEST_COMPILE_PROBE_FAIL, the hit row RESTACT_TEST_COMPILE_HIT_PAUSE_DIR and the refused-reset
 # row RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR, which only a debug binary has. Fixture shapes and the figures they come from: the header of the generator.

@@ -111,7 +111,12 @@ impl Markers {
         let marker = match class {
             Class::Refused | Class::Memory => Marker { class, streak: 0, expiry: t + TTL },
             Class::Cpu => {
-                let prior = self.read(&tuple, t).filter(|m| m.expiry > t && !m.stored() && m.class == Class::Cpu);
+                // A live refused or memory marker outranks a cpu refusal, as in the in-memory cache.
+                let live = self.read(&tuple, t).filter(|m| m.expiry > t);
+                if live.as_ref().is_some_and(|m| m.class != Class::Cpu) {
+                    return;
+                }
+                let prior = live.filter(|m| !m.stored());
                 let streak = prior.map_or(1, |m| m.streak + 1);
                 Marker { class, streak, expiry: t + if streak >= 2 { CPU_TTL } else { TTL } }
             }

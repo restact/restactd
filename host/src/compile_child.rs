@@ -629,6 +629,10 @@ impl ChildConfig {
         self.count_limit.map_or(0, |n| n as u64)
     }
 
+    pub(crate) fn exe(&self) -> &std::path::Path {
+        &self.exe
+    }
+
     pub(crate) fn limits(&self) -> (u64, u32, u64) {
         (self.memory_mb, self.cpu_seconds, self.artifact_cap)
     }

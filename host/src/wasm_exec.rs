@@ -584,8 +584,8 @@ impl ExecCtx {
         }
     }
 
-    /// The first-use compile in this process, under the cache lock. Isolation workers and executors built
-    /// without a compile child take it.
+    /// The first-use compile in this process, under the cache lock. Only executors built without a compile
+    /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
@@ -760,6 +760,11 @@ pub(crate) fn request_deadline() -> Option<std::time::Instant> {
 fn lazy_deadline() -> Option<std::time::Instant> {
     let request = REQUEST_DEADLINE.with(std::cell::Cell::get);
     let tree = CURRENT_DEADLINE.with(|c| c.borrow().as_ref().and_then(|d| d.at.get().copied().unwrap_or(d.cap)));
+    // A worker's own deadline ends the compile too, so it is cut as a deadline and not killed with the worker.
+    let tree = match (tree, WORKER_DEADLINE.get().copied()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     match (request, tree) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -5660,12 +5665,13 @@ impl WasmtimeExecutor {
     pub(crate) fn set_compile_scheduler(&mut self, sched: Arc<crate::compile_cache::sched::Scheduler>) {
         self.ctx.compile_sched = Some(sched);
     }
-    /// The limits and pool an isolation parent hands its workers: memory MiB, CPU seconds, artifact cap and slots.
-    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize)> {
+    /// The limits, pool and compile-child binary an isolation parent hands its workers: memory MiB, CPU seconds,
+    /// artifact cap, slots and executable.
+    pub(crate) fn compile_handoff(&self) -> Option<(u64, u32, u64, usize, std::path::PathBuf)> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.ctx.compile_mode else { return None };
         let slots = self.ctx.compile_sched.as_ref()?.slots();
         let (mem, cpu, cap) = cfg.limits();
-        Some((mem, cpu, cap, slots))
+        Some((mem, cpu, cap, slots, cfg.exe().to_path_buf()))
     }
 
     /// How a deploy of a component upload compiles outside the wasm permit; `None` compiles in place.

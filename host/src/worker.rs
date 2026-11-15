@@ -57,25 +57,21 @@ fn instant_of_unix_ms(ms: u64) -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_millis(ms.saturating_sub(now_ms))
 }
 
-/// The executable a worker runs as its compile child: its own binary. A debug build lets a test name a stand-in.
-fn compile_child_exe() -> std::path::PathBuf {
-    #[cfg(debug_assertions)]
-    if let Some(p) = std::env::var_os("RESTACT_TEST_COMPILE_CHILD_EXE") {
-        return p.into();
-    }
-    compile_child::ChildConfig::current_exe()
-}
-
 /// ADR-0164 D4, D5: a cache miss compiles in the memory-capped child, under the limits and pool the parent
-/// handed over and never the worker's own environment, inside the parent instance's slot files. Without an
-/// instance (a parent with no pool) the worker keeps compiling in process.
-fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile) {
-    let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else { return };
-    let cfg = compile_child::ChildConfig::new(compile_child_exe()).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
+/// handed over and never the worker's own environment, inside the parent instance's slot files, spawning the
+/// binary the parent resolved. A hand-over the worker cannot install is refused: compiling in this process
+/// would skip the memory cap.
+fn install_worker_compile(exec: &mut WasmtimeExecutor, root: &std::path::Path, c: &process_exec::WireCompile) -> Result<(), String> {
+    let Some(id) = c.instance.as_deref().filter(|i| compile_cache::instance::is_instance_id(i)) else {
+        return Err("compile hand-over names no valid instance".into());
+    };
+    let exe = c.exe.clone().ok_or("compile hand-over names no compile child")?;
+    let cfg = compile_child::ChildConfig::new(exe).memory_mb(c.memory_mb).cpu_seconds(c.cpu_seconds).artifact_cap(c.artifact_cap);
     exec.set_compile_mode(compile_child::CompileMode::Child(cfg));
     let files = compile_cache::slots::SlotFiles::new(root.join("slots").join(id), c.slots);
     exec.set_compile_scheduler(compile_cache::sched::Scheduler::with_slot_files(c.slots, c.cpu_seconds, files));
     exec.set_lazy_markers(compile_cache::markers::Markers::open(root.join("refused").join(id)));
+    Ok(())
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
@@ -157,8 +153,9 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         }
         let cache_root = compile_cache.as_ref().map(|c| c.root().to_path_buf());
         let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits)?;
-        if let (Some(root), Some(c)) = (&cache_root, &req.compile) {
-            install_worker_compile(&mut exec, root, c);
+        if let Some(c) = &req.compile {
+            let root = cache_root.as_deref().ok_or_else(|| anyhow::anyhow!("compile hand-over without a compile-cache root"))?;
+            install_worker_compile(&mut exec, root, c).map_err(|m| anyhow::anyhow!(m))?;
         }
         exec.set_ancestry_guard(ancestry_guard);
         if let Some(ms) = req.deadline_unix_ms {

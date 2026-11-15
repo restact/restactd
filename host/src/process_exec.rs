@@ -100,6 +100,9 @@ pub struct WireRequest {
 /// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct WireCompile {
+    /// The compile child the parent resolved (`HostBuilder::compile_child_exe` or its own binary); a worker spawns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<std::path::PathBuf>,
     pub memory_mb: u64,
     pub cpu_seconds: u32,
     pub artifact_cap: u64,
@@ -546,7 +549,7 @@ impl ProcessExecutor {
         // ADR-0164 D4: with a compile pool and a cache root, this host's workers share the pool through lock files
         // under its own instance directory, and the parent's own compiles take the same files.
         let instance = match (inner.compile_cache_root(), inner.compile_handoff()) {
-            (Some(root), Some((_, cpu_seconds, _, slots))) => {
+            (Some(root), Some((_, cpu_seconds, _, slots, _))) => {
                 let instance = crate::compile_cache::instance::Instance::create(&root)?;
                 let files = crate::compile_cache::slots::SlotFiles::new(instance.slots_dir().to_path_buf(), slots);
                 inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::with_slot_files(slots, cpu_seconds, files));
@@ -773,7 +776,8 @@ impl ProcessExecutor {
             advertised_features: self.inner.advertised_features().map(|a| a.iter().cloned().collect()),
             blob_scope: blob_scope.clone(),
             replay_epoch: self.inner.event_bus().floor_basis().map(|b| b.0),
-            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots)| WireCompile {
+            compile: self.inner.compile_handoff().map(|(memory_mb, cpu_seconds, artifact_cap, slots, exe)| WireCompile {
+                exe: Some(exe),
                 memory_mb,
                 cpu_seconds,
                 artifact_cap,

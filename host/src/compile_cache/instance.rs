@@ -35,8 +35,21 @@ fn mkdir(p: &Path) -> io::Result<()> {
 }
 
 impl Instance {
-    /// Sweep dead instances under `root`, then make and lock this host's own.
+    /// Sweep dead instances under `root`, then make and lock this host's own. A root that cannot hold them refuses
+    /// boot with what to do about it (ADR-0164 D4).
     pub(crate) fn create(root: &Path) -> io::Result<Instance> {
+        Self::make(root).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "the compile cache {} cannot hold this host's pool files ({e}); under RESTACT_ISOLATION=process make it writable on a filesystem where flock works, or point RESTACT_COMPILE_CACHE_DIR at one",
+                    root.display()
+                ),
+            )
+        })
+    }
+
+    fn make(root: &Path) -> io::Result<Instance> {
         let (slots_root, refused_root) = (root.join("slots"), root.join("refused"));
         mkdir(&slots_root)?;
         mkdir(&refused_root)?;
@@ -45,9 +58,10 @@ impl Instance {
         getrandom::fill(&mut raw).map_err(|e| io::Error::other(format!("random source: {e}")))?;
         let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let (slots, refused) = (slots_root.join(&id), refused_root.join(&id));
-        // Markers first, so a host that dies between the two leaves a slots directory the sweep can find.
-        mkdir(&refused)?;
+        // Slots first: the sweep walks `slots/` only, so a host that dies between the two still leaves a
+        // directory it can find and clear along with its markers.
         mkdir(&slots)?;
+        mkdir(&refused)?;
         let alive = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(slots.join("alive"))?;
         flock(&alive, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
         Ok(Instance { id, slots, _alive: alive })
@@ -86,7 +100,9 @@ fn sweep(slots_root: &Path, refused_root: &Path) {
                 Err(_) => continue,
             },
             // No alive file: a directory that never got one and is old.
-            Err(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            // Unreadable is not dead: leave it for its owner or the operator.
+            Err(_) => continue,
         };
         let _ = std::fs::remove_dir_all(refused_root.join(&name));
         let _ = std::fs::remove_dir_all(&dir);

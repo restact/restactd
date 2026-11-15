@@ -218,3 +218,44 @@ fn a_damaged_marker_can_only_be_ignored_never_trusted() {
         }
     }
 }
+
+#[test]
+fn a_cpu_refusal_never_overwrites_a_live_refused_or_memory_marker() {
+    for class in [Class::Refused, Class::Memory] {
+        let d = tempfile::tempdir().unwrap();
+        let m = Markers::open(d.path().to_path_buf());
+        m.record(tuple(3), class, at(T0));
+        m.record(tuple(3), Class::Cpu, at(T0 + 1));
+        m.record(tuple(3), Class::Cpu, at(T0 + 2));
+        assert_eq!(m.get(tuple(3), at(T0 + 3)).expect("still remembered").class, class, "the stronger refusal stays");
+    }
+}
+
+#[test]
+fn a_sweep_leaves_an_instance_whose_alive_file_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let id = "a".repeat(32);
+    let (slots, refused) = (root.path().join("slots").join(&id), root.path().join("refused").join(&id));
+    std::fs::create_dir_all(&slots).unwrap();
+    std::fs::create_dir_all(&refused).unwrap();
+    let alive = slots.join("alive");
+    let f = File::create(&alive).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(300)).unwrap();
+    std::fs::set_permissions(&alive, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if File::open(&alive).is_ok() {
+        return; // root ignores the mode, so the cell cannot make the file unreadable
+    }
+    let _mine = crate::compile_cache::instance::Instance::create(root.path()).unwrap();
+    assert!(slots.is_dir() && refused.is_dir(), "an alive file that cannot be opened is not proof its owner is dead");
+}
+
+#[test]
+fn an_unusable_cache_root_refuses_with_the_path_and_the_fix() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("not-a-dir");
+    std::fs::write(&root, b"").unwrap();
+    let Err(e) = crate::compile_cache::instance::Instance::create(&root) else { panic!("a root that is a file cannot hold instances") };
+    let m = e.to_string();
+    assert!(m.contains(&root.display().to_string()) && m.contains("RESTACT_COMPILE_CACHE_DIR") && m.contains("flock"), "{m}");
+}
