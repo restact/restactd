@@ -270,6 +270,8 @@ A rollback is planned against the verb's history, and the plan is checked again 
 - **The cache is required under isolation.** With process isolation and the compile cache off, the host refuses to
   start. That setup recompiles every component on every request, and the pool would make those compiles wait on each
   other across the host.
+  An unusable cache root (unwritable, or without working `flock`) also refuses boot under isolation, since the host's
+  pool files live in it (amendment, approved by Nathan Byrd, 2026-11-15).
 
 Refusals are remembered by the component's SHA-256, the engine fingerprint and the limits, in separate stores for
 deploys and for first uses, so one kind cannot push out the other:
