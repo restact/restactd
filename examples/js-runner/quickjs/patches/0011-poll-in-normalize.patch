@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
-Date: Sun, 15 Nov 2026 16:07:10 -0600
+Date: Sun, 15 Nov 2026 16:10:23 -0600
 Subject: [PATCH] Poll for interrupts in String.prototype.normalize and
  localeCompare
 
@@ -278,7 +278,7 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index 8bc5a3a..0c6fcba 100644
+index affa2d3..5e9f7f6 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -292,7 +292,7 @@ index 8bc5a3a..0c6fcba 100644
  #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
-@@ -48935,6 +48939,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
+@@ -48971,6 +48975,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
      return !lre_is_cased(c1);
  }
  
@@ -307,7 +307,7 @@ index 8bc5a3a..0c6fcba 100644
  static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
  {
      uint32_t *b;
-@@ -48943,9 +48955,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+@@ -48979,9 +48991,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
      j = -1;
      n = p->len;
      b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
@@ -335,7 +335,7 @@ index 8bc5a3a..0c6fcba 100644
      *pbuf = b;
      return j;
  }
-@@ -48979,24 +49006,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+@@ -49015,24 +49042,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
  
      // TODO(bnoordhuis) skip normalization when input is latin1
      an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
@@ -380,7 +380,7 @@ index 8bc5a3a..0c6fcba 100644
      if (i < n)
          cmp = compare_u32(as[i], bs[i]);
      else
-@@ -49069,7 +49113,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
+@@ -49105,7 +49149,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
      StringBuffer b_s, *b = &b_s;
      if (string_buffer_init(ctx, b, len))
          return JS_EXCEPTION;
@@ -398,7 +398,7 @@ index 8bc5a3a..0c6fcba 100644
          if (string_buffer_putc(b, buf[i]))
              goto fail;
      }
-@@ -49129,10 +49182,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -49165,10 +49218,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
      }
  
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
@@ -414,7 +414,7 @@ index 8bc5a3a..0c6fcba 100644
      val = JS_NewUTF32String(ctx, out_buf, out_len);
      js_free(ctx, out_buf);
      return val;
-@@ -50394,6 +50451,7 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
+@@ -50430,6 +50487,7 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
      return js_realloc_rt(ctx->rt, ptr, size);
  }
  

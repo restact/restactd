@@ -13891,6 +13891,37 @@ static const js_limb_t js_radix_base_table[JS_RADIX_MAX - 1] = {
  0x5c13d840, 0x6d91b519, 0x81bf1000,
 };
 
+/* digits [from, to) of `r` in a power-of-two radix, written backwards from q */
+static no_inline char *js_bigint_digits_pow2(const JSBigInt *r, char *q, int from, int to,
+                                             int log2_radix, int radix)
+{
+    int i, shift;
+    unsigned int bit_pos, pos, c;
+
+    if (JS_LIMB_BITS % log2_radix == 0) {
+        /* a digit never straddles two limbs */
+        for(i = from; i < to; i++) {
+            bit_pos = i * log2_radix;
+            c = (r->tab[bit_pos / JS_LIMB_BITS] >> (bit_pos % JS_LIMB_BITS)) & (radix - 1);
+            *--q = digits[c];
+        }
+        return q;
+    }
+    for(i = from; i < to; i++) {
+        bit_pos = i * log2_radix;
+        pos = bit_pos / JS_LIMB_BITS;
+        shift = bit_pos % JS_LIMB_BITS;
+        c = r->tab[pos] >> shift;
+        if ((shift + log2_radix) > JS_LIMB_BITS &&
+            (pos + 1) < r->len) {
+            c |= r->tab[pos + 1] << (JS_LIMB_BITS - shift);
+        }
+        c &= (radix - 1);
+        *--q = digits[c];
+    }
+    return q;
+}
+
 static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
 {
     if (JS_VALUE_GET_TAG(val) == JS_TAG_SHORT_BIG_INT) {
@@ -13966,26 +13997,15 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
             if (js_bigint_poll_end(ctx, work))
                 goto interrupted;
         } else {
-            int i, shift;
-            unsigned int bit_pos, pos, c;
+            int i;
 
             /* radix is a power of two */
             for(i = 0; i < n_digits; ) {
-                int start = i, end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
-                for(; i < end; i++) {
-                    bit_pos = i * log2_radix;
-                    pos = bit_pos / JS_LIMB_BITS;
-                    shift = bit_pos % JS_LIMB_BITS;
-                    c = r->tab[pos] >> shift;
-                    if ((shift + log2_radix) > JS_LIMB_BITS &&
-                        (pos + 1) < r->len) {
-                        c |= r->tab[pos + 1] << (JS_LIMB_BITS - shift);
-                    }
-                    c &= (radix - 1);
-                    *--q = digits[c];
-                }
-                if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
+                int end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
+                q = js_bigint_digits_pow2(r, q, i, end, log2_radix, radix);
+                if (js_poll_interrupts_n(ctx, (end - i) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
                     goto interrupted;
+                i = end;
             }
         }
         if (is_neg)
@@ -14113,21 +14133,30 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
         radix = 10;
     is_float = false;
     p_start = p;
-    for(;;) {
-        /* a chunk at a time: the stop is only compared, never dereferenced */
-        uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
-        while ((uintptr_t)p != stop &&
-               (js_to_digit((uint8_t)*p) < radix
-                ||  (*p == sep && (radix != 10 ||
-                                   p != p_start + 1 || p[-1] != '0') &&
-                     js_to_digit((uint8_t)p[1]) < radix))) {
-            p++;
+    if (atod_type == ATOD_TYPE_BIG_INT) {
+        /* a long text is scanned a chunk at a time; the stop is only compared, never dereferenced */
+        for(;;) {
+            uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
+            while ((uintptr_t)p != stop &&
+                   (js_to_digit((uint8_t)*p) < radix
+                    ||  (*p == sep && (radix != 10 ||
+                                       p != p_start + 1 || p[-1] != '0') &&
+                         js_to_digit((uint8_t)p[1]) < radix))) {
+                p++;
+            }
+            if ((uintptr_t)p != stop)
+                break;
+            if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
+                val = JS_EXCEPTION;
+                goto done;
+            }
         }
-        if ((uintptr_t)p != stop)
-            break;
-        if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
-            val = JS_EXCEPTION;
-            goto done;
+    } else {
+        while (js_to_digit((uint8_t)*p) < radix
+               ||  (*p == sep && (radix != 10 ||
+                                  p != p_start + 1 || p[-1] != '0') &&
+                    js_to_digit((uint8_t)p[1]) < radix)) {
+            p++;
         }
     }
     if (!(flags & ATOD_INT_ONLY) && radix == 10) {
@@ -14171,15 +14200,22 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
     j = 0;
     if (is_neg)
         buf[j++] = '-';
-    for (i = 0; i < len; ) {
-        int end = min_int(len, i + JS_POLL_ATOF_CHUNK);
-        for (; i < end; i++) {
+    if (len > JS_POLL_ATOF_CHUNK) {
+        for (i = 0; i < len; ) {
+            int end = min_int(len, i + JS_POLL_ATOF_CHUNK);
+            for (; i < end; i++) {
+                if (p_start[i] != '_')
+                    buf[j++] = p_start[i];
+            }
+            if (i < len && js_poll_interrupts_n(ctx, JS_POLL_ATOF_COPY_UNITS)) {
+                val = JS_EXCEPTION;
+                goto done;
+            }
+        }
+    } else {
+        for (i = 0; i < len; i++) {
             if (p_start[i] != '_')
                 buf[j++] = p_start[i];
-        }
-        if (i < len && js_poll_interrupts_n(ctx, JS_POLL_ATOF_COPY_UNITS)) {
-            val = JS_EXCEPTION;
-            goto done;
         }
     }
     buf[j] = '\0';
