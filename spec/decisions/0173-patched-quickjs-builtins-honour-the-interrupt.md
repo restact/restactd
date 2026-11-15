@@ -76,7 +76,10 @@ Facts the decision rests on:
   `rquickjs-sys` is not the path crate, the `[patch]` entry is missing, or `rquickjs` is not pinned with `=`:
   otherwise an `rquickjs` bump makes cargo warn "patch not used" and build the unpatched crate. `--write` is the
   only sanctioned way to change the tree; `--selftest` proves each failure. With an empty series the built runner
-  is byte-identical to the unpatched one, which isolates every later hash change to a patch.
+  is not byte-identical to the registry build: cargo gives a path crate its own `-C metadata` hash, which reaches
+  four C `__FILE__` strings and the code order. It is reproducible, and it gives every output of the recorded
+  differential corpus that the registry build gives, so the empty-series build is the baseline every later patch
+  is measured against.
 - **D3 — One unit, the poll point, charged by work.** The series adds one helper beside `js_poll_interrupts`:
   `js_poll_interrupts_n(ctx, units)` debits the counter and calls the handler when it runs out;
   `js_interrupt_debit(ctx, units)` debits only, for leaves with no error return. A tick stays 10,000 units and one
