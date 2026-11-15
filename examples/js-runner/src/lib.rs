@@ -2289,6 +2289,14 @@ mod builtin_abort_tests {
         assert!(got.starts_with("err\tcpu-budget\t"), "{name}: the builtin must be cut off with cpu-budget, got {got:?}");
     }
 
+    /// A string of 2**bits 'a's built by doubling concatenation, not by `repeat`: once `repeat` polls, a victim built with
+    /// it trips in its own setup under the cap and the cell would abort without reaching the builtin it is about.
+    macro_rules! big {
+        ($bits:literal) => {
+            concat!("(function () { var s = 'a'; while (s.length < (1 << ", $bits, ")) s = s + s; return s; })()")
+        };
+    }
+
     /// Both forms: bare, and inside `try/catch`, which an uncatchable abort must skip.
     macro_rules! abort_cases {
         ($($name:ident => $body:expr;)*) => {$(
@@ -2313,10 +2321,25 @@ mod builtin_abort_tests {
     // to fit the 24 MiB heap. A case that unwinds with a buffer, a fresh BigInt or a result array in
     // hand frees it on the way out: a leak or a double free shows as a crash in the teardown.
     abort_cases! {
-        string_indexof => "('a'.repeat(1 << 22)).indexOf('a'.repeat((1 << 21) - 1) + 'b')";
-        string_lastindexof => "('a'.repeat(1 << 22)).lastIndexOf('a'.repeat((1 << 21) - 1) + 'b')";
-        string_split => "('a'.repeat(1 << 22)).split('a'.repeat((1 << 21) - 1) + 'b')";
+        string_indexof => concat!(big!(22), ".indexOf(", big!(21), " + 'b')");
+        string_lastindexof => concat!(big!(22), ".lastIndexOf(", big!(21), " + 'b')");
+        string_split => concat!(big!(22), ".split(", big!(21), " + 'b')");
+        string_includes => concat!(big!(22), ".includes(", big!(21), " + 'b')");
+        string_replace => concat!(big!(22), ".replace(", big!(21), " + 'b', 'x')");
+        // The first character matches at every position, so the search is first-character scan plus compare.
+        string_startswith => concat!(big!(22), ".startsWith(", big!(22), " + 'b')");
+        string_endswith => concat!("('b' + ", big!(22), ").endsWith('c' + ", big!(22), ")");
+        // The pieces: a separator at every position, and one huge scan.
+        string_split_many_pieces => "var s = ',,,,,,,,'; while (s.length < (1 << 18)) s = s + s; s.split(',')";
+        string_split_scan => concat!(big!(22), ".split('b')");
+        // A single comparison cannot be cut short, so the loop around it takes the poll.
+        string_compare_in_a_loop => "var a = 'a'; while (a.length < (1 << 20)) a = a + a; var b = a + 'b'; a = a + 'c'; for (var i = 0; i < 100; i++) { a < b; }";
         string_repeat => "'x'.repeat(1 << 23)";
+        string_repeat_long => "'xy'.repeat(1 << 22)";
+        string_padstart => "'x'.padStart(1 << 23, 'ab')";
+        string_padend_one_char => "'x'.padEnd(1 << 23)";
+        // The replacer list is deduplicated by includes, which compares equal-length keys to the end.
+        json_stringify_long_similar_keys => "var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } JSON.stringify({}, k)";
         array_join => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().join(',')";
         json_parse => "JSON.parse('[' + '{\"a\":[1,2]},'.repeat(1 << 15) + '1]')";
         bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
@@ -2365,6 +2388,11 @@ mod builtin_abort_tests {
             );
         }
         expect_ok("string builder", "function invoke(i){ var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return 'done'; }");
+        // The string victims of the search, comparison and sort cells, built by doubling.
+        for bits in [20, 21, 22] {
+            expect_ok("string victim", &format!("function invoke(i){{ var s = 'a'; while (s.length < (1 << {bits})) s = s + s; return 'done'; }}"));
+        }
+        expect_ok("long keys", "function invoke(i){ var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } return 'done'; }");
     }
 
     /// Building the interrupt error must not run script: an `Error.prepareStackTrace` or an

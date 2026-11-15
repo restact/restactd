@@ -253,6 +253,14 @@ fn deadline(name: &str, body: &str) {
     );
 }
 
+/// A string of 2**bits 'a's built by doubling concatenation, not by `repeat`: once `repeat` polls, a victim built with it
+/// would trip in its own setup under a tick cap, and a cell would answer `cpu-budget` without reaching the builtin.
+macro_rules! big {
+    ($bits:literal) => {
+        concat!("(function () { var s = 'a'; while (s.length < (1 << ", $bits, ")) s = s + s; return s; })()")
+    };
+}
+
 macro_rules! hot_cases {
     ($($name:ident => $body:expr;)*) => {$(
         #[test]
@@ -308,6 +316,16 @@ floor_cases! {
     sort_of_100k_denormal_doubles => "var a = []; for (var i = 0; i < 100000; i++) { a.push(((i * 7919) % 100003 + 1) * 1e-310); } for (;;) { a.sort(); a.reverse(); }";
     sort_of_100k_huge_doubles => "var a = []; for (var i = 0; i < 100000; i++) { a.push(((i * 7919) % 100003 + 1) * 1.23e290); } for (;;) { a.sort(); a.reverse(); }";
     sort_of_100k_tiny_doubles => "var a = []; for (var i = 0; i < 100000; i++) { a.push(((i * 7919) % 100003 + 1) * 1.23e-200); } for (;;) { a.sort(); a.reverse(); }";
+    // Tiny inputs in a loop: a charge for work not done (a chunk, a needle's length) would show here.
+    string_indexof_tiny_in_a_loop => "for (;;) { 'ab'.indexOf('b'); }";
+    string_includes_tiny_in_a_loop => "for (;;) { 'ab'.includes('b'); }";
+    string_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(','); }";
+    string_replace_tiny_in_a_loop => "for (;;) { 'a,b'.replace(',', ';'); }";
+    string_repeat_tiny_in_a_loop => "for (;;) { 'a'.repeat(2); }";
+    string_repeat_two_chars_in_a_loop => "for (;;) { 'ab'.repeat(2); }";
+    string_padstart_tiny_in_a_loop => "for (;;) { 'a'.padStart(3, 'xy'); }";
+    string_less_tiny_in_a_loop => "var a = 'ab', b = 'ac'; for (;;) { a < b; }";
+    string_equals_tiny_in_a_loop => "var a = 'ab', b = 'ac'; for (;;) { a === b; }";
     typedarray_set_one_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.set([1]); }";
 }
 
@@ -334,6 +352,21 @@ hot_cases! {
     // 33 values of 12 KiB: the 32-value trigger is not reached before the byte trigger; a gap is about 6.5M fuel with the
     // byte trigger and about 12M without it.
     json_parse_33_long_strings_in_a_loop => "var x = 'x'.repeat(12288), p = []; for (var i = 0; i < 33; i++) p.push('\"' + x + '\"'); var t = '[' + p.join(',') + ']'; for (;;) { JSON.parse(t); }";
+    // Equal-length keys that share a 1000-character prefix: each includes compares them to the end, and compares add up
+    // to hundreds of millions of fuel between two clock reads unless the comparison itself is charged.
+    json_stringify_long_similar_keys_in_a_loop => "var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } for (;;) { JSON.stringify({}, k); }";
+    // One comparison of two 1 MiB strings that differ in the last character, in a loop.
+    // flat strings (join builds one) and ropes (concatenation builds one) compare through different code
+    string_compare_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = [x, 'c'].join(''), b = [x, 'b'].join(''); for (;;) { a < b; }";
+    string_equals_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = [x, 'c'].join(''), b = [x, 'b'].join(''); for (;;) { a === b; }";
+    string_rope_compare_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = x + 'c', b = x + 'b'; for (;;) { a < b; }";
+    string_rope_equals_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = x + 'c', b = x + 'b'; for (;;) { a === b; }";
+    string_startswith_long_in_a_loop => "var a = 'a'.repeat(1 << 20) + 'b', b = 'a'.repeat(1 << 20) + 'c'; for (;;) { a.startsWith(b); }";
+    string_includes_quadratic => "('a'.repeat(1 << 22)).includes('a'.repeat((1 << 21) - 1) + 'b');";
+    string_replace_quadratic => "('a'.repeat(1 << 22)).replace('a'.repeat((1 << 21) - 1) + 'b', 'x');";
+    string_split_many_pieces_in_a_loop => "var s = ','.repeat(1 << 20); for (;;) { s.split(','); }";
+    string_padstart_in_a_loop => "for (;;) { 'x'.padStart(1000000, 'ab').length; }";
+    string_repeat_one_char_in_a_loop => "for (;;) { 'x'.repeat(1 << 20).length; }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
 }
 
@@ -345,7 +378,7 @@ macro_rules! deadline_cases {
 }
 
 deadline_cases! {
-    deadline_ends_string_indexof_quadratic => "('a'.repeat(1 << 22)).indexOf('a'.repeat((1 << 21) - 1) + 'b');";
+    deadline_ends_string_indexof_quadratic => concat!(big!(22), ".indexOf(", big!(21), " + 'b');");
     deadline_ends_bigint_multiply => "var a = (1n << 480000n) - 1n; for (;;) { a * a; }";
     deadline_ends_arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1);";
 }
@@ -407,6 +440,11 @@ fn the_victim_builders_finish_under_the_tick_cap() {
     }
     let r = run_with_ticks(sh, "var v = new Uint8Array(1 << 19); function invoke(i){ return 'done'; }", None, Some(3));
     assert!(builder_ok(&r), "the typed-array victim does not finish under the 3-tick cap: {}", r.answer);
+    // The string victims: a haystack, its needle, and the 1 MiB strings of the comparison cells.
+    for (name, build) in [("2**22 string", big!(22)), ("2**21 string", big!(21)), ("2**20 string", big!(20))] {
+        let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
+        assert!(builder_ok(&r), "the {name} builder does not finish under the 3-tick cap: {}", r.answer);
+    }
 }
 
 /// The same, with no builtin in play: an interpreted loop that trips under a 3-tick cap builds the
