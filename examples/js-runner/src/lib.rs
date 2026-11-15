@@ -2327,11 +2327,19 @@ mod builtin_abort_tests {
         string_includes => concat!(big!(22), ".includes(", big!(21), " + 'b')");
         string_replace => concat!(big!(22), ".replace(", big!(21), " + 'b', 'x')");
         // The first character matches at every position, so the search is first-character scan plus compare.
-        string_startswith => concat!(big!(22), ".startsWith(", big!(22), " + 'b')");
-        string_endswith => concat!("('b' + ", big!(22), ").endsWith('c' + ", big!(22), ")");
+        string_startswith => concat!("(", big!(22), " + 'c').startsWith(", big!(22), " + 'b')");
+        string_endswith => concat!("(", big!(22), " + 'b').endsWith(", big!(22), " + 'c')");
         // The pieces: a separator at every position, and one huge scan.
         string_split_many_pieces => "var s = ',,,,,,,,'; while (s.length < (1 << 18)) s = s + s; s.split(',')";
         string_split_scan => concat!(big!(22), ".split('b')");
+        string_replaceall_many => "var s = ',,,,,,,,'; while (s.length < (1 << 18)) s = s + s; s.replaceAll(',', ';')";
+        // A needle of two characters, matching at the first character everywhere: every position is compared.
+        string_indexof_short_needle => concat!(big!(22), ".indexOf('ab')");
+        string_lastindexof_short_needle => concat!(big!(22), ".lastIndexOf('ab')");
+        // One long string in every element, searched for another that differs at the end.
+        array_includes_long_strings => "var s = 'a'.repeat(4096), a = Array(4096).fill(s); a.includes('a'.repeat(4095) + 'b')";
+        array_indexof_long_strings => "var s = 'a'.repeat(4096), a = Array(4096).fill(s); a.indexOf('a'.repeat(4095) + 'b')";
+        array_lastindexof_long_strings => "var s = 'a'.repeat(4096), a = Array(4096).fill(s); a.lastIndexOf('a'.repeat(4095) + 'b')";
         // A single comparison cannot be cut short, so the loop around it takes the poll.
         string_compare_in_a_loop => "var a = 'a'; while (a.length < (1 << 20)) a = a + a; var b = a + 'b'; a = a + 'c'; for (var i = 0; i < 100; i++) { a < b; }";
         string_repeat => "'x'.repeat(1 << 23)";
@@ -2341,7 +2349,8 @@ mod builtin_abort_tests {
         // The replacer list is deduplicated by includes, which compares equal-length keys to the end.
         json_stringify_long_similar_keys => "var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } JSON.stringify({}, k)";
         array_join => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().join(',')";
-        json_parse => "JSON.parse('[' + '{\"a\":[1,2]},'.repeat(1 << 15) + '1]')";
+        // The text is built by doubling: `repeat` polls, and a cell that trips in its own setup proves nothing about the parse.
+        json_parse => "var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; JSON.parse('[' + t + '1]')";
         bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
         bigint_divide => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; a / b";
         bigint_to_string => "((1n << 1000000n) - 1n).toString()";
@@ -2373,8 +2382,9 @@ mod builtin_abort_tests {
         json_stringify_replacer_keys => "var k = Array(2000).fill(0).map((v, i) => 'k' + i), o = Object.fromEntries(k.map(n => [n, 1])); JSON.stringify(o, k)";
         join_long_strings => "(function () { var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return a; })().join('')";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
-        string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
-        sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
+        string_normalize => "var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; ('a' + t).normalize('NFD')";
+        // A flat 1 MiB string: join builds one, and charges its characters under the cap.
+        sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
     }
 
     /// The victim builders must themselves finish under the cap: if an upstream change polls `concat`, a cell
@@ -2392,6 +2402,11 @@ mod builtin_abort_tests {
         for bits in [20, 21, 22] {
             expect_ok("string victim", &format!("function invoke(i){{ var s = 'a'; while (s.length < (1 << {bits})) s = s + s; return 'done'; }}"));
         }
+        // The victims of the JSON, normalize and sort cells, which `repeat` would trip under the cap.
+        expect_ok("json text", "function invoke(i){ var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; return 'done'; }");
+        expect_ok("normalize text", "function invoke(i){ var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; return 'done'; }");
+        expect_ok("flat 1 MiB string", "function invoke(i){ var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); return 'done'; }");
+        expect_ok("long strings in an array", "function invoke(i){ var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; return 'done'; }");
         expect_ok("long keys", "function invoke(i){ var p = 'p'.repeat(1000), k = []; for (var i = 0; i < 300; i++) { k.push(p + i); } return 'done'; }");
     }
 

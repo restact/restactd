@@ -72,10 +72,14 @@ fn cost(engine: &Engine, component: &Component, setup: &str, call: &str, base: &
 }
 
 /// (name, setup, call) of each patched builtin at size `n`.
-fn builtin_cases(n: usize) -> Vec<(String, String, &'static str, &'static str)> {
+fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     let arr = format!("var a = Array({n}).fill(1);");
     // The base is what the call is measured against: what the loop does besides the call.
-    let c = |name: &str, setup: &str, call: &'static str| (format!("{name}/{n}"), setup.to_string(), call, "0");
+    let c = |name: &str, setup: &str, call: &str| (format!("{name}/{n}"), setup.to_string(), call.to_string(), "0".to_string());
+    // Two equal-length strings that differ in the last character; join builds a flat string, `+` a rope.
+    let two = format!("var x = 'a'.repeat({n}), a = [x, 'c'].join(''), b = [x, 'b'].join('');");
+    let two_ropes = format!("var x = 'a'.repeat({n}), a = x + 'c', b = x + 'b';");
+    let s = format!("var s = 'a'.repeat({n});");
     vec![
         c("fast_indexof", &arr, "a.indexOf(2)"),
         c("fast_lastindexof", &arr, "a.lastIndexOf(2)"),
@@ -90,14 +94,34 @@ fn builtin_cases(n: usize) -> Vec<(String, String, &'static str, &'static str)> 
         (
             format!("sort_default/{n}"),
             format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"),
-            "var b = a.slice(); b.sort()",
-            "var b = a.slice()",
+            "var b = a.slice(); b.sort()".to_string(),
+            "var b = a.slice()".to_string(),
         ),
         c("arraylike_copywithin", &format!("var o = {{ length: {n} }};"), "Array.prototype.copyWithin.call(o, 0, 1)"),
         c("arraylike_reverse", &format!("var o = {{ length: {n} }};"), "Array.prototype.reverse.call(o)"),
         c("json_parse", &format!("var t = '[' + '1,'.repeat({n} - 1) + '1]';"), "JSON.parse(t)"),
         c("json_stringify", &arr, "JSON.stringify(a)"),
         c("typedarray_set", &format!("var u = new Uint8Array({n}); var a = Array({n}).fill(1);"), "u.set(a)"),
+        // String search and comparison. A needle of 'ab' in a string of 'a's matches its first character at every
+        // position, so the second character is compared each time.
+        c("string_indexof", &s, "s.indexOf('b')"),
+        c("string_indexof_short_needle", &s, "s.indexOf('ab')"),
+        c("string_lastindexof", &s, "s.lastIndexOf('b')"),
+        c("string_includes", &s, "s.includes('b')"),
+        c("string_startswith", &format!("var s = 'a'.repeat({n}) + 'b', t = 'a'.repeat({n}) + 'c';"), "s.startsWith(t)"),
+        c("string_split", &format!("var s = 'abcdefg,'.repeat({n} / 8 + 1);"), "s.split(',')"),
+        c("string_split_two_char", &format!("var s = 'abcdefg, '.repeat({n} / 8 + 1);"), "s.split(', ')"),
+        c("string_split_no_match", &s, "s.split('b')"),
+        c("string_replace", &s, "s.replace('b', 'c')"),
+        c("string_replace_all", &format!("var s = 'abcdefg,'.repeat({n} / 8 + 1);"), "s.replaceAll(',', ';')"),
+        c("string_repeat", "", &format!("'ab'.repeat({n})")),
+        c("string_repeat_one_char", "", &format!("'a'.repeat({n})")),
+        c("string_padstart", "", &format!("'a'.padStart({n}, 'xy')")),
+        c("string_padend_one_char", "", &format!("'a'.padEnd({n})")),
+        c("string_less", &two, "a < b"),
+        c("string_equals", &two, "a === b"),
+        c("string_rope_less", &two_ropes, "a < b"),
+        c("string_array_includes", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push('k' + i); var t = 'k' + {n};"), "a.includes(t)"),
     ]
 }
 
@@ -129,7 +153,7 @@ fn print_the_fuel_table() {
     for n in SIZES {
         for (name, setup, call, base) in builtin_cases(n) {
             let k = if n > 10_000 { (1, 3) } else { (50, 100) };
-            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, call, base, k)).unwrap();
+            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, &call, &base, k)).unwrap();
         }
     }
 }

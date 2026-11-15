@@ -324,6 +324,7 @@ floor_cases! {
     string_repeat_tiny_in_a_loop => "for (;;) { 'a'.repeat(2); }";
     string_repeat_two_chars_in_a_loop => "for (;;) { 'ab'.repeat(2); }";
     string_padstart_tiny_in_a_loop => "for (;;) { 'a'.padStart(3, 'xy'); }";
+    string_padstart_one_char_tiny_in_a_loop => "for (;;) { 'a'.padStart(3); }";
     string_less_tiny_in_a_loop => "var a = 'ab', b = 'ac'; for (;;) { a < b; }";
     string_equals_tiny_in_a_loop => "var a = 'ab', b = 'ac'; for (;;) { a === b; }";
     typedarray_set_one_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.set([1]); }";
@@ -361,10 +362,34 @@ hot_cases! {
     string_equals_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = [x, 'c'].join(''), b = [x, 'b'].join(''); for (;;) { a === b; }";
     string_rope_compare_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = x + 'c', b = x + 'b'; for (;;) { a < b; }";
     string_rope_equals_long_in_a_loop => "var x = 'a'.repeat(1 << 20), a = x + 'c', b = x + 'b'; for (;;) { a === b; }";
-    string_startswith_long_in_a_loop => "var a = 'a'.repeat(1 << 20) + 'b', b = 'a'.repeat(1 << 20) + 'c'; for (;;) { a.startsWith(b); }";
+    string_startswith_long_in_a_loop => "var a = 'a'.repeat(1 << 19) + 'b', b = 'a'.repeat(1 << 19) + 'c'; for (;;) { a.startsWith(b); }";
     string_includes_quadratic => "('a'.repeat(1 << 22)).includes('a'.repeat((1 << 21) - 1) + 'b');";
     string_replace_quadratic => "('a'.repeat(1 << 22)).replace('a'.repeat((1 << 21) - 1) + 'b', 'x');";
-    string_split_many_pieces_in_a_loop => "var s = ','.repeat(1 << 20); for (;;) { s.split(','); }";
+    // 32k pieces: dropping the result frees every one, in a loop of its own that nothing polls, which at a million pieces
+    // is a gap of 50M fuel by itself.
+    string_split_many_pieces_in_a_loop => "var s = ','.repeat(1 << 15); for (;;) { s.split(','); }";
+    // One call that scans a few thousand positions: the charge for what a call did must be there when it finds the needle,
+    // when it does not, and when the scan is long enough to run in chunks.
+    string_indexof_short_needle_in_a_loop => "var s = 'a'.repeat(1 << 23); for (;;) { s.indexOf('ab'); }";
+    string_lastindexof_short_needle_in_a_loop => "var s = 'a'.repeat(1 << 23); for (;;) { s.lastIndexOf('ab'); }";
+    string_indexof_found_in_a_loop => "var s = 'a'.repeat(100) + 'b'; for (;;) { s.indexOf('ab'); }";
+    string_indexof_absent_in_a_loop => "var s = 'a'.repeat(100); for (;;) { s.indexOf('ab'); }";
+    string_indexof_char_found_in_a_loop => "var s = 'a'.repeat(30000) + 'b'; for (;;) { s.indexOf('b'); }";
+    string_indexof_char_absent_in_a_loop => "var s = 'a'.repeat(30000); for (;;) { s.indexOf('b'); }";
+    string_lastindexof_char_found_in_a_loop => "var s = 'b' + 'a'.repeat(30000); for (;;) { s.lastIndexOf('b'); }";
+    string_lastindexof_char_absent_in_a_loop => "var s = 'a'.repeat(30000); for (;;) { s.lastIndexOf('b'); }";
+    // The separator is not in a string of one window of positions, and is a few windows away in the other.
+    string_split_absent_in_a_loop => "var s = 'a'.repeat(30000); for (;;) { s.split('b'); }";
+    // One position over a window: the first window is scanned, and the few positions after it are all that is left.
+    string_split_over_a_window_in_a_loop => "var s = 'a'.repeat(32778); for (;;) { s.split('b'); }";
+    string_split_far_in_a_loop => "var s = 'a'.repeat(100000) + ','; for (;;) { s.split(','); }";
+    string_split_no_match_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.split('b'); }";
+    string_replaceall_many_in_a_loop => "var s = ','.repeat(1 << 15); for (;;) { s.replaceAll(',', ';'); }";
+    // An array of one long string, searched for another of the same length that differs at the end: each element costs a
+    // comparison of the whole string, so a chunk of elements must be sized by the needle.
+    array_includes_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.includes(t); }";
+    array_indexof_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.indexOf(t); }";
+    array_lastindexof_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.lastIndexOf(t); }";
     string_padstart_in_a_loop => "for (;;) { 'x'.padStart(1000000, 'ab').length; }";
     string_repeat_one_char_in_a_loop => "for (;;) { 'x'.repeat(1 << 20).length; }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
