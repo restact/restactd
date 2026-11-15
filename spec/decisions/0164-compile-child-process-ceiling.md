@@ -24,6 +24,11 @@ fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **
   changed nothing when no slot comes in time, and is exempt from the request timeout, as ADR-0125 D5 makes the
   checkpoint.
 
+**Amended 2026-11-15, approved by Nathan Byrd (D4).** Under `RESTACT_ISOLATION=process` an unusable cache root (not
+writable, or without a working `flock`) refuses boot with a message naming the directory and the fix, because the
+host's slot and marker directories live there. This supersedes ADR-0172's "cache read-only ... compiles on each
+request" for isolation hosts; a host without isolation keeps that behavior.
+
 **No draft, `wit/`, x-restact schema, registry or discovery change.** Every response uses an
 existing code, and the ceiling is the host's resource policy, not something a client or a verb can ask for.
 
