@@ -2332,6 +2332,15 @@ mod builtin_abort_tests {
         // The pieces: a separator at every position, and one huge scan.
         string_split_many_pieces => "var s = ',,,,,,,,'; while (s.length < (1 << 18)) s = s + s; s.split(',')";
         string_split_scan => concat!(big!(22), ".split('b')");
+        string_split_empty => concat!(big!(18), ".split('')");
+        string_replaceall_empty => concat!(big!(18), ".replaceAll('', '-')");
+        // A needle that matches its first 31 characters everywhere, in each width pairing.
+        string_split_dense => concat!(big!(22), ".split('a'.repeat(31) + 'b')");
+        string_indexof_dense => concat!(big!(22), ".indexOf('a'.repeat(31) + 'b')");
+        string_indexof_dense_wide_in_narrow => concat!(big!(22), ".indexOf('a'.repeat(31) + '\\u0101')");
+        string_indexof_dense_narrow_in_wide => concat!("(", big!(22), " + '\\u0100').indexOf('a'.repeat(31) + 'b')");
+        string_compare_mixed => "var x = 'a'; while (x.length < (1 << 18)) x = x + x; var a = [x, 'b'].join(''), b = [x, '\\u0100'].join(''); for (var i = 0; i < 100; i++) { a < b; }";
+        string_padstart_wide => "'\\u0100'.padStart(1 << 23)";
         string_replaceall_many => "var s = ',,,,,,,,'; while (s.length < (1 << 18)) s = s + s; s.replaceAll(',', ';')";
         // A needle of two characters, matching at the first character everywhere: every position is compared.
         string_indexof_short_needle => concat!(big!(22), ".indexOf('ab')");
@@ -2385,6 +2394,23 @@ mod builtin_abort_tests {
         string_normalize => "var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; ('a' + t).normalize('NFD')";
         // A flat 1 MiB string: join builds one, and charges its characters under the cap.
         sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
+    }
+
+    /// A repeat that is cut off frees the buffer it was filling: the memory in use after the abort is what it was before.
+    #[test]
+    fn an_aborted_repeat_frees_its_buffer() {
+        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| c.eval::<(), _>("1").unwrap());
+        rt.run_gc();
+        let before = rt.memory_usage().malloc_size;
+        ctx.with(|c| {
+            assert!(c.eval::<(), _>("'x'.repeat(1 << 23)").is_err(), "the repeat was not cut off");
+            let _ = c.catch();
+        });
+        rt.run_gc();
+        let after = rt.memory_usage().malloc_size;
+        assert!(after < before + (1 << 20), "the aborted repeat left {} bytes behind", after - before);
     }
 
     /// The victim builders must themselves finish under the cap: if an upstream change polls `concat`, a cell

@@ -317,6 +317,12 @@ floor_cases! {
     sort_of_100k_huge_doubles => "var a = []; for (var i = 0; i < 100000; i++) { a.push(((i * 7919) % 100003 + 1) * 1.23e290); } for (;;) { a.sort(); a.reverse(); }";
     sort_of_100k_tiny_doubles => "var a = []; for (var i = 0; i < 100000; i++) { a.push(((i * 7919) % 100003 + 1) * 1.23e-200); } for (;;) { a.sort(); a.reverse(); }";
     // Tiny inputs in a loop: a charge for work not done (a chunk, a needle's length) would show here.
+    // A character the haystack cannot hold: the search answers at once, and a charge for the positions it did not scan would
+    // show here as a tick that costs too little fuel.
+    string_indexof_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.indexOf('\\u0100'); }";
+    string_includes_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.includes('\\u20ac'); }";
+    string_split_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.split('\\u0100'); }";
+    string_replace_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.replace('\\u0100b', 'x'); }";
     string_indexof_tiny_in_a_loop => "for (;;) { 'ab'.indexOf('b'); }";
     string_includes_tiny_in_a_loop => "for (;;) { 'ab'.includes('b'); }";
     string_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(','); }";
@@ -390,6 +396,27 @@ hot_cases! {
     array_includes_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.includes(t); }";
     array_indexof_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.indexOf(t); }";
     array_lastindexof_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.lastIndexOf(t); }";
+    // A needle of 32 characters that matches its first 31 everywhere: every position compares them, in each width.
+    string_split_dense_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + 'b'; for (;;) { s.split(n); }";
+    string_split_dense_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.split(n); }";
+    string_replace_dense_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + 'b'; for (;;) { s.replace(n, 'x'); }";
+    string_replace_dense_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.replace(n, 'x'); }";
+    string_indexof_dense_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + 'b'; for (;;) { s.indexOf(n); }";
+    string_indexof_dense_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.indexOf(n); }";
+    string_indexof_dense_narrow_in_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + 'b'; for (;;) { s.indexOf(n); }";
+    string_indexof_dense_wide_in_narrow_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.indexOf(n); }";
+    string_lastindexof_dense_wide_in_a_loop => "var s = '\\u0100' + 'a'.repeat(1 << 20), n = '\\u0101' + 'a'.repeat(31); for (;;) { s.lastIndexOf(n); }";
+    // The empty pattern matches at every position: a piece, or a copy, each.
+    string_split_empty_in_a_loop => "var s = 'a'.repeat(1 << 15); for (;;) { s.split(''); }";
+    string_replaceall_empty_in_a_loop => "var s = 'a'.repeat(1 << 15); for (;;) { s.replaceAll('', '-'); }";
+    // Two strings of one length and different widths, compared to the end.
+    string_compare_mixed_in_a_loop => "var x = 'a'.repeat(1 << 16), a = [x, 'b'].join(''), b = [x, '\\u0100'].join(''); for (;;) { a < b; }";
+    string_equals_mixed_in_a_loop => "var x = 'a'.repeat(1 << 16), a = [x, 'b'].join(''), b = [x, '\\u0100'].join(''); for (;;) { a === b; }";
+    array_includes_mixed_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + '\\u0100'; for (;;) { a.includes(t); }";
+    // The buffer of a pad is as wide as its result from the start: a wide `this` must not widen it after the fill.
+    string_padstart_wide_in_a_loop => "for (;;) { '\\u0100'.padStart(1 << 20); }";
+    // A call of a pad with a long filler that fills in two copies: the call itself is charged.
+    string_padstart_long_filler_in_a_loop => "var f = 'ab'.repeat(40); for (;;) { 'abcdefgh'.padStart(9, f); }";
     string_padstart_in_a_loop => "for (;;) { 'x'.padStart(1000000, 'ab').length; }";
     string_repeat_one_char_in_a_loop => "for (;;) { 'x'.repeat(1 << 20).length; }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
