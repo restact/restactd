@@ -103,8 +103,10 @@ not change; an unknown format exits 2 like an unknown profile.
   function/action method taxonomy (`405` on mismatch); RFC 9457 Problem Details shape; the
   required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result, and a compute limit answers a runaway
-  loop with `429 cpu-budget` (`CORE/LIM-02`); each is a WARN if not.
+- **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
+  refuses the changed payload with `422`); a server that re-executes is a SKIP.
+- **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
+  if not.
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
