@@ -501,3 +501,52 @@ fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
     };
     assert!(timed_out, "a lazy compile cut at the deadline answers as a deadline does (504): {out:?}");
 }
+
+/// A hand-over the worker cannot install (no valid instance) is refused: no response succeeds, and no compile child runs,
+/// because compiling in the worker's own process would skip the memory cap (ADR-0164 D4).
+#[test]
+fn a_worker_handed_a_compile_it_cannot_install_refuses_the_request() {
+    use std::io::{Read, Write};
+    let (r, b) = verb("a", 173);
+    let seed = Seed::new(&[(&r, b)]);
+    let h = boot(&seed, 1, false);
+    for instance in [serde_json::Value::Null, serde_json::json!("not-an-id")] {
+        let req = serde_json::json!({
+            "root": r, "input_b64": "", "principal": null, "required": null,
+            "compile_cache_root": seed.cache().to_string_lossy(),
+            "compile_cache_key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "compile": {"exe": "/nonexistent", "memory_mb": 512, "cpu_seconds": 9, "artifact_cap": 1048576, "slots": 1, "instance": instance},
+        });
+        let mut cmd = h.pe.worker_command();
+        cmd.env("RESTACT_DATA_DIR", seed.data()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn worker");
+        child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+        let mut out = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        let _ = child.wait();
+        let ok = serde_json::from_slice::<crate::process_exec::WireResponse>(&out).map(|w| w.ok).unwrap_or(false);
+        assert!(!ok, "a worker whose compile hand-over names instance {instance} must not run the request");
+        assert_eq!(h.spawned(), 0, "and it never compiles in a child it was not given");
+    }
+}
+
+#[test]
+fn a_workers_lazy_compile_ends_at_the_workers_own_deadline_with_no_request_deadline() {
+    // No request deadline reaches the worker, so only its own deadline (the parent's kill time less a margin) can cut
+    // the parked compile: a worker that outwaits it is killed by the parent and the outcome is unknown (ADR-0164 D4, D6).
+    let (r, b) = verb("a", 172);
+    let seed = Seed::new(&[(&r, b)]);
+    let mut h = boot(&seed, 1, true);
+    Arc::get_mut(&mut h.pe).unwrap().set_worker_timeout_ms(4000);
+    h.flag("gate.1");
+    let (out, unknown) = crate::worker::run_in_request_context(|| h.invoke(&r));
+    h.flag("go.1");
+    h.child_spawned(1, "the worker's compile");
+    assert!(!unknown, "the worker cut the compile as a deadline itself; a parent kill marks the outcome unknown: {out:?}");
+    let timed_out = match &out {
+        Err(crate::wasm_exec::InvokeError::Timeout) => true,
+        Err(crate::wasm_exec::InvokeError::Remote { status, .. }) => *status == 504,
+        _ => false,
+    };
+    assert!(timed_out, "a lazy compile cut at the worker's deadline answers as a deadline does (504): {out:?}");
+}
