@@ -419,6 +419,26 @@ hot_cases! {
     string_padstart_wide_in_a_loop => "for (;;) { '\\u0100'.padStart(1 << 20); }";
     // A call of a pad with a long filler that fills in two copies: the call itself is charged.
     string_padstart_long_filler_in_a_loop => "var f = 'ab'.repeat(40); for (;;) { 'abcdefgh'.padStart(9, f); }";
+    // The copy of `this` into the result is charged as a copy: long, wide, and into a buffer the filler made wide.
+    string_padend_long_this_in_a_loop => "var s = 'a'.repeat(1 << 16); for (;;) { s.padEnd(s.length + 1); }";
+    string_padstart_long_this_in_a_loop => "var s = 'a'.repeat(1 << 16); for (;;) { s.padStart(s.length + 1); }";
+    string_padend_wide_this_in_a_loop => "var s = '\\u0100'.repeat(1 << 12); for (;;) { s.padEnd(s.length + 1); }";
+    string_padend_long_wide_this_in_a_loop => "var s = '\\u0100'.repeat(1 << 16); for (;;) { s.padEnd(s.length + 1); }";
+    string_padstart_long_wide_this_in_a_loop => "var s = '\\u0100'.repeat(1 << 16); for (;;) { s.padStart(s.length + 1); }";
+    string_padend_wide_filler_in_a_loop => "var s = 'a'.repeat(1 << 16); for (;;) { s.padEnd(s.length + 1, '\\u0100'); }";
+    string_padstart_wide_filler_in_a_loop => "var s = 'a'.repeat(1 << 16); for (;;) { s.padStart(s.length + 1, '\\u0100'); }";
+    // Copies into a wide buffer cost far more per character than into an 8-bit one.
+    string_padstart_long_filler_into_wide_in_a_loop => "var f = 'ab'.repeat(5000); for (;;) { '\\u0100'.padStart(1 << 20, f); }";
+    string_padend_long_filler_into_wide_in_a_loop => "var f = 'ab'.repeat(5000); for (;;) { '\\u0100'.padEnd(1 << 20, f); }";
+    string_padstart_short_filler_into_wide_in_a_loop => "var f = 'ab'.repeat(32); for (;;) { '\\u0100'.padStart(1 << 20, f); }";
+    string_padstart_wide_filler_of_pairs_in_a_loop => "var f = '\\u0100b'.repeat(5000); for (;;) { 'a'.padStart(1 << 20, f); }";
+    string_repeat_wide_in_a_loop => "var p = '\\u0100'.padEnd(10000, 'b'); for (;;) { p.repeat(100); }";
+    // The call itself is charged in a fill chunk, however short.
+    string_padstart_three_in_a_loop => "for (;;) { 'a'.padStart(3, 'x'); }";
+    string_padstart_of_a_number_in_a_loop => "for (;;) { String.prototype.padStart.call(12345, 6); }";
+    // A failed candidate after a long scan charges the scan; a miss in a short string charges the call.
+    string_split_failed_candidate_in_a_loop => "var s = 'a'.repeat(30000) + 'bx'; for (;;) { s.split('by'); }";
+    string_split_short_miss_in_a_loop => "for (;;) { 'ab'.split('ac'); }";
     string_padstart_in_a_loop => "for (;;) { 'x'.padStart(1000000, 'ab').length; }";
     string_repeat_one_char_in_a_loop => "for (;;) { 'x'.repeat(1 << 20).length; }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
