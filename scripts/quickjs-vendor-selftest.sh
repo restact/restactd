@@ -57,6 +57,7 @@ mkgood() {
   printf 'pub fn f() {}\n' > "$c/src/lib.rs"
   printf 'line one\nline two\nline three\n' > "$c/quickjs/quickjs.c"
   printf 'MIT notice\n' > "$c/quickjs/LICENSE"
+  printf 'a\n' > "$c/quickjs/quickjs.h"
   printf 'docs\n' > "$c/quickjs/docs/index.md"
   printf 'ci\n' > "$c/quickjs/.github/ci.yml"
   printf 'binary\n' > "$c/vendor/libc.a"
@@ -69,6 +70,7 @@ mkgood() {
   cp "$c/Cargo.toml" "$d/repo/quickjs/rquickjs-sys/Cargo.toml"
   cp "$c/src/lib.rs" "$d/repo/quickjs/rquickjs-sys/src/lib.rs"
   cp "$c/quickjs/LICENSE" "$d/repo/quickjs/rquickjs-sys/quickjs/LICENSE"
+  cp "$c/quickjs/quickjs.h" "$d/repo/quickjs/rquickjs-sys/quickjs/quickjs.h"
   printf 'line one\nline two patched\nline three\n' > "$d/repo/quickjs/rquickjs-sys/quickjs/quickjs.c"
   printf 'From: selftest\nSubject: [PATCH] one line\n\nUpstream: none yet\nLicense: MIT\n---\n%s\n' "$PATCH_BODY" > "$d/repo/quickjs/patches/0001-one-line.patch"
   cat > "$d/repo/quickjs/SOURCE" <<EOF
@@ -206,12 +208,16 @@ refused "a workspace without the exclude (third-party code would lint as a membe
 
 # ---- the download URL is never read from SOURCE; the allow-empty opt-in expires --------------------------------
 # A SOURCE URL pointing at a crate that matches SHA256 would let a PR repack the crate; the URL is ignored and
-# derived from CRATE and VERSION (nothing like it exists on crates.io for the fixture, so the run fails closed).
-fresh; mkdir -p "$TMP/m/emptyhome"
+# derived from CRATE and VERSION. A fake curl on PATH records the request and fails, so no network is used.
+fresh; mkdir -p "$TMP/m/emptyhome" "$TMP/m/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/m/curl.args"\nexit 22\n' "$TMP" > "$TMP/m/bin/curl"; chmod +x "$TMP/m/bin/curl"
 edit "$TMP/m/repo/quickjs/SOURCE" "s|^URL=.*|URL=file://$TMP/m/pristine.crate|"; commit "$TMP/m"
 before="$(dirty "$TMP/m")"
-OUT="$(cd "$TMP/m/repo" && env -u QUICKJS_VENDOR_CRATE CARGO_HOME="$TMP/m/emptyhome" TMPDIR="$TMP/t" QUICKJS_VENDOR_DIR=quickjs QUICKJS_VENDOR_MANIFEST=manifest "$S" --check 2>"$TMP/err")"; RC=$?
-if [ "$RC" -eq 2 ] && [ "$(dirty "$TMP/m")" = "$before" ]; then ok "a SOURCE URL is ignored: the crate is not fetched from it (exit 2)"; else bad "a SOURCE URL is ignored" "rc=$RC stderr=[$(cat "$TMP/err")]"; fi
+OUT="$(cd "$TMP/m/repo" && env -u QUICKJS_VENDOR_CRATE PATH="$TMP/m/bin:$PATH" CARGO_HOME="$TMP/m/emptyhome" TMPDIR="$TMP/t" QUICKJS_VENDOR_DIR=quickjs QUICKJS_VENDOR_MANIFEST=manifest "$S" --check 2>"$TMP/err")"; RC=$?
+if [ "$RC" -eq 2 ] && [ "$(dirty "$TMP/m")" = "$before" ] \
+  && grep -qx 'https://static.crates.io/crates/rquickjs-sys/rquickjs-sys-0.0.1.crate' "$TMP/m/curl.args" 2>/dev/null \
+  && ! grep -q 'file:' "$TMP/m/curl.args"; then ok "a SOURCE URL is ignored: the crate is fetched from the derived crates.io URL (exit 2)"
+else bad "a SOURCE URL is ignored" "rc=$RC curl=[$(cat "$TMP/m/curl.args" 2>/dev/null)] stderr=[$(cat "$TMP/err")]"; fi
 fresh; printf 'ALLOW_EMPTY_SERIES=1\n' >> "$TMP/m/repo/quickjs/SOURCE"; commit "$TMP/m"
 refused "ALLOW_EMPTY_SERIES with a non-empty series fails (the opt-in must be deleted with the first patch)" 1 'ALLOW_EMPTY_SERIES'
 fresh; ( cd "$TMP/m/repo" && git rm -q quickjs/patches/0001-one-line.patch ) && printf 'line one\nline two\nline three\n' > "$TMP/m/repo/$V/quickjs/quickjs.c" && printf 'ALLOW_EMPTY_SERIES=1\n' >> "$TMP/m/repo/quickjs/SOURCE" && commit "$TMP/m"
@@ -220,7 +226,13 @@ if [ "$RC" -eq 0 ]; then ok "ALLOW_EMPTY_SERIES with an empty series passes"; el
 
 # ---- a patch may only touch files the crate compiles -----------------------------------------------------
 fresh; printf 'From: selftest\n\nUpstream: none yet\nLicense: MIT\n---\n--- a/quickjs.h\n+++ b/quickjs.h\n@@ -1 +1 @@\n-a\n+b\n' > "$TMP/m/repo/quickjs/patches/0002-header.patch"; commit "$TMP/m"
-refused "a patch touching a file outside the allowlist (quickjs.h) fails" 1 'allow'
+refused "a patch touching a file outside the allowlist (quickjs.h) fails" 1 'changes quickjs/quickjs.h'
+fresh; printf 'diff --git a/quickjs.c b/moved.c\nsimilarity index 100%%\nrename from quickjs.c\nrename to moved.c\n' > "$TMP/m/repo/quickjs/patches/0002-rename.patch"; commit "$TMP/m"
+refused "a rename patch, which has no ---/+++ lines, is still held to the allowlist" 1 'changes quickjs/moved.c'
+fresh; printf 'diff --git a/quickjs.c b/quickjs.c\nold mode 100644\nnew mode 100755\n' > "$TMP/m/repo/quickjs/patches/0002-mode.patch"; commit "$TMP/m"
+refused "a mode-change patch fails" 1 'mode change'
+fresh; printf 'diff --git a/quickjs.h b/quickjs.h\nindex 7898192..6178079 100644\nGIT binary patch\nliteral 2\nJcmYdHdH?\n\nliteral 2\nJcmYdHdH?\n\n' > "$TMP/m/repo/quickjs/patches/0002-binary.patch"; commit "$TMP/m"
+refused "a binary patch fails (review cannot read it)" 1 'binary hunk'
 
 # ---- EXCLUDE entries are literal paths that exist --------------------------------------------------------
 fresh; edit "$TMP/m/repo/quickjs/SOURCE" 's|^EXCLUDE=.*|& vendor/*|'; commit "$TMP/m"
@@ -231,6 +243,8 @@ fresh; mkdir -p "$TMP/m/repo/manifest/.cargo"; printf '[patch.crates-io]\nrquick
 refused "a cargo config that patches rquickjs-sys (it overrides the manifest) fails" 1 'config'
 fresh; mkdir -p "$TMP/m/repo/.cargo"; printf '[patch.crates-io]\nrquickjs-sys = { path = "/elsewhere" }\n' > "$TMP/m/repo/.cargo/config"; commit "$TMP/m"
 refused "a cargo config on an ancestor directory that patches rquickjs-sys fails" 1 'config'
+fresh; mkdir -p "$TMP/m/repo/manifest/.cargo"; printf '[ patch . "crates-io" ]\n"rquickjs-sys" = { path = "/elsewhere" }\n' > "$TMP/m/repo/manifest/.cargo/config.toml"; commit "$TMP/m"
+refused "a cargo config with an unusually spelled [patch] table fails" 1 'config'
 fresh; printf '\n[[package]]\nname = "rquickjs-sys"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >> "$TMP/m/repo/manifest/Cargo.lock"; commit "$TMP/m"
 refused "a second rquickjs-sys lock entry fails" 1 'exactly one'
 

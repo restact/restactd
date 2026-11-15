@@ -71,17 +71,27 @@ done
 set +f
 
 # A patch may only touch files the crate compiles; the public header and the rquickjs Rust code stay pristine.
-ALLOWED="quickjs.c libunicode.c libunicode.h libregexp.c cutils.h"
+# The allowlist is checked on the applied result, not on the patch headers, so no patch format (rename, copy,
+# binary, a header the parser misses) can reach another file.
+ALLOWED="quickjs/quickjs.c quickjs/libunicode.c quickjs/libunicode.h quickjs/libregexp.c quickjs/cutils.h"
+cp -R "$EXP" "$W/pristine" || die2 "cannot copy the pristine crate"
 nseries=0
 for p in "$VDIR"/patches/*.patch; do
   [ -f "$p" ] || continue
   nseries=$((nseries + 1))
-  sed -n -e 's|^--- a/||p' -e 's|^+++ b/||p' "$p" | sort -u | while IFS= read -r f; do
-    case " $ALLOWED " in *" $f "*) ;; *) echo "quickjs-vendor: patch $(basename "$p") touches $f, which is not in the allowlist ($ALLOWED)" >&2; echo bad > "$W/allow.bad" ;; esac
-  done
+  # Binary hunks hide their content from review, and a mode line can turn an allowed path into a symlink.
+  grep -Eq '^(GIT binary patch|Binary files |(old|new|new file|deleted file) mode )' "$p" \
+    && bad "patch $(basename "$p") has a binary hunk or a mode change: only text edits to existing files are allowed"
   ( cd "$EXP" && git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
 done
-[ ! -e "$W/allow.bad" ] || rc=1
+( cd "$W/pristine" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p0"
+( cd "$EXP" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p1"
+{ comm -3 "$W/p0" "$W/p1" | tr -d '\t'
+  comm -12 "$W/p0" "$W/p1" | while IFS= read -r f; do cmp -s "$W/pristine/$f" "$EXP/$f" || echo "$f"; done
+} | while IFS= read -r f; do
+  case " $ALLOWED " in *" $f "*) ;; *) echo "quickjs-vendor: the patch series changes $f, which is not in the allowlist ($ALLOWED)" >&2; echo "$f" >> "$W/offlimits" ;; esac
+done
+[ ! -s "$W/offlimits" ] || rc=1
 # ALLOW_EMPTY_SERIES is allowed only while the series is empty, so it is deleted with the first patch.
 allow_empty="$(src ALLOW_EMPTY_SERIES)"
 if [ "$nseries" -eq 0 ] && [ "$allow_empty" != 1 ]; then
@@ -119,13 +129,13 @@ blk="$(awk '/^name = "rquickjs-sys"$/{s=1;next} s&&/^(\[\[|$)/{exit} s{print}' "
 d="$(cd "$MDIR" && pwd -P)"; top="$(git rev-parse --show-toplevel 2>/dev/null)"; top="$(cd "$top" 2>/dev/null && pwd -P)"
 while :; do
   for c in "$d"/.cargo/config "$d"/.cargo/config.toml; do
-    [ -f "$c" ] && grep -q 'rquickjs-sys' "$c" && grep -Eq '^\[?patch' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
+    [ -f "$c" ] && grep -qi 'rquickjs' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
   done
   [ "$d" = "$top" ] || [ "$d" = / ] && break
   d="$(dirname "$d")"
 done
 for c in "${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"/config "${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"/config.toml; do
-  [ -f "$c" ] && grep -q 'rquickjs-sys' "$c" && grep -Eq '^\[?patch' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
+  [ -f "$c" ] && grep -qi 'rquickjs' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
 done
 printf '%s\n' "$blk" | grep -q '^version = "'"$VERSION"'"$' || bad "$lock: rquickjs-sys is not version $VERSION (a bump left the [patch] unused)"
 printf '%s\n' "$blk" | grep -Eq '^(source|checksum) = ' && bad "$lock: rquickjs-sys comes from the registry (source/checksum), not the vendored path"
