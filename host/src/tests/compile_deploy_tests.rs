@@ -288,7 +288,7 @@ fn t1b_u10_negative_cache_keeps_refused_forever_memory_ten_minutes_and_never_cpu
 
 // ------------------------------------------------------------------ deploy rig
 
-fn script(path: &Path, body: &str) {
+pub(crate) fn script(path: &Path, body: &str) {
     // A subprocess writes it: writing an executable in-process races other tests' forks (ETXTBSY).
     let st = std::process::Command::new("/bin/sh")
         .arg("-c")
@@ -300,7 +300,7 @@ fn script(path: &Path, body: &str) {
     assert!(st.success());
 }
 
-fn read_lines(p: &Path) -> usize {
+pub(crate) fn read_lines(p: &Path) -> usize {
     std::fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0)
 }
 
@@ -325,7 +325,7 @@ fn counting_exe(dir: &Path) -> PathBuf {
     exe
 }
 
-fn wat_unique(i: usize) -> Vec<u8> {
+pub(crate) fn wat_unique(i: usize) -> Vec<u8> {
     // A real verb (it exports `invoke`), made unique by a constant in its driver.
     let w = crate::tests::invocation_memory_tests::verb_wat(0, 1, 0)
         .replace("      i32.const 0))\n  (core instance $d", &format!("      (drop (i32.const {i})) i32.const 0))\n  (core instance $d"));
@@ -445,10 +445,10 @@ fn rig(mut o: RigOpts) -> Rig {
     Rig { st: Arc::new(st), dir, sched }
 }
 
-struct Reply {
-    status: StatusCode,
-    headers: HeaderMap,
-    text: String,
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) text: String,
 }
 
 /// POST one module as `who`, with the request deadline the timeout layer would set.
@@ -456,7 +456,7 @@ async fn deploy(st: &Arc<AppState>, who: &str, bytes: &[u8], deadline: Option<Du
     deploy_at(st, who, &format!("t1b{}:run", uniq("v").replace('-', "")), bytes, deadline).await
 }
 
-async fn deploy_at(st: &Arc<AppState>, who: &str, verb: &str, bytes: &[u8], deadline: Option<Duration>) -> Reply {
+pub(crate) async fn deploy_at(st: &Arc<AppState>, who: &str, verb: &str, bytes: &[u8], deadline: Option<Duration>) -> Reply {
     let mut req = Request::builder()
         .method("POST")
         .uri(format!("/v1/modules?verb={verb}&wall_ms=30000"))
@@ -473,15 +473,15 @@ async fn deploy_at(st: &Arc<AppState>, who: &str, verb: &str, bytes: &[u8], dead
     Reply { status, headers, text: String::from_utf8_lossy(&b).into_owned() }
 }
 
-fn pids(dir: &Path) -> Vec<u32> {
+pub(crate) fn pids(dir: &Path) -> Vec<u32> {
     std::fs::read_to_string(dir.join("PIDS")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect()
 }
 
-fn gone(pid: u32) -> bool {
+pub(crate) fn gone(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
 }
 
-async fn until(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, within: Duration, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + within;
     while !f() {
         assert!(Instant::now() < end, "timed out waiting for: {what}");
@@ -703,7 +703,7 @@ async fn t1b_u16_the_debit_never_runs_on_a_runtime_worker() {
 
 // ------------------------------------------------- the slot outlives the future (U18, the sub-cells)
 
-fn cwasm_entries(dir: &Path) -> usize {
+pub(crate) fn cwasm_entries(dir: &Path) -> usize {
     fn walk(p: &Path, n: &mut usize) {
         for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
             let path = e.path();
@@ -1045,7 +1045,7 @@ fn vname() -> String {
     format!("t1c{}:run", uniq("v").replace('-', ""))
 }
 
-async fn call(st: &Arc<AppState>, who: &str, method: &str, uri: &str, ct: &str, body: Vec<u8>, deadline: Option<Duration>) -> Reply {
+pub(crate) async fn call(st: &Arc<AppState>, who: &str, method: &str, uri: &str, ct: &str, body: Vec<u8>, deadline: Option<Duration>) -> Reply {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)

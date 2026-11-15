@@ -28,6 +28,9 @@
 #               runs the leg alone (RESTACT_COMPILE_CEILING_PG_ONLY=1) on a binary built with `--features postgres`
 #   probe       once: a failed probe refuses boot; the override boots only for the two platform checks
 #   isolation   once: RESTACT_ISOLATION=process with the compile cache off refuses boot
+#   lazy        a stored component's first use compiles in the child (in-process only): over the ceiling it answers 500
+#               with the stored-component detail and a second use spawns nothing; a cached verb answers while another
+#               sha's first use is parked in its hand-off
 #   core dumps  no core file, no coredumpctl entry, and a compile child that is not dumpable (its /proc/<pid>/environ is root's)
 # The probe rows use RESTACT_TEST_COMPILE_PROBE_FAIL, the hit row RESTACT_TEST_COMPILE_HIT_PAUSE_DIR and the refused-reset
 # row RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR, which only a debug binary has. Fixture shapes and the figures they come from: the header of the generator.
@@ -93,8 +96,8 @@ shape() { # shape <name> <seed> -> path of a fresh fixture file
 start_host() {
   shift
   stop_host
-  SEQ=$((SEQ+1))
-  DATA="$RUN_DIR/data$SEQ"; CACHE="$RUN_DIR/cache$SEQ"; mkdir -p "$DATA"
+  # REUSE=1 restarts over the previous host's data and cache directories.
+  if [ "${REUSE:-0}" != 1 ]; then SEQ=$((SEQ+1)); DATA="$RUN_DIR/data$SEQ"; CACHE="$RUN_DIR/cache$SEQ"; mkdir -p "$DATA"; fi
   local a=(); [ "${AUTH:-0}" = 1 ] && a=(RESTACT_JWT_SECRET="$SECRET")
   local i=(); [ -n "${ISO:-}" ] && i=(RESTACT_ISOLATION=process)
   local rt=() f2
@@ -617,6 +620,70 @@ probe_rows() {
   stop_host
 }
 
+# --------------------------------------------------------------------------------------- lazy compile
+# A stored component's first use compiles in the child like a deploy does (ADR-0164). Under isolation the first use is
+# the worker's own compile, which is a separate task, and isolation refuses a cache that is off, so these rows run in
+# process only.
+lazy_500_row() {
+  local r
+  r=$(curl -gs -o "$RUN_DIR/lz.body" -D "$RUN_DIR/lz.hdr" -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/lz:run")
+  [ "$r" = 500 ] && ok "first use of the stored shape answers 500 at a 128 MiB ceiling" || bad "wanted 500, got $r: $(cat "$RUN_DIR/lz.body")"
+  grep -q "the stored component could not be compiled within this host's compile limits" "$RUN_DIR/lz.body" && grep -q 'internal' "$RUN_DIR/lz.body" && ok "the body is internal with the stored-component detail" || bad "body lacks the stored-component detail: $(cat "$RUN_DIR/lz.body")"
+  line_has 'compile refused: class=memory origin=lazy' && ok "the host log has the lazy refusal line" || bad "no 'compile refused: class=memory origin=lazy' line in the host log"
+  sample_children "$RUN_DIR/lzpeak"
+  r=$(curl -gs -o /dev/null -w '%{http_code}' --max-time 60 -X POST --data-binary 'echo hi' "$B/v1/lz:run")
+  sleep 0.3; stop_sampler "$RUN_DIR/lzpeak"
+  [ "$r" = 500 ] && ok "the second use answers 500" || bad "second use answered $r"
+  [ "$(cat "$RUN_DIR/lzpeak" 2>/dev/null || echo 99)" -eq 0 ] && ok "the second use spawned no compile child" || bad "the second use spawned a compile child"
+  no_core "lazy refusal"
+  stop_host
+}
+
+lazy_rows() {
+  [ -z "${ISO:-}" ] || { echo "  note: lazy rows run in-process only (an isolation worker compiles in its own process)"; return; }
+  say "lazy: a stored component over the ceiling answers 500 and is remembered"
+  AUTH=0
+  # The design's fixture is the demo at a 128 MiB ceiling. A deploy at that ceiling shows whether the demo breaches it.
+  start_host lz RESTACT_COMPILE_MAX_MEMORY_MB=128 RESTACT_COMPILE_CACHE_DIR=off || { bad "lazy probe host did not boot"; return; }
+  if [ "$(st "$(dep "$DEMO" lzprobe:run)")" = 201 ]; then
+    echo "  note: the demo compiles inside 128 MiB, so no stored component here can breach the ceiling; the 500 row is covered by the unit cells"
+    stop_host
+  else
+    stop_host
+    start_host lz || { bad "lazy host did not boot"; return; }
+    [ "$(st "$(dep "$DEMO" lz:run)")" = 201 ] || { bad "setup deploy of the demo: $(body lz:run)"; return; }
+    stop_host
+    REUSE=1 start_host lz RESTACT_COMPILE_MAX_MEMORY_MB=128 RESTACT_COMPILE_CACHE_DIR=off || { REUSE=; bad "lazy host did not restart"; return; }
+    REUSE=
+    lazy_500_row
+  fi
+
+  say "lazy: a cached verb answers while another sha's first use is compiling"
+  local pause="$RUN_DIR/lzpause" pid code
+  mkdir -p "$pause"
+  start_host lh || { bad "lazy hold host did not boot"; return; }
+  [ "$(st "$(dep "$DEMO" lh:a)")" = 201 ] && [ "$(st "$(dep "$ALT" lh:b)")" = 201 ] || { bad "setup deploys: $(body lh:a) $(body lh:b)"; return; }
+  stop_host
+  find "$CACHE" -name "$(sha256sum "$DEMO" | cut -d' ' -f1).cwasm" -delete
+  [ -n "$(entry_of "$ALT")" ] || { bad "the second verb's cache entry is missing, so the row proves nothing"; return; }
+  REUSE=1 start_host lh RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR="$pause" || { REUSE=; bad "lazy hold host did not restart"; return; }
+  REUSE=
+  touch "$pause/arm"
+  ( curl -gs -o "$RUN_DIR/lh.a" -w '%{http_code}' --max-time 90 -X POST --data-binary 'echo hi' "$B/v1/lh:a" >"$RUN_DIR/lh.a.code" ) & pid=$!
+  local t=0; while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
+  if [ -e "$pause/reached" ]; then
+    ok "the hook fired: the first use's compile child is parked in its hand-off"
+    code=$(curl -gs -o /dev/null -w '%{http_code}' --max-time 3 -X POST --data-binary 'x' "$B/v1/lh:b")
+    case "$code" in 2??|4??) ok "a cached verb answers ($code) while the other sha compiles";; *) bad "the cached verb answered '$code' while another sha's first use compiled";; esac
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 "$B/healthz")" = 200 ] && ok "/healthz answers while the compile is parked" || bad "/healthz did not answer"
+  else
+    bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired on a first use: the lazy compile is not in the child; the row proves nothing"
+  fi
+  touch "$pause/release"; wait "$pid"
+  [ "$(cat "$RUN_DIR/lh.a.code" 2>/dev/null)" = 200 ] && ok "the parked first use answers 200 once released" || bad "the parked first use answered $(cat "$RUN_DIR/lh.a.code" 2>/dev/null)"
+  stop_host
+}
+
 # ---------------------------------------------------------------------- isolation needs the cache
 isolation_row() {
   say "isolation: the compile cache is required"
@@ -639,6 +706,7 @@ if [ -z "$PG_ONLY" ]; then
     want reset && { reset_rows; reset_default_rows; reset_timeout_row; reset_refused_row; }
     want charge && charge_rows
     want core && core_rows
+    want lazy && lazy_rows
   done
   ISO=
   [ -z "$ROWS" ] && { probe_rows; isolation_row; }

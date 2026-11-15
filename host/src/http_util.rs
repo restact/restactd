@@ -64,6 +64,7 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         {
             Some(None)
         }
+        InvokeError::Busy { retry_after_secs, .. } => Some(Some(*retry_after_secs)),
         _ => None,
     };
     // The retry hint rides the error, not the status, so no other 503 gains the header (ADR-0161 D13).
@@ -133,6 +134,7 @@ pub(crate) fn invoke_error_parts(e: InvokeError) -> (StatusCode, String, String)
         // the frozen draft §Errors table's own extension point ("Additional
         // values MAY be registered", {{iana}}) — not new protocol grammar.
         Unavailable(m) | Superseded(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), m),
+        Busy { detail, .. } => (StatusCode::SERVICE_UNAVAILABLE, "unavailable".into(), detail),
         // Damaged stored data (a dangling or corrupt `$blob` reference): a host fault, 500.
         Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal".into(), m),
         // A host rule that names its own reserved code (ADR-0094's
