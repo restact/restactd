@@ -8802,7 +8802,6 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
 #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
 #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
-#define JS_POLL_FILL_WIDE_SHIFT    2 /* characters appended one at a time to a wide buffer: 4 per unit */
 #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
 
 /* A charge is at most one tick, so the int counter cannot overflow and a huge
@@ -8842,8 +8841,8 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
     return js_poll_interrupts_n(ctx, units);
 }
 
-/* A debit of less than a tick, with no clamp and no floor: the counter may go negative, and the next poll
-   fires the handler. */
+/* A debit with no clamp and no floor: the counter may go negative, and the next poll fires the handler. The caller
+   keeps the units within an int; a chunked loop charges a chunk's worth, not an operand's. */
 static inline void js_interrupt_debit_small(JSContext *ctx, int64_t units)
 {
     ctx->interrupt_counter -= (int)units;
@@ -47715,7 +47714,7 @@ static int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int f
     if (len2 == 0)
         return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : from;
     if (from >= last)
-        return -1;
+        return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : -1;
     c = string_get(p2, 0);
     if (c > 0xff && !p1->is_wide_char) /* it cannot hold the first character: nothing is scanned */
         return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : -1;
@@ -48536,29 +48535,54 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
 }
 
 /* Append count characters c to b a chunk at a time, charging each chunk and calling the handler if that used the
-   tick up. The first chunk is taken even for a count of 0. A wide buffer is filled a character at a time, so its chunks
-   hold fewer characters and each is charged more. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
+   tick up. The first chunk is taken even for a count of 0. Each character is appended on its own (about 54 fuel,
+   8-bit or wide), so a unit is JS_POLL_WIDE_CHARS_SHIFT's worth of them. Returns 0, or -1 if interrupted or out of
+   memory (the exception is pending). */
 static int string_buffer_fill_poll(JSContext *ctx, StringBuffer *b, int c, int count)
 {
-    int chunk, shift = b->is_wide_char ? JS_POLL_FILL_WIDE_SHIFT : JS_POLL_SCAN_SHIFT;
+    int chunk;
     do {
-        chunk = min_int(count, JS_INTERRUPT_POLL_INTERVAL << shift);
+        chunk = min_int(count, JS_INTERRUPT_POLL_INTERVAL << JS_POLL_WIDE_CHARS_SHIFT);
         if (string_buffer_fill(b, c, chunk))
             return -1;
         count -= chunk;
-        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + (chunk >> shift)); /* the call, whose result is allocated, and the chunk */
+        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + (chunk >> JS_POLL_WIDE_CHARS_SHIFT)); /* the call, whose result is allocated, and the chunk */
         if (js_poll_debited(ctx))
             return -1;
     } while (count > 0);
     return 0;
 }
 
-/* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per JS_POLL_BULK_CHARS_SHIFT-th of
-   its characters, charged after each chunk, which holds as many copies as fit JS_INTERRUPT_POLL_INTERVAL units.
-   Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
+/* The characters of a copy into b, in units: a copy into a wide buffer costs 16 to 36 fuel a character, one into an
+   8-bit buffer about 1. */
+static inline int64_t string_buffer_copy_units(StringBuffer *b, int len)
+{
+    return len >> (b->is_wide_char ? JS_POLL_WIDE_CHARS_SHIFT : JS_POLL_BULK_CHARS_SHIFT);
+}
+
+/* Append p[0..len) to b, charging the copy and calling the handler if that used the tick up. A copy of under a
+   unit's worth is left to the call's own charge. Returns 0, or -1 if interrupted or out of memory (the exception is
+   pending). */
+static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSString *p, int len)
+{
+    int64_t units;
+    if (likely(len < (1 << JS_POLL_WIDE_CHARS_SHIFT))) /* under a unit in either width */
+        return string_buffer_concat(b, p, 0, len) ? -1 : 0;
+    units = string_buffer_copy_units(b, len);
+    if (string_buffer_concat(b, p, 0, len))
+        return -1;
+    if (units == 0)
+        return 0;
+    js_interrupt_debit_small(ctx, units);
+    return js_poll_debited(ctx) ? -1 : 0;
+}
+
+/* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
+   string_buffer_copy_units counts, charged after each chunk, which holds as many copies as fit
+   JS_INTERRUPT_POLL_INTERVAL units. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
 static int string_buffer_repeat_poll(JSContext *ctx, StringBuffer *b, JSString *p, int len, int count)
 {
-    int64_t per = 1 + (len >> JS_POLL_BULK_CHARS_SHIFT);
+    int64_t per = 1 + string_buffer_copy_units(b, len);
     int chunk, k, per_chunk = max_int(1, (int)(JS_INTERRUPT_POLL_INTERVAL / per));
     while (count > 0) {
         chunk = min_int(count, per_chunk);
@@ -48614,21 +48638,21 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
         goto fail3;
     n -= len;
     if (padEnd) {
-        if (string_buffer_concat(b, p, 0, len))
+        if (string_buffer_concat_poll(ctx, b, p, len))
             goto fail;
     }
     if (p1) {
-        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS); /* the call itself, polled with the first chunk */
+        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS); /* the call itself, polled after the first chunk of copies, if any */
         if (string_buffer_repeat_poll(ctx, b, p1, p1->len, n / p1->len))
             goto fail;
-        if (string_buffer_concat(b, p1, 0, n % p1->len))
+        if (string_buffer_concat_poll(ctx, b, p1, n % p1->len))
             goto fail;
     } else {
         if (string_buffer_fill_poll(ctx, b, c, n))
             goto fail;
     }
     if (!padEnd) {
-        if (string_buffer_concat(b, p, 0, len))
+        if (string_buffer_concat_poll(ctx, b, p, len))
             goto fail;
     }
     JS_FreeValue(ctx, v);

@@ -25,17 +25,23 @@ candidates), counts the places where it matched and the characters compared ther
 charges JS_POLL_MATCH_UNITS for the loop body around one search (a piece, a
 copy; the empty pattern too), since a long result is otherwise built between two polls.
 
+string_indexof takes its usual case inline, which split and replace reach for
+every match: the first window of the haystack either holds the needle's first
+character, where the rest is compared, or nothing is left to find. Anything
+else, including what a failed comparison leaves, takes the general path, which
+charges alike.
+
 Every caller handles the new error return (-2) through its existing exception
 exit.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 305 +++++++++++++++++++++++++++++++++++++++++++++++-------
- 1 file changed, 269 insertions(+), 36 deletions(-)
+ quickjs.c | 344 ++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 308 insertions(+), 36 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c81b60f..764e4a7 100644
+index c81b60f..173b22f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -2209,6 +2209,69 @@ static inline int string_get(JSString *p, int idx) {
@@ -168,7 +174,9 @@ index c81b60f..764e4a7 100644
 +   The characters compared in the first JS_POLL_CMP_FAST are added to *work, for the caller to charge; the rest
 +   are charged here. */
 +static inline int string_cmp(JSContext *ctx, JSString *p1, JSString *p2, int x1, int x2, int len, int *work)
-+{
+ {
+-    /* assuming 0 <= from <= p->len */
+-    int i, len = p->len;
 +    int i, n = min_int(len, JS_POLL_CMP_FAST);
 +    if (likely(!p1->is_wide_char && !p2->is_wide_char)) {
 +        const uint8_t *a = str8(p1) + x1, *b = str8(p2) + x2;
@@ -191,15 +199,13 @@ index c81b60f..764e4a7 100644
 +
 +/* the first position of c in p from from, looking before to only */
 +static int string_indexof_char_to(JSString *p, int c, int from, int to)
- {
--    /* assuming 0 <= from <= p->len */
--    int i, len = p->len;
++{
 +    /* assuming 0 <= from <= to <= p->len */
 +    int i, len = to;
      if (p->is_wide_char) {
          for (i = from; i < len; i++) {
              if (str16(p)[i] == c)
-@@ -47510,22 +47621,146 @@ static int string_indexof_char(JSString *p, int c, int from)
+@@ -47510,22 +47621,185 @@ static int string_indexof_char(JSString *p, int c, int from)
      return -1;
  }
  
@@ -214,7 +220,46 @@ index c81b60f..764e4a7 100644
 +   caller's loop does around one search. The first window of positions is the usual search, with one comparison and
 +   one charge; one that goes on continues a window at a time, which also ends after JS_INTERRUPT_POLL_INTERVAL
 +   candidates. */
-+static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
++static int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int from, bool scanned);
++
++/* The usual call: the first window, in which the needle's first character is found and the rest compared, or
++   nothing is found and the string ends. It is inlined into the callers' loops and charges as the general path
++   does; anything else, including what a failed comparison leaves, takes the general path. */
++static inline __attribute__((always_inline)) int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
++{
++    int c, j, r, end, work = 0, len2 = p2->len, last = p1->len - len2 + 1;
++    if (len2 >= 1 && from < last) {
++        c = string_get(p2, 0);
++        end = min_int(last, from + JS_POLL_SCAN_WINDOW);
++        j = string_indexof_char_to(p1, c, from, end);
++        if (j >= 0) {
++            if (len2 == 1)
++                return js_poll_small(ctx, ((j - from + 1) >> JS_POLL_SCAN_SHIFT) + JS_POLL_CANDIDATE_UNITS +
++                                     JS_POLL_MATCH_UNITS) ? -2 : j;
++            if (len2 == 2) { /* the commonest separator after one character: one character to compare */
++                r = string_get(p1, j + 1) != string_get(p2, 1);
++                work = 1;
++            } else {
++                r = string_cmp(ctx, p1, p2, j + 1, 1, len2 - 1, &work);
++                if (r < 0)
++                    return -2;
++            }
++            if (r == 0)
++                return js_poll_small(ctx, ((j - from + 1) >> JS_POLL_SCAN_SHIFT) + JS_POLL_CANDIDATE_UNITS +
++                                     (work >> JS_POLL_CMP_WORK_SHIFT) + JS_POLL_MATCH_UNITS) ? -2 : j;
++            if (js_poll_small(ctx, ((j - from + 1) >> JS_POLL_SCAN_SHIFT) + JS_POLL_CANDIDATE_UNITS +
++                              (work >> JS_POLL_CMP_WORK_SHIFT)))
++                return -2;
++            return string_indexof_slow(ctx, p1, p2, j + 1, false);
++        }
++        if (end == last && (c <= 0xff || p1->is_wide_char))
++            return js_poll_small(ctx, ((end - from) >> JS_POLL_SCAN_SHIFT) + JS_POLL_MATCH_UNITS) ? -2 : -1;
++        return string_indexof_slow(ctx, p1, p2, from, true);
++    }
++    return string_indexof_slow(ctx, p1, p2, from, false);
++}
++
++static int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int from, bool scanned)
  {
      /* assuming 0 <= from <= p1->len */
 -    int c, i, j, len1 = p1->len, len2 = p2->len;
@@ -229,12 +274,12 @@ index c81b60f..764e4a7 100644
 -            return j;
 +        return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : from;
 +    if (from >= last)
-+        return -1;
++        return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : -1;
 +    c = string_get(p2, 0);
 +    if (c > 0xff && !p1->is_wide_char) /* it cannot hold the first character: nothing is scanned */
 +        return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : -1;
 +    end = min_int(last, from + JS_POLL_SCAN_WINDOW);
-+    j = string_indexof_char_to(p1, c, from, end);
++    j = scanned ? -1 : string_indexof_char_to(p1, c, from, end); /* scanned: the caller found none in this window */
 +    candidates = 0;
 +    if (j >= 0) {
 +        candidates = 1;
@@ -278,10 +323,10 @@ index c81b60f..764e4a7 100644
 +        if (js_poll_small(ctx, ((i - from0) >> JS_POLL_SCAN_SHIFT) + candidates * JS_POLL_CANDIDATE_UNITS +
 +                          (work >> JS_POLL_CMP_WORK_SHIFT) + (i >= last ? JS_POLL_MATCH_UNITS : 0)))
 +            return -2;
-+    }
-+    return -1;
-+}
-+
+     }
+     return -1;
+ }
+ 
 +/* the last position of c in p from from down to to (both included), -1 if none */
 +static int string_rindexof_char(JSString *p, int c, int from, int to)
 +{
@@ -296,10 +341,10 @@ index c81b60f..764e4a7 100644
 +            if (str8(p)[i] == (uint8_t)c)
 +                return i;
 +        }
-     }
-     return -1;
- }
- 
++    }
++    return -1;
++}
++
 +/* string_search for a needle of one character: a scan, JS_POLL_SCAN_WINDOW positions between polls. */
 +static int string_search_char(JSContext *ctx, JSString *p, int c, int start, int stop, int inc)
 +{
@@ -355,7 +400,7 @@ index c81b60f..764e4a7 100644
  static int64_t string_advance_index(JSString *p, int64_t index, bool unicode)
  {
      if (!unicode || index >= p->len || !p->is_wide_char) {
-@@ -47617,7 +47852,7 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -47617,7 +47891,7 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int lastIndexOf)
  {
      JSValue str, v;
@@ -364,7 +409,7 @@ index c81b60f..764e4a7 100644
      JSString *p;
      JSString *p1;
  
-@@ -47659,14 +47894,9 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -47659,14 +47933,9 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
      }
      ret = -1;
      if (len >= v_len && inc * (stop - start) >= 0) {
@@ -382,7 +427,7 @@ index c81b60f..764e4a7 100644
      }
      JS_FreeValue(ctx, str);
      JS_FreeValue(ctx, v);
-@@ -47725,14 +47955,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
+@@ -47725,14 +47994,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
          start = stop = pos;
      }
      if (start >= 0 && start <= stop) {
@@ -401,7 +446,7 @@ index c81b60f..764e4a7 100644
      }
   done:
      JS_FreeValue(ctx, str);
-@@ -47988,6 +48214,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -47988,6 +48253,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
      is_first = true;
      for(;;) {
          if (unlikely(searchp->len == 0)) {
@@ -411,7 +456,7 @@ index c81b60f..764e4a7 100644
              if (is_first)
                  pos = 0;
              else if (endOfLastMatch >= sp->len)
-@@ -47995,7 +48224,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -47995,7 +48263,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
              else
                  pos = endOfLastMatch + 1;
          } else {
@@ -422,7 +467,7 @@ index c81b60f..764e4a7 100644
          }
          if (pos < 0) {
              if (is_first) {
-@@ -48106,7 +48337,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
+@@ -48106,7 +48376,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
      }
      q = p;
      for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {

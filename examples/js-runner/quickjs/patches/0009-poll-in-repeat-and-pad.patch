@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
-Date: Sun, 15 Nov 2026 11:48:43 -0600
+Date: Sun, 15 Nov 2026 14:42:03 -0600
 Subject: [PATCH] Poll for interrupts in repeat, padStart and padEnd
 
 repeat and the pad functions append in a loop that never reached the handler:
@@ -8,125 +8,92 @@ repeat and the pad functions append in a loop that never reached the handler:
 the heap allows, and a loop of calls earned one unit per call whatever it built.
 
 A single character is filled, and a longer string appended, in chunks that are
-charged when they are done: a character is 1/JS_POLL_CHARS_PER_UNIT of a unit
-(a quarter of a unit in a wide buffer) and a copy one unit and a 64th of its
-characters, and the handler runs if that used the tick up. Each fill chunk and
-a pad with a longer filler also charge the call itself, which allocates. The
-pad functions start their buffer at the width of the result so that a wide
-`this` or filler does not widen it after the fill, a loop nothing polls.
+charged when they are done: a character is an 8th of a unit, whichever the
+width, since each is appended on its own, and a copy one unit and a 64th of its characters (an 8th into a wide buffer, where a
+copy costs 16 to 36 fuel a character), and the handler runs if that used the
+tick up. Each fill chunk and a pad with a longer filler also charge the call
+itself, which allocates, and a pad charges the copy of `this` and of the
+filler's remainder as a copy. The pad functions start their buffer at the
+width of the result so that a wide `this` or filler does not widen it after
+the fill, a loop nothing polls.
 
 js_string_repeat gets the exit it lacked: its buffer is freed when it stops, so
 nothing leaks (U2). The pad functions already freed theirs.
 
-string_indexof, which split and replace call for every match, takes its usual
-case inline: the first window of the haystack either holds the needle's first
-character, where the rest is compared, or nothing is left to find. Anything
-else, including what a failed comparison leaves, takes the general path, which
-charges alike.
-
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 109 +++++++++++++++++++++++++++++++++++++++++++++++-------
- 1 file changed, 95 insertions(+), 14 deletions(-)
+ quickjs.c | 98 ++++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 82 insertions(+), 16 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 2a1b425..217e62b 100644
+index dc2db83..45d7d10 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8802,6 +8802,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
- #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
- #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
- #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
-+#define JS_POLL_FILL_WIDE_SHIFT    2 /* characters appended one at a time to a wide buffer: 4 per unit */
- #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
+@@ -8841,8 +8841,8 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
+     return js_poll_interrupts_n(ctx, units);
+ }
  
- /* A charge is at most one tick, so the int counter cannot overflow and a huge
-@@ -47668,7 +47669,46 @@ static int string_indexof_char(JSString *p, int c, int from)
-    caller's loop does around one search. The first window of positions is the usual search, with one comparison and
-    one charge; one that goes on continues a window at a time, which also ends after JS_INTERRUPT_POLL_INTERVAL
-    candidates. */
--static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
-+static int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int from, bool scanned);
-+
-+/* The usual call: the first window, in which the needle's first character is found and the rest compared, or
-+   nothing is found and the string ends. It is inlined into the callers' loops and charges as the general path
-+   does; anything else, including what a failed comparison leaves, takes the general path. */
-+static inline __attribute__((always_inline)) int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
-+{
-+    int c, j, r, end, work = 0, len2 = p2->len, last = p1->len - len2 + 1;
-+    if (len2 >= 1 && from < last) {
-+        c = string_get(p2, 0);
-+        end = min_int(last, from + JS_POLL_SCAN_WINDOW);
-+        j = string_indexof_char_to(p1, c, from, end);
-+        if (j >= 0) {
-+            if (len2 == 1)
-+                return js_poll_small(ctx, ((j - from + 1) >> JS_POLL_SCAN_SHIFT) + JS_POLL_CANDIDATE_UNITS +
-+                                     JS_POLL_MATCH_UNITS) ? -2 : j;
-+            if (len2 == 2) { /* the commonest separator after one character: one character to compare */
-+                r = string_get(p1, j + 1) != string_get(p2, 1);
-+                work = 1;
-+            } else {
-+                r = string_cmp(ctx, p1, p2, j + 1, 1, len2 - 1, &work);
-+                if (r < 0)
-+                    return -2;
-+            }
-+            if (r == 0)
-+                return js_poll_small(ctx, ((j - from + 1) >> JS_POLL_SCAN_SHIFT) + JS_POLL_CANDIDATE_UNITS +
-+                                     (work >> JS_POLL_CMP_WORK_SHIFT) + JS_POLL_MATCH_UNITS) ? -2 : j;
-+            if (js_poll_small(ctx, ((j - from + 1) >> JS_POLL_SCAN_SHIFT) + JS_POLL_CANDIDATE_UNITS +
-+                              (work >> JS_POLL_CMP_WORK_SHIFT)))
-+                return -2;
-+            return string_indexof_slow(ctx, p1, p2, j + 1, false);
-+        }
-+        if (end == last && (c <= 0xff || p1->is_wide_char))
-+            return js_poll_small(ctx, ((end - from) >> JS_POLL_SCAN_SHIFT) + JS_POLL_MATCH_UNITS) ? -2 : -1;
-+        return string_indexof_slow(ctx, p1, p2, from, true);
-+    }
-+    return string_indexof_slow(ctx, p1, p2, from, false);
-+}
-+
-+static int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int from, bool scanned)
+-/* A debit of less than a tick, with no clamp and no floor: the counter may go negative, and the next poll
+-   fires the handler. */
++/* A debit with no clamp and no floor: the counter may go negative, and the next poll fires the handler. The caller
++   keeps the units within an int; a chunked loop charges a chunk's worth, not an operand's. */
+ static inline void js_interrupt_debit_small(JSContext *ctx, int64_t units)
  {
-     /* assuming 0 <= from <= p1->len */
-     int c, i, j, r, end, from0, candidates, work = 0, len1 = p1->len, len2 = p2->len, last = len1 - len2 + 1;
-@@ -47680,7 +47720,7 @@ static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
-     if (c > 0xff && !p1->is_wide_char) /* it cannot hold the first character: nothing is scanned */
-         return js_poll_small(ctx, JS_POLL_MATCH_UNITS) ? -2 : -1;
-     end = min_int(last, from + JS_POLL_SCAN_WINDOW);
--    j = string_indexof_char_to(p1, c, from, end);
-+    j = scanned ? -1 : string_indexof_char_to(p1, c, from, end); /* scanned: the caller found none in this window */
-     candidates = 0;
-     if (j >= 0) {
-         candidates = 1;
-@@ -48495,6 +48535,45 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
+     ctx->interrupt_counter -= (int)units;
+@@ -48534,6 +48534,70 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
      return ret;
  }
  
 +/* Append count characters c to b a chunk at a time, charging each chunk and calling the handler if that used the
-+   tick up. The first chunk is taken even for a count of 0. A wide buffer is filled a character at a time, so its chunks
-+   hold fewer characters and each is charged more. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
++   tick up. The first chunk is taken even for a count of 0. Each character is appended on its own (about 54 fuel,
++   8-bit or wide), so a unit is JS_POLL_WIDE_CHARS_SHIFT's worth of them. Returns 0, or -1 if interrupted or out of
++   memory (the exception is pending). */
 +static int string_buffer_fill_poll(JSContext *ctx, StringBuffer *b, int c, int count)
 +{
-+    int chunk, shift = b->is_wide_char ? JS_POLL_FILL_WIDE_SHIFT : JS_POLL_SCAN_SHIFT;
++    int chunk;
 +    do {
-+        chunk = min_int(count, JS_INTERRUPT_POLL_INTERVAL << shift);
++        chunk = min_int(count, JS_INTERRUPT_POLL_INTERVAL << JS_POLL_WIDE_CHARS_SHIFT);
 +        if (string_buffer_fill(b, c, chunk))
 +            return -1;
 +        count -= chunk;
-+        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + (chunk >> shift)); /* the call, whose result is allocated, and the chunk */
++        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS + (chunk >> JS_POLL_WIDE_CHARS_SHIFT)); /* the call, whose result is allocated, and the chunk */
 +        if (js_poll_debited(ctx))
 +            return -1;
 +    } while (count > 0);
 +    return 0;
 +}
 +
-+/* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per JS_POLL_BULK_CHARS_SHIFT-th of
-+   its characters, charged after each chunk, which holds as many copies as fit JS_INTERRUPT_POLL_INTERVAL units.
-+   Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
++/* The characters of a copy into b, in units: a copy into a wide buffer costs 16 to 36 fuel a character, one into an
++   8-bit buffer about 1. */
++static inline int64_t string_buffer_copy_units(StringBuffer *b, int len)
++{
++    return len >> (b->is_wide_char ? JS_POLL_WIDE_CHARS_SHIFT : JS_POLL_BULK_CHARS_SHIFT);
++}
++
++/* Append p[0..len) to b, charging the copy and calling the handler if that used the tick up. A copy of under a
++   unit's worth is left to the call's own charge. Returns 0, or -1 if interrupted or out of memory (the exception is
++   pending). */
++static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSString *p, int len)
++{
++    int64_t units;
++    if (likely(len < (1 << JS_POLL_WIDE_CHARS_SHIFT))) /* under a unit in either width */
++        return string_buffer_concat(b, p, 0, len) ? -1 : 0;
++    units = string_buffer_copy_units(b, len);
++    if (string_buffer_concat(b, p, 0, len))
++        return -1;
++    if (units == 0)
++        return 0;
++    js_interrupt_debit_small(ctx, units);
++    return js_poll_debited(ctx) ? -1 : 0;
++}
++
++/* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per copy of the characters
++   string_buffer_copy_units counts, charged after each chunk, which holds as many copies as fit
++   JS_INTERRUPT_POLL_INTERVAL units. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
 +static int string_buffer_repeat_poll(JSContext *ctx, StringBuffer *b, JSString *p, int len, int count)
 +{
-+    int64_t per = 1 + (len >> JS_POLL_BULK_CHARS_SHIFT);
++    int64_t per = 1 + string_buffer_copy_units(b, len);
 +    int chunk, k, per_chunk = max_int(1, (int)(JS_INTERRUPT_POLL_INTERVAL / per));
 +    while (count > 0) {
 +        chunk = min_int(count, per_chunk);
@@ -145,7 +112,7 @@ index 2a1b425..217e62b 100644
  static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int padEnd)
  {
-@@ -48530,7 +48609,8 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
+@@ -48569,26 +48633,26 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
          JS_ThrowRangeError(ctx, "invalid string length");
          goto fail3;
      }
@@ -155,7 +122,8 @@ index 2a1b425..217e62b 100644
          goto fail3;
      n -= len;
      if (padEnd) {
-@@ -48538,14 +48618,13 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
+-        if (string_buffer_concat(b, p, 0, len))
++        if (string_buffer_concat_poll(ctx, b, p, len))
              goto fail;
      }
      if (p1) {
@@ -165,10 +133,10 @@ index 2a1b425..217e62b 100644
 -                goto fail;
 -            n -= chunk;
 -        }
-+        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS); /* the call itself, polled with the first chunk */
++        js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS); /* the call itself, polled after the first chunk of copies, if any */
 +        if (string_buffer_repeat_poll(ctx, b, p1, p1->len, n / p1->len))
 +            goto fail;
-+        if (string_buffer_concat(b, p1, 0, n % p1->len))
++        if (string_buffer_concat_poll(ctx, b, p1, n % p1->len))
 +            goto fail;
      } else {
 -        if (string_buffer_fill(b, c, n))
@@ -176,7 +144,12 @@ index 2a1b425..217e62b 100644
              goto fail;
      }
      if (!padEnd) {
-@@ -48596,15 +48675,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
+-        if (string_buffer_concat(b, p, 0, len))
++        if (string_buffer_concat_poll(ctx, b, p, len))
+             goto fail;
+     }
+     JS_FreeValue(ctx, v);
+@@ -48635,15 +48699,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
      if (string_buffer_init2(ctx, b, n * len, p->is_wide_char))
          goto fail;
      if (len == 1) {

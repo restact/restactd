@@ -9,7 +9,7 @@
 # pristine against patched (ADR-0173, design section 4). An interpreter-only control must cost exactly the same fuel
 # (fuel counts wasm instructions, so a figure is exact); a patched builtin may cost at most 2% more (ADR-0173
 # Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
-# them; none needs it now).
+# the cases; it defaults to none).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), which cancels the
 # two builds' different data layouts.
