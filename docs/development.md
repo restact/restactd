@@ -232,7 +232,7 @@ top-level Markdown and licence files. Test hosts seed fixture pages rather than 
 changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
 embeds) and non-Markdown files directly in `docs/` are not on the list.
 
-The otel and PostgreSQL jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
+The otel, PostgreSQL and wasm-runner jobs, and the MCP bridge and plugin end-to-end suites inside the `suites` job,
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
