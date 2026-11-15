@@ -2311,7 +2311,7 @@ mod builtin_abort_tests {
         string_lastindexof => "('a'.repeat(1 << 22)).lastIndexOf('a'.repeat((1 << 21) - 1) + 'b')";
         string_split => "('a'.repeat(1 << 22)).split('a'.repeat((1 << 21) - 1) + 'b')";
         string_repeat => "'x'.repeat(1 << 23)";
-        array_join => "Array(1 << 19).fill(1).join(',')";
+        array_join => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().join(',')";
         json_parse => "JSON.parse('[' + '{\"a\":[1,2]},'.repeat(1 << 15) + '1]')";
         bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
         bigint_divide => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; a / b";
@@ -2321,15 +2321,15 @@ mod builtin_abort_tests {
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_sort => "Array.prototype.sort.call({ length: 1 << 18 })";
-        fast_copywithin => "Array(1 << 19).fill(1).copyWithin(0, 1)";
-        fast_reverse => "Array(1 << 19).fill(1).reverse()";
-        fast_splice => "Array(1 << 18).fill(1).splice(0, 1)";
-        fast_indexof => "Array(1 << 19).fill(1).indexOf(2)";
-        fast_lastindexof => "Array(1 << 19).fill(1).lastIndexOf(2)";
-        fast_includes => "Array(1 << 19).fill(1).includes(2)";
+        fast_copywithin => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().copyWithin(0, 1)";
+        fast_reverse => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().reverse()";
+        fast_splice => "(function () { var a = [1]; while (a.length < (1 << 18)) a = a.concat(a); return a; })().splice(0, 1)";
+        fast_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().indexOf(2)";
+        fast_lastindexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().lastIndexOf(2)";
+        fast_includes => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().includes(2)";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
         string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
-        sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); Array(4096).fill(s).sort()";
+        sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
     }
 
     /// Building the interrupt error must not run script: an `Error.prepareStackTrace` or an
@@ -2362,11 +2362,11 @@ mod builtin_abort_tests {
     }
 
     reentrancy_cases! {
-        copywithin => "Array(1 << 19).fill(1)", "v.length = 0", "v.copyWithin(0, 1)";
-        reverse => "Array(1 << 19).fill(1)", "v.length = 0", "v.reverse()";
-        sort => "Array(1 << 16).fill(1)", "v.length = 0", "v.sort()";
-        indexof => "Array(1 << 19).fill(1)", "v.length = 0", "v.indexOf(2)";
-        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array(1 << 19).fill(1))";
+        copywithin => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.copyWithin(0, 1)";
+        reverse => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.reverse()";
+        sort => "(function () { var a = [1]; while (a.length < (1 << 16)) a = a.concat(a); return a; })()", "v.length = 0", "v.sort()";
+        indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.indexOf(2)";
+        typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set((function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })())";
     }
 }
 

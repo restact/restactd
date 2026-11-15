@@ -324,11 +324,11 @@ macro_rules! reentrancy_cases {
 }
 
 reentrancy_cases! {
-    reentrancy_copywithin => "Array(1 << 19).fill(1)", "v.length = 0", "v.copyWithin(0, 1)";
-    reentrancy_reverse => "Array(1 << 19).fill(1)", "v.length = 0", "v.reverse()";
-    reentrancy_sort => "Array(1 << 16).fill(1)", "v.length = 0", "v.sort()";
-    reentrancy_indexof => "Array(1 << 19).fill(1)", "v.length = 0", "v.indexOf(2)";
-    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array(1 << 19).fill(1))";
+    reentrancy_copywithin => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.copyWithin(0, 1)";
+    reentrancy_reverse => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.reverse()";
+    reentrancy_sort => "(function () { var a = [1]; while (a.length < (1 << 16)) a = a.concat(a); return a; })()", "v.length = 0", "v.sort()";
+    reentrancy_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.indexOf(2)";
+    reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set((function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })())";
 }
 
 /// The same, with no builtin in play: an interpreted loop that trips under a 3-tick cap builds the
