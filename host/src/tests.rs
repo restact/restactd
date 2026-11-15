@@ -278,6 +278,12 @@ pub(crate) mod blob_write_tests;
 pub(crate) mod binary_reaction_tests;
 #[cfg(test)]
 pub(crate) mod link_at_deploy_tests;
+/// The wasm-runner's import-policy vector against restactd's own import functions.
+#[cfg(test)]
+pub(crate) mod wasm_runner_policy_tests;
+/// The wasm-runner's compiler-memory contract against restactd's own compile child.
+#[cfg(test)]
+pub(crate) mod wasm_runner_compile_parity_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
 #[cfg(test)]
 pub(crate) mod verb_section_pg_tests;

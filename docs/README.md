@@ -48,6 +48,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 | [Building applications](building-applications.md) | Embedding the host as a library, native verbs, custom routes and the query primitive. |
 | [Development](development.md) | Building, running and testing the project. |
 | [Errors](reference/errors.md), [features](reference/features.md), [WIT](reference/wit.md), [conformance](reference/conformance.md) | Lookup tables. |
+| [The wasm-runner](reference/wasm-runner.md) | The Pulley compiler and runner components for hosts without native Wasmtime: what ships, the frame, the host contract and memory. |
 
 ## Architecture
 

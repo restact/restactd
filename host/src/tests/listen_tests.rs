@@ -8,7 +8,7 @@
 //! in time run in real time with deadlines of at least 2 s.
 use crate::server::listen::{
     cap_below_limits_warning, headroom, nofile_plan, parse_deadline_ms, parse_max_connections, parse_probe_bind,
-    probe_send_buffer, serve_listeners, serve_with_limits, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard,
+    serve_listeners, serve_with_limits, ConnLimits, ConnStats, Ended, RefusalLog, SendStallGuard,
     DEFAULT_HEADER_READ_TIMEOUT_MS, MAX_REQUEST_HEAD_BYTES,
 };
 use axum::body::{Body, Bytes};
@@ -1005,6 +1005,7 @@ async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
 #[cfg(target_os = "linux")]
 #[test]
 fn p9_send_buffer_read_back_expects_the_doubled_value_and_warns_when_clamped() {
+    use crate::server::listen::probe_send_buffer;
     let (got, warning) = probe_send_buffer(65_536).expect("probe");
     assert_eq!((got, warning), (131_072, None));
     let Some(max) = std::fs::read_to_string("/proc/sys/net/core/wmem_max").ok().and_then(|s| s.trim().parse::<usize>().ok())

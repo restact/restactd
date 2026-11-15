@@ -45,9 +45,10 @@ fi
 
 say "Regenerating committed bindings with $(cargo component --version)"
 
-# Tracked generated bindings. git ls-files (not find) so an untracked scratch
-# copy under examples/ can never be mistaken for a guarded file.
-mapfile -t FILES < <(git ls-files 'examples/*/src/bindings.rs' | sort)
+# Tracked generated bindings, one level deep only (a nested crate such as
+# examples/wasm-runner/harness uses wasmtime bindgen, not cargo-component). git ls-files (not find)
+# so an untracked scratch copy under examples/ can never be mistaken for a guarded file.
+mapfile -t FILES < <(git ls-files ':(glob)examples/*/src/bindings.rs' | sort)
 if [ "${#FILES[@]}" -eq 0 ]; then
   echo "ERROR: no tracked examples/*/src/bindings.rs found — the guard is looking in the wrong place." >&2
   exit 2
