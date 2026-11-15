@@ -973,42 +973,80 @@ static int unicode_get_cc(uint32_t c)
     }
 }
 
-static void sort_cc(int *buf, int len)
-{
-    int i, j, k, cc, cc1, start, ch1;
+/* Work is counted in steps, about one table lookup (150 to 1000 fuel), and
+   handed to the embedder's unicode_check_interrupt a window of them at a
+   time. A nonzero answer means the run must stop. */
+#define UNICODE_POLL_WINDOW 64
+#define UNICODE_SORT_CHUNK 64 /* characters scanned for marks per poll */
+#define UNICODE_NFD_CHUNK 64 /* source characters decomposed per poll */
+#define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
+#define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
+#define UNICODE_GET_CC_STEPS 2 /* looking up a combining class, 200 to 800 fuel */
+#define UNICODE_COMPOSE_STEPS 3 /* looking up a pair to compose, about 1300 fuel */
 
-    for(i = 0; i < len; i++) {
-        cc = unicode_get_cc(buf[i]);
-        if (cc != 0) {
-            start = i;
-            j = i + 1;
-            while (j < len) {
-                ch1 = buf[j];
-                cc1 = unicode_get_cc(ch1);
-                if (cc1 == 0)
-                    break;
-                k = j - 1;
-                while (k >= start) {
-                    if (unicode_get_cc(buf[k]) <= cc1)
+/* `w` is a counter the caller keeps in a local, `t_` a local int. */
+#define UNICODE_POLL(opaque, w, n) \
+    (((w) += (n)) >= UNICODE_POLL_WINDOW && \
+     (t_ = unicode_check_interrupt(opaque, (w)), (w) = 0, t_))
+
+/* return -1 if the interrupt handler stopped it. The buffer is scratch: a
+   stop part-way leaves it unsorted and the caller discards it. */
+static int sort_cc(int *buf, int len, void *opaque, int *work)
+{
+    int i, j, k, cc, cc1, start, ch1, w = *work, t_;
+
+    for(i = 0; i < len; ) {
+        /* the characters outside a run of marks are charged a chunk at a time; the run's own are charged as it sorts */
+        int from = i, runs = 0;
+        int end = len - i > UNICODE_SORT_CHUNK ? i + UNICODE_SORT_CHUNK : len;
+
+        for(; i < end; i++) {
+            cc = unicode_get_cc(buf[i]);
+            if (cc != 0) {
+                start = i;
+                j = i + 1;
+                while (j < len) {
+                    ch1 = buf[j];
+                    cc1 = unicode_get_cc(ch1);
+                    if (cc1 == 0)
                         break;
-                    buf[k + 1] = buf[k];
-                    k--;
+                    k = j - 1;
+                    while (k >= start) {
+                        if (unicode_get_cc(buf[k]) <= cc1)
+                            break;
+                        buf[k + 1] = buf[k];
+                        k--;
+                        if (UNICODE_POLL(opaque, w, UNICODE_GET_CC_STEPS))
+                            goto stop;
+                    }
+                    buf[k + 1] = ch1;
+                    j++;
+                    if (UNICODE_POLL(opaque, w, 2 * UNICODE_GET_CC_STEPS))
+                        goto stop;
                 }
-                buf[k + 1] = ch1;
-                j++;
+                runs += j - start - 1;
+                i = j;
             }
-            i = j;
         }
+        if (UNICODE_POLL(opaque, w, (i - from - runs) * UNICODE_GET_CC_STEPS))
+            goto stop;
     }
+    *work = w;
+    return 0;
+ stop:
+    *work = w;
+    return -1;
 }
 
+/* `work` counts the lookups; the caller polls between calls. */
 static void to_nfd_rec(DynBuf *dbuf,
-                       const int *src, int src_len, int is_compat)
+                       const int *src, int src_len, int is_compat, int *work)
 {
     uint32_t c, v;
     int i, l;
     uint32_t res[UNICODE_DECOMP_LEN_MAX];
 
+    *work += src_len;
     for(i = 0; i < src_len; i++) {
         c = src[i];
         if (c >= 0xac00 && c < 0xd7a4) {
@@ -1022,7 +1060,7 @@ static void to_nfd_rec(DynBuf *dbuf,
         } else {
             l = unicode_decomp_char(res, c, is_compat);
             if (l) {
-                to_nfd_rec(dbuf, (int *)res, l, is_compat);
+                to_nfd_rec(dbuf, (int *)res, l, is_compat, work);
             } else {
                 dbuf_put_u32(dbuf, c);
             }
@@ -1050,7 +1088,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                       UnicodeNormalizationEnum n_type,
                       void *opaque, DynBufReallocFunc *realloc_func)
 {
-    int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len;
+    int work = 0, *pwork = &work;
+    int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len, w, t_;
     bool is_compat;
     DynBuf dbuf_s, *dbuf = &dbuf_s;
     
@@ -1067,27 +1106,41 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
 
     /* common case: latin1 is unaffected by NFC */
     if (n_type == UNICODE_NFC) {
-        for(i = 0; i < src_len; i++) {
-            if (src[i] >= 0x100)
-                goto not_latin1;
-        }
         buf = (int *)dbuf->buf;
-        memcpy(buf, src, src_len * sizeof(int));
+        for(i = 0; i < src_len; ) {
+            int start = i, end = src_len - i > UNICODE_LATIN1_CHUNK ? i + UNICODE_LATIN1_CHUNK : src_len;
+            for(; i < end; i++) {
+                if (src[i] >= 0x100)
+                    goto not_latin1;
+            }
+            /* copied a chunk at a time: the copy is the dearer half */
+            memcpy(buf + start, src + start, (end - start) * sizeof(int));
+            if (UNICODE_POLL(opaque, (*pwork), (end - start) >> UNICODE_LATIN1_SHIFT))
+                goto fail;
+        }
         *pdst = (uint32_t *)buf;
         return src_len;
     not_latin1: ;
     }
 
-    to_nfd_rec(dbuf, (const int *)src, src_len, is_compat);
+    for(i = 0; i < src_len; i += UNICODE_NFD_CHUNK) {
+        to_nfd_rec(dbuf, (const int *)src + i,
+                   src_len - i > UNICODE_NFD_CHUNK ? UNICODE_NFD_CHUNK : src_len - i,
+                   is_compat, pwork);
+        if (UNICODE_POLL(opaque, (*pwork), 0))
+            goto fail;
+    }
     if (dbuf_error(dbuf)) {
     fail:
+        dbuf_free(dbuf);
         *pdst = NULL;
         return -1;
     }
     buf = (int *)dbuf->buf;
     buf_len = dbuf->size / sizeof(int);
 
-    sort_cc(buf, buf_len);
+    if (sort_cc(buf, buf_len, opaque, pwork))
+        goto fail;
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
         /* NFD / NFKD */
@@ -1097,11 +1150,14 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
 
     i = 1;
     out_len = 1;
+    w = *pwork;
     while (i < buf_len) {
         /* find the starter character and test if it is blocked from
            the character at 'i' */
         last_cc = unicode_get_cc(buf[i]);
         starter_pos = out_len - 1;
+        if (UNICODE_POLL(opaque, w, 2 * UNICODE_GET_CC_STEPS))
+            goto fail;
         while (starter_pos >= 0) {
             cc = unicode_get_cc(buf[starter_pos]);
             if (cc == 0)
@@ -1110,9 +1166,11 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                 goto next;
             last_cc = 256;
             starter_pos--;
+            if (UNICODE_POLL(opaque, w, UNICODE_GET_CC_STEPS))
+                goto fail;
         }
         if (starter_pos >= 0 &&
-            (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
+            (w += UNICODE_COMPOSE_STEPS, (p = compose_pair(buf[starter_pos], buf[i])) != 0)) {
             buf[starter_pos] = p;
             i++;
         } else {
@@ -1120,6 +1178,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
             buf[out_len++] = buf[i++];
         }
     }
+    *pwork = w;
     *pdst = (uint32_t *)buf;
     return out_len;
 }

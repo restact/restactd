@@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
 #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
 #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (about 40 fuel each) */
+#define JS_POLL_NORMALIZE_UNITS   24 /* the call itself: its allocations and the conversions around it, about 8k fuel */
+#define JS_POLL_UTF32_CHUNK     2048 /* characters converted to or from UTF-32 per poll; a power of 2 */
+#define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
+#define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
 #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
 #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
 #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
@@ -48938,6 +48942,7 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
     return !lre_is_cased(c1);
 }
 
+/* return -1 if it ran out of memory or the interrupt handler stopped it */
 static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
 {
     uint32_t *b;
@@ -48946,9 +48951,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
     j = -1;
     n = p->len;
     b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
-    if (b)
-        for (i = j = 0; i < n;)
-            b[j++] = string_getc(p, &i);
+    if (b) {
+        /* a long string is converted a chunk at a time, the last (or only) piece without a poll of its own */
+        for (i = j = 0; n - i > JS_POLL_UTF32_CHUNK;) {
+            int end = i + JS_POLL_UTF32_CHUNK;
+            while (i < end)
+                b[j++] = string_getc(p, &i);
+            if (js_poll_interrupts_n(ctx, JS_POLL_UTF32_UNITS)) {
+                js_free(ctx, b);
+                b = NULL;
+                j = -1;
+                break;
+            }
+        }
+        if (b) {
+            while (i < n)
+                b[j++] = string_getc(p, &i);
+        }
+    }
     *pbuf = b;
     return j;
 }
@@ -48985,6 +49005,10 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
                            (DynBufReallocFunc *)js_realloc);
     if (an == -1)
         goto exception;
+    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
+        js_free(ctx, ts);
+        goto exception;
+    }
     js_free(ctx, as);
     as = ts;
 
@@ -48993,13 +49017,26 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
                            (DynBufReallocFunc *)js_realloc);
     if (bn == -1)
         goto exception;
+    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
+        js_free(ctx, ts);
+        goto exception;
+    }
     js_free(ctx, bs);
     bs = ts;
 
     n = min_int(an, bn);
-    for (i = 0; i < n; i++)
+    for (i = 0; n - i > JS_POLL_UTF32_CHUNK; ) {
+        int end = i + JS_POLL_UTF32_CHUNK;
+        for (; i < end; i++)
+            if (as[i] != bs[i])
+                goto differ;
+        if (js_poll_interrupts_n(ctx, JS_POLL_UTF32_COMPARE_UNITS))
+            goto exception;
+    }
+    for (; i < n; i++)
         if (as[i] != bs[i])
             break;
+ differ:
     if (i < n)
         cmp = compare_u32(as[i], bs[i]);
     else
@@ -49072,7 +49109,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
     StringBuffer b_s, *b = &b_s;
     if (string_buffer_init(ctx, b, len))
         return JS_EXCEPTION;
-    for(i = 0; i < len; i++) {
+    for(i = 0; len - i > JS_POLL_UTF32_CHUNK; ) {
+        int end = i + JS_POLL_UTF32_CHUNK;
+        for(; i < end; i++) {
+            if (string_buffer_putc(b, buf[i]))
+                goto fail;
+        }
+        if (js_poll_interrupts_n(ctx, JS_POLL_UTF32_UNITS))
+            goto fail;
+    }
+    for(; i < len; i++) {
         if (string_buffer_putc(b, buf[i]))
             goto fail;
     }
@@ -49132,10 +49178,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
     }
 
     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
-                                ctx->rt, (DynBufReallocFunc *)js_realloc_rt);
+                                ctx, (DynBufReallocFunc *)lre_realloc);
     js_free(ctx, buf);
     if (out_len < 0)
         return JS_EXCEPTION;
+    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
+        js_free(ctx, out_buf);
+        return JS_EXCEPTION;
+    }
     val = JS_NewUTF32String(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
     return val;
@@ -50395,6 +50445,13 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
     JSContext *ctx = opaque;
     /* No JS exception is raised here */
     return js_realloc_rt(ctx->rt, ptr, size);
+}
+
+/* libunicode's poll point: `steps` of table lookups since its last call, a poll unit each */
+int unicode_check_interrupt(void *opaque, int steps)
+{
+    JSContext *ctx = opaque;
+    return js_poll_interrupts_n(ctx, steps) != 0;
 }
 
 static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,

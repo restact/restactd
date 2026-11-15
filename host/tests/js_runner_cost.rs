@@ -129,6 +129,11 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("bigint_to_string_binary", &format!("var a = (1n << {n}n) - 1n;"), "a.toString(2)"),
         c("bigint_parse", &format!("var t = '9'.repeat({});", n.min(20000)), "BigInt(t)"),
         c("bigint_parse_hex", &format!("var t = '0x' + 'f'.repeat({n});"), "BigInt(t)"),
+        // Normalization: NFC's latin1 shortcut, NFD, and NFC with a mark to compose in every other character.
+        c("string_normalize_latin1", &s, "s.normalize()"),
+        c("string_normalize_nfd", &s, "s.normalize('NFD')"),
+        c("string_normalize_compose", &format!("var s = 'e\\u0301'.repeat({n} / 2);"), "s.normalize('NFC')"),
+        c("string_locale_compare", &format!("var s = 'a'.repeat({n}), t = 'a'.repeat({n});"), "s.localeCompare(t)"),
         c("string_array_includes", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push('k' + i); var t = 'k' + {n};"), "a.includes(t)"),
     ]
 }
