@@ -287,6 +287,13 @@ hot_cases! {
     typedarray_set_from_arraylike => "var u = new Uint8Array(1 << 20); for (;;) { u.set({ length: 1 << 20 }); }";
     string_normalize => r"('a' + '̣́'.repeat(1 << 16)).normalize('NFD');";
     sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); var a = Array(4096).fill(s); for (;;) { a.slice().sort(); }";
+    bigint_pow => "var a = (1n << 300000n) - 1n; for (;;) { a ** 3n; }";
+    // A power-of-two radix converts one digit at a time, 40 fuel each, up to a million of them.
+    bigint_to_string_binary => "var a = (1n << 1000000n) - 1n; for (;;) { a.toString(2); }";
+    bigint_parse_hex => "var t = '0x' + 'f'.repeat(250000); for (;;) { BigInt(t); }";
+    // A string that is not equal to the BigInt is parsed to find out.
+    bigint_equals_string => "var t = '9'.repeat(100000); for (;;) { 1n == t; }";
+    bigint_less_than_string => "var t = '9'.repeat(100000); for (;;) { 1n < t; }";
     // Controls: the interrupt handler already runs here, so these stay green.
     control_empty_loop => "for (;;) {}";
     control_arithmetic_loop => "var x = 0; for (;;) { x = (x * 31 + 7) | 0; }";
@@ -325,6 +332,15 @@ floor_cases! {
     string_split_wide_char_in_short_ascii_in_a_loop => "var s = 'a'.repeat(30000); for (;;) { s.split('\\u0100'); }";
     string_split_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.split('\\u0100'); }";
     string_replace_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.replace('\\u0100b', 'x'); }";
+    // Short BigInts: the work is a few limbs, and its charge must not exceed what it costs.
+    bigint_multiply_tiny_in_a_loop => "for (;;) { 1n * 2n; }";
+    bigint_divide_tiny_in_a_loop => "for (;;) { 7n / 3n; }";
+    bigint_to_string_tiny_in_a_loop => "for (;;) { String(5n); }";
+    bigint_parse_tiny_in_a_loop => "for (;;) { BigInt('9'); }";
+    bigint_pow_tiny_in_a_loop => "for (;;) { 3n ** 40n; }";
+    bigint_multiply_two_limbs_in_a_loop => "var a = 1n << 40n; for (;;) { a * a; }";
+    bigint_parse_digits_in_a_loop => "for (;;) { BigInt('123456789012345678901234567890'); }";
+    bigint_to_string_two_limbs_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(); }";
     string_indexof_tiny_in_a_loop => "for (;;) { 'ab'.indexOf('b'); }";
     string_includes_tiny_in_a_loop => "for (;;) { 'ab'.includes('b'); }";
     string_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(','); }";
@@ -465,6 +481,8 @@ macro_rules! deadline_cases {
 deadline_cases! {
     deadline_ends_string_indexof_quadratic => concat!(big!(22), ".indexOf(", big!(21), " + 'b');");
     deadline_ends_bigint_multiply => "var a = (1n << 480000n) - 1n; for (;;) { a * a; }";
+    deadline_ends_bigint_pow => "var a = (1n << 300000n) - 1n; for (;;) { a ** 3n; }";
+    deadline_ends_bigint_to_string_binary => "var a = (1n << 1000000n) - 1n; for (;;) { a.toString(2); }";
     deadline_ends_arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1);";
 }
 

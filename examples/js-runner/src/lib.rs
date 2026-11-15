@@ -2364,6 +2364,13 @@ mod builtin_abort_tests {
         bigint_divide => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; a / b";
         bigint_to_string => "((1n << 1000000n) - 1n).toString()";
         bigint_parse => "var t = '9'; while (t.length < 300000) t = t + t; BigInt(t.slice(0, 300000))";
+        bigint_pow => "((1n << 300000n) - 1n) ** 3n";
+        bigint_to_string_binary => "((1n << 1000000n) - 1n).toString(2)";
+        bigint_parse_hex => "var t = 'f'; while (t.length < 262144) t = t + t; BigInt('0x' + t)";
+        // A string that fails to convert is an exception, never "not equal": the abort must reach the caller.
+        bigint_equals_string => "var t = '9'; while (t.length < 300000) t = t + t; 1n == t.slice(0, 300000)";
+        bigint_less_than_string => "var t = '9'; while (t.length < 300000) t = t + t; 1n < t.slice(0, 300000)";
+        bigint_remainder => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; a % b";
         arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
@@ -2430,6 +2437,8 @@ mod builtin_abort_tests {
         }
         // The victims of the JSON, normalize and sort cells, which `repeat` would trip under the cap.
         expect_ok("bigint digits", "function invoke(i){ var t = '9'; while (t.length < 300000) t = t + t; t = t.slice(0, 300000); return 'done'; }");
+        expect_ok("bigint operands", "function invoke(i){ var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n, c = (1n << 480000n) - 1n, d = (1n << 300000n) - 1n; return 'done'; }");
+        expect_ok("hex digits", "function invoke(i){ var t = 'f'; while (t.length < 262144) t = t + t; return 'done'; }");
         expect_ok("json text", "function invoke(i){ var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; return 'done'; }");
         expect_ok("normalize text", "function invoke(i){ var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; return 'done'; }");
         expect_ok("flat 1 MiB string", "function invoke(i){ var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); return 'done'; }");
