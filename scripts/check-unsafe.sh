@@ -210,6 +210,11 @@ def strip(src):
 
 # file name -> (unsafe_code tokens, `unsafe` tokens, `deserialize` tokens)
 want = {"artifact.rs": (1, 1, 1), "platform.rs": (1, None, 0)}
+# The one #[path] allowed: restactd's compiled-unit count, shared so the runner refuses what restactd refuses.
+# It is matched at its offset in the stripped code, so a copy in a comment cannot vouch for another #[path].
+SHARED_ATTR = '#[path = "../../../host/src/wasm_exec/component_count.rs"]'
+PATH_RE = r"#\s*!?\s*\[\s*path\b|\binclude\s*!"
+shared_used = False
 seen = {}
 lits = 0
 for f in sorted((root / "src").rglob("*.rs")):
@@ -223,12 +228,24 @@ for f in sorted((root / "src").rglob("*.rs")):
     seen[rel] = (n_allow, n_unsafe, n_deser, "SAFETY:" in raw)
     if re.search(r"\bdeserialize_\w+", code):
         bad.append(f"{rel}: deserialize_file, deserialize_raw and the other deserialize_* loaders are not allowed")
-    if re.search(r"#\s*!?\s*\[\s*path\b|\binclude\s*!", code):
-        bad.append(f"{rel}: #[path] or include! could compile in code outside the guarded tree")
+    for m in re.finditer(PATH_RE, code):
+        if rel == "lib.rs" and not shared_used and raw.startswith(SHARED_ATTR, m.start()):
+            shared_used = True
+        else:
+            bad.append(f"{rel}: #[path] or include! could compile in code outside the guarded tree")
     if rel not in want:
         if n_allow or n_unsafe or n_deser:
             bad.append(f"{rel}: unsafe_code, `unsafe` or `deserialize` outside artifact.rs and platform.rs "
                        f"({n_allow} allows, {n_unsafe} unsafe, {n_deser} deserialize)")
+# The shared file compiles into this crate, so it is held to the rules of a file with no allow.
+if shared_used:
+    sf = root / "src" / SHARED_ATTR.split('"')[1]
+    if not sf.is_file():
+        bad.append(f"the shared #[path] file {sf} is missing")
+    else:
+        code = strip(sf.read_text()); lits += len(literals); literals.clear()
+        if re.search(r"\bunsafe_code\b|\bunsafe\b|\bdeserialize\w*", code) or re.search(PATH_RE, code):
+            bad.append(f"{sf}: the shared file may hold no unsafe_code, `unsafe`, deserialize, #[path] or include!")
 if lits: bad.append("a C string literal in the crate; the guard lexer cannot size them safely")
 for rel, (a, u, d) in want.items():
     if rel not in seen:

@@ -486,5 +486,24 @@ d="$(wr_fresh platform_allow_dropped)"
 sed -i '/#!\[allow(unsafe_code)\]/d' "$d/src/platform.rs"
 wr_expect_fail "$d" "platform.rs without its allow"
 
+# The one shared #[path] (restactd's compiled-unit count): allowed once in lib.rs, at that exact path, and
+# the file it names is held to the no-unsafe rules. src/../../../ of a copy is $work, as for the real crate.
+shared="$work/host/src/wasm_exec/component_count.rs"; mkdir -p "$(dirname "$shared")"
+add_shared() { printf '\n#[path = "../../../host/src/wasm_exec/component_count.rs"]\nmod component_count;\n' >>"$1/src/lib.rs"; }
+printf 'pub(crate) const N: usize = 1;\n' >"$shared"
+d="$(wr_fresh shared_path)"; add_shared "$d"; wr_expect_pass "$d" "the shared component_count #[path]"
+d="$(wr_fresh shared_path_twice)"; add_shared "$d"; printf '#[path = "../../../host/src/wasm_exec/component_count.rs"]\nmod again;\n' >>"$d/src/lib.rs"
+wr_expect_fail "$d" "the shared #[path] used twice"
+d="$(wr_fresh shared_path_decoy)"; printf '\n// #[path = "../../../host/src/wasm_exec/component_count.rs"]\n#[path = "%s"]\nmod evil;\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+wr_expect_fail "$d" "a commented copy of the shared #[path] beside another #[path]"
+d="$(wr_fresh shared_path_other_file)"; add_shared "$d"; mv "$d/src/lib.rs" "$d/src/x.rs"; printf 'mod artifact;\nmod platform;\nmod x;\n' >"$d/src/lib.rs"
+wr_expect_fail "$d" "the shared #[path] outside lib.rs"
+printf 'pub fn f() { unsafe { core::hint::unreachable_unchecked() } }\n' >"$shared"
+d="$(wr_fresh shared_file_unsafe)"; add_shared "$d"; wr_expect_fail "$d" "the shared file holds an unsafe block"
+printf '#![allow(unsafe_code)]\n' >"$shared"
+d="$(wr_fresh shared_file_allow)"; add_shared "$d"; wr_expect_fail "$d" "the shared file holds an allow(unsafe_code)"
+rm -f "$shared"
+d="$(wr_fresh shared_file_missing)"; add_shared "$d"; wr_expect_fail "$d" "the shared file is missing"
+
 [ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
 exit "$fail"
