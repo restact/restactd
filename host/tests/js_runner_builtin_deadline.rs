@@ -206,6 +206,12 @@ fn hot(name: &str, body: &str) {
     );
     assert!(!r.reads.is_empty(), "{name}: the shadowed clock import was never called");
     let gap = max_gap(&r);
+    // Calibration record: run with --nocapture to read the spread per cell.
+    eprintln!(
+        "gaps {name}: min {} max {gap} over {} reads",
+        steady_gaps(&r).iter().min().copied().unwrap_or(0),
+        r.reads.len()
+    );
     assert!(
         gap <= MAX_GAP_FUEL,
         "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",

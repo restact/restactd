@@ -1,0 +1,116 @@
+//! Fuel cost of the polled builtins on ordinary inputs (ADR-0173 cost budget, design section 4). Opt-in:
+//! `scripts/quickjs-differential.sh` runs this against the pristine and the patched runner, with
+//! `QUICKJS_COST_OUT` naming a file for the table of `name<TAB>fuel` lines it compares. Without that variable
+//! the test does nothing, so a plain `cargo test` is unchanged.
+//!
+//! A builtin's cost is the fuel of `setup + call` minus the fuel of `setup` alone, so runner start-up and the
+//! input's construction cancel. Fuel counts wasm instructions, so a figure is exact and needs no repetitions.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
+use std::io::Write;
+use std::path::PathBuf;
+use wasmtime::component::{Component, Linker, Val};
+use wasmtime::{Config, Engine, Store, StoreContextMut};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+const FUEL: u64 = 100_000_000_000;
+/// Sizes straddling the 2048-element chunk, and a large one.
+const SIZES: [usize; 4] = [16, 2047, 2049, 100_000];
+
+struct St {
+    wasi: WasiCtx,
+    table: ResourceTable,
+}
+impl WasiView for St {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+    }
+}
+
+/// Fuel the runner spends on one script, which must answer `ok`.
+fn fuel_of(engine: &Engine, component: &Component, script: &str) -> u64 {
+    let mut linker = Linker::<St>::new(engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+    linker.allow_shadowing(true);
+    linker
+        .instance("wasi:clocks/monotonic-clock@0.2.12")
+        .unwrap()
+        .func_wrap("now", |_: StoreContextMut<'_, St>, (): ()| -> wasmtime::Result<(u64,)> { Ok((0,)) })
+        .unwrap();
+    linker.allow_shadowing(false);
+    linker.define_unknown_imports_as_traps(component).unwrap();
+    let st = St { wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new() };
+    let mut store = Store::new(engine, st);
+    store.set_fuel(FUEL).unwrap();
+    let instance = linker.instantiate(&mut store, component).expect("instantiate runner");
+    let invoke = instance.get_func(&mut store, "invoke").expect("runner exports invoke");
+    let mut frame = vec![0x52, 0x41, 0x01];
+    frame.extend_from_slice(&(script.len() as u32).to_le_bytes());
+    frame.extend_from_slice(script.as_bytes());
+    let payload = Val::List(frame.into_iter().map(Val::U8).collect());
+    let mut out = [Val::Bool(false)];
+    invoke.call(&mut store, &[payload], &mut out).unwrap_or_else(|e| panic!("{script}: trapped: {e:#}"));
+    assert!(matches!(&out[0], Val::Result(Ok(_))), "{script}: the runner answered an error: {:?}", out[0]);
+    FUEL - store.get_fuel().unwrap()
+}
+
+fn script(setup: &str, call: &str) -> String {
+    format!("{setup}\nfunction invoke(i){{ {call}; return 'x'; }}")
+}
+
+/// (name, setup, call) of each patched builtin at size `n`.
+fn builtin_cases(n: usize) -> Vec<(String, String, &'static str)> {
+    let arr = format!("var a = Array({n}).fill(1);");
+    let c = |name: &str, setup: &str, call: &'static str| (format!("{name}/{n}"), setup.to_string(), call);
+    vec![
+        c("fast_indexof", &arr, "a.indexOf(2)"),
+        c("fast_lastindexof", &arr, "a.lastIndexOf(2)"),
+        c("fast_includes", &arr, "a.includes(2)"),
+        c("fast_copywithin", &arr, "a.copyWithin(0, 1)"),
+        c("fast_reverse", &arr, "a.reverse()"),
+        c("fast_splice", &arr, "a.splice(0, 1)"),
+        c("fast_slice", &arr, "a.slice()"),
+        c("fill", &format!("var a = Array({n});"), "a.fill(1)"),
+        c("join", &arr, "a.join(',')"),
+        c("sort_default", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"), "a.sort()"),
+        c("arraylike_copywithin", &format!("var o = {{ length: {n} }};"), "Array.prototype.copyWithin.call(o, 0, 1)"),
+        c("arraylike_reverse", &format!("var o = {{ length: {n} }};"), "Array.prototype.reverse.call(o)"),
+        c("json_parse", &format!("var t = '[' + '1,'.repeat({n} - 1) + '1]';"), "JSON.parse(t)"),
+        c("json_stringify", &arr, "JSON.stringify(a)"),
+        c("typedarray_set", &format!("var u = new Uint8Array({n}); var a = Array({n}).fill(1);"), "u.set(a)"),
+    ]
+}
+
+/// Interpreter-only scripts, with `N` the iteration count. No patched builtin runs, so the fuel of the extra
+/// iterations (the cost at 2N minus the cost at N, which cancels start-up and heap layout) must not change at all.
+const CONTROLS: [(&str, &str); 3] = [
+    ("control_arithmetic", "var x = 0; for (var i = 0; i < N; i++) x = (x * 31 + i) | 0;"),
+    ("control_property_calls", "var o = { n: 0, inc: function () { this.n++; } }; for (var i = 0; i < N; i++) o.inc();"),
+    ("control_array_index", "var a = []; for (var i = 0; i < N; i++) a[i] = i; var s = 0; for (var j = 0; j < N; j++) s += a[j];"),
+];
+
+#[test]
+fn print_the_fuel_table() {
+    let Some(out) = std::env::var_os("QUICKJS_COST_OUT").map(PathBuf::from) else { return };
+    let wasm_path = std::env::var_os("QUICKJS_DIFFERENTIAL_WASM").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    });
+    let wasm = std::fs::read(&wasm_path).unwrap_or_else(|e| panic!("no runner at {}: {e}", wasm_path.display()));
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let component = Component::new(&engine, &wasm).unwrap();
+
+    let mut table = std::fs::File::create(out).unwrap();
+    for (name, body) in CONTROLS {
+        let at = |n: usize| fuel_of(&engine, &component, &script("", &body.replace('N', &n.to_string())));
+        writeln!(table, "{name}\t{}", at(100_000) - at(50_000)).unwrap();
+    }
+    for n in SIZES {
+        for (name, setup, call) in builtin_cases(n) {
+            let with = fuel_of(&engine, &component, &script(&setup, call));
+            let without = fuel_of(&engine, &component, &script(&setup, ""));
+            writeln!(table, "{name}\t{}", with - without).unwrap();
+        }
+    }
+}

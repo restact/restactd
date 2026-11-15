@@ -5,8 +5,11 @@
 #   scripts/quickjs-differential.sh            check both runners against the goldens, so against each other
 #   UPDATE=1 scripts/quickjs-differential.sh   rewrite the goldens from the PRISTINE build, then check the patched one
 #
-# Not done here: the cost corpus (the patched runner's fuel per builtin call against the pristine one's, design
-# section 4). It needs the poll sites, which land with the patches after 0002; this prints a note until then.
+# It also runs the cost corpus (host/tests/js_runner_cost.rs): the fuel of each patched builtin on ordinary inputs,
+# pristine against patched (ADR-0173, design section 4). An interpreter-only control must cost exactly the same fuel
+# (fuel counts wasm instructions, so a figure is exact); a patched builtin may cost at most 2% more. The exceptions
+# are named in the awk below, each a poll that sits in a loop whose body is only a few hundred instructions: one poll
+# per JSON token (3%) and one per default-sort comparison (4.5%), both upstream's own polls.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
@@ -52,5 +55,22 @@ run() { # $1 = runner, $2 = label
 }
 run "$pristine" pristine
 UPDATE= run "$W/patched.wasm" patched
-echo "== cost corpus: not run (needs the poll sites, which come after patch 0002)"
+echo "== cost corpus (fuel per builtin call; setup cancels)"
+for r in pristine patched; do
+  wasm="$pristine"; [ "$r" = patched ] && wasm="$W/patched.wasm"
+  QUICKJS_COST_OUT="$W/cost-$r.tsv" QUICKJS_DIFFERENTIAL_WASM="$wasm" cargo test -p restactd --test js_runner_cost >"$W/cost-$r.log" 2>&1 \
+    || { tail -n 30 "$W/cost-$r.log" >&2; echo "quickjs-differential: the cost run failed on the $r runner" >&2; exit 1; }
+  [ -s "$W/cost-$r.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $r runner)" >&2; exit 1; }
+done
+awk -F'\t' '
+  NR == FNR { base[$1] = $2; next }
+  { pr = base[$1]; pa = $2
+    if (pr == "") { printf "%-32s no pristine figure\n", $1; bad = 1; next }
+    ratio = pr > 0 ? (pa - pr) * 100 / pr : (pa > 0 ? 100 : 0)
+    printf "%-32s pristine %12d  patched %12d  %+7.2f%%\n", $1, pr, pa, ratio
+    if ($1 ~ /^control_/) { if (pa != pr) { print "  FAIL: an interpreter-only control changed"; bad = 1 } }
+    else { limit = 2; if ($1 ~ /^json_parse/) limit = 3; if ($1 ~ /^sort_default/) limit = 4.5
+           if (ratio > limit) { print "  FAIL: over the cost budget (" limit "%)"; bad = 1 } } }
+  END { exit bad }' "$W/cost-pristine.tsv" "$W/cost-patched.tsv" \
+  || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
 echo "== quickjs-differential: ok (pristine and patched runners agree on the corpus)"

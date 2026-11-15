@@ -2325,6 +2325,8 @@ mod builtin_abort_tests {
         fast_reverse => "Array(1 << 19).fill(1).reverse()";
         fast_splice => "Array(1 << 18).fill(1).splice(0, 1)";
         fast_indexof => "Array(1 << 19).fill(1).indexOf(2)";
+        fast_lastindexof => "Array(1 << 19).fill(1).lastIndexOf(2)";
+        fast_includes => "Array(1 << 19).fill(1).includes(2)";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
         string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
         sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); Array(4096).fill(s).sort()";
