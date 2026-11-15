@@ -2423,7 +2423,7 @@ mod builtin_boundary_tests {
                     let m = n.min(64);
                     let last_a = if n == 0 { -1 } else { n as i64 - 1 };
                     let needle_at = (n - m) as i64;
-                    let longer = if n >= m + 1 { needle_at - 1 } else { -1 };
+                    let longer = if n > m { needle_at - 1 } else { -1 };
                     format!("{n} {last_a} {needle_at} {needle_at} {longer} 2 {}", n + 1 - (m + 1))
                 })
                 .collect::<Vec<_>>()
