@@ -8192,7 +8192,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     const char *str1;
     JSObject *p;
     JSFunctionBytecode *b;
-    bool backtrace_barrier, has_prepare, has_filter_func;
+    bool backtrace_barrier, has_prepare, has_filter_func, uncatchable;
     JSRuntime *rt;
     JSCallSiteData csd[64];
     uint32_t i;
@@ -8205,23 +8205,32 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     rt->in_build_stack_trace = true;
     error_obj = js_dup(error_val);
 
-    // Save exception because conversion to double may fail.
-    saved_exception = JS_GetException(ctx);
+    // An uncatchable error (an interrupt) must not run script while it is
+    // built or propagates: no Error.stackTraceLimit coercion, no
+    // Error.prepareStackTrace. The backtrace is formatted natively instead.
+    uncatchable = JS_IsUncatchableError(error_val);
 
-    // Extract stack trace limit.
-    // Ignore error since it sets d to NAN anyway.
-    // coverity[check_return]
-    JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
-    if (isnan(d) || d < 0.0)
-        stack_trace_limit = 0;
-    else if (d > INT32_MAX)
-        stack_trace_limit = INT32_MAX;
-    else
-        stack_trace_limit = fabs(d);
+    if (uncatchable) {
+        stack_trace_limit = 10; // the default of Error.stackTraceLimit
+    } else {
+        // Save exception because conversion to double may fail.
+        saved_exception = JS_GetException(ctx);
 
-    // Restore current exception.
-    JS_Throw(ctx, saved_exception);
-    saved_exception = JS_UNINITIALIZED;
+        // Extract stack trace limit.
+        // Ignore error since it sets d to NAN anyway.
+        // coverity[check_return]
+        JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
+        if (isnan(d) || d < 0.0)
+            stack_trace_limit = 0;
+        else if (d > INT32_MAX)
+            stack_trace_limit = INT32_MAX;
+        else
+            stack_trace_limit = fabs(d);
+
+        // Restore current exception.
+        JS_Throw(ctx, saved_exception);
+        saved_exception = JS_UNINITIALIZED;
+    }
 
     stack_trace_limit = min_int(stack_trace_limit, countof(csd));
     stack_trace_limit = max_int(stack_trace_limit, 0);
@@ -8229,7 +8238,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;
     i = 0;
 
-    if (!JS_IsNull(ctx->error_ctor)) {
+    if (!uncatchable && !JS_IsNull(ctx->error_ctor)) {
         prepare = js_dup(ctx->error_prepare_stack);
         has_prepare = JS_IsFunction(ctx, prepare);
     }
@@ -8641,8 +8650,24 @@ static JSValue JS_ThrowTypeErrorInvalidClass(JSContext *ctx, int class_id)
 
 static void JS_ThrowInterrupted(JSContext *ctx)
 {
-    JS_ThrowInternalError(ctx, "interrupted");
-    JS_SetUncatchableError(ctx, ctx->rt->current_exception);
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = rt->current_stack_frame;
+    JSValue obj;
+
+    /* Mark the error before its backtrace is built, so building it runs no
+       script. A bytecode caller adds the backtrace at its exception label,
+       which respects the mark the same way. */
+    obj = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "interrupted");
+    if (unlikely(JS_IsException(obj))) {
+        /* out of memory: throw JS_NULL to avoid recursing */
+        obj = JS_NULL;
+    } else {
+        JS_SetUncatchableError(ctx, obj);
+        if (!rt->in_out_of_memory &&
+            (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
+            build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    }
+    JS_Throw(ctx, obj);
 }
 
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
@@ -8665,6 +8690,49 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     } else {
         return 0;
     }
+}
+
+/* Native work is charged in poll units: one unit is what one interpreted poll
+   point costs, and a tick is JS_INTERRUPT_COUNTER_INIT units. A unit should
+   cost between 50 and 1000 fuel on a wasm build, so each constant below is the
+   amount of work that fits that window. */
+#define JS_INTERRUPT_POLL_INTERVAL 2048 /* elements per tight inner chunk */
+#define JS_POLL_CHARS_PER_UNIT   16 /* chars scanned, compared, copied or appended */
+#define JS_POLL_LIMBS_PER_UNIT    8 /* BigInt limb multiply-add or divide steps */
+#define JS_POLL_VALUES_PER_UNIT   4 /* JSValue copies or swaps in a fast array */
+#define JS_POLL_MOVES_PER_UNIT   16 /* insertion-sort moves in libunicode */
+#define JS_POLL_PROP_OP_UNITS     1 /* one Get/Set/Has/Delete on a non-fast object */
+#define JS_POLL_TOKEN_UNITS       1 /* one JSON token */
+
+/* A charge is at most one tick, so the int counter cannot overflow and a huge
+   operand cannot skip the handler. */
+static inline int js_interrupt_units(int64_t units)
+{
+    if (units < 0)
+        return 0;
+    if (units > JS_INTERRUPT_COUNTER_INIT)
+        return JS_INTERRUPT_COUNTER_INIT;
+    return (int)units;
+}
+
+/* Charge `units` and call the handler once if the tick is used up. */
+static inline __exception int js_poll_interrupts_n(JSContext *ctx, int64_t units)
+{
+    ctx->interrupt_counter -= js_interrupt_units(units);
+    if (unlikely(ctx->interrupt_counter <= 0)) {
+        return __js_poll_interrupts(ctx);
+    } else {
+        return 0;
+    }
+}
+
+/* Charge without polling, for a leaf that cannot return an exception. The
+   caller's enclosing loop polls; the counter stops at 0, so the next poll
+   fires the handler. */
+static inline void js_interrupt_debit(JSContext *ctx, int64_t units)
+{
+    int n = js_interrupt_units(units);
+    ctx->interrupt_counter = ctx->interrupt_counter > n ? ctx->interrupt_counter - n : 0;
 }
 
 /* return -1 (exception) or true/false */
