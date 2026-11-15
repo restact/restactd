@@ -121,6 +121,14 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("string_less", &two, "a < b"),
         c("string_equals", &two, "a === b"),
         c("string_rope_less", &two_ropes, "a < b"),
+        // BigInt arithmetic: `n` limbs (32 bits each), the work quadratic in it, so the large sizes are capped.
+        c("bigint_multiply", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a * a"),
+        c("bigint_divide", &format!("var a = (1n << {}n) - 1n, b = (1n << {}n) + 1n;", 64 * n.min(3000), 32 * n.min(3000)), "a / b"),
+        c("bigint_pow", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(500)), "a ** 3n"),
+        c("bigint_to_string", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a.toString()"),
+        c("bigint_to_string_binary", &format!("var a = (1n << {n}n) - 1n;"), "a.toString(2)"),
+        c("bigint_parse", &format!("var t = '9'.repeat({});", n.min(20000)), "BigInt(t)"),
+        c("bigint_parse_hex", &format!("var t = '0x' + 'f'.repeat({n});"), "BigInt(t)"),
         c("string_array_includes", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push('k' + i); var t = 'k' + {n};"), "a.includes(t)"),
     ]
 }
