@@ -2399,6 +2399,12 @@ mod builtin_abort_tests {
         join_long_strings => "(function () { var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return a; })().join('')";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
         string_normalize => "var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; ('a' + t).normalize('NFD')";
+        string_normalize_nfc_high => "var t = '\\u0100'; while (t.length < (1 << 14)) t = t + t; t.normalize('NFC')";
+        string_normalize_nfd_ascii => "var t = 'a'; while (t.length < (1 << 17)) t = t + t; t.normalize('NFD')";
+        string_normalize_nfc_latin1 => "var t = 'a'; while (t.length < (1 << 18)) t = t + t; t.normalize()";
+        string_normalize_compose_scan => "var t = '\\u0323'; while (t.length < (1 << 16)) t = t + t; ('a' + t + '\\u0301').normalize('NFC')";
+        string_locale_compare_marks => "var t = '\\u0323\\u0301'; while (t.length < (1 << 15)) t = t + t; var a = 'a' + t; a.localeCompare(a + 'b')";
+        string_locale_compare_long_latin1 => "var t = 'a'; while (t.length < (1 << 18)) t = t + t; t.localeCompare(t + 'b')";
         // A flat 1 MiB string: join builds one, and charges its characters under the cap.
         sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
     }
@@ -2439,6 +2445,7 @@ mod builtin_abort_tests {
         expect_ok("bigint digits", "function invoke(i){ var t = '9'; while (t.length < 300000) t = t + t; t = t.slice(0, 300000); return 'done'; }");
         expect_ok("bigint operands", "function invoke(i){ var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n, c = (1n << 480000n) - 1n, d = (1n << 300000n) - 1n; return 'done'; }");
         expect_ok("hex digits", "function invoke(i){ var t = 'f'; while (t.length < 262144) t = t + t; return 'done'; }");
+        expect_ok("normalize victims", "function invoke(i){ var t = '\\u0100'; while (t.length < (1 << 14)) t = t + t; var u = 'a'; while (u.length < (1 << 18)) u = u + u; var w = '\\u0323'; while (w.length < (1 << 16)) w = w + w; return 'done'; }");
         expect_ok("json text", "function invoke(i){ var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; return 'done'; }");
         expect_ok("normalize text", "function invoke(i){ var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; return 'done'; }");
         expect_ok("flat 1 MiB string", "function invoke(i){ var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); return 'done'; }");

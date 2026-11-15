@@ -294,6 +294,16 @@ hot_cases! {
     // A string that is not equal to the BigInt is parsed to find out.
     bigint_equals_string => "var t = '9'.repeat(100000); for (;;) { 1n == t; }";
     bigint_less_than_string => "var t = '9'.repeat(100000); for (;;) { 1n < t; }";
+    // A character that decomposes and recomposes: five lookups or more each, about 5k fuel a character.
+    string_normalize_nfc_high => "var s = '\\u0100'.repeat(30000); for (;;) { s.normalize('NFC'); }";
+    string_normalize_nfd_ascii => "var s = 'a'.repeat(100000); for (;;) { s.normalize('NFD'); }";
+    // NFC's shortcut for latin1 text: no lookups, a few passes over the text.
+    string_normalize_nfc_latin1 => "var s = 'a'.repeat(300000); for (;;) { s.normalize(); }";
+    // One mark after a run of lower-class marks is compared with each of them.
+    string_normalize_compose_scan => "var s = 'a' + '\\u0323'.repeat(100000) + '\\u0301'; for (;;) { s.normalize('NFC'); }";
+    // localeCompare normalizes both strings the same way.
+    string_locale_compare_marks => "var a = 'a' + '\\u0323\\u0301'.repeat(1 << 14), b = a + 'b'; for (;;) { a.localeCompare(b); }";
+    string_locale_compare_long_latin1 => "var a = 'a'.repeat(300000), b = 'a'.repeat(300000); for (;;) { a.localeCompare(b); }";
     // Controls: the interrupt handler already runs here, so these stay green.
     control_empty_loop => "for (;;) {}";
     control_arithmetic_loop => "var x = 0; for (;;) { x = (x * 31 + 7) | 0; }";
@@ -341,6 +351,12 @@ floor_cases! {
     bigint_multiply_two_limbs_in_a_loop => "var a = 1n << 40n; for (;;) { a * a; }";
     bigint_parse_digits_in_a_loop => "for (;;) { BigInt('123456789012345678901234567890'); }";
     bigint_to_string_two_limbs_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(); }";
+    // Tiny texts: a charge for work not done would show here as a tick that costs too little fuel.
+    string_normalize_tiny_in_a_loop => "for (;;) { '\\u00e9'.normalize(); }";
+    string_normalize_nfd_tiny_in_a_loop => "for (;;) { '\\u00e9'.normalize('NFD'); }";
+    string_normalize_compose_tiny_in_a_loop => "for (;;) { 'e\\u0301'.normalize('NFC'); }";
+    string_normalize_ascii_tiny_in_a_loop => "for (;;) { 'a'.normalize('NFD'); }";
+    string_locale_compare_tiny_in_a_loop => "for (;;) { '\\u00e9'.localeCompare('e'); }";
     string_indexof_tiny_in_a_loop => "for (;;) { 'ab'.indexOf('b'); }";
     string_includes_tiny_in_a_loop => "for (;;) { 'ab'.includes('b'); }";
     string_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(','); }";
@@ -483,6 +499,8 @@ deadline_cases! {
     deadline_ends_bigint_multiply => "var a = (1n << 480000n) - 1n; for (;;) { a * a; }";
     deadline_ends_bigint_pow => "var a = (1n << 300000n) - 1n; for (;;) { a ** 3n; }";
     deadline_ends_bigint_to_string_binary => "var a = (1n << 1000000n) - 1n; for (;;) { a.toString(2); }";
+    deadline_ends_string_normalize => r"('a' + '̣́'.repeat(1 << 16)).normalize('NFD');";
+    deadline_ends_string_locale_compare => "var a = 'a' + '\\u0323\\u0301'.repeat(1 << 14); for (;;) { a.localeCompare(a + 'b'); }";
     deadline_ends_arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1);";
 }
 
