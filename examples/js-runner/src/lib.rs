@@ -2278,7 +2278,9 @@ mod builtin_abort_tests {
     }
 
     pub(super) fn expect_abort(name: &str, script: &str) {
-        assert_eq!(outcome(name, script), "err\tcpu-budget", "{name}: the builtin must be cut off with cpu-budget");
+        let got = outcome(name, script);
+        // The line is `err<TAB>code<TAB>message`: the code is what must be cpu-budget.
+        assert!(got.starts_with("err\tcpu-budget\t"), "{name}: the builtin must be cut off with cpu-budget, got {got:?}");
     }
 
     /// Both forms: bare, and inside `try/catch`, which an uncatchable abort must skip.
