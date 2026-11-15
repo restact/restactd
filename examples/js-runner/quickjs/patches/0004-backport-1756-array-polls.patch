@@ -24,23 +24,23 @@ Hunks taken, verbatim, and the cell that needs each:
 - js_array_reverse: both loops (the fast and array-like reverse cells).
 - js_array_slice (also splice, by its magic): the fast and generic copy loops (the slice hot cell
   and the array-like and fast slice abort cells, and the array-like splice-all abort cell, which
-  trips in splice's copy-out of the removed elements).
+  trips in splice's copy-out of the removed elements), and splice's delete loop (the array-like
+  splice hot cell and the splice-delete abort cell).
 - js_array_sort: the gather loop (the sort cells) and the trailing delete loop
   (the sort-over-a-long-array-like hot cell).
 Hunks left out, because no cell needs them: js_array_from, js_array_concat,
-JS_FlattenIntoArray, splice's delete loop in js_array_slice (it runs only after the copy-out of
-the same elements, which is polled, and no cell reaches it first), and the JS_INTERRUPT_POLL_INTERVAL definition (an earlier
+JS_FlattenIntoArray, and the JS_INTERRUPT_POLL_INTERVAL definition (an earlier
 patch adds it). Upstream's tests/bug1672 files are not part of the crate.
 Deviation: none.
 
 Upstream: backport of https://github.com/quickjs-ng/quickjs/pull/1756 @ 95c68fb9b28eaa73c173cdba5530dce32dee29c8
 License: MIT
 ---
- quickjs.c | 30 ++++++++++++++++++++++++++----
- 1 file changed, 26 insertions(+), 4 deletions(-)
+ quickjs.c | 32 ++++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8f6cf8a..db4e7a6 100644
+index 8f6cf8a..e2658c4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -43060,6 +43060,8 @@ static int JS_CopySubArray(JSContext *ctx,
@@ -128,7 +128,16 @@ index 8f6cf8a..db4e7a6 100644
          kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
          if (kPresent < 0)
              goto exception;
-@@ -44820,6 +44838,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -44488,6 +44506,8 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+                 goto exception;
+ 
+             for (k = len; k-- > new_len; ) {
++                if (js_poll_interrupts(ctx))
++                    goto exception;
+                 if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
+                     goto exception;
+             }
+@@ -44820,6 +44840,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
  
      /* XXX: should special case fast arrays */
      for (i = 0; i < len; i++) {
@@ -137,7 +146,7 @@ index 8f6cf8a..db4e7a6 100644
          if (pos >= array_size) {
              size_t new_size;
              ValueSlot *new_array;
-@@ -44867,6 +44887,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -44867,6 +44889,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
              goto fail;
      }
      for (; i < len; i++) {

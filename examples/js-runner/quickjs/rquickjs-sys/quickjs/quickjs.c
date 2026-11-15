@@ -8715,6 +8715,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
 #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
 #define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
+#define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
 #define JS_POLL_CONVERT_MIN_UNITS  64 /* a text is charged around its conversion from this many units */
 #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
 
@@ -8760,6 +8761,13 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
 static inline void js_interrupt_debit_small(JSContext *ctx, int64_t units)
 {
     ctx->interrupt_counter -= (int)units;
+}
+
+/* The handler, once a debit has used the tick up: for a native caller (JSON.stringify's replacer list) that polls
+   nothing of its own between calls. */
+static inline __exception int js_poll_debited(JSContext *ctx)
+{
+    return unlikely(ctx->interrupt_counter <= 0) ? __js_poll_interrupts(ctx) : 0;
 }
 
 /* The iterations a chunked loop ran since its last poll, which comes at the head of
@@ -43918,11 +43926,15 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                     if (js_strict_eq2(ctx, argv[0], arrp[n],
                                       JS_EQ_SAME_VALUE_ZERO)) {
                         js_interrupt_debit_small(ctx, (n - from) >> JS_POLL_VALUES_SHIFT);
+                        if (js_poll_debited(ctx))
+                            goto exception;
                         goto done;
                     }
                 }
-                if (end == count) { /* the last chunk is charged, not polled */
+                if (end == count) { /* the last chunk is charged, and the handler runs if that used the tick up */
                     js_interrupt_debit_small(ctx, (end - from) >> JS_POLL_VALUES_SHIFT);
+                    if (js_poll_debited(ctx))
+                        goto exception;
                     break;
                 }
                 if (js_poll_interrupts_n(ctx, (end - from) / JS_POLL_VALUES_PER_UNIT))
@@ -43977,11 +43989,15 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
                 for (; n < end; n++) {
                     if (js_strict_eq2(ctx, argv[0], arrp[n], JS_EQ_STRICT)) {
                         js_interrupt_debit_small(ctx, (n - from) >> JS_POLL_VALUES_SHIFT);
+                        if (js_poll_debited(ctx))
+                            goto exception;
                         goto done;
                     }
                 }
                 if (end == count) {
                     js_interrupt_debit_small(ctx, (end - from) >> JS_POLL_VALUES_SHIFT);
+                    if (js_poll_debited(ctx))
+                        goto exception;
                     break;
                 }
                 if (js_poll_interrupts_n(ctx, (end - from) / JS_POLL_VALUES_PER_UNIT))
@@ -44039,11 +44055,15 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
                     if (js_strict_eq2(ctx, argv[0], arrp[n],
                                       JS_EQ_STRICT)) {
                         js_interrupt_debit_small(ctx, (from - n) >> JS_POLL_VALUES_SHIFT);
+                        if (js_poll_debited(ctx))
+                            goto exception;
                         goto done;
                     }
                 }
                 if (end == -1) {
                     js_interrupt_debit_small(ctx, (from - end) >> JS_POLL_VALUES_SHIFT);
+                    if (js_poll_debited(ctx))
+                        goto exception;
                     break;
                 }
                 if (js_poll_interrupts_n(ctx, (from - end) / JS_POLL_VALUES_PER_UNIT))
@@ -44595,6 +44615,8 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                 goto exception;
 
             for (k = len; k-- > new_len; ) {
+                if (js_poll_interrupts(ctx))
+                    goto exception;
                 if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
                     goto exception;
             }
@@ -44889,14 +44911,23 @@ exception:
 }
 
 /* The string of a slot, made on its first comparison; NULL on exception. A number pays for it:
-   about 4k fuel for a double, which no comparison is charged for. */
+   about 4k fuel for a double, which no comparison is charged for, and more the further its binary
+   exponent is from 0 (a denormal, 1e290 and 1e-200 cost 6x or more), so the exponent adds to the charge. */
 static no_inline JSString *js_array_cmp_tostring(struct array_sort_context *psc, ValueSlot *p)
 {
     JSValue str = JS_ToString(psc->ctx, p->val);
+    int tag = JS_VALUE_GET_TAG(p->val);
     if (JS_IsException(str))
         return NULL;
-    if (JS_VALUE_GET_TAG(p->val) != JS_TAG_STRING) /* a rope stays a string and costs nothing: a stray charge only */
+    if (JS_TAG_IS_FLOAT64(tag)) {
+        int e = (int)((float64_as_uint64(JS_VALUE_GET_FLOAT64(p->val)) >> 52) & 0x7ff) - 1023;
+        int64_t units = JS_POLL_CONVERT_UNITS;
+        if (e < 1024) /* not an Infinity or a NaN, whose string is short */
+            units += (e < 0 ? -e : e) >> JS_POLL_CONVERT_EXP_SHIFT;
+        js_interrupt_debit_small(psc->ctx, units);
+    } else if (tag != JS_TAG_INT && tag != JS_TAG_STRING) { /* an int's string is cheap; a rope stays a string: a stray charge only */
         js_interrupt_debit_small(psc->ctx, JS_POLL_CONVERT_UNITS);
+    }
     return p->str = JS_VALUE_GET_STRING(str);
 }
 
