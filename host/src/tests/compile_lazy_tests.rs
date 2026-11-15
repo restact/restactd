@@ -761,8 +761,8 @@ async fn the_stub_child_modes_classify_as_the_cells_expect() {
 
 // ------------------------------------------------------- an HTTP-shaped verb's compile ends at the deadline
 
-/// The request deadline reaches the compile of an HTTP-shaped verb on every entry that dispatches one (ADR-0164 D4):
-/// the `:verb` route, the `/mcp` facet and data-plane accessor dispatch.
+/// The request deadline reaches the compile of an HTTP-shaped verb (ADR-0164 D4): the `:verb` POST and GET, a `/mcp`
+/// action call and a data-plane PUT to an accessor. The accessor GET and the `/mcp` function call pass it the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
     let a = route("a");
@@ -783,7 +783,7 @@ async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
-    let a = format!("lz{}f:run", uniq("v").replace('-', ""));
+    let a = route("f");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(52), VerbKind::Function)]);
     let h = restart_http(seed);
     assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
