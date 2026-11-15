@@ -34,8 +34,11 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d
 
 [ -f "$VDIR/SOURCE" ] || die2 "$VDIR/SOURCE is missing"
 src() { sed -n "s/^$1=//p" "$VDIR/SOURCE" | head -n1; }
-CRATE="$(src CRATE)"; VERSION="$(src VERSION)"; SHA="$(src SHA256)"; URL="$(src URL)"; EXCLUDE="$(src EXCLUDE)"
+CRATE="$(src CRATE)"; VERSION="$(src VERSION)"; SHA="$(src SHA256)"; EXCLUDE="$(src EXCLUDE)"
 [ -n "$CRATE" ] && [ -n "$VERSION" ] || die2 "SOURCE needs CRATE and VERSION"
+# The download URL is derived, never read from SOURCE: SHA256 is the only anchor now that the lock carries no
+# checksum, so a PR must not be able to point the check at a crate it repacked.
+URL="https://static.crates.io/crates/$CRATE/$CRATE-$VERSION.crate"
 printf %s "$SHA" | grep -Eq '^[0-9a-f]{64}$' || die2 "SOURCE has no valid SHA256 (64 hex digits)"
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-vendor.XXXXXX")" || die2 "cannot make a temp dir"
@@ -50,8 +53,7 @@ else
     [ -f "$f" ] && [ "$(sha256 "$f")" = "$SHA" ] && { crate="$f"; break; }
   done
   if [ -z "$crate" ]; then
-    [ -n "$URL" ] || die2 "no pristine crate in the cargo cache and SOURCE has no URL"
-    curl -fsSL -o "$W/dl.crate" "$URL" || die2 "cannot download the pristine crate from $URL"
+    curl -fsSL --max-time 120 -o "$W/dl.crate" "$URL" || die2 "cannot download the pristine crate from $URL"
     crate="$W/dl.crate"
   fi
 fi
@@ -60,17 +62,33 @@ fi
 mkdir "$W/x" && tar -xzf "$crate" -C "$W/x" || die2 "cannot unpack the pristine crate"
 EXP="$W/x/$CRATE-$VERSION"
 [ -d "$EXP" ] || die2 "the pristine crate has no $CRATE-$VERSION/ directory"
-for e in $EXCLUDE; do rm -rf "${EXP:?}/$e"; done
+# EXCLUDE entries are literal crate-relative paths: no glob expansion, and a stale entry is an error.
+set -f
+for e in $EXCLUDE; do
+  [ -e "$EXP/$e" ] || bad "EXCLUDE entry '$e' matches nothing in the pristine crate"
+  rm -rf "${EXP:?}/$e"
+done
+set +f
 
+# A patch may only touch files the crate compiles; the public header and the rquickjs Rust code stay pristine.
+ALLOWED="quickjs.c libunicode.c libunicode.h libregexp.c cutils.h"
 nseries=0
 for p in "$VDIR"/patches/*.patch; do
   [ -f "$p" ] || continue
   nseries=$((nseries + 1))
+  sed -n -e 's|^--- a/||p' -e 's|^+++ b/||p' "$p" | sort -u | while IFS= read -r f; do
+    case " $ALLOWED " in *" $f "*) ;; *) echo "quickjs-vendor: patch $(basename "$p") touches $f, which is not in the allowlist ($ALLOWED)" >&2; echo bad > "$W/allow.bad" ;; esac
+  done
   ( cd "$EXP" && git apply --directory=quickjs "$OLDPWD/$p" ) 2>"$W/apply.err" || { bad "patch $(basename "$p") does not apply: $(head -n3 "$W/apply.err" | tr '\n' ' ')"; }
 done
-# An empty series means the vendored copy has no reason to exist; ALLOW_EMPTY_SERIES is the opt-in for the
-# stage where the mechanism lands before its first patch.
-[ "$nseries" -gt 0 ] || [ "$(src ALLOW_EMPTY_SERIES)" = 1 ] || bad "the patch series is empty: delete the vendored tree, SOURCE and the [patch]/exclude wiring"
+[ ! -e "$W/allow.bad" ] || rc=1
+# ALLOW_EMPTY_SERIES is allowed only while the series is empty, so it is deleted with the first patch.
+allow_empty="$(src ALLOW_EMPTY_SERIES)"
+if [ "$nseries" -eq 0 ] && [ "$allow_empty" != 1 ]; then
+  bad "the patch series is empty: delete the vendored tree, SOURCE and the [patch]/exclude wiring"
+elif [ "$nseries" -gt 0 ] && [ -n "$allow_empty" ]; then
+  bad "SOURCE sets ALLOW_EMPTY_SERIES but the series has $nseries patch(es): delete the line"
+fi
 
 # Compare the expected tree with what git sees under TREE: tracked, untracked and ignored files all count.
 if [ "$mode" = --check ]; then
@@ -82,7 +100,7 @@ if [ "$mode" = --check ]; then
       cmp -s "$EXP/$f" "$TREE/$f" || echo "vendored file differs from pristine + series: $f"
     done; } > "$W/diffs"
   if [ -s "$W/diffs" ]; then sed 's|^|quickjs-vendor: |' "$W/diffs" >&2; rc=1; fi
-else
+elif [ "$rc" -eq 0 ]; then
   rm -rf "$TREE" && mkdir -p "$(dirname "$TREE")" && cp -R "$EXP" "$TREE" || die2 "cannot write $TREE"
 fi
 
@@ -93,8 +111,22 @@ awk '/^\[patch\.crates-io\]/{s=1;next} /^\[/{s=0} s && /^rquickjs-sys[ ]*=.*path
   || bad "$toml has no [patch.crates-io] rquickjs-sys = { path = \"quickjs/rquickjs-sys\" }"
 grep -Eq '^exclude = \[.*"quickjs/rquickjs-sys"' "$toml" || bad "$toml: [workspace] exclude must list quickjs/rquickjs-sys (third-party code is not a member)"
 grep -Eq '^rquickjs = .*version = "=' "$toml" || bad "$toml: rquickjs must be pinned with ="
+[ "$(grep -c '^name = "rquickjs-sys"$' "$lock")" -eq 1 ] || bad "$lock must have exactly one rquickjs-sys entry"
 blk="$(awk '/^name = "rquickjs-sys"$/{s=1;next} s&&/^(\[\[|$)/{exit} s{print}' "$lock")"
 [ -n "$blk" ] || bad "$lock has no rquickjs-sys entry"
+# A cargo config patch overrides the manifest's and still yields a source-less lock entry, so look for one on the
+# way up to the repo root and in CARGO_HOME.
+d="$(cd "$MDIR" && pwd -P)"; top="$(git rev-parse --show-toplevel 2>/dev/null)"; top="$(cd "$top" 2>/dev/null && pwd -P)"
+while :; do
+  for c in "$d"/.cargo/config "$d"/.cargo/config.toml; do
+    [ -f "$c" ] && grep -q 'rquickjs-sys' "$c" && grep -Eq '^\[?patch' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
+  done
+  [ "$d" = "$top" ] || [ "$d" = / ] && break
+  d="$(dirname "$d")"
+done
+for c in "${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"/config "${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"/config.toml; do
+  [ -f "$c" ] && grep -q 'rquickjs-sys' "$c" && grep -Eq '^\[?patch' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
+done
 printf '%s\n' "$blk" | grep -q '^version = "'"$VERSION"'"$' || bad "$lock: rquickjs-sys is not version $VERSION (a bump left the [patch] unused)"
 printf '%s\n' "$blk" | grep -Eq '^(source|checksum) = ' && bad "$lock: rquickjs-sys comes from the registry (source/checksum), not the vendored path"
 

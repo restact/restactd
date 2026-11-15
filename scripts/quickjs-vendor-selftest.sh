@@ -204,6 +204,36 @@ refused "an unpinned rquickjs fails" 1 'rquickjs'
 fresh; edit "$TMP/m/repo/manifest/Cargo.toml" '/^exclude/d'; commit "$TMP/m"
 refused "a workspace without the exclude (third-party code would lint as a member) fails" 1 'exclude|workspace'
 
+# ---- the download URL is never read from SOURCE; the allow-empty opt-in expires --------------------------------
+# A SOURCE URL pointing at a crate that matches SHA256 would let a PR repack the crate; the URL is ignored and
+# derived from CRATE and VERSION (nothing like it exists on crates.io for the fixture, so the run fails closed).
+fresh; mkdir -p "$TMP/m/emptyhome"
+edit "$TMP/m/repo/quickjs/SOURCE" "s|^URL=.*|URL=file://$TMP/m/pristine.crate|"; commit "$TMP/m"
+before="$(dirty "$TMP/m")"
+OUT="$(cd "$TMP/m/repo" && env -u QUICKJS_VENDOR_CRATE CARGO_HOME="$TMP/m/emptyhome" TMPDIR="$TMP/t" QUICKJS_VENDOR_DIR=quickjs QUICKJS_VENDOR_MANIFEST=manifest "$S" --check 2>"$TMP/err")"; RC=$?
+if [ "$RC" -eq 2 ] && [ "$(dirty "$TMP/m")" = "$before" ]; then ok "a SOURCE URL is ignored: the crate is not fetched from it (exit 2)"; else bad "a SOURCE URL is ignored" "rc=$RC stderr=[$(cat "$TMP/err")]"; fi
+fresh; printf 'ALLOW_EMPTY_SERIES=1\n' >> "$TMP/m/repo/quickjs/SOURCE"; commit "$TMP/m"
+refused "ALLOW_EMPTY_SERIES with a non-empty series fails (the opt-in must be deleted with the first patch)" 1 'ALLOW_EMPTY_SERIES'
+fresh; ( cd "$TMP/m/repo" && git rm -q quickjs/patches/0001-one-line.patch ) && printf 'line one\nline two\nline three\n' > "$TMP/m/repo/$V/quickjs/quickjs.c" && printf 'ALLOW_EMPTY_SERIES=1\n' >> "$TMP/m/repo/quickjs/SOURCE" && commit "$TMP/m"
+run "$TMP/m" --check
+if [ "$RC" -eq 0 ]; then ok "ALLOW_EMPTY_SERIES with an empty series passes"; else bad "ALLOW_EMPTY_SERIES with an empty series passes" "rc=$RC stderr=[$ERR]"; fi
+
+# ---- a patch may only touch files the crate compiles -----------------------------------------------------
+fresh; printf 'From: selftest\n\nUpstream: none yet\nLicense: MIT\n---\n--- a/quickjs.h\n+++ b/quickjs.h\n@@ -1 +1 @@\n-a\n+b\n' > "$TMP/m/repo/quickjs/patches/0002-header.patch"; commit "$TMP/m"
+refused "a patch touching a file outside the allowlist (quickjs.h) fails" 1 'allow'
+
+# ---- EXCLUDE entries are literal paths that exist --------------------------------------------------------
+fresh; edit "$TMP/m/repo/quickjs/SOURCE" 's|^EXCLUDE=.*|& vendor/*|'; commit "$TMP/m"
+refused "an EXCLUDE entry that matches nothing (a glob is not expanded) fails" 1 'EXCLUDE'
+
+# ---- more ways to build the unpatched crate --------------------------------------------------------------
+fresh; mkdir -p "$TMP/m/repo/manifest/.cargo"; printf '[patch.crates-io]\nrquickjs-sys = { path = "/elsewhere" }\n' > "$TMP/m/repo/manifest/.cargo/config.toml"; commit "$TMP/m"
+refused "a cargo config that patches rquickjs-sys (it overrides the manifest) fails" 1 'config'
+fresh; mkdir -p "$TMP/m/repo/.cargo"; printf '[patch.crates-io]\nrquickjs-sys = { path = "/elsewhere" }\n' > "$TMP/m/repo/.cargo/config"; commit "$TMP/m"
+refused "a cargo config on an ancestor directory that patches rquickjs-sys fails" 1 'config'
+fresh; printf '\n[[package]]\nname = "rquickjs-sys"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >> "$TMP/m/repo/manifest/Cargo.lock"; commit "$TMP/m"
+refused "a second rquickjs-sys lock entry fails" 1 'exactly one'
+
 # ---- --write is the one sanctioned way to change the tree ------------------------------------------------
 fresh; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"; echo x > "$TMP/m/repo/$V/stray.c"; ( cd "$TMP/m/repo" && git rm -q "$V/src/lib.rs" )
 run "$TMP/m" --write
@@ -218,6 +248,9 @@ if [ "$RC" -eq 0 ] && [ -z "$(dirty "$TMP/m")" ]; then ok "--write on a good tre
 fresh; edit "$TMP/m/repo/quickjs/SOURCE" 's/^SHA256=.*/SHA256=0000000000000000000000000000000000000000000000000000000000000000/'; commit "$TMP/m"; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"
 before="$(dirty "$TMP/m")"; run "$TMP/m" --write
 if [ "$RC" -eq 2 ] && [ "$(dirty "$TMP/m")" = "$before" ]; then ok "--write with a wrong pin exits 2 and leaves the tree untouched"; else bad "--write with a wrong pin leaves the tree untouched" "rc=$RC"; fi
+fresh; edit "$TMP/m/repo/quickjs/patches/0001-one-line.patch" 's/^ line one/ line uno/'; commit "$TMP/m"; echo '/* x */' >> "$TMP/m/repo/$V/quickjs/quickjs.c"
+before="$(cksum < "$TMP/m/repo/$V/quickjs/quickjs.c")"; run "$TMP/m" --write
+if [ "$RC" -eq 1 ] && [ "$(cksum < "$TMP/m/repo/$V/quickjs/quickjs.c")" = "$before" ]; then ok "--write with a patch that does not apply exits 1 and leaves the tree untouched"; else bad "--write with a failing patch leaves the tree untouched" "rc=$RC"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
