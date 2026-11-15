@@ -287,6 +287,8 @@ hot_cases! {
     typedarray_set_from_arraylike => "var u = new Uint8Array(1 << 20); for (;;) { u.set({ length: 1 << 20 }); }";
     string_normalize => r"('a' + '̣́'.repeat(1 << 16)).normalize('NFD');";
     sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); var a = Array(4096).fill(s); for (;;) { a.slice().sort(); }";
+    // A one-limb divisor takes the single-pass division: one call is about a million fuel.
+    bigint_divide_one_limb => "var a = (1n << 1000000n) - 1n; for (;;) { a / 3n; }";
     bigint_pow => "var a = (1n << 300000n) - 1n; for (;;) { a ** 3n; }";
     // A power-of-two radix converts one digit at a time, 40 fuel each, up to a million of them.
     bigint_to_string_binary => "var a = (1n << 1000000n) - 1n; for (;;) { a.toString(2); }";
@@ -303,6 +305,8 @@ hot_cases! {
     string_normalize_compose_scan => "var s = 'a' + '\\u0323'.repeat(100000) + '\\u0301'; for (;;) { s.normalize('NFC'); }";
     // localeCompare normalizes both strings the same way.
     string_locale_compare_marks => "var a = 'a' + '\\u0323\\u0301'.repeat(1 << 14), b = a + 'b'; for (;;) { a.localeCompare(b); }";
+    // The final comparison of the two texts is one pass, about 30 fuel a character.
+    string_locale_compare_very_long_latin1 => "var a = 'a'.repeat(900000), b = 'a'.repeat(900000); for (;;) { a.localeCompare(b); }";
     string_locale_compare_long_latin1 => "var a = 'a'.repeat(300000), b = 'a'.repeat(300000); for (;;) { a.localeCompare(b); }";
     // Controls: the interrupt handler already runs here, so these stay green.
     control_empty_loop => "for (;;) {}";
@@ -349,6 +353,8 @@ floor_cases! {
     bigint_parse_tiny_in_a_loop => "for (;;) { BigInt('9'); }";
     bigint_pow_tiny_in_a_loop => "for (;;) { 3n ** 40n; }";
     bigint_multiply_two_limbs_in_a_loop => "var a = 1n << 40n; for (;;) { a * a; }";
+    bigint_to_string_binary_tiny_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(2); }";
+    bigint_parse_hex_tiny_in_a_loop => "for (;;) { BigInt('0xffffffffffffffffff'); }";
     bigint_parse_digits_in_a_loop => "for (;;) { BigInt('123456789012345678901234567890'); }";
     bigint_to_string_two_limbs_in_a_loop => "var a = 1n << 70n; for (;;) { a.toString(); }";
     // Tiny texts: a charge for work not done would show here as a tick that costs too little fuel.

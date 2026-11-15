@@ -2426,6 +2426,45 @@ mod builtin_abort_tests {
         assert!(after < before + (1 << 20), "the aborted repeat left {} bytes behind", after - before);
     }
 
+    /// A cut-off operation frees what it was building: the memory in use after the abort is what it was before.
+    /// (A BigInt is not a collected object, so only a count of the bytes in use sees a leak.)
+    fn an_aborted_script_leaves_nothing_behind(script: &str, what: &str) {
+        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| c.eval::<(), _>("1").unwrap());
+        rt.run_gc();
+        let before = rt.memory_usage().malloc_size;
+        ctx.with(|c| {
+            assert!(c.eval::<(), _>(script).is_err(), "{what} was not cut off");
+            let _ = c.catch();
+        });
+        rt.run_gc();
+        let after = rt.memory_usage().malloc_size;
+        assert!(after < before + (1 << 18), "the aborted {what} left {} bytes behind", after - before);
+    }
+
+    /// The running result of `**` is freed when one of its multiplications is cut off.
+    #[test]
+    fn an_aborted_pow_frees_its_result() {
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 300000n) - 1n; a ** 3n", "pow");
+    }
+
+    /// So are the buffer of a conversion (decimal and binary), a division's temporaries and a normalization's buffer.
+    #[test]
+    fn an_aborted_bigint_conversion_frees_its_buffers() {
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 400000n) - 1n; a.toString()", "decimal conversion");
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 1000000n) - 1n; a.toString(2)", "binary conversion");
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 400000n) - 1n, b = (1n << 200000n) + 1n; a / b", "division");
+    }
+
+    #[test]
+    fn an_aborted_normalize_frees_its_buffer() {
+        an_aborted_script_leaves_nothing_behind(
+            "var t = '\\u0323\\u0301'; while (t.length < (1 << 18)) t = t + t; ('a' + t).normalize('NFD')",
+            "normalization",
+        );
+    }
+
     /// The victim builders must themselves finish under the cap: if an upstream change polls `concat`, a cell
     /// would otherwise end in its builder and pass without reaching the builtin it is about.
     #[test]
