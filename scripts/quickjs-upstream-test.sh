@@ -31,6 +31,12 @@ for p in "$patches"/*.patch; do
   echo "== applied $(basename "$p")"; n=$((n + 1))
 done
 echo "== $n patch(es) applied"
+# The tests the backported upstream PRs add for the hunks we took (they are not in the crate, so they live beside
+# the series).
+if [ -d "$SRC/tests/bug1672" ]; then
+  cp "$SRC"/tests/bug1672/*.js "$u/tests/bug1672/"
+  echo "== carried $(ls "$SRC"/tests/bug1672 | wc -l | tr -d ' ') upstream PR test(s) into tests/bug1672"
+fi
 
 build() { # $1 = build dir, rest = cmake flags
   local b="$1"; shift

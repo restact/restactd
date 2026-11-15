@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
-Date: Sat, 14 Nov 2026 23:25:09 -0600
-Subject: [PATCH] Poll for interrupts in JSON.parse and stringify, typed-array
- set and the default sort comparison
+Date: Sat, 14 Nov 2026 23:29:50 -0600
+Subject: [PATCH] Poll for interrupts in JSON.parse, typed-array set and the
+ default sort comparison
 
 Backport of quickjs-ng/quickjs#1857 (head 109ec0a) as it applies to 0fdea21f,
 so the patch can be dropped when upstream merges it. JSON.parse tokenizes a
@@ -21,11 +21,9 @@ error. JSON.parse itself passes the pending exception through unchanged
 (JS_ParseJSON_internal and js_json_parse return it as it is).
 
 Hunks taken, verbatim: json_next_token, js_json_rawJSON,
-js_array_cmp_generic, js_typed_array_set_internal and the array loop of
-js_json_to_str (the json_parse_in_a_loop cell builds its input with
-JSON.stringify of a large array, so that loop has to be polled).
-Hunks left out, because no cell exercises them: Array with, toReversed,
-toSpliced and toSorted, String.raw, and TypedArray from, join,
+js_array_cmp_generic and js_typed_array_set_internal.
+Hunks left out, because no cell needs them: Array with, toReversed, toSpliced
+and toSorted, String.raw, the array loop of js_json_to_str, and TypedArray from, join,
 slice and the two constructors. Upstream's tests/bug1672 files are not part of
 the crate.
 Deviation: none.
@@ -33,11 +31,11 @@ Deviation: none.
 Upstream: backport of https://github.com/quickjs-ng/quickjs/pull/1857 @ 109ec0a2ebb01c5897a506d75ddf1a567e1ee45e
 License: MIT
 ---
- quickjs.c | 12 ++++++++++++
- 1 file changed, 12 insertions(+)
+ quickjs.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index e2658c4..c98431b 100644
+index 9c61fc1..f45e8be 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -23794,6 +23794,9 @@ static __exception int json_next_token(JSParseState *s)
@@ -50,7 +48,7 @@ index e2658c4..c98431b 100644
  
      json_free_token(s, &s->token);
  
-@@ -44792,6 +44795,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
+@@ -44790,6 +44793,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
              cmp = (val > 0) - (val < 0);
          }
      } else {
@@ -59,7 +57,7 @@ index e2658c4..c98431b 100644
          /* Not supposed to bypass ToString even for identical objects as
           * tested in test262/test/built-ins/Array/prototype/sort/bug_596_1.js
           */
-@@ -51508,6 +51513,9 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
+@@ -51506,6 +51511,9 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
      }
      res = js_json_parse(ctx, JS_UNDEFINED, 1, (JSValueConst *)&str);
      if (JS_IsException(res)) {
@@ -69,16 +67,7 @@ index e2658c4..c98431b 100644
      syntax_error:
          JS_ThrowSyntaxError(ctx, "invalid rawJSON string");
          goto fail;
-@@ -51678,6 +51686,8 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
-                 goto exception;
-             string_buffer_putc8(jsc->b, '[');
-             for(i = 0; i < len; i++) {
-+                if (js_poll_interrupts(ctx))
-+                    goto exception;
-                 if (i > 0)
-                     string_buffer_putc8(jsc->b, ',');
-                 string_buffer_concat_value(jsc->b, sep);
-@@ -60154,6 +60164,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -60152,6 +60160,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
          }
      }
      for(i = 0; i < src_len; i++) {

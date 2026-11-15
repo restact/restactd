@@ -43849,13 +43849,9 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
 
     /* XXX: should special case fast arrays */
     while (start < end) {
-        int64_t stop = min_int64(end, start + JS_POLL_GENERIC_CHUNK);
-        if (js_poll_interrupts_n(ctx, (stop - start) * JS_POLL_PROP_OP_UNITS))
+        if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
             goto exception;
-        for (; start < stop; start++) {
-            if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
-                goto exception;
-        }
+        start++;
     }
     return obj;
 
@@ -51735,9 +51731,6 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 goto exception;
             string_buffer_putc8(jsc->b, '[');
             for(i = 0; i < len; i++) {
-                /* get, index string, toJSON lookup, and the value itself */
-                if (js_poll_interrupts_n(ctx, 4 * JS_POLL_PROP_OP_UNITS))
-                    goto exception;
                 if (i > 0)
                     string_buffer_putc8(jsc->b, ',');
                 string_buffer_concat_value(jsc->b, sep);

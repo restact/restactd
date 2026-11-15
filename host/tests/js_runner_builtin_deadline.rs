@@ -146,7 +146,7 @@ fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>,
 
     let mut wasi = WasiCtxBuilder::new();
     if let Some(t) = ticks {
-        wasi.env("RESTACT_JS_MAX_TICKS", &t.to_string());
+        wasi.env("RESTACT_JS_MAX_TICKS", t.to_string());
     }
     let st = St {
         wasi: wasi.build(),
