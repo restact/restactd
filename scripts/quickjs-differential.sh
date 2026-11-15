@@ -25,10 +25,21 @@ mkdir -p "$W/p/examples"
 cp -R wit "$W/p/wit"
 mkdir "$W/p/examples/js-runner"
 cp -R examples/js-runner/src examples/js-runner/Cargo.lock "$W/p/examples/js-runner/"
-awk '/^# The vendored rquickjs-sys/{skip=1} !skip' examples/js-runner/Cargo.toml >"$W/p/examples/js-runner/Cargo.toml"
+# rquickjs-core asks for a caret `rquickjs-sys`, so the exact pin from SOURCE goes in as a direct dependency, and the
+# resolved lock entry is checked against SOURCE's crate hash below.
+src() { sed -n "s/^$1=//p" examples/js-runner/quickjs/SOURCE | head -n1; }
+VERSION="$(src VERSION)"; SHA="$(src SHA256)"
+[ -n "$VERSION" ] && [ -n "$SHA" ] || { echo "quickjs-differential: SOURCE needs VERSION and SHA256" >&2; exit 1; }
+awk -v pin="rquickjs-sys = \"=$VERSION\"" '/^# The vendored rquickjs-sys/{skip=1} !skip{print} /^\[dependencies\]/{print pin}' \
+  examples/js-runner/Cargo.toml >"$W/p/examples/js-runner/Cargo.toml"
 printf '\n[workspace]\n' >>"$W/p/examples/js-runner/Cargo.toml"
 ( cd "$W/p/examples/js-runner" && CARGO_TARGET_DIR="$W/p/target" cargo component build --release --target wasm32-wasip2 ) \
   >"$W/pristine.log" 2>&1 || { tail -n 30 "$W/pristine.log" >&2; echo "quickjs-differential: the pristine build failed" >&2; exit 1; }
+blk="$(awk '/^name = "rquickjs-sys"$/{s=1;next} s&&/^(\[\[|$)/{exit} s{print}' "$W/p/examples/js-runner/Cargo.lock")"
+if ! printf '%s\n' "$blk" | grep -qx "version = \"$VERSION\"" || ! printf '%s\n' "$blk" | grep -qx "checksum = \"$SHA\""; then
+  echo "quickjs-differential: the pristine build did not resolve rquickjs-sys $VERSION with checksum $SHA (SOURCE); it is not the pinned crate" >&2
+  printf '%s\n' "$blk" >&2; exit 1
+fi
 pristine="$W/p/target/wasm32-wasip2/release/js_runner.wasm"
 [ -f "$pristine" ] || { echo "quickjs-differential: no pristine runner at $pristine" >&2; exit 1; }
 if cmp -s "$pristine" "$W/patched.wasm"; then

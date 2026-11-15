@@ -8210,27 +8210,31 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     // Error.prepareStackTrace. The backtrace is formatted natively instead.
     uncatchable = JS_IsUncatchableError(error_val);
 
-    if (uncatchable) {
-        stack_trace_limit = 10; // the default of Error.stackTraceLimit
-    } else {
-        // Save exception because conversion to double may fail.
-        saved_exception = JS_GetException(ctx);
+    // Save exception because conversion to double may fail.
+    saved_exception = JS_GetException(ctx);
 
-        // Extract stack trace limit.
-        // Ignore error since it sets d to NAN anyway.
-        // coverity[check_return]
+    // Extract stack trace limit.
+    // Ignore error since it sets d to NAN anyway.
+    // coverity[check_return]
+    if (!uncatchable) {
         JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
-        if (isnan(d) || d < 0.0)
-            stack_trace_limit = 0;
-        else if (d > INT32_MAX)
-            stack_trace_limit = INT32_MAX;
-        else
-            stack_trace_limit = fabs(d);
-
-        // Restore current exception.
-        JS_Throw(ctx, saved_exception);
-        saved_exception = JS_UNINITIALIZED;
+    } else if (JS_VALUE_GET_TAG(ctx->error_stack_trace_limit) == JS_TAG_INT) {
+        d = JS_VALUE_GET_INT(ctx->error_stack_trace_limit);
+    } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(ctx->error_stack_trace_limit))) {
+        d = JS_VALUE_GET_FLOAT64(ctx->error_stack_trace_limit);
+    } else {
+        d = 10; // not a number: coercing it could run script, use the default
     }
+    if (isnan(d) || d < 0.0)
+        stack_trace_limit = 0;
+    else if (d > INT32_MAX)
+        stack_trace_limit = INT32_MAX;
+    else
+        stack_trace_limit = fabs(d);
+
+    // Restore current exception.
+    JS_Throw(ctx, saved_exception);
+    saved_exception = JS_UNINITIALIZED;
 
     stack_trace_limit = min_int(stack_trace_limit, countof(csd));
     stack_trace_limit = max_int(stack_trace_limit, 0);
@@ -17130,6 +17134,10 @@ static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
     int res;
 
     if (is_exception_pending) {
+        /* An uncatchable error stays pending: looking up and calling `return`
+           would run script while the host is stopping it. */
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return -1;
         ex_obj = ctx->rt->current_exception;
         ctx->rt->current_exception = JS_UNINITIALIZED;
         res = -1;

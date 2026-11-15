@@ -54,7 +54,7 @@ echo "== api-test"
 "$W/b/api-test" || rc=1
 if [ "${UPDATE_TEST262:-0}" = 1 ]; then
   echo "== test262 (UPDATE_TEST262=1)"
-  git submodule update -q --init test262 2>/dev/null || git clone -q --depth 1 https://github.com/tc39/test262.git test262
+  git submodule update -q --init test262 # the gitlink's commit; a failure fails the run (set -e), never test262's HEAD
   "$W/b/run-test262" -m -c test262.conf -a -t 4 || rc=1
 fi
 [ "$rc" = 0 ] && echo "== quickjs-upstream-test: ok ($san, $n patch(es))" || echo "quickjs-upstream-test: FAILED" >&2
