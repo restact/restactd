@@ -199,6 +199,11 @@ pub fn run_conformance(base: &str, env: &[(&str, &str)]) -> Report {
 
 /// `run_conformance` with command-line arguments (e.g. `--profile core`).
 pub fn run_conformance_args(base: &str, env: &[(&str, &str)], args: &[&str]) -> Report {
+    report_from(run_conformance_raw(base, env, args))
+}
+
+/// `run_conformance_args` without parsing: stdout exactly as the runner wrote it to a pipe.
+pub fn run_conformance_raw(base: &str, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-conformance"));
     for k in [
         "RESTACT_CONFORMANCE_TOKEN",
@@ -217,6 +222,7 @@ pub fn run_conformance_args(base: &str, env: &[(&str, &str)], args: &[&str]) -> 
         "RESTACT_TOKEN_GROUPS",
         "RESTACT_TOKEN_CLIENT",
         "RESTACT_TOKEN_OPERATOR",
+        "NO_COLOR",
     ] {
         cmd.env_remove(k);
     }
@@ -225,7 +231,7 @@ pub fn run_conformance_args(base: &str, env: &[(&str, &str)], args: &[&str]) -> 
     for (k, v) in env {
         cmd.env(k, v);
     }
-    report_from(cmd.output().expect("run restact-conformance"))
+    cmd.output().expect("run restact-conformance")
 }
 
 pub fn report_from(out: std::process::Output) -> Report {

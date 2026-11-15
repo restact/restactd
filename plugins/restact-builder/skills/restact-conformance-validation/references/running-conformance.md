@@ -88,6 +88,14 @@ ones it ran. A core token (`query-input`) must be advertised: a server that omit
 check gated on a core token runs instead of skipping. Every other token gates as before. An unknown
 profile or flag exits 2 before any request. Two core checks assert the reserved names: `CORE/RESERVED-READSET-01` (no `Restact-Read-Set` header without `targeted-invalidation`) and `CORE/RESERVED-DELEG-AUD-01` (a bearer whose `aud` has `restact-delegated` is `401` without `delegated-tokens`). Each skips on a server that advertises the feature, so `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and delegation off, on both backends, where they must PASS. Without the flag every check runs. A `restactd §<token>` label marks a check of behavior the reference host offers that no draft defines yet; the profile excludes it.
 
+## Output
+
+The table is coloured only when stdout is a terminal and `NO_COLOR` is unset or empty.
+`--format json` prints one JSON object per line for each check instead of the table, and nothing
+else on stdout: `{"id":"CORE/DISC-03","result":"PASS","detail":null}`. `result` is
+`PASS`/`FAIL`/`WARN`/`SKIP`; `detail` is the reason, `null` on a PASS. The exit code and stderr do
+not change; an unknown format exits 2 like an unknown profile.
+
 ## Coverage (what it asserts)
 
 - **Core:** addressing grammar + `404` resolution; verb resolution up the hierarchy, `{id}`

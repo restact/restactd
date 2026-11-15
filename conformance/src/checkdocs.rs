@@ -84,9 +84,24 @@ pub fn skips_for_token(profile: Profile, token: &str, advertised: &HashSet<Strin
     !advertised.contains(token)
 }
 
+/// How the report is printed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    /// The human table and summary line.
+    Text,
+    /// One JSON object per check, one per line (`id`, `result`, `detail`).
+    Json,
+}
+
+/// Whether the table is coloured: only on a terminal, and not when `NO_COLOR` is set and non-empty
+/// (<https://no-color.org>).
+pub fn colour(stdout_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    stdout_is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
 /// Parse the command line (argv without the program name). The error names the offending text.
-pub fn parse_args(args: &[String]) -> Result<Profile, String> {
-    let mut profile = Profile::Full;
+pub fn parse_args(args: &[String]) -> Result<(Profile, Format), String> {
+    let (mut profile, mut format) = (Profile::Full, Format::Text);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -95,10 +110,18 @@ pub fn parse_args(args: &[String]) -> Result<Profile, String> {
                 Some(other) => return Err(format!("unknown profile '{other}' (the only profile is 'core')")),
                 None => return Err("--profile needs a value (the only profile is 'core')".to_string()),
             },
-            other => return Err(format!("unknown argument '{other}' (usage: restact-conformance [--profile core])")),
+            "--format" => match it.next().map(String::as_str) {
+                Some("text") => format = Format::Text,
+                Some("json") => format = Format::Json,
+                Some(other) => return Err(format!("unknown format '{other}' (the formats are 'text' and 'json')")),
+                None => return Err("--format needs a value ('text' or 'json')".to_string()),
+            },
+            other => {
+                return Err(format!("unknown argument '{other}' (usage: restact-conformance [--profile core] [--format text|json])"))
+            }
         }
     }
-    Ok(profile)
+    Ok((profile, format))
 }
 
 pub fn check_doc(id: &str) -> Option<&'static CheckDoc> {

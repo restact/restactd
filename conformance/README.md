@@ -53,9 +53,25 @@ one that does not advertise `delegated-tokens` refuses with `401` a bearer whose
 the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
 delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
 
-The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
-or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
+The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile,
+format or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
 `--profile` every check runs, each gated on discovery.
+
+## Output
+
+The default output is a table, one line per check, then a summary line. It is coloured only when
+stdout is a terminal and `NO_COLOR` is unset or empty.
+
+`--format json` prints one JSON object per line for each check, and nothing else on stdout:
+
+```json
+{"id":"CORE/DISC-03","result":"PASS","detail":null}
+{"id":"OPT/VND-01","result":"SKIP","detail":"feature 'verb-not-deployed' not advertised"}
+```
+
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`. The
+exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING` applies only to the
+table.
 
 ## Coverage
 
