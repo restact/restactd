@@ -31,6 +31,8 @@ nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.
 
+An HTTP verb's declaration (`http`, `request_headers`, `http_produces`, `redirects`, `verify`, `verify_secret`) survives `PUT …/code` and `POST …/rollback`; change it with a `POST /v1/modules` redeploy that states it. If the operator later narrows the request-header ceiling below a stored declaration, the verb answers `501` until redeployed, naming the field unless the host now denies it.
+
 **Prototype overrides:** `PUT /v1/docs/42:noise/code` defines `noise` *on that
 entity* — an override; `GET` returns the *effective* code, resolving up the
 inheritance chain.
@@ -61,7 +63,7 @@ unknown members.
 ## `…/meta` — read-only descriptor
 
 `GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
-(after server clamping), declared capabilities, and call graph. The first place
+(after server clamping), declared capabilities, and call graph, plus `httpVerb` (`requestHeaders`, `produces` with its own type first, `redirects`) for an HTTP verb. The first place
 to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
 clamp?"). The owner is in `…/policy`, not `…/meta`.
 

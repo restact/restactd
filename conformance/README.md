@@ -53,9 +53,25 @@ one that does not advertise `delegated-tokens` refuses with `401` a bearer whose
 the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
 delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
 
-The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile
-or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
+The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile,
+format or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
 `--profile` every check runs, each gated on discovery.
+
+## Output
+
+The default output is a table, one line per check, then a summary line. It is coloured only when
+stdout is a terminal and `NO_COLOR` is unset or empty.
+
+`--format json` prints one JSON object per line for each check, and nothing else on stdout:
+
+```json
+{"id":"CORE/DISC-03","result":"PASS","detail":null}
+{"id":"OPT/VND-01","result":"SKIP","detail":"feature 'verb-not-deployed' not advertised"}
+```
+
+`result` is `PASS`, `FAIL`, `WARN` or `SKIP`; `detail` is the reason, or `null` for a `PASS`. The
+exit code and stderr are the same in both formats. `RESTACT_CONFORMANCE_TIMING` applies only to the
+table.
 
 ## Coverage
 
@@ -66,7 +82,9 @@ or flag is a usage error: the runner exits 2, naming the text, before it sends a
   on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
   memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
-- **`SHOULD`:** Idempotency-Key replays the original result; a compute limit in a deterministic
+- **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
+  (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
+- **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`).
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).

@@ -191,27 +191,6 @@ if [ -n "$RELEASE" ]; then
   case " $VL " in *" js-runner=$WANT_JS "*|*" js-runner=$WANT_JS") ok "[version] js-runner token equals the runners job's hash" ;; *) bad "[version] js-runner token is not $WANT_JS: $VL" ;; esac
   case " $VL " in *" py-runner=$WANT_PY "*|*" py-runner=$WANT_PY") ok "[version] py-runner token equals the runners job's hash" ;; *) bad "[version] py-runner token is not $WANT_PY: $VL" ;; esac
 
-  # The release gate (ADR-0161 D2): each unfinished token's switch, on, stops the release image. A token is
-  # unfinished while its readiness constant is false; deleting the gate deletes the constants and this cell.
-  # The image binds 0.0.0.0, which the host refuses without authentication before it reaches the gate, so the
-  # run carries the secret the other legs use. The timeout makes a gate that no longer refuses fail, not serve forever.
-  gate_src="$(cd "$(dirname "$0")/../.." && pwd)/host/src/http_verb/mod.rs"
-  for pair in RESTACT_VERB_HTTP_HANDLERS:VERB_HTTP_HANDLER_READY RESTACT_WEBHOOK_VERIFICATION:WEBHOOK_VERIFICATION_READY; do
-    gvar="${pair%%:*}"; gconst="${pair##*:}"
-    # Skipped only when the gate is deleted (the constant is gone) or the token is finished; a constant that is present but unreadable fails.
-    if [ ! -f "$gate_src" ]; then bad "[gate] cannot read $gate_src to decide whether $gvar is unfinished"; continue; fi
-    gline="$(grep -E "const[[:space:]]+$gconst[[:space:]]*:[[:space:]]*bool[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*;" "$gate_src")"
-    case "$gline" in
-      *true*) continue ;;
-      "") if grep -Eq "const[[:space:]]+$gconst\b" "$gate_src"; then bad "[gate] cannot parse $gconst in $gate_src"; fi; continue ;;
-    esac
-    CG="$TAG-gate"
-    GL="$(timeout 60 docker run --rm --name "$CG" -e RESTACT_JWT_SECRET="$SECRET" -e "$gvar=on" "$IMAGE" 2>&1 </dev/null)"; grc=$?
-    docker rm -f "$CG" >/dev/null 2>&1
-    if [ "$grc" = 1 ] && printf '%s\n' "$GL" | grep -q "^fatal: $gvar=on, but .* not finished in this release"; then ok "[gate] the release image refuses $gvar=on"
-    else bad "[gate] the release image did not refuse $gvar=on with the fatal line (exit $grc): $(printf '%s' "$GL" | tail -2 | tr '\n' '|')"; fi
-  done
-
   docker rm -f "$C2" >/dev/null 2>&1   # free the port for the database legs
   CD="$TAG-db"
   # One connect attempt and a short acquire timeout, so the full image fails in seconds, not after the retry schedule.

@@ -6,7 +6,7 @@ A release is a version bump merged to `main`, then a tag on the merge commit. Th
 
 The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `restact`) share one number: `[workspace.package] version` in the root `Cargo.toml`. Each says `version.workspace = true`. The same file carries the exact `=` requirements in `[workspace.dependencies]`, and `Cargo.lock` carries the members' `version` lines. `CHANGELOG.md` has an `## [Unreleased]` heading that becomes the release heading.
 
-`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the five SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-sdk`, `bytes-sdk`) must match it.
+`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the six SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
 
 A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version.
 
@@ -68,6 +68,26 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 6. Approve the `release` environment when `publish` reaches it.
 7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
 8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
+
+## The wasm-runner calibration
+
+The calibration tables in [The wasm-runner](../reference/wasm-runner.md#calibration) come from the pair's sha256s. Whenever either wasm file changes, which a Wasmtime bump or an engine-config change does, re-run the calibration in `examples/wasm-runner/calibration/` and update the reference tables in the same pull request. A change that leaves both sha256s as they were does not need a re-run. Any change to either sha256 needs the full re-run (below). The anchor set is the check only for a release build whose sha256s equal `pair_sha256` in `results.json`: the measured pair is then the published pair, and the check confirms the release build reproduces it. It is seven points (six VALIDATE points and the D13 RUN, about two and a half minutes; the `nested_br_table_one` depth 15,000 point is expected to trap at the compiler's declared 1024 MiB maximum, with a peak of at most 16,384 pages, not to complete), and it does not time the hash cost or inner fuel per second, and it does not cover the shapes, Node or workerd. Three steps, from the repository root:
+
+1. Build the pair: `make release-runners`, which writes `dist/runners/wasm-runner/`.
+2. Run the anchors on it, on a quiet machine, reading the load at its start and end:
+
+```sh
+WASM_RUNNER_PAIR_DIR=dist/runners/wasm-runner CALIBRATION_ANCHOR_LABEL=release \
+  cargo test --release --manifest-path examples/wasm-runner/harness/Cargo.toml --test calibrate -- --ignored --exact calibrate_anchors --nocapture
+```
+
+3. Fold the result into the tracked file, which needs no raw runs:
+
+```sh
+node examples/wasm-runner/calibration/assemble.mjs --fold-anchors examples/wasm-runner/calibration/runs/anchors-release.json
+```
+
+The fold refuses a release pair whose sha256s differ from `pair_sha256`, and a result with a peak or time that disagrees with the full run's needs the full re-run. A full re-run produces the raw runs in `examples/wasm-runner/calibration/runs/`, which git ignores; `assemble.mjs` regenerates `results.json` from them, and only from them. Take the sha256s from the release build (`make release-runners`, `dist/runners/wasm-runner/SHA256SUMS`): a local `make build-wasm-runner` embeds the checkout path, so its bytes differ. A Wasmtime bump from Dependabot never passes on its own: it may arrive split, and it never edits `examples/wasm-runner/wasm-runner.json`. Consolidate it by hand: the Wasmtime pins (`wasmtime`, plus `wasmtime-environ` and `wasmtime-wasi` where a manifest has them) in `host/Cargo.toml`, `examples/wasm-runner/Cargo.toml` and `examples/wasm-runner/harness/Cargo.toml`, the three `Cargo.lock` files and `wasm-runner.json`, which `scripts/release/wasm-runner-test.sh` checks agree.
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 

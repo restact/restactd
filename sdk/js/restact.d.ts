@@ -20,6 +20,27 @@
 //
 // The script defines the entry point itself: function invoke(input: string): string | object | Uint8Array | ArrayBuffer | null.
 // It is not declared here, so your own definition does not collide with it.
+//
+// A verb deployed with http=true may define function handle(input: string) instead. The host then
+// calls handle, falling back to invoke when there is none, and handle returns an object with any of
+// these members:
+//   status:  an integer HTTP status; an absent status keeps what response.setStatus set, and a
+//            returned one replaces it.
+//   headers: an object of header names to string values. Names match without regard to case, a
+//            returned header replaces an earlier response.setHeader call for that name, and
+//            content-type is applied as response.setContentType.
+//   body:    what invoke may return: a string, an object (sent as JSON), a Uint8Array or an ArrayBuffer;
+//            null or undefined is an empty body.
+// Returning undefined is the same as returning {}. Any other key, or a value that is not an object
+// (null and an array included), fails the call as invalid-verb-response. A response the host refuses,
+// from a setter or from a returned member, fails the call the same way. Without http=true the runner
+// never calls handle.
+//
+// For status and headers, undefined leaves the member absent, while null, a status that is not an
+// integer and a header value that is not a string fail the call as invalid-verb-response. Only own
+// properties of the returned object count. handle and invoke run synchronously: a returned Promise is
+// not awaited, so do not make them async. request and response are declared as globals below, so a
+// script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
 /** Write one line to the host log at info level. */
 declare function log(message: string): void;
@@ -197,3 +218,21 @@ interface Console {
   log(message: string): void;
 }
 declare var console: Console;
+
+/** The request that started this call. A call that no HTTP request started sees a synthetic one. */
+declare const request: {
+  /** The method of the request, such as "GET" or "POST". */
+  method(): string;
+  /** The value of a request header the verb declared in request_headers, or null when the request lacks it. Throws for a name the verb did not declare. */
+  header(name: string): string | null;
+};
+
+/** The verb's own HTTP response. Only a verb deployed with http=true may set it; a setter the host refuses throws and fails the call. */
+declare const response: {
+  /** Set the response status. A value that is not an integer from 0 to 65535 throws a TypeError, which the script may catch; the host refuses any other status outside its rules, and that refusal fails the call. */
+  setStatus(status: number): void;
+  /** Set a response header from the set the host allows. */
+  setHeader(name: string, value: string): void;
+  /** Set the content type, one of the types the verb declared. */
+  setContentType(value: string): void;
+};

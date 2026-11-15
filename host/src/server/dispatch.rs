@@ -391,8 +391,13 @@ async fn handle_v1_inner(
                                     None => body,
                                 };
                                 let pre = Preconditions::from_headers_deferred(&headers);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
-                                    .await
+                                // An HTTP accessor sees the request's own method and answers with its own response (ADR-0161 D15).
+                                if invoke::is_http_route(&state, &route) {
+                                    invoke::invoke_http_function(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                } else {
+                                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
+                                        .await
+                                }
                             }
                             VerbKind::Action => {
                                 let idem = match invoke::idempotency_key(&headers, &route) {
@@ -402,7 +407,11 @@ async fn handle_v1_inner(
                                         return *resp;
                                     }
                                 };
-                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                if invoke::is_http_route(&state, &route) {
+                                    invoke::invoke_http_action(&state, &route, crate::http_verb::frame::HttpEntry::accessor(method.as_str()), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                } else {
+                                    invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                                }
                             }
                         };
                         let resp = accessor_undeployed_to_not_found(resp, &route);
@@ -666,7 +675,11 @@ async fn handle_v1_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                let resp = if invoke::is_http_route(&state, &route) {
+                    invoke::invoke_http_function(&state, &route, invoke::route_entry(&state, "GET", &headers), principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                } else {
+                    invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
+                };
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
@@ -680,13 +693,23 @@ async fn handle_v1_inner(
                     return precondition_refused(&format!("/v1/{route}"), &route);
                 }
                 // The cap is a validity check on the header, so it holds in async mode too.
+                // A verify-gated route ignores the header (draft, "Idempotency-Key"), so a malformed one is no refusal.
+                let ignore_key = invoke::verify_gate(&state, &route).is_some();
                 let idem = match invoke::idempotency_key(&headers, &route) {
+                    _ if ignore_key => None,
                     Ok(k) => k,
                     Err(resp) => {
                         log_invocation_access("POST", &route, principal.label(), resp.status());
                         return *resp;
                     }
                 };
+                // An HTTP verb answers with its own response, so `Prefer: respond-async` is ignored (ADR-0161 D14).
+                if invoke::is_http_route(&state, &route) {
+                    let who = principal.label().to_string();
+                    let resp = invoke::invoke_http_action(&state, &route, invoke::route_entry(&state, "POST", &headers), principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                    log_invocation_access("POST", &route, &who, resp.status());
+                    return resp;
+                }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")

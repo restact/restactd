@@ -42,6 +42,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 
 | Script | Covers |
 |---|---|
+| `js-runner-repro-test.sh` | Builds the JS runner from two checkout paths (different lengths, one reached through a symlink) with hostile host `CFLAGS` set, and fails unless the sha256 sums match (`make js-runner-repro`; `KEEP=1` keeps the copies). Needs `cargo-component` and network for the WASI SDK. |
 | `spike-smoke.sh` | The security spine end-to-end (~77 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, and the declared data-properties. |
 | `conformance-test.sh` | The full black-box [conformance suite](../conformance/) (47 checks) run against **both** the in-process and process-isolation backends. |
 | `cli-test.sh` | The `restact` command line ([#486](https://github.com/stackumi/restactd/issues/486)): contexts, discover, exit codes, `--version`, and a hostile-server fixture (no redirect, no ambient proxy for `http://`, escapes and line injection cleaned, body capped, trickled body cut, credentials checked on the open handle), both backends. Uses `RESTACT_TEST_PORT` and the three ports after it (default run: pick a free base such as 9300). |

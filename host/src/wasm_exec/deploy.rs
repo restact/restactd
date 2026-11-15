@@ -563,11 +563,17 @@ impl WasmtimeExecutor {
                 .unwrap_or_else(|| "rest-act:plugin/llm".to_string());
             return Err(DeployError::DisallowedImport(bad));
         }
-        // ADR-0161 D2/D6: the host does not advertise `verb-http-handler`, so these imports are
-        // not granted. Wasm components only: a script verb's declared imports are the shared
-        // runner's superset world.
+        // ADR-0161 D2/D6: `request` and `response` are granted only while this host advertises
+        // `verb-http-handler`. Wasm components only: a script verb's declared imports are the
+        // shared runner's superset world.
         if let Some(bad) = imports.iter().find(|i| is_http_import(i)) {
-            return Err(DeployError::DisallowedImport(bad.clone()));
+            if !self.http_handlers_advertised() {
+                return Err(DeployError::DisallowedImport(bad.clone()));
+            }
+            // The imports do not make a verb an HTTP one; its deployment does.
+            if opts.http.is_none() {
+                return Err(DeployError::InvalidInput(format!("the component imports {bad} but is deployed without the http parameter (http=true)")));
+            }
         }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
         // typed-connector import — checked against the DECLARED set, beside
@@ -576,6 +582,12 @@ impl WasmtimeExecutor {
         validate_function_llm_purity(kind, &imports)?;
         let pre = self.link_check(&component, &imports)?;
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
+    }
+
+    /// Whether the advertised set carries the HTTP-handler token, the predicate that answers a
+    /// verb requiring it `501` (ADR-0161 D3).
+    fn http_handlers_advertised(&self) -> bool {
+        self.advertised_features().is_some_and(|a| a.contains(crate::http_verb::TOKEN_HANDLERS))
     }
 
     /// Link `component` against the host's world. An import the host does not provide is refused
@@ -822,7 +834,7 @@ impl WasmtimeExecutor {
             invoker: Principal::anonymous(),
             actor: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
-            setter_refusal: None,
+            http: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,

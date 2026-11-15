@@ -41,8 +41,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
   embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
   D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
-  and the host-side splice — one of the two callers of `SecretsBackend::resolve()` (ADR-0087's
-  reserved seam; the other is the deploy-time verify check in `http_verb/verify_deploy.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  and the host-side splice — one of the three callers of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam; the others are the deploy-time verify check in `http_verb/verify_deploy.rs` and the webhook key cache in `http_verb/webhook/keys.rs`), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
   `Debug` prints `[redacted:secret]`, never a value and never a length —
   born-governed/owner-only checks (at call time AND on the creating write —
   `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
@@ -105,7 +105,8 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
   `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
-  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`.
+  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`. The compiled-unit count and
+  instance cap are `wasm_exec/component_count.rs`, which also builds into the wasm-runner (`std` + `wasmparser` only).
   **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
   dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted
   analogue of `HostState` reusing the object/compose/event/identity capability logic + an ordered

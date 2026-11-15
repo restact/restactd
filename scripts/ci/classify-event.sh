@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # classify-event.sh EVENT BASE_SHA HEAD_SHA [DRAFT [REF]] — the `classify` job's decision: `heavy=true|false`
-# then the per-job gates `otel= postgres= plugins_e2e= mcp=` (classify-jobs.sh).
+# then the per-job gates `otel= postgres= plugins_e2e= mcp= wasm_runner=` (classify-jobs.sh).
 # Manual runs, a push to any ref but refs/heads/main, a missing or all-zero BASE_SHA, a push base that
 # is not an ancestor of HEAD_SHA and a failed diff are all heavy with every gate true. Light
 # (heavy=false, every gate false, like a draft) is a pull_request, or a push to refs/heads/main, whose
@@ -17,9 +17,10 @@ here="$(cd "$(dirname "$0")" && pwd)"
 ALL="otel=true
 postgres=true
 plugins_e2e=true
-mcp=true"
+mcp=true
+wasm_runner=true"
 if [ "$event" = pull_request ] && [ "$draft" = true ]; then
-  printf 'heavy=false\notel=false\npostgres=false\nplugins_e2e=false\nmcp=false\n'; exit 0
+  printf 'heavy=false\notel=false\npostgres=false\nplugins_e2e=false\nmcp=false\nwasm_runner=false\n'; exit 0
 fi
 range="$base...$head"
 if [ "$event" = push ] && [ "$ref" = refs/heads/main ]; then range="$base..$head"
@@ -41,7 +42,7 @@ echo "changed paths:" >&2; printf '%s\n' "$changed" >&2
 verdict="$(printf '%s\n' "$changed" | "$here/classify-changes.sh")" || verdict="heavy=true"
 echo "$verdict"
 if [ "$event" = push ]; then   # a push is all-or-nothing: no per-job gating
-  if [ "$verdict" = heavy=false ]; then printf 'otel=false\npostgres=false\nplugins_e2e=false\nmcp=false\n'; else echo "$ALL"; fi
+  if [ "$verdict" = heavy=false ]; then printf 'otel=false\npostgres=false\nplugins_e2e=false\nmcp=false\nwasm_runner=false\n'; else echo "$ALL"; fi
 else
   printf '%s\n' "$changed" | "$here/classify-jobs.sh" || echo "$ALL"
 fi

@@ -129,6 +129,27 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 
 The three instruments that carry a verb route label stop adding new label sets after 500; further sets fold into one point with `otel.metric.overflow=true`. Use the access log for per-route accounting on a host with many routes.
 
+## Webhook deliveries
+
+A host that verifies webhook deliveries ([Receive signed webhooks](../guides/webhooks.md)) writes one `warn` line for each refusal on the `restact.webhook.audit` log target, and counts every delivery. No line carries the signature, the key, the key's length or the content, and the route is escaped like any other caller-controlled value.
+
+```text
+webhook-audit: reason=mismatch scheme=github route=github/acme:recv
+webhook-audit: reason=guard-full scheme=github route=github/acme:recv scope=owner
+webhook-audit: outcome=unknown scheme=github route=github/acme:recv
+```
+
+A refusal carries one `reason` from a closed set: `too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp`, `future-timestamp`, `mismatch`, `not-bound`, `secret-denied`, `secret-unavailable`, `key-too-short`, `owner-changed`, `replay`, `in-flight`, `guard-full`, `quota` and `rate-limited`. `guard-full` adds `scope=owner` or `scope=host`. `replay` and `in-flight` are a delivery that lost its start to a claim held by an earlier delivery, possibly on another node. `rate-limited` is a mismatch the host did not recheck against the backend, or a second key load for one owner, both withheld to protect the secrets backend. The [troubleshooting page](troubleshooting.md#webhook-deliveries-fail) maps each reason to a fix.
+
+A delivery that ran has no reason. Its line carries an `outcome` instead. `outcome=released` is a verb that failed, answered `400` or more, or was refused by the host after the signature check, and the claim is freed so a resend runs again. `outcome=unknown` means the worker was lost, or a store fault hit at the commit, after the verb may have committed. The host keeps the claim, so a resend is answered as a replay and the verb is not run twice. An accepted delivery writes no line.
+
+Lines for the reasons any sender can trigger without a valid signature (`too-large`, `wrong-route`, `missing-header`, `malformed-header`, `stale-timestamp` and `future-timestamp`) are limited to 20 per 60 seconds for each reason. The rest are written as they happen. When an owner's share of the replay guard reaches 80%, the host writes `webhook-audit: reason=guard-near-full owner=<tag> count=N cap=N`, once for each time it crosses, where the tag is the first four bytes, in hex, of an opaque owner tag. A holder that finds its claim gone writes `webhook-audit: reason=claim-lost op=accept` or `op=release`.
+
+| Instrument | Use it to watch |
+|---|---|
+| `restact.webhook.deliveries` | Every delivery, with the labels `scheme`, `outcome` (`accepted`, `refused`, `released` or `unknown`) and `reason` (`none` when there is no refusal). It has no route label, so its size stays fixed. |
+| `restact.webhook.audit.dropped` | Audit lines the rate limit withheld, by `reason`. A climbing value means someone is sending unsigned or malformed requests faster than the log shows. |
+
 ## Metering signals
 
 Each invocation is metered for fuel (compute), wall-clock time, memory and call count. These are enforced limits that also show up as status codes:
@@ -150,6 +171,7 @@ Count `429`, `504` and `507` responses in your proxy or from the access log to s
 - A rising rate of `5xx` (a verb that runs past its wall-clock limit counts here, as a `504`), and of `429` with `restact_code: quota`.
 - `restact.events.dropped` above zero, and `restact.guest.log.dropped` climbing.
 - `restact.store.op.duration` and `restact.worker.spawn.duration` p99.
+- `restact.webhook.deliveries` with `outcome=unknown`, which marks a delivery the host could not prove committed, and a `webhook-audit: reason=guard-near-full` line, which comes before an owner's routes start answering `503`.
 - On PostgreSQL, the log line `restact.pg.quota read_failed fail_open=true`: quota enforcement is degraded while the database errors.
 
 ## Related

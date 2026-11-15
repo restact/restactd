@@ -14,17 +14,27 @@ pub(crate) mod response;
 #[cfg(test)]
 mod response_tests;
 
+// Consumers: the executors' `invoke_http` and the response setters (ADR-0161 D8).
+#[allow(dead_code)]
+pub(crate) mod frame;
+
 #[cfg(test)]
-mod release_gate_tests;
+pub(crate) mod frame_tests;
+
+pub(crate) mod request;
+
+#[cfg(test)]
+mod request_tests;
 
 pub(crate) mod verify_deploy;
 
-// Consumers: the webhook verify steps and the replay identity (ADR-0161 D17, D21).
-#[allow(dead_code)]
 pub mod webhook;
 
 pub(crate) const ENV_HANDLERS: &str = "RESTACT_VERB_HTTP_HANDLERS";
 pub(crate) const ENV_WEBHOOK: &str = "RESTACT_WEBHOOK_VERIFICATION";
+pub(crate) const ENV_WEBHOOK_MAX_BODY: &str = "RESTACT_WEBHOOK_MAX_BODY_BYTES";
+/// The most content a delivery may carry, and the ceiling the variable can only lower (ADR-0161 D17 step 1).
+pub(crate) const WEBHOOK_BODY_CEILING: usize = 12 * 1024 * 1024;
 pub(crate) const ENV_REQUEST_HEADERS: &str = "RESTACT_VERB_HTTP_REQUEST_HEADERS";
 pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGINS";
 
@@ -32,27 +42,6 @@ pub(crate) const ENV_REDIRECT_ORIGINS: &str = "RESTACT_VERB_HTTP_REDIRECT_ORIGIN
 pub(crate) const TOKEN_HANDLERS: &str = "verb-http-handler";
 /// The feature token `RESTACT_WEBHOOK_VERIFICATION` offers.
 pub(crate) const TOKEN_WEBHOOK: &str = "webhook-verification";
-
-/// Whether `verb-http-handler` is finished on both backends. Its switch defaults to this, and the
-/// switch's documentation row exists exactly when it is true (ADR-0161 D2).
-pub(crate) const VERB_HTTP_HANDLER_READY: bool = false;
-/// The same for `webhook-verification`.
-pub(crate) const WEBHOOK_VERIFICATION_READY: bool = false;
-
-/// The release gate (ADR-0161 D2): a release build refuses a switch that is on while its token is
-/// unfinished, so a staging variable never reaches a release in a usable state. `Err` is the whole
-/// `fatal:` line.
-pub(crate) fn release_gate(token: &str, ready: bool, release_build: bool, switch_on: bool) -> Result<(), String> {
-    if ready || !release_build || !switch_on {
-        return Ok(());
-    }
-    let (var, what) = match token {
-        TOKEN_HANDLERS => (ENV_HANDLERS, "HTTP-shaped verbs are"),
-        TOKEN_WEBHOOK => (ENV_WEBHOOK, "webhook verification is"),
-        other => (other, "this feature is"),
-    };
-    Err(format!("fatal: {var}=on, but {what} not finished in this release; unset the variable or set it to off"))
-}
 
 /// The tokens a record's shape implies; the server stamps them into `requires` (ADR-0161 D4).
 pub(crate) fn implied_tokens(http: Option<&HttpDecl>) -> Vec<&'static str> {
@@ -138,32 +127,68 @@ pub(crate) struct EnvValues<'a> {
     pub(crate) identity: Vec<IdentityHeader>,
     /// A secrets mount is configured.
     pub(crate) secrets_mount: bool,
+    pub(crate) webhook_max_body: Option<&'a str>,
 }
 
 /// The server's HTTP-verb configuration, present exactly when the first switch is on (ADR-0161 D1).
 #[derive(Debug)]
 pub(crate) struct HttpVerbsConfig {
     /// The ceiling: lowercased exact names a deployment may declare.
-    pub(crate) ceiling: Vec<String>,
+    pub(crate) ceiling: std::sync::Arc<Vec<String>>,
     /// Origins `redirects=listed-origins` may name, as the `url` crate serializes them.
     // Read by the edge's Location check (ADR-0161 D11).
     #[allow(dead_code)]
     pub(crate) redirect_origins: Vec<String>,
-    pub(crate) deny: BTreeSet<String>,
+    pub(crate) deny: std::sync::Arc<BTreeSet<String>>,
     pub(crate) webhooks: Option<WebhookConfig>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct WebhookConfig {}
+/// What the webhook verifier reads while a delivery is verified (ADR-0161 D17).
+#[derive(Debug)]
+pub(crate) struct WebhookConfig {
+    /// Step 1's limit on the content a MAC covers and the verb receives.
+    pub(crate) max_body_bytes: usize,
+    /// Step 6's blocking-thread bound, shared by every delivery on this node.
+    pub(crate) mac: webhook::verify::MacGate,
+    /// Limits the audit lines a sender can trigger for free (steps 1 to 4).
+    pub(crate) audit: webhook::verify::AuditLimiter,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self::new(WEBHOOK_BODY_CEILING)
+    }
+}
+
+impl WebhookConfig {
+    fn new(max_body_bytes: usize) -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self { max_body_bytes, mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)), audit: webhook::verify::default_audit_limiter() }
+    }
+}
+
+/// `RESTACT_WEBHOOK_MAX_BODY_BYTES`: whole bytes from 1 to the 12 MiB ceiling, so an operator can only lower it.
+fn parse_max_body(raw: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let v = raw.trim();
+    let shown = crate::egress::escape_field(v);
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{ENV_WEBHOOK_MAX_BODY} must be a whole number of bytes, got '{shown}'"));
+    }
+    match v.parse::<usize>() {
+        Ok(n) if (1..=WEBHOOK_BODY_CEILING).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{ENV_WEBHOOK_MAX_BODY} must be between 1 and {WEBHOOK_BODY_CEILING} (12 MiB), got '{shown}'")),
+    }
+}
 
 impl HttpVerbsConfig {
     /// A configuration for tests, independent of the env parse.
     #[cfg(test)]
     pub(crate) fn for_test(ceiling: &[&str], redirect_origins: &[&str], webhooks: bool) -> Self {
         Self {
-            ceiling: ceiling.iter().map(|s| s.to_string()).collect(),
+            ceiling: std::sync::Arc::new(ceiling.iter().map(|s| s.to_string()).collect()),
             redirect_origins: redirect_origins.iter().map(|s| s.to_string()).collect(),
-            deny: fixed_deny(&[]),
+            deny: std::sync::Arc::new(fixed_deny(&[])),
             webhooks: webhooks.then(WebhookConfig::default),
         }
     }
@@ -295,36 +320,38 @@ pub(crate) fn config_from_values(v: &EnvValues<'_>) -> Result<Option<HttpVerbsCo
     let deny = fixed_deny(&v.identity);
     let ceiling = parse_ceiling(v.request_headers.unwrap_or(""), &deny, &v.identity, handlers)?;
     let redirect_origins = parse_origins(v.redirect_origins.unwrap_or(""))?;
+    let max_body = parse_max_body(v.webhook_max_body)?;
     if !handlers {
         let inert = [(ENV_REQUEST_HEADERS, v.request_headers), (ENV_REDIRECT_ORIGINS, v.redirect_origins)]
             .into_iter()
             .filter(|(_, raw)| raw.is_some_and(|r| !r.trim().is_empty()))
             .map(|(var, _)| var)
-            .chain(webhook.then_some(ENV_WEBHOOK));
+            .chain((webhook && v.webhook.is_some()).then_some(ENV_WEBHOOK));
         for var in inert {
             tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: {var} has no effect while {ENV_HANDLERS} is off");
         }
         return Ok(None);
     }
     tracing::info!(target: crate::telemetry::facade::TARGET_BOOT, "HTTP verbs: request-header ceiling is {}", ceiling.join(", "));
-    if webhook && !v.secrets_mount {
+    // Only an operator's explicit setting warrants these; a default is not one.
+    if webhook && v.webhook.is_some() && !v.secrets_mount {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
             "warning: {ENV_WEBHOOK} is on but no secrets mount is configured, so webhook verification is not offered"
         );
     }
     Ok(Some(HttpVerbsConfig {
-        ceiling,
+        ceiling: std::sync::Arc::new(ceiling),
         redirect_origins,
-        deny,
-        webhooks: (webhook && v.secrets_mount).then(WebhookConfig::default),
+        deny: std::sync::Arc::new(deny),
+        webhooks: (webhook && v.secrets_mount).then(|| WebhookConfig::new(max_body.unwrap_or(WEBHOOK_BODY_CEILING))),
     }))
 }
 
-/// Each switch as set, or its token's readiness when unset.
+/// Each switch as set, or on when unset.
 fn switches(v: &EnvValues<'_>) -> Result<(bool, bool), String> {
-    let sw = |key, raw: Option<&str>, default| raw.map_or(Ok(default), |r| crate::parse_switch(key, r));
-    Ok((sw(ENV_HANDLERS, v.handlers, VERB_HTTP_HANDLER_READY)?, sw(ENV_WEBHOOK, v.webhook, WEBHOOK_VERIFICATION_READY)?))
+    let sw = |key, raw: Option<&str>| raw.map_or(Ok(true), |r| crate::parse_switch(key, r));
+    Ok((sw(ENV_HANDLERS, v.handlers)?, sw(ENV_WEBHOOK, v.webhook)?))
 }
 
 impl HttpVerbsConfig {
@@ -368,6 +395,7 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
     let get = |k: &str| crate::env_set(k);
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
+    let webhook_max_body = get(ENV_WEBHOOK_MAX_BODY)?;
     let values = EnvValues {
         handlers: handlers.as_deref(),
         webhook: webhook.as_deref(),
@@ -375,12 +403,8 @@ pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<Identit
         redirect_origins: redirect_origins.as_deref(),
         identity: identity_headers,
         secrets_mount,
+        webhook_max_body: webhook_max_body.as_deref(),
     };
-    // Read once, here: a build without `debug_assertions` is a release build.
-    let release_build = !cfg!(debug_assertions);
-    let (handlers_on, webhook_on) = switches(&values)?;
-    release_gate(TOKEN_HANDLERS, VERB_HTTP_HANDLER_READY, release_build, handlers_on)?;
-    release_gate(TOKEN_WEBHOOK, WEBHOOK_VERIFICATION_READY, release_build, webhook_on)?;
     config_from_values(&values)
 }
 

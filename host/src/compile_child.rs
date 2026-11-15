@@ -752,7 +752,7 @@ pub(crate) fn compile_in_child(
 
 /// The caller-facing failure for `class`: the child's own message for a refusal, a fixed sentence that
 /// names the limit for a breach.
-fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64) -> CompileFailure {
+pub(crate) fn failure(class: Class, reason: Option<Refusal>, msg: String, mem_mb: u64, cpu_s: u32, cap: u64) -> CompileFailure {
     let detail = match (class, reason) {
         (Class::Memory, _) => {
             format!("compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = {mem_mb})")
@@ -927,13 +927,16 @@ fn read_header(stdin: &mut impl Read) -> Option<Header> {
     })
 }
 
+/// The panic text that marks an allocation failure; the wasm-runner's host looks for it too (`wasm-runner.json`).
+pub(crate) const PANIC_OOM_MARKER: &str = "out of memory";
+
 /// The compile child's entry. It never returns: it exits with the frame written, or with a code the
 /// parent classifies (D1). stdout carries the frame and nothing else; every diagnostic is stderr.
 pub(crate) fn child_main() -> ! {
     std::panic::set_hook(Box::new(|info| {
         eprintln!("compile child panicked: {info}");
         // Cranelift's allocation failures surface as panics; they are the memory ceiling, not a crash.
-        if info.to_string().contains("out of memory") {
+        if info.to_string().contains(PANIC_OOM_MARKER) {
             let mut out = std::io::stdout().lock();
             if write_refused(&mut out, Refusal::Memory, "").and_then(|()| out.flush()).is_ok() {
                 std::process::exit(0)
@@ -966,6 +969,7 @@ fn vm_data_kib() -> u64 {
 /// Set the limits the order in D1 requires and return the probe's baseline and `oom_score_adj` read-back.
 /// `oom_score_adj` is written before dumpable drops to 0: after that the kernel makes the files under `/proc/self` (`environ` among them) root-owned.
 #[allow(unused_assignments)] // the Linux-only reads below set the placeholders
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
     use rustix::process::{setrlimit, Resource, Rlimit};
     let probe = !matches!(h.mode, Mode::Compile);
@@ -1120,7 +1124,11 @@ fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
     let fingerprint = matches!(h.mode, Mode::ProbeLoose)
         .then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e)))
         .flatten();
+    // 9 = unknown: the dumpable flag is Linux-only (#1463).
+    #[cfg(target_os = "linux")]
     let dumpable = rustix::process::dumpable_behavior().map_or(9, |d| d as u8);
+    #[cfg(not(target_os = "linux"))]
+    let dumpable = 9u8;
     let core = rustix::process::getrlimit(rustix::process::Resource::Core).current.unwrap_or(u64::MAX);
     let mut p = Vec::with_capacity(PROBE_LEN);
     p.extend_from_slice(&[u8::from(reserve_ok), u8::from(main_thread_ok), u8::from(second_thread_ok), dumpable]);

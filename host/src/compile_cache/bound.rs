@@ -815,6 +815,8 @@ impl CompileCache {
                 if pins.contains(stem) {
                     s.pinned_bytes = s.pinned_bytes.saturating_add(size);
                 } else {
+                    // `st_mtime_nsec` is already i64 on macOS but not on Linux (#1463).
+                    #[allow(clippy::useless_conversion)]
                     s.candidates.push((st.st_mtime, i64::try_from(st.st_mtime_nsec).unwrap_or(0), name, size));
                 }
             } else if name.ends_with(".tmp") {
