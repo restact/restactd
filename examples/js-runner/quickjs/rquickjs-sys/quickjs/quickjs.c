@@ -8706,8 +8706,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_VALUES_PER_UNIT   4 /* JSValue copies or swaps in a fast array */
 #define JS_POLL_MOVES_PER_UNIT   16 /* insertion-sort moves in libunicode */
 #define JS_POLL_PROP_OP_UNITS     2 /* one Get/Set/Has/Delete on a non-fast object */
-#define JS_POLL_TOKEN_UNITS       4 /* one JSON token */
-#define JS_POLL_GENERIC_CHUNK    32 /* iterations of a generic element loop per poll; a power of 2 */
+#define JS_POLL_TOKEN_UNITS       8 /* one JSON token */
+#define JS_POLL_GENERIC_CHUNK    32 /* iterations of a loop per poll; a power of 2 */
+#define JS_POLL_CALL_UNITS        8 /* the fixed cost of a builtin that allocates, per call */
+#define JS_POLL_BULK_CHARS_PER_UNIT 64 /* characters appended by a copy (about 1 fuel each), a power of 2 */
+#define JS_POLL_WIDE_CHARS_PER_UNIT  8 /* characters widened one at a time, a power of 2 */
+#define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
 
 /* A charge is at most one tick, so the int counter cannot overflow and a huge
    operand cannot skip the handler. */
@@ -8738,6 +8742,12 @@ static inline void js_interrupt_debit(JSContext *ctx, int64_t units)
 {
     int n = js_interrupt_units(units);
     ctx->interrupt_counter = ctx->interrupt_counter > n ? ctx->interrupt_counter - n : 0;
+}
+
+/* The same, out of line: for the rare side of a hot loop, which then stays small. */
+static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64_t units)
+{
+    return js_poll_interrupts_n(ctx, units);
 }
 
 /* return -1 (exception) or true/false */
@@ -22460,7 +22470,8 @@ typedef struct JSToken {
 
 typedef struct JSParseState {
     JSContext *ctx;
-    int json_poll_in; /* JSON tokens until the next poll */
+    int json_poll_in; /* JSON values until the next poll */
+    const uint8_t *json_poll_ptr; /* where the previous poll stood, to charge the bytes consumed since */
     int last_line_num;  /* line number of last token */
     int last_col_num;   /* column number of last token */
     int line_num;       /* line number of current offset */
@@ -43076,7 +43087,7 @@ static int JS_CopySubArray(JSContext *ctx,
                prototype chain, we can optimize only the cases where
                all the elements are present in the array. Copy at most
                JS_INTERRUPT_POLL_INTERVAL elements at a time so that the
-               poll above also runs for long fast arrays. */
+               poll below also runs for long fast arrays. */
             l = min_int64(count - i, JS_INTERRUPT_POLL_INTERVAL);
             if (dir < 0) {
                 l = min_int64(l, from + 1);
@@ -44145,8 +44156,8 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     JSValue obj, sep = JS_UNDEFINED, el;
     StringBuffer b_s, *b = &b_s;
     JSString *p = NULL;
-    int64_t i, n, last_len = 0;
-    int c;
+    int64_t i, n, charged = 0;
+    int c, last_len = 0, poll_len = JS_POLL_GENERIC_CHUNK * 2 * JS_POLL_PROP_OP_UNITS * JS_POLL_CHARS_PER_UNIT;
 
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &n, obj))
@@ -44166,13 +44177,6 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     string_buffer_init(ctx, b, 0);
 
     for(i = 0; i < n; i++) {
-        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0)) {
-            int64_t units = JS_POLL_GENERIC_CHUNK * 2 * JS_POLL_PROP_OP_UNITS +
-                            (b->len - last_len) / JS_POLL_CHARS_PER_UNIT;
-            last_len = b->len;
-            if (js_poll_interrupts_n(ctx, units))
-                goto fail;
-        }
         if (i > 0) {
             if (c >= 0) {
                 string_buffer_putc8(b, c);
@@ -44190,7 +44194,22 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
             if (string_buffer_concat_value_free(b, el))
                 goto fail;
         }
+        /* poll after a chunk of elements or the same worth of characters, charging what was done: an element
+           is 2 property operations, characters are copied or widened */
+        poll_len -= 2 * JS_POLL_PROP_OP_UNITS * JS_POLL_CHARS_PER_UNIT; /* an element's worth of characters */
+        if (unlikely(b->len >= poll_len)) {
+            if (js_poll_interrupts_n_cold(ctx, (i + 1 - charged) * 2 * JS_POLL_PROP_OP_UNITS +
+                                     ((b->len - last_len) >> (b->is_wide_char ? 3 : 6))))
+                goto fail;
+            charged = i + 1;
+            last_len = b->len;
+            poll_len = b->len + JS_POLL_GENERIC_CHUNK * 2 * JS_POLL_PROP_OP_UNITS * JS_POLL_CHARS_PER_UNIT;
+        }
     }
+    /* the tail since the last poll and the call itself, before the result is built */
+    if (js_poll_interrupts_n_cold(ctx, JS_POLL_CALL_UNITS + (n - charged) * 2 * JS_POLL_PROP_OP_UNITS +
+                             ((b->len - last_len) >> (b->is_wide_char ? 3 : 6))))
+        goto fail;
     JS_FreeValue(ctx, sep);
     JS_FreeValue(ctx, obj);
     return string_buffer_end(b);
@@ -44511,20 +44530,13 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
     if (js_get_fast_array(ctx, obj, &arrp, &count32) &&
         js_is_fast_array(ctx, arr)) {
         /* XXX: should share code with fast array constructor */
-        while (k < final && k < count32) {
-            int64_t from = k, end = min_int64(min_int64(final, count32), k + JS_INTERRUPT_POLL_INTERVAL);
-            for (; k < end; k++, n++) {
-                if (JS_CreateDataPropertyUint32Const(ctx, arr, n, arrp[k], JS_PROP_THROW) < 0)
-                    goto exception;
-            }
-            if (js_poll_interrupts_n(ctx, (end - from) / JS_POLL_VALUES_PER_UNIT))
+        for (; k < final && k < count32; k++, n++) {
+            if (JS_CreateDataPropertyUint32Const(ctx, arr, n, arrp[k], JS_PROP_THROW) < 0)
                 goto exception;
         }
     }
     /* Copy the remaining elements if any (handle case of inherited properties) */
     for (; k < final; k++, n++) {
-        if (js_poll_interrupts_n(ctx, 2 * JS_POLL_PROP_OP_UNITS))
-            goto exception;
         kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
         if (kPresent < 0)
             goto exception;
@@ -44545,8 +44557,6 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                 goto exception;
 
             for (k = len; k-- > new_len; ) {
-                if (js_poll_interrupts_n(ctx, JS_POLL_PROP_OP_UNITS))
-                    goto exception;
                 if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
                     goto exception;
             }
@@ -44801,8 +44811,15 @@ struct array_sort_context {
     int exception;
     int has_method;
     JSValueConst method;
-    int poll_units; /* units a string's first comparison charges: one per comparison it will take part in */
+    int poll_in; /* comparisons until the next poll; negative once an exception is set */
 };
+
+/* The slow side of the countdown in js_array_cmp_generic: a chunk of comparisons has run. */
+static no_inline int js_array_cmp_poll(struct array_sort_context *psc)
+{
+    psc->poll_in = JS_POLL_GENERIC_CHUNK - 1;
+    return js_poll_interrupts_n(psc->ctx, JS_POLL_GENERIC_CHUNK);
+}
 
 static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
     struct array_sort_context *psc = opaque;
@@ -44813,8 +44830,14 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
     ValueSlot *bp = (ValueSlot *)(void *)b;
     int cmp;
 
-    if (psc->exception)
-        return 0;
+    /* one countdown covers the exception flag (which keeps it negative) and the
+       poll: a separate test per comparison costs more than the budget */
+    if (unlikely(--psc->poll_in < 0)) {
+        if (psc->exception)
+            return 0;
+        if (js_array_cmp_poll(psc))
+            goto exception;
+    }
 
     if (psc->has_method) {
         argv[0] = ap->val;
@@ -44840,16 +44863,12 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
             if (JS_IsException(str))
                 goto exception;
             ap->str = JS_VALUE_GET_STRING(str);
-            if (js_poll_interrupts_n(ctx, psc->poll_units))
-                goto exception;
         }
         if (!bp->str) {
             JSValue str = JS_ToString(ctx, bp->val);
             if (JS_IsException(str))
                 goto exception;
             bp->str = JS_VALUE_GET_STRING(str);
-            if (js_poll_interrupts_n(ctx, psc->poll_units))
-                goto exception;
         }
         cmp = js_string_compare(ap->str, bp->str);
     }
@@ -44860,13 +44879,14 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
 
 exception:
     psc->exception = 1;
+    psc->poll_in = -1;
     return 0;
 }
 
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
-    struct array_sort_context asc = { ctx, 0, 0, argv[0] };
+    struct array_sort_context asc = { ctx, 0, 0, argv[0], JS_POLL_GENERIC_CHUNK - 1 };
     JSValue obj = JS_UNDEFINED;
     ValueSlot *array = NULL;
     size_t array_size = 0, pos = 0, n = 0;
@@ -44884,7 +44904,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
 
     /* XXX: should special case fast arrays */
     for (i = 0; i < len; i++) {
-        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) &&
+        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0) &&
             js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
             goto exception;
         if (pos >= array_size) {
@@ -44910,18 +44930,17 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         array[pos].pos = i;
         pos++;
     }
-    {
-        size_t m;
-        asc.poll_units = 1;
-        for (m = pos; m > 1; m >>= 1)
-            asc.poll_units++;
-    }
+    js_interrupt_debit(ctx, JS_POLL_CALL_UNITS + (i & (JS_POLL_GENERIC_CHUNK - 1)) * JS_POLL_PROP_OP_UNITS);
     rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
     if (asc.exception)
         goto exception;
+    js_interrupt_debit(ctx, JS_POLL_GENERIC_CHUNK - 1 - asc.poll_in);
 
     /* XXX: should special case fast arrays */
     while (n < pos) {
+        if (unlikely((n & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && n != 0) &&
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
+            goto exception; /* the exit frees what is not written back yet */
         if (array[n].str)
             JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, array[n].str));
         if (array[n].pos == n) {
@@ -44940,8 +44959,6 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
             goto fail;
     }
     for (; i < len; i++) {
-        if (js_poll_interrupts_n(ctx, JS_POLL_PROP_OP_UNITS))
-            goto fail;
         if (JS_DeletePropertyInt64(ctx, obj, i, JS_PROP_THROW) < 0)
             goto fail;
     }
@@ -51146,6 +51163,17 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
 }
 
 /* 'pr' can be NULL */
+/* The slow side of json_parse_value's countdown: a chunk of values and the bytes
+   consumed since the previous poll have been parsed. */
+static no_inline int json_poll(JSParseState *s)
+{
+    int64_t bytes = s->buf_ptr - s->json_poll_ptr;
+    s->json_poll_in = JS_POLL_GENERIC_CHUNK - 1;
+    s->json_poll_ptr = s->buf_ptr;
+    return js_poll_interrupts_n(s->ctx, JS_POLL_GENERIC_CHUNK * 2 * JS_POLL_TOKEN_UNITS +
+                                bytes / JS_POLL_JSON_BYTES_PER_UNIT);
+}
+
 static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
 {
     JSContext *ctx = s->ctx;
@@ -51155,12 +51183,10 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
     if (js_check_stack_overflow(ctx->rt, 0)) {
         return JS_ThrowStackOverflow(ctx);
     }
-    /* The source can be arbitrarily long. A value costs its tokens, about two. */
-    if (unlikely(--s->json_poll_in < 0)) {
-        s->json_poll_in = JS_POLL_GENERIC_CHUNK - 1;
-        if (js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * 2 * JS_POLL_TOKEN_UNITS))
-            return JS_EXCEPTION;
-    }
+    /* The source can be arbitrarily long. A value is about two tokens: the
+       separator and the value, or the key, the colon and the value. */
+    if (unlikely(--s->json_poll_in < 0) && json_poll(s))
+        return JS_EXCEPTION;
 
     if (pr) {
         pr->value = JS_UNDEFINED;
@@ -51347,6 +51373,8 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
     JSValue val = JS_UNDEFINED;
 
     js_parse_init(ctx, s, buf, buf_len, filename, 1);
+    s->json_poll_in = JS_POLL_GENERIC_CHUNK - 1;
+    s->json_poll_ptr = s->buf_ptr;
     if (json_next_token(s))
         goto fail;
     val = json_parse_value(s, pr);
@@ -51358,6 +51386,9 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
             goto fail;
         }
     }
+    /* the values and bytes since the last poll */
+    js_interrupt_debit(ctx, (JS_POLL_GENERIC_CHUNK - 1 - s->json_poll_in) * 2 * JS_POLL_TOKEN_UNITS +
+                       (s->buf_ptr - s->json_poll_ptr) / JS_POLL_JSON_BYTES_PER_UNIT);
     return val;
  fail:
     JS_FreeValue(ctx, val);
@@ -51483,18 +51514,18 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
     JSValue obj;
     const char *str;
     size_t len;
-    int64_t units = 0;
 
-    /* The UTF-8 conversion below is linear in the text and polls nothing: charge
-       it before and after, so the conversion sits between two clock reads. */
-    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING)
-        units = JS_VALUE_GET_STRING(argv[0])->len / JS_POLL_CHARS_PER_UNIT;
-    if (js_poll_interrupts_n(ctx, units))
+    /* The UTF-8 conversion below is linear in the text and polls nothing: a long
+       text is charged before it (when its length is known without converting) and
+       after it, so the conversion lies between two clock reads. */
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING &&
+        JS_VALUE_GET_STRING(argv[0])->len >= 64 * JS_POLL_CHARS_PER_UNIT &&
+        js_poll_interrupts_n(ctx, JS_VALUE_GET_STRING(argv[0])->len / JS_POLL_CHARS_PER_UNIT))
         return JS_EXCEPTION;
     str = JS_ToCStringLen(ctx, &len, argv[0]);
     if (!str)
         return JS_EXCEPTION;
-    if (js_poll_interrupts_n(ctx, units))
+    if (len >= 64 * JS_POLL_CHARS_PER_UNIT && js_poll_interrupts_n(ctx, len / JS_POLL_CHARS_PER_UNIT))
         goto fail;
     if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
         JSONParseRecord pr_s, *pr = &pr_s, *pr1;
@@ -60225,7 +60256,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         }
     }
     for(i = 0; i < src_len; i++) {
-        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0) &&
+        if (unlikely((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0) &&
             js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_PROP_OP_UNITS))
             goto fail;
         val = JS_GetPropertyUint32(ctx, src_obj, i);
@@ -60240,6 +60271,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
             goto fail;
         }
     }
+    js_interrupt_debit(ctx, JS_POLL_CALL_UNITS + (src_len & (JS_POLL_GENERIC_CHUNK - 1)) * JS_POLL_PROP_OP_UNITS);
 done:
     JS_FreeValue(ctx, src_obj);
     return JS_UNDEFINED;

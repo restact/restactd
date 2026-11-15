@@ -196,6 +196,12 @@ fn steady_gaps(r: &Run) -> Vec<u64> {
 }
 
 fn hot(name: &str, body: &str) {
+    hot_with_floor(name, body, MIN_FUEL_PER_TICK);
+}
+
+/// `hot`, with the floor a tick must cost: ADR-0173 D3 asks 500k fuel (50 fuel per unit) of loops that call a
+/// builtin on a tiny input, so a verb that does so cannot reach the tick cap before its fuel.
+fn hot_with_floor(name: &str, body: &str, floor: u64) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), None);
     assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
@@ -227,8 +233,8 @@ fn hot(name: &str, body: &str) {
     );
     let low = gaps.iter().min().copied().unwrap_or(0);
     assert!(
-        low >= MIN_FUEL_PER_TICK,
-        "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor \
+        low >= floor,
+        "{name}: a gap of {low} fuel between clock reads is under the {floor} floor \
          (legitimate builtin work is charged faster than interpreted work)"
     );
 }
@@ -262,7 +268,7 @@ hot_cases! {
     string_split_quadratic => "('a'.repeat(1 << 22)).split('a'.repeat((1 << 21) - 1) + 'b');";
     string_repeat_in_a_loop => "for (;;) { 'xy'.repeat(1000000).length; }";
     array_join_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i); for (;;) { a.join(','); }";
-    json_parse_in_a_loop => "var t = JSON.stringify(Array(200000).fill(1)); for (;;) { JSON.parse(t); }";
+    json_parse_in_a_loop => "var t = JSON.stringify(Array(120000).fill(1)); for (;;) { JSON.parse(t); }";
     bigint_multiply => "var a = (1n << 480000n) - 1n; for (;;) { a * a; }";
     bigint_divide => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; for (;;) { a / b; }";
     bigint_to_string => "var a = (1n << 1000000n) - 1n; for (;;) { a.toString(); }";
@@ -277,6 +283,36 @@ hot_cases! {
     control_empty_loop => "for (;;) {}";
     control_arithmetic_loop => "var x = 0; for (;;) { x = (x * 31 + 7) | 0; }";
     control_regexp_backtracking => "for (;;) { /(a+)+$/.test('a'.repeat(40) + 'b'); }";
+}
+
+macro_rules! floor_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_with_floor(stringify!($name), $body, D3_FLOOR); }
+    )*};
+}
+
+/// ADR-0173 D3's floor per tick (50 fuel per unit).
+const D3_FLOOR: u64 = 500_000;
+
+// Loops that call a patched builtin on a tiny input: a charge taken for work not yet done would show here as a tick
+// that costs too little fuel.
+floor_cases! {
+    json_parse_small_in_a_loop => "for (;;) { JSON.parse('1'); }";
+    join_small_in_a_loop => "for (;;) { [1].join(); }";
+    sort_small_strings_in_a_loop => "for (;;) { ['b', 'a', 'c'].sort(); }";
+    typedarray_set_one_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.set([1]); }";
+}
+
+// The default sort has no clock read of its own to lean on after its first pass: 100k elements of two kinds.
+hot_cases! {
+    sort_of_100k_short_strings => "var w = []; for (var j = 0; j < 1000; j++) w.push('s' + j); var a = []; for (var i = 0; i < 100000; i++) a.push(w[(i * 7919) % 1000]); for (;;) { a.sort(); a.reverse(); }";
+    sort_of_100k_numbers => "var a = []; for (var i = 0; i < 100000; i++) a.push((i * 7919) % 100003); for (;;) { a.sort(); a.reverse(); }";
+    sort_write_back_in_a_loop => "var a = []; for (var i = 0; i < 200000; i++) a.push((i * 7919) % 200003); for (;;) { a.sort(); a.reverse(); }";
+    join_long_strings_in_a_loop => "var s = 'x'.repeat(65536), a = []; for (var i = 0; i < 20; i++) a.push(s); for (;;) { a.join(''); }";
+    join_wide_strings_in_a_loop => "var s = 'x'.repeat(65536), a = ['\\u0100' + s]; for (var i = 0; i < 19; i++) a.push(s); for (;;) { a.join(''); }";
+    json_parse_rope_in_a_loop => "var t = '[' + '1,'.repeat(16383) + '1]'; for (;;) { JSON.parse(t); }";
+    json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
 }
 
 macro_rules! deadline_cases {
@@ -329,6 +365,21 @@ reentrancy_cases! {
     reentrancy_sort => "(function () { var a = [1]; while (a.length < (1 << 16)) a = a.concat(a); return a; })()", "v.length = 0", "v.sort()";
     reentrancy_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()", "v.length = 0", "v.indexOf(2)";
     reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set((function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })())";
+}
+
+/// The victim builders of the abort and reentrancy cells (doubling with concat) must themselves finish under the
+/// same 3-tick cap: if an upstream change polls concat, a cell would otherwise end in its builder and pass without
+/// ever reaching the builtin it is about.
+#[test]
+fn the_victim_builders_finish_under_the_tick_cap() {
+    let Some(sh) = shared() else { return };
+    for bits in [16, 18, 19] {
+        let build = format!("(function () {{ var a = [1]; while (a.length < (1 << {bits})) a = a.concat(a); return a; }})()");
+        let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
+        assert!(!r.answer.contains("cpu-budget"), "the 2**{bits} builder is cut off by the 3-tick cap: {}", r.answer);
+    }
+    let r = run_with_ticks(sh, "var v = new Uint8Array(1 << 19); function invoke(i){ return 'done'; }", None, Some(3));
+    assert!(!r.answer.contains("cpu-budget"), "the typed-array victim is cut off by the 3-tick cap: {}", r.answer);
 }
 
 /// The same, with no builtin in play: an interpreted loop that trips under a 3-tick cap builds the

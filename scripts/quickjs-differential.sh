@@ -8,10 +8,10 @@
 # It also runs the cost corpus (host/tests/js_runner_cost.rs): the fuel of each patched builtin on ordinary inputs,
 # pristine against patched (ADR-0173, design section 4). An interpreter-only control must cost exactly the same fuel
 # (fuel counts wasm instructions, so a figure is exact); a patched builtin may cost at most 2% more (ADR-0173
-# Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, which
-# patches 0007 and 0008 will fill). The size-16 cases are printed but not judged: the two builds have different data
-# layouts, which moves allocator and copy paths by about a thousand fuel per call (the same amount for unrelated
-# builtins, with the clock-read count equal), a few percent of a 16-element call and nothing at 2047 and up.
+# Consequences), 3% for string comparison and short-needle search: the default sort comparison (it is js_string_compare)
+# and indexOf/lastIndexOf/includes on 16 elements (COST_EXCEPTIONS, a regexp over case names).
+# Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), which cancels the
+# two builds' different data layouts.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
@@ -64,14 +64,13 @@ for r in pristine patched; do
     || { tail -n 30 "$W/cost-$r.log" >&2; echo "quickjs-differential: the cost run failed on the $r runner" >&2; exit 1; }
   [ -s "$W/cost-$r.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $r runner)" >&2; exit 1; }
 done
-awk -F'\t' -v exc="${COST_EXCEPTIONS:-^$}" '
+awk -F'\t' -v exc="${COST_EXCEPTIONS:-^sort_default/|^fast_(indexof|lastindexof|includes)/16$}" '
   NR == FNR { base[$1] = $2; next }
   { pr = base[$1]; pa = $2
     if (pr == "") { printf "%-32s no pristine figure\n", $1; bad = 1; next }
     ratio = pr > 0 ? (pa - pr) * 100 / pr : (pa > 0 ? 100 : 0)
     printf "%-32s pristine %12d  patched %12d  %+7.2f%%\n", $1, pr, pa, ratio
     if ($1 ~ /^control_/) { if (pa != pr) { print "  FAIL: an interpreter-only control changed"; bad = 1 } }
-    else if ($1 ~ /\/16$/) { if (ratio > 2) print "  (not judged at size 16: layout noise)" }
     else if (ratio > ($1 ~ exc ? 3 : 2)) { print "  FAIL: over the cost budget"; bad = 1 } }
   END { exit bad }' "$W/cost-pristine.tsv" "$W/cost-patched.tsv" \
   || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }

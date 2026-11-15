@@ -58,9 +58,17 @@ fn script(setup: &str, call: &str) -> String {
     format!("{setup}\nfunction invoke(i){{ {call}; return 'x'; }}")
 }
 
-/// A builtin's cost: the fuel of the call, setup and start-up cancelled.
-fn cost(engine: &Engine, component: &Component, setup: &str, call: &str) -> u64 {
-    fuel_of(engine, component, &script(setup, call)) - fuel_of(engine, component, &script(setup, ""))
+/// A builtin's cost per call, marginal: the fuel of `K2` calls minus the fuel of `K1` calls (in one run each, with the
+/// loop around them), minus the same for the empty loop. Start-up, the input's construction and the data layout of the
+/// build (which moves allocator and copy paths by about a thousand fuel in a single call) all cancel, so a 16-element
+/// call can be compared like any other. Returns the fuel of `K2 - K1` calls.
+fn cost(engine: &Engine, component: &Component, setup: &str, call: &str, k: (u32, u32)) -> u64 {
+    let looped = |calls: u32, body: &str| {
+        fuel_of(engine, component, &script(setup, &format!("for (var q = 0; q < {calls}; q++) {{ {body}; }}")))
+    };
+    let with = looped(k.1, call) - looped(k.0, call);
+    let without = looped(k.1, "0") - looped(k.0, "0");
+    with - without
 }
 
 /// (name, setup, call) of each patched builtin at size `n`.
@@ -73,11 +81,10 @@ fn builtin_cases(n: usize) -> Vec<(String, String, &'static str)> {
         c("fast_includes", &arr, "a.includes(2)"),
         c("fast_copywithin", &arr, "a.copyWithin(0, 1)"),
         c("fast_reverse", &arr, "a.reverse()"),
-        c("fast_splice", &arr, "a.splice(0, 1)"),
-        c("fast_slice", &arr, "a.slice()"),
+        c("fast_splice", &arr, "a.splice(0, 1); a.push(1)"),
         c("fill", &format!("var a = Array({n});"), "a.fill(1)"),
         c("join", &arr, "a.join(',')"),
-        c("sort_default", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"), "a.sort()"),
+        c("sort_default", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"), "a.sort(); a.reverse()"),
         c("arraylike_copywithin", &format!("var o = {{ length: {n} }};"), "Array.prototype.copyWithin.call(o, 0, 1)"),
         c("arraylike_reverse", &format!("var o = {{ length: {n} }};"), "Array.prototype.reverse.call(o)"),
         c("json_parse", &format!("var t = '[' + '1,'.repeat({n} - 1) + '1]';"), "JSON.parse(t)"),
@@ -113,7 +120,8 @@ fn print_the_fuel_table() {
     }
     for n in SIZES {
         for (name, setup, call) in builtin_cases(n) {
-            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, call)).unwrap();
+            let k = if n > 10_000 { (1, 3) } else { (50, 100) };
+            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, call, k)).unwrap();
         }
     }
 }

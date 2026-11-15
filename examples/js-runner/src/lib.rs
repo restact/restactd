@@ -2277,6 +2277,12 @@ mod builtin_abort_tests {
         line.to_string()
     }
 
+    /// A script that must run to completion under the cap (a control for the victim builders).
+    pub(super) fn expect_ok(name: &str, script: &str) {
+        let got = outcome(name, script);
+        assert!(got.starts_with("ok\t"), "{name}: must finish under the {CAP}-tick cap, got {got:?}");
+    }
+
     pub(super) fn expect_abort(name: &str, script: &str) {
         let got = outcome(name, script);
         // The line is `err<TAB>code<TAB>message`: the code is what must be cpu-budget.
@@ -2327,9 +2333,26 @@ mod builtin_abort_tests {
         fast_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().indexOf(2)";
         fast_lastindexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().lastIndexOf(2)";
         fast_includes => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().includes(2)";
+        // The comparison's own bound: 8192 elements gather in 16k units, their ~100k comparisons trip the cap.
+        sort_short_strings => "(function () { var a = ['ab']; while (a.length < (1 << 13)) a = a.concat(a); return a; })().sort()";
+        sort_numbers => "(function () { var a = [7]; while (a.length < (1 << 13)) a = a.concat(a); return a; })().sort()";
+        join_long_strings => "(function () { var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return a; })().join('')";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
         string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
         sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
+    }
+
+    /// The victim builders must themselves finish under the cap: if an upstream change polls `concat`, a cell
+    /// would otherwise end in its builder and pass without reaching the builtin it is about.
+    #[test]
+    fn the_victim_builders_finish_under_the_cap() {
+        for bits in [13, 16, 18, 19] {
+            expect_ok(
+                "victim builder",
+                &format!("function invoke(i){{ var a = [1]; while (a.length < (1 << {bits})) a = a.concat(a); return 'done'; }}"),
+            );
+        }
+        expect_ok("string builder", "function invoke(i){ var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return 'done'; }");
     }
 
     /// Building the interrupt error must not run script: an `Error.prepareStackTrace` or an
