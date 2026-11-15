@@ -2366,6 +2366,49 @@ mod builtin_abort_tests {
     }
 }
 
+/// An interrupt error raised in interpreted code (no builtin involved) must run no script either:
+/// `Error.prepareStackTrace` and an `Error.stackTraceLimit` whose `valueOf` have side effects, and
+/// each would show up as a counter bump in the context that outlives the aborted call.
+#[cfg(test)]
+mod interpreted_unwind_tests {
+    use super::*;
+
+    const PREPARE: &str = "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
+    const LIMIT: &str = "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
+    const BARE: &str = "function invoke(i){ for (;;) {} }";
+    const CAUGHT: &str = "function invoke(i){ try { for (;;) {} } catch (e) { return 'caught'; } }";
+
+    /// How many hook callbacks ran during a call the 3-tick cap cut off.
+    fn callbacks_run(script: &str) -> i32 {
+        let (rt, tripped) = new_runtime(3, SCRIPT_HEAP_BYTES).unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            install_globals(&ctx).unwrap();
+            ctx.eval::<(), _>(script).catch(&ctx).unwrap();
+            let f: Function = ctx.globals().get("invoke").unwrap();
+            let r = f.call::<_, Value>((String::new(),)).catch(&ctx);
+            assert!(r.is_err() && tripped.get(), "the loop must be cut off by the 3-tick cap");
+            ctx.eval::<i32, _>("globalThis.cb | 0").catch(&ctx).unwrap()
+        })
+    }
+
+    macro_rules! cases {
+        ($($name:ident => $hook:expr, $body:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                assert_eq!(callbacks_run(&format!("{} {}", $hook, $body)), 0, "the interrupt error ran script");
+            }
+        )*};
+    }
+
+    cases! {
+        prepare_stack_trace_bare => PREPARE, BARE;
+        prepare_stack_trace_caught => PREPARE, CAUGHT;
+        stack_trace_limit_bare => LIMIT, BARE;
+        stack_trace_limit_caught => LIMIT, CAUGHT;
+    }
+}
+
 /// Results that must not change when a builtin gains interrupt polling (ADR-0173): sizes that sit on
 /// either side of a chunk boundary, the fast array path against the same contents as an array-like
 /// (the spec makes them equal), BigInt identities, and string search against a naive search.

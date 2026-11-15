@@ -325,6 +325,25 @@ reentrancy_cases! {
     reentrancy_typedarray_set => "new Uint8Array(1 << 19)", "v.buffer.transfer()", "v.set(Array(1 << 19).fill(1))";
 }
 
+/// The same, with no builtin in play: an interpreted loop that trips under a 3-tick cap builds the
+/// interrupt error in its own frame, and that must run no hook either.
+#[test]
+fn reentrancy_interpreted_loop() {
+    let Some(sh) = shared() else { return };
+    for (hook_name, hook) in HOOKS {
+        for (form, body) in [("bare", "for (;;) {}"), ("caught", "try { for (;;) {} } catch (e) { return 'caught'; }")] {
+            let script = format!("function shrink(){{}} {hook} function invoke(i){{ {body} }}");
+            let r = run_with_ticks(sh, &script, None, Some(3));
+            assert!(
+                r.answer.contains("cpu-budget"),
+                "{hook_name} {form}: a 3-tick cap must end the loop with cpu-budget, got: {}",
+                r.answer
+            );
+            assert_eq!(r.callbacks, 0, "{hook_name} {form}: the interrupt error ran script");
+        }
+    }
+}
+
 /// The intercept is live: the same hooks do run when an ordinary error is built, so a zero count in
 /// the cells above means the interrupt error ran no script, not that the hooks never fire.
 #[test]
