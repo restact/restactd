@@ -2,7 +2,8 @@
 # QuickJS advisory watch (restact#207). RustSec covers Rust crates, not the QuickJS C source that
 # rquickjs-sys vendors, so this compares the vendored quickjs-ng version with the upstream security
 # advisories: exit 1 naming every advisory whose patched version is newer than the vendored one.
-# A newer upstream release is a non-fatal note. Missing, empty or malformed input fails closed.
+# A newer upstream release is a non-fatal note; at the bump, drop every patches/ backport whose upstream PR that
+# release merged (examples/js-runner/quickjs/README.md). Missing, empty or malformed input fails closed.
 #
 # Inputs (each overridable so the selftest needs neither the registry nor the network):
 #   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the vendored rquickjs-sys)
@@ -141,7 +142,7 @@ for a in data:
 
 lv = ver(latest)
 if lv and lv > v:
-    print(f"quickjs-watch: note: upstream release {fmt(lv)} is newer than the vendored {vendored}")
+    print(f"quickjs-watch: note: upstream release {fmt(lv)} is newer than the vendored {vendored}; at the bump, drop each quickjs/patches backport whose upstream PR it merged")
 if unknown:
     for u in unknown:
         print(f"quickjs-watch: {u}", file=sys.stderr)

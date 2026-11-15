@@ -8716,7 +8716,7 @@ static inline int js_interrupt_units(int64_t units)
 }
 
 /* Charge `units` and call the handler once if the tick is used up. */
-static inline __exception int js_poll_interrupts_n(JSContext *ctx, int64_t units)
+static inline __maybe_unused __exception int js_poll_interrupts_n(JSContext *ctx, int64_t units)
 {
     ctx->interrupt_counter -= js_interrupt_units(units);
     if (unlikely(ctx->interrupt_counter <= 0)) {
@@ -8729,7 +8729,7 @@ static inline __exception int js_poll_interrupts_n(JSContext *ctx, int64_t units
 /* Charge without polling, for a leaf that cannot return an exception. The
    caller's enclosing loop polls; the counter stops at 0, so the next poll
    fires the handler. */
-static inline void js_interrupt_debit(JSContext *ctx, int64_t units)
+static inline __maybe_unused void js_interrupt_debit(JSContext *ctx, int64_t units)
 {
     int n = js_interrupt_units(units);
     ctx->interrupt_counter = ctx->interrupt_counter > n ? ctx->interrupt_counter - n : 0;

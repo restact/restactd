@@ -23,7 +23,7 @@ License: MIT
  1 file changed, 45 insertions(+), 20 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 7823253..4af8149 100644
+index 92c10a3..353bfd0 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8192,7 +8192,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,

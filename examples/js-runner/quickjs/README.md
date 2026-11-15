@@ -43,6 +43,9 @@ also deletes `ALLOW_EMPTY_SERIES` from `SOURCE`; `--check` fails while both exis
    and regenerate with `git format-patch`.
 3. `scripts/quickjs-vendor.sh --write`, then `--check`. Refresh `Cargo.lock` so `rquickjs-sys` is the path crate at the
    new version.
+   Regenerate the T5a goldens from the pristine build (`UPDATE=1 make quickjs-differential`, which records them
+   from the unpatched runner) and review the diff: a changed golden is an upstream behaviour change, never a patch
+   effect.
 4. Re-audit the loops added or changed in `quickjs.c`, `libunicode.c` and `libregexp.c` between the two upstream
    commits, and run the runner's tests.
 5. When the series is empty, delete the vendored tree, `SOURCE`, the `[patch]` and the workspace `exclude`.

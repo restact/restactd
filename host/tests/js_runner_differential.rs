@@ -67,8 +67,10 @@ fn run_case(engine: &Engine, component: &Component, script: &str) -> String {
 
 #[test]
 fn builtin_results_match_the_recorded_goldens() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    // `make quickjs-differential` points this at the pristine and the patched build in turn.
+    let p = std::env::var_os("QUICKJS_DIFFERENTIAL_WASM").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    });
     let wasm = match std::fs::read(&p) {
         Ok(b) => b,
         Err(_) if std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1") => {
