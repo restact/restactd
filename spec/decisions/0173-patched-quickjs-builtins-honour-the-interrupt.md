@@ -215,7 +215,8 @@ Approved 2026-11-14 by Nathan Byrd, before task B:
   runner until they are redeployed, which needs no action, since restactd does not need the fix.
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only
   code costs the same fuel, except a `for-of` over a builtin iterator (one decrement per step, budget 1%); a
-  patched builtin costs at most 2% more (3% for string comparison and short-needle search).
+  patched builtin costs at most 2% more (3% for string comparison and short-needle search; 2.5% on a 16-element
+  input, where fixed per-call work dominates, approved by Nathan Byrd 2026-11-15).
 - About 6 MB of vendored source in git, and more at each bump. Every `rquickjs` bump becomes a rebase of the series
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
