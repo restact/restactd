@@ -301,24 +301,29 @@ floor_cases! {
     json_parse_small_in_a_loop => "for (;;) { JSON.parse('1'); }";
     join_small_in_a_loop => "for (;;) { [1].join(); }";
     sort_small_strings_in_a_loop => "for (;;) { ['b', 'a', 'c'].sort(); }";
-    sort_of_100k_short_strings => "var w = []; for (var j = 0; j < 1000; j++) w.push('s' + j); var a = []; for (var i = 0; i < 100000; i++) a.push(w[(i * 7919) % 1000]); for (;;) { a.sort(); a.reverse(); }";
-    sort_of_100k_numbers => "var a = []; for (var i = 0; i < 100000; i++) a.push((i * 7919) % 100003); for (;;) { a.sort(); a.reverse(); }";
+    sort_of_100k_short_strings => "var w = []; for (var j = 0; j < 1000; j++) w.push('s' + j); var a = [], x = 0; for (var i = 0; i < 100000; i++) { x = (x * 31 + i) | 0; a.push(w[(i * 7919) % 1000]); } for (;;) { a.sort(); a.reverse(); }";
     // A double becomes its string on the first comparison it takes part in, about 4k fuel each.
-    sort_of_100k_doubles => "var a = []; for (var i = 0; i < 100000; i++) a.push(((i * 7919) % 100003) / 7 + 0.5); for (;;) { a.sort(); a.reverse(); }";
+    sort_of_100k_doubles => "var a = [], x = 0; for (var i = 0; i < 100000; i++) { x = (x * 31 + i) | 0; a.push(((i * 7919) % 100003) / 7 + 0.5); } for (;;) { a.sort(); a.reverse(); }";
     typedarray_set_one_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.set([1]); }";
 }
 
 // The default sort has no clock read of its own to lean on after its first pass: 100k elements of two kinds.
 hot_cases! {
+    // A comparator function: a bytecode one is polled by the call, a native one by nothing of its own.
+    sort_with_function_comparator_in_a_loop => "var a = [], x = 0; for (var i = 0; i < 100000; i++) { x = (x * 31 + i) | 0; a.push((i * 7919) % 100003); } function c(p, q) { return p - q; } for (;;) { a.sort(c); a.reverse(); }";
+    sort_with_native_comparator_in_a_loop => "var a = [], x = 0; for (var i = 0; i < 100000; i++) { x = (x * 31 + i) | 0; a.push((i * 7919) % 100003); } for (;;) { a.sort(Math.min); a.reverse(); }";
+    // Its cheapest comparisons (a reversed run, 47 fuel each) tick at 497k fuel, a hair under the 500k D3 asks of tiny calls.
+    sort_of_100k_numbers => "var a = [], x = 0; for (var i = 0; i < 100000; i++) { x = (x * 31 + i) | 0; a.push((i * 7919) % 100003); } for (;;) { a.sort(); a.reverse(); }";
     sort_write_back_in_a_loop => "var a = []; for (var i = 0; i < 200000; i++) a.push((i * 7919) % 200003); for (;;) { a.sort(); a.reverse(); }";
     fast_slice_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i); for (;;) { a.slice(); }";
     sort_undefined_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(undefined); for (;;) { a.sort(); }";
     sort_trailing_delete_in_a_loop => "for (;;) { Array.prototype.sort.call({ length: 1000000, 0: 'a' }); }";
     join_long_strings_in_a_loop => "var s = 'x'.repeat(65536), a = []; for (var i = 0; i < 20; i++) a.push(s); for (;;) { a.join(''); }";
     join_wide_strings_in_a_loop => "var s = 'x'.repeat(65536), a = ['\\u0100' + s]; for (var i = 0; i < 19; i++) a.push(s); for (;;) { a.join(''); }";
-    // 384 KiB built by concatenation only (a rope), so its conversion is visible between two clock reads.
-    json_parse_rope_in_a_loop => "var t = '1,'; for (var i = 0; i < 17; i++) t = t + t; t = '[' + t + '1,'.repeat(65536) + '1]'; for (;;) { JSON.parse(t); }";
-    json_parse_long_strings_in_a_loop => "var x = 'x'.repeat(16384), p = []; for (var i = 0; i < 64; i++) p.push('\"' + x + '\"'); var t = '[' + p.join(',') + ']'; for (;;) { JSON.parse(t); }";
+    // About 294 KiB built by concatenation only (a rope): its conversion is one gap of about 8M fuel once the rope's length
+    // is charged before it, and over 10M with the previous tick merged into it.
+    json_parse_rope_in_a_loop => "var t = '1,'; for (var i = 0; i < 17; i++) t = t + t; t = '[' + t + '1,'.repeat(19456) + '1]'; for (;;) { JSON.parse(t); }";
+    json_parse_long_strings_in_a_loop => "var x = 'x'.repeat(16384), p = []; for (var i = 0; i < 16; i++) p.push('\"' + x + '\"'); var t = '[' + p.join(',') + ']'; for (;;) { JSON.parse(t); }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
 }
 

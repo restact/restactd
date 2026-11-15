@@ -62,29 +62,37 @@ fn script(setup: &str, call: &str) -> String {
 /// loop around them), minus the same for the empty loop. Start-up, the input's construction and the data layout of the
 /// build (which moves allocator and copy paths by about a thousand fuel in a single call) all cancel, so a 16-element
 /// call can be compared like any other. Returns the fuel of `K2 - K1` calls.
-fn cost(engine: &Engine, component: &Component, setup: &str, call: &str, k: (u32, u32)) -> u64 {
+fn cost(engine: &Engine, component: &Component, setup: &str, call: &str, base: &str, k: (u32, u32)) -> u64 {
     let looped = |calls: u32, body: &str| {
         fuel_of(engine, component, &script(setup, &format!("for (var q = 0; q < {calls}; q++) {{ {body}; }}")))
     };
     let with = looped(k.1, call) - looped(k.0, call);
-    let without = looped(k.1, "0") - looped(k.0, "0");
+    let without = looped(k.1, base) - looped(k.0, base);
     with - without
 }
 
 /// (name, setup, call) of each patched builtin at size `n`.
-fn builtin_cases(n: usize) -> Vec<(String, String, &'static str)> {
+fn builtin_cases(n: usize) -> Vec<(String, String, &'static str, &'static str)> {
     let arr = format!("var a = Array({n}).fill(1);");
-    let c = |name: &str, setup: &str, call: &'static str| (format!("{name}/{n}"), setup.to_string(), call);
+    // The base is what the call is measured against: what the loop does besides the call.
+    let c = |name: &str, setup: &str, call: &'static str| (format!("{name}/{n}"), setup.to_string(), call, "0");
     vec![
         c("fast_indexof", &arr, "a.indexOf(2)"),
         c("fast_lastindexof", &arr, "a.lastIndexOf(2)"),
         c("fast_includes", &arr, "a.includes(2)"),
         c("fast_copywithin", &arr, "a.copyWithin(0, 1)"),
         c("fast_reverse", &arr, "a.reverse()"),
+        c("fast_slice", &arr, "a.slice()"),
         c("fast_splice", &arr, "a.splice(0, 1); a.push(1)"),
         c("fill", &format!("var a = Array({n});"), "a.fill(1)"),
         c("join", &arr, "a.join(',')"),
-        c("sort_default", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"), "a.sort(); a.reverse()"),
+        // Each call sorts a fresh copy of the unsorted array; the copy is the base, so only the sort is measured.
+        (
+            format!("sort_default/{n}"),
+            format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"),
+            "var b = a.slice(); b.sort()",
+            "var b = a.slice()",
+        ),
         c("arraylike_copywithin", &format!("var o = {{ length: {n} }};"), "Array.prototype.copyWithin.call(o, 0, 1)"),
         c("arraylike_reverse", &format!("var o = {{ length: {n} }};"), "Array.prototype.reverse.call(o)"),
         c("json_parse", &format!("var t = '[' + '1,'.repeat({n} - 1) + '1]';"), "JSON.parse(t)"),
@@ -119,9 +127,9 @@ fn print_the_fuel_table() {
         writeln!(table, "{name}\t{}", at(100_000) - at(50_000)).unwrap();
     }
     for n in SIZES {
-        for (name, setup, call) in builtin_cases(n) {
+        for (name, setup, call, base) in builtin_cases(n) {
             let k = if n > 10_000 { (1, 3) } else { (50, 100) };
-            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, call, k)).unwrap();
+            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, call, base, k)).unwrap();
         }
     }
 }

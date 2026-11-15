@@ -2333,13 +2333,16 @@ mod builtin_abort_tests {
         fast_indexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().indexOf(2)";
         fast_lastindexof => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().lastIndexOf(2)";
         fast_includes => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().includes(2)";
-        // The comparison's own bound: 6000 elements gather and write back in 24k units, under the 30k a 3-tick cap
+        // The comparison's own bound: 6000 elements gather and write back in 12k units, under the 30k a 3-tick cap
         // allows, and their ~75k comparisons trip it. (Removing the comparison poll turns these red.)
         sort_short_strings => "(function () { var a = ['ab']; while (a.length < (1 << 13)) a = a.concat(a); a.length = 6000; return a; })().sort()";
         sort_numbers => "(function () { var a = [7]; while (a.length < (1 << 13)) a = a.concat(a); a.length = 6000; return a; })().sort()";
         fast_slice => "(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })().slice()";
         arraylike_slice => "Array.prototype.slice.call({ length: 2 ** 32 - 1 })";
         arraylike_splice_all => "Array.prototype.splice.call({ length: 2 ** 32 - 1 }, 0)";
+        // About 160 KiB of text: its conversion is charged 20k units, so only the values and bytes consumed by the
+        // parse take it past the 30k a 3-tick cap allows (removing the byte charge turns this red).
+        json_parse_long_strings => "var x = 'x'.repeat(16384), p = []; for (var i = 0; i < 10; i++) p.push('\"' + x + '\"'); JSON.parse('[' + p.join(',') + ']')";
         join_long_strings => "(function () { var s = 'x'.repeat(65536), a = [s]; while (a.length < 32) a = a.concat(a); return a; })().join('')";
         typedarray_set_from_arraylike => "new Uint8Array(1 << 22).set({ length: 1 << 22 })";
         string_normalize => "('a' + '\\u0301\\u0323'.repeat(1 << 16)).normalize('NFD')";
