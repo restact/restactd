@@ -1,5 +1,6 @@
 //! The webhook replay guard is a durable-store feature (ADR-0161 D1 and D21): the in-memory store
-//! forgets every identity at a restart, so `RESTACT_WEBHOOK_VERIFICATION=on` there is refused at boot.
+//! forgets every identity at a restart, so an explicit `RESTACT_WEBHOOK_VERIFICATION=on` there is refused at
+//! boot, while the unset default boots without the token and says why.
 //! The two cap variables are validated on every boot, with the switch off too.
 //!
 //! Spawns the REAL `restactd` binary on `127.0.0.1:0`: a boot that serves reports the port the OS chose
@@ -21,6 +22,7 @@ mod bound_port;
 const SWITCH: &str = "RESTACT_WEBHOOK_VERIFICATION";
 const HOST_CAP: &str = "RESTACT_WEBHOOK_MAX_REPLAY_IDS";
 const OWNER_CAP: &str = "RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER";
+const BODY_CAP: &str = "RESTACT_WEBHOOK_MAX_BODY_BYTES";
 
 const SCRUB: &[&str] = &[
     "RESTACT_DATA_DIR",
@@ -37,6 +39,7 @@ const SCRUB: &[&str] = &[
     SWITCH,
     HOST_CAP,
     OWNER_CAP,
+    BODY_CAP,
 ];
 
 fn drain(mut s: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
@@ -105,6 +108,29 @@ fn serving(env: &[(&str, &str)]) -> String {
     e
 }
 
+/// Boot expecting to serve, run `f` against the bound port, and return the stderr with `f`'s result.
+fn serving_with<T>(env: &[(&str, &str)], f: impl FnOnce(u16) -> T) -> (String, T) {
+    let (mut child, out, err) = spawn(env);
+    let port = bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
+    let got = f(port);
+    let _ = child.kill();
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_millis(100));
+    (text(&err), got)
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
+fn features(port: u16) -> Vec<String> {
+    let body = http().get(&format!("http://127.0.0.1:{port}/.well-known/restact")).call().expect("discovery").body_mut().read_to_string().expect("body");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str().map(String::from)).collect()
+}
+
+const NO_STORE_WARNING: &str = "warning: webhook verification needs a durable store, so it is not offered: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)";
+
 /// A 0700 directory holding an empty 0600 secrets file, and the two variables that open it as a mount.
 fn secrets(dir: &Path) -> Vec<(String, String)> {
     use std::os::unix::fs::PermissionsExt;
@@ -140,13 +166,62 @@ fn assert_names_the_durable_stores(line: &str) {
     assert!(line.to_ascii_lowercase().contains("postgres"), "names PostgreSQL: {line}");
 }
 
-/// The configuration that really constructs the webhook config: HTTP verbs on, the switch on, a secrets mount.
+/// Explicitly on, on the in-memory store with a mount: refused, and the line names both ways out.
 #[test]
-fn webhook_verification_on_the_in_memory_store_refuses_boot() {
+fn webhook_verification_explicitly_on_the_in_memory_store_refuses_boot() {
     let dir = private_tempdir::private_tempdir();
     let sec = secrets(dir.path());
-    let line = assert_refused_for(&with(&sec, &[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1")]), SWITCH);
-    assert_names_the_durable_stores(&line);
+    for extra in [&[(SWITCH, "1")][..], &[("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "on")][..]] {
+        let line = assert_refused_for(&with(&sec, extra), SWITCH);
+        assert_names_the_durable_stores(&line);
+        assert!(line.contains("RESTACT_WEBHOOK_VERIFICATION=off"), "names the off switch: {line}");
+        assert!(line.contains("RESTACT_DATABASE_URL"), "names the database variable: {line}");
+    }
+}
+
+/// Unset, on the in-memory store with a mount: the host boots without the token, says so once, and refuses a `verify` deploy
+/// as any host without the token does.
+#[test]
+fn webhook_verification_unset_on_the_in_memory_store_boots_without_the_token_and_warns() {
+    let dir = private_tempdir::private_tempdir();
+    let sec = secrets(dir.path());
+    let (err, (feats, status, body)) = serving_with(&with(&sec, &[]), |port| {
+        let r = http()
+            .post(&format!("http://127.0.0.1:{port}/v1/modules?verb=t%2Fx:y&kind=action&http=true&verify=github"))
+            .header("content-type", "application/wasm")
+            .send(&b"\0asm"[..])
+            .expect("deploy");
+        let status = r.status().as_u16();
+        let body = r.into_body().read_to_string().unwrap_or_default();
+        (features(port), status, body)
+    });
+    assert!(!feats.iter().any(|f| f == "webhook-verification"), "no webhook-verification token: {feats:?}");
+    assert!(feats.iter().any(|f| f == "verb-http-handler"), "HTTP verbs are still offered: {feats:?}");
+    assert_eq!(err.lines().filter(|l| l.contains(NO_STORE_WARNING)).count(), 1, "exactly one warning; stderr: {err}");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("verify") && body.contains("webhook-verification"), "{body}");
+}
+
+/// Explicitly off is no business of the rule: no token and no line.
+#[test]
+fn webhook_verification_explicitly_off_on_the_in_memory_store_boots_silently() {
+    let dir = private_tempdir::private_tempdir();
+    let sec = secrets(dir.path());
+    let (err, feats) = serving_with(&with(&sec, &[(SWITCH, "off")]), features);
+    assert!(!feats.iter().any(|f| f == "webhook-verification"), "{feats:?}");
+    assert!(!err.contains("durable store"), "no durable-store line; stderr: {err}");
+}
+
+/// Unset with a durable store: offered, with no warning.
+#[test]
+fn webhook_verification_unset_on_the_filesystem_store_is_offered_without_a_warning() {
+    let dir = private_tempdir::private_tempdir();
+    let sec = secrets(dir.path());
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (err, feats) = serving_with(&with(&sec, &[("RESTACT_DATA_DIR", data.to_str().unwrap())]), features);
+    assert!(feats.iter().any(|f| f == "webhook-verification"), "{feats:?}");
+    assert!(!err.contains("durable store"), "no warning; stderr: {err}");
 }
 
 /// The switch off is not the durable-store rule's business: the in-memory store boots as it does today.
@@ -177,7 +252,7 @@ fn the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_
 fn the_switch_on_with_http_verbs_off_boots_on_the_in_memory_store_with_the_inert_warning() {
     let dir = private_tempdir::private_tempdir();
     let sec = secrets(dir.path());
-    let err = serving(&with(&sec, &[(SWITCH, "1")]));
+    let err = serving(&with(&sec, &[("RESTACT_VERB_HTTP_HANDLERS", "0"), (SWITCH, "1")]));
     let want = format!("warning: {SWITCH} has no effect while RESTACT_VERB_HTTP_HANDLERS is off");
     assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
 }
@@ -231,9 +306,39 @@ fn a_bad_cap_refuses_boot_with_the_switch_off() {
 
 #[test]
 fn a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect() {
-    let err = serving(&[(HOST_CAP, "1000"), (OWNER_CAP, "100")]);
+    let err = serving(&[(SWITCH, "off"), (HOST_CAP, "1000"), (OWNER_CAP, "100")]);
     for var in [HOST_CAP, OWNER_CAP] {
-        let want = format!("warning: {var} has no effect while {SWITCH} is off");
+        let want = format!("warning: {var} has no effect while webhook verification is off");
         assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
     }
+}
+
+/// The switch on is not verification live: with no secrets mount the host offers none, so every sizing variable is
+/// inert and says so.
+#[test]
+fn caps_warn_when_the_switch_is_on_but_verification_is_not_offered() {
+    let err = serving(&[
+        ("RESTACT_VERB_HTTP_HANDLERS", "1"),
+        (SWITCH, "1"),
+        (HOST_CAP, "1000"),
+        (OWNER_CAP, "100"),
+        (BODY_CAP, "4096"),
+    ]);
+    for var in [HOST_CAP, OWNER_CAP, BODY_CAP] {
+        let want = format!("warning: {var} has no effect while webhook verification is off");
+        assert!(err.lines().any(|l| l.contains(&want)), "{want}; stderr: {err}");
+    }
+}
+
+#[test]
+fn the_body_cap_with_verification_live_draws_no_warning() {
+    let dir = private_tempdir::private_tempdir();
+    let sec = secrets(dir.path());
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let err = serving(&with(
+        &sec,
+        &[("RESTACT_DATA_DIR", data.to_str().unwrap()), ("RESTACT_VERB_HTTP_HANDLERS", "1"), (SWITCH, "1"), (BODY_CAP, "4096")],
+    ));
+    assert!(!err.contains("has no effect"), "a cap that is read draws no warning; stderr: {err}");
 }

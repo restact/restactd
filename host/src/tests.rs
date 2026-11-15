@@ -39,6 +39,8 @@ pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
+pub(crate) mod idem_lost_worker_tests;
+#[cfg(test)]
 pub(crate) mod install_layout_tests;
 /// restact#976: WASI sleeps and polls end at the verb's wall limit.
 #[cfg(test)]
@@ -234,6 +236,17 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// The JavaScript runner's `handle`, `request` and `response` over HTTP.
+#[cfg(test)]
+pub(crate) mod http_verb_js_tests;
+// The Python tier's `handle`, `request` and `response` (ADR-0161 D16).
+#[cfg(test)]
+pub(crate) mod http_verb_py_tests;
+
+// An HTTP verb fired by a hook, schedule or subscription, or dispatched as an accessor (ADR-0161 D15).
+#[cfg(test)]
+pub(crate) mod http_verb_entries_tests;
+
 // Discovery and OpenAPI for HTTP-shaped verbs: `service.httpVerbs`, `httpVerb`, the worlds and the statuses.
 #[cfg(test)]
 pub(crate) mod http_verb_discovery_tests;
@@ -241,6 +254,10 @@ pub(crate) mod http_verb_discovery_tests;
 // Webhook verification at deployment.
 #[cfg(test)]
 pub(crate) mod http_verb_verify_deploy_tests;
+
+// The webhook verifier pipeline through the host (ADR-0161 D17 to D21).
+#[cfg(test)]
+pub(crate) mod webhook_verify_tests;
 
 // #1159: the `requires` deploy parameter and the `requiresFeatures` descriptor member.
 #[cfg(test)]
@@ -265,6 +282,12 @@ pub(crate) mod blob_write_tests;
 pub(crate) mod binary_reaction_tests;
 #[cfg(test)]
 pub(crate) mod link_at_deploy_tests;
+/// The wasm-runner's import-policy vector against restactd's own import functions.
+#[cfg(test)]
+pub(crate) mod wasm_runner_policy_tests;
+/// The wasm-runner's compiler-memory contract against restactd's own compile child.
+#[cfg(test)]
+pub(crate) mod wasm_runner_compile_parity_tests;
 /// restact#204: create-only and verb policy writes across two PostgreSQL nodes.
 #[cfg(test)]
 pub(crate) mod verb_section_pg_tests;

@@ -22,6 +22,40 @@ def invoke(input):
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
 
+## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
+
+Deployed with `http=true`, a script defines `handle(input)` (synchronous, never `async`) instead of
+`invoke` and returns the response; without `http=true` `handle` is never called.
+
+```js
+function handle(input) {
+  if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
+  const n = (obj.get("count") || 0) + 1;
+  obj.set("count", n);
+  obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
+  const lang = request.header("accept-language");        // null when the request has none
+  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" },
+           body: lang === null ? "created" : "created (" + lang + ")" };
+}
+// A signed webhook receiver is the same shape plus verify=<scheme> and verify_secret=<ref> (references/verifiers.md):
+// it derives a work-item key from signed payload fields, writes the item and answers 202; a schedule drains the items.
+// deploy: an action on `demo` with http=true, request_headers=accept-language, http_produces=text/plain
+```
+
+| Member | Meaning |
+|---|---|
+| `status` | integer; absent keeps what `response.setStatus(n)` set |
+| `headers` | names to strings: `content-type` goes to the content-type setter, others to `setHeader` (only `Content-Disposition`, `Cache-Control` (a function only: `no-store`, `must-revalidate`), `Content-Language`, `Location`; at most 8192 bytes together) |
+| `body` | what `invoke` may return |
+
+Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
+Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
+`500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
+`200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and
+`303`). `401`, `429`, `5xx` are the host's. `Location` only with `201`/`302`/`303`. A status of `400` or more
+discards the verb's writes, hooks and events; the body is still sent. `request.header` reads only the names
+declared in `request_headers`. An HTTP verb composes functions only and cannot call `set-at-if`.
+
 ## Text in, and the object-value trap
 
 - `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).

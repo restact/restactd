@@ -405,11 +405,6 @@ see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a
 (`/.well-known/demo-webfinger`) before writing your own. These are the same registrations
 [`scripts/native-test.sh`](../scripts/native-test.sh) exercises on both backends.
 
-A feature that is not finished in a release is refused at boot when its switch is on, and the refusal
-keys on `debug_assertions`: a build without it is a release build. If your own release profile turns
-`debug-assertions` on, that build counts as a debug build and the refusal does not apply, so you
-decide for yourself which unfinished switches stay off.
-
 ## See also
 
 - [Authoring Verbs](authoring-verbs.md): the other side, writing the uploaded verbs your users deploy.

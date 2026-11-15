@@ -15,8 +15,8 @@
 #                  name them as on macOS: RUNNERS_TARBALL or RUNNERS_DIR, and FIXTURES_DIR.
 #   macOS:         binaries are built natively (`cargo build --profile dist`), no Docker. Fixtures build natively
 #                  too when cargo-component is installed. Runners are built on Linux only, so name them: RUNNERS_TARBALL=<restactd-runners-v*.tar.gz> (or RUNNERS_DIR=<dir
-#                  with js_runner.wasm py_runner.wasm SHA256SUMS>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
-#                  netizen.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
+#                  with js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
+#                  netizen.wasm http_probe.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
 # A *-dev VERSION builds without RESTACT_RELEASE_VERSION (the version token is `dev`). Any other VERSION must equal
 # the crate version in Cargo.toml, as the build requires. Env: RESTACT_TEST_PORT (smoke port), SKIP_SMOKE=1, IMAGES=1 (then build the slim and -full images from the tarballs, scripts/release/images-local.sh;
 # Linux x86_64, OUT=dist).
@@ -48,7 +48,7 @@ elif [ -z "${RUNNERS_DIR:-}" ]; then
   [ "$os:$arch" = Linux:x86_64 ] || { echo "release-local: on $os $arch set RUNNERS_TARBALL or RUNNERS_DIR (runners are built on Linux x86_64)" >&2; exit 2; }
   step "runners (Docker)"; bash scripts/release/build-runners.sh "$OUT/runners"; RUNNERS_DIR="$OUT/runners"
 fi
-for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || { echo "release-local: $RUNNERS_DIR/$f missing" >&2; exit 1; }; done
+for f in js_runner.wasm py_runner.wasm SHA256SUMS wasm-runner/SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || { echo "release-local: $RUNNERS_DIR/$f missing" >&2; exit 1; }; done
 # ---- fixtures ------------------------------------------------------------------------------------
 if [ -z "${FIXTURES_DIR:-}" ] && [ "$os" = Linux ] && [ "$arch" != x86_64 ]; then
   echo "release-local: on Linux $arch set FIXTURES_DIR (fixtures are built on Linux x86_64; unpack a conformance tarball's share/restact-conformance/fixtures)" >&2; exit 2
@@ -73,7 +73,7 @@ if [ "$T" = x86_64-unknown-linux-gnu ]; then
 else
   echo "release-local: checksums.sh needs the whole asset set of a target; only x86_64-unknown-linux-gnu can complete one locally (skipped on $T)"
 fi
-bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --no-images --dispatch >/dev/null
+bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --wasm-runner-sums "$RUNNERS_DIR/wasm-runner/SHA256SUMS" --no-images --dispatch >/dev/null
 if [ -f "$OUT/assets/checksums.txt" ] && [ "$(ls "$OUT"/assets/restact-v"${V}"-*.tar.gz 2>/dev/null | wc -l)" -eq 3 ]; then
   plugins/tools/update-restact-pins.sh "v$V" --rev "$(git rev-parse HEAD)" --checksums-file "$OUT/assets/checksums.txt" --pins-file "$OUT/restact-pins.env"
 else

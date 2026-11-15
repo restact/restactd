@@ -120,6 +120,10 @@ Non-negotiables:
   (a reference, resolved against the base URL) — `../restact-schedules-events/scripts/watch-operation.sh`
   does this.
 - Verb output `Content-Type` is whatever the verb declared as `produces`.
+- An HTTP verb (`httpVerb` in its discovery descriptor) sets its own status, `Location` and header fields:
+  a `201`/`302`/`303` carries a `Location` to resolve against the request URL, never auto-follow. Over
+  `restact mcp` its tool result is `{status, location?, body?}`, not the bare body: read
+  `structuredContent.body`. `references/http-cheatsheet.md` has the status table.
 
 The full endpoint map (invocation, data plane, management plane, operations,
 schedules): `references/http-cheatsheet.md`.

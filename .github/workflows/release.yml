@@ -370,7 +370,7 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --no-images)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS --no-images)
           if [ "$EVENT" != push ]; then args+=(--dispatch); fi
           scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes-check.md"
       # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
@@ -493,7 +493,7 @@ jobs:
           FULL: ${{ needs.image.outputs.full }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --wasm-runner-sums runners/wasm-runner/SHA256SUMS)
           if [ "$PUBLISH_APPROVED" = true ]; then
             args+=(--image-slim "$SLIM" --image-full "$FULL")
           else

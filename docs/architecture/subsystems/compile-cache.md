@@ -10,6 +10,7 @@ sources:
   - path: host/src/compile_cache/bound.rs
   - path: host/cwasm/src/lib.rs
   - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/wasm_exec/component_count.rs
   - path: host/src/boot.rs
   - path: spec/decisions/0119-verified-compile-cache.md
   - path: spec/decisions/0172-runtime-bound-on-the-disk-compile-cache.md

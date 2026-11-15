@@ -363,8 +363,11 @@ default_limit() { # a host with the setting unset applies the built-in default
   local ex n=0 nbad=0
   for ex in examples/*/target/wasm32-wasip*/release/*.wasm; do
     case "$ex" in */js_runner.wasm|*/py_runner.wasm|*/netizen.wasm) continue;; esac
+    # The HTTP examples import the request interface, which only an http=true deploy accepts.
+    local http=""
+    case "$ex" in */http_probe.wasm|*/http_sdk.wasm) http="&http=true";; esac
     n=$((n + 1))
-    req POST "modules?verb=ex/$n:op&kind=action&$WALL" "$ex"
+    req POST "modules?verb=ex/$n:op&kind=action$http&$WALL" "$ex"
     [ "$CODE" = 201 ] || { nbad=$((nbad + 1)); bad "[$p] example $ex did not deploy under the default: $CODE: $(printf '%.200s' "$BODY")"; }
   done
   [ "$n" -gt 0 ] && [ "$nbad" = 0 ] && ok "[$p] $n example verbs deploy under the default"

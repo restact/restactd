@@ -38,6 +38,11 @@ check true  docs-site/scripts/gen-c4.mjs host/src/lib.rs
 check true  docs-site
 check true  docs-sitex/a.js
 check true  host/src/lib.rs
+check true  examples/wasm-runner/src/lib.rs
+check true  examples/wasm-runner/harness/Cargo.toml
+check true  wit/world.wit
+check true  host/Cargo.toml
+check true  scripts/check-unsafe.sh
 check true  cli/src/main.rs cli/build.rs
 check true  docs/x/a.md host/src/lib.rs
 check true  README.md Makefile

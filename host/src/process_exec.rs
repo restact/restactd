@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::http_verb::webhook::account::CostAccount;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,10 @@ pub struct WireRequest {
     /// them and never under its own environment. Absent when the parent compiles in process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile: Option<WireCompile>,
+    /// Present for an HTTP entry (ADR-0161 D10): what the worker's root frame sees and the pin of the
+    /// record the parent resolved. Absent for every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_entry: Option<WireHttpEntry>,
 }
 
 /// What a worker needs to compile a cache miss in the compile child (ADR-0164 D4, D5).
@@ -106,6 +111,193 @@ pub struct WireCompile {
     /// Unix-epoch milliseconds at which the request that caused this run ends, so a lazy compile stops by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_deadline_unix_ms: Option<u64>,
+}
+
+/// The only value of `WireHttpEntry.mark` the worker honours.
+pub(crate) const VERIFIED_MARK: &str = "verified";
+
+/// The explicit hand-over for an HTTP entry (ADR-0161 D13): the worker takes these from here, never
+/// from its environment, and the parent never reads them back from a reply.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WireHttpEntry {
+    pub method: String,
+    /// The kind of entry: `http` for a route request, `accessor` for an accessor a data-plane request dispatched to.
+    pub kind: String,
+    /// The verified webhook mark ([`VERIFIED_MARK`]), set only by the parent after a delivery passed every
+    /// verify step; the worker's entry gate reads it from here and nowhere else (ADR-0161 D18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+    /// The account the entry bills instead of the caller's own, so the worker rebuilds the same typed account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_account: Option<CostAccount>,
+    /// SHA-256 of the whole resolved deployment record (see [`deployment_pin`]); absent when the
+    /// route has no stored record (a native verb).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    /// The operator's listed redirect origins, which the worker's frame checks a `Location` against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_origins: Vec<String>,
+    /// The header field pairs the parent extracted for a route entry (ADR-0161 D12, D13). The worker
+    /// does not filter them again: the pin guarantees it runs the record the parent resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<(String, String)>,
+}
+
+/// The response a worker's root frame assembled, which the parent checks again against its own record
+/// (ADR-0161 D13).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireHttp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+/// The detail of a pin mismatch; the parent serves its own copy, never one a worker sends.
+const SUPERSEDED_DETAIL: &str = "the verb's deployment changed while this request was starting; retry";
+
+/// A stored deployment record and its pin: the SHA-256 of its canonical JSON (keys sorted at every level),
+/// `input_schema` and `output_schema` included.
+pub(crate) struct Pinned {
+    pub rec: crate::store::DeploymentRecord,
+    pub digest: String,
+}
+
+// Local writer: the shared RFC 8785 one refuses integers past 2^53-1 and `DeploymentRecord.fuel` is a u64; the
+// pin's only contract is the same bytes on both sides.
+fn canonical_json(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::String(k.clone()).to_string());
+                out.push(':');
+                canonical_json(&m[k], out);
+            }
+            out.push('}');
+        }
+        serde_json::Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(x, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The record `route` resolves to on `exec`'s store, with its pin; `None` for a route with no stored record.
+/// Parent and worker each call this, so a redeploy between the two resolutions shows as two digests.
+pub(crate) fn deployment_pin(exec: &WasmtimeExecutor, route: &str) -> Result<Option<Pinned>, InvokeError> {
+    let Some(def) = exec.resolve_defining_route(route) else { return Ok(None) };
+    // The caller gets the host's fixed store-fault answer; the io error text goes to the log only.
+    let rec = exec.store().deployment(&def).map_err(|e| crate::wasm_exec::store_fault_def_key(&def, "read", &e))?;
+    let Some(rec) = rec else { return Ok(None) };
+    // A record that cannot be serialized fails the pin closed: a constant digest would make both sides agree on anything.
+    let v = serde_json::to_value(&rec).map_err(|_| InvokeError::Unavailable("the verb's deployment could not be read".to_string()))?;
+    let mut canon = String::new();
+    canonical_json(&v, &mut canon);
+    let digest = crate::store::sha256_hex(canon.as_bytes());
+    Ok(Some(Pinned { rec, digest }))
+}
+
+/// What the parent holds for an HTTP entry across the worker run: the hand-over it sent, the rules of the
+/// record it pinned, and, once the reply is checked, the response it will serve.
+pub(crate) struct HttpRun {
+    pub wire: WireHttpEntry,
+    rules: Option<crate::http_verb::frame::FrameRules>,
+    /// The pinned record's declared `produces`: what the edge serves when the verb sets no content type.
+    pub produces: Option<String>,
+    /// The `400` or `501` extraction refused with, answered once the quota check has passed.
+    refusal: Option<InvokeError>,
+    pub answer: Option<WireHttp>,
+}
+
+impl HttpRun {
+    /// The declared header fields are selected only for a caller the pinned record's execute policy
+    /// admits and only when `required` matches the record's kind, so a `501` or `400` is never answered
+    /// where the run would answer `401`, `403` or `405`. The parent's gate and the worker's check read the
+    /// one pinned record. A refusal is held in `refusal` for the caller to answer after the quota check,
+    /// the order the in-process backend uses.
+    pub(crate) fn new(
+        exec: &WasmtimeExecutor,
+        route: &str,
+        entry: &crate::http_verb::frame::HttpEntry,
+        required: Option<VerbKind>,
+        principal: &Principal,
+    ) -> Result<Self, InvokeError> {
+        let pinned = deployment_pin(exec, route)?;
+        // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
+        let may_execute = pinned
+            .as_ref()
+            .is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &crate::executors::ExecutorReaders(exec)));
+        let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
+            Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl),
+            _ => entry.extracted(&crate::http_verb::HttpDecl::default()),
+        };
+        let (entry, refusal) = match selected {
+            Ok(e) => (e, None),
+            Err(r) => (entry.extracted(&crate::http_verb::HttpDecl::default()).map_err(InvokeError::from)?, Some(InvokeError::from(r))),
+        };
+        let rules = pinned.as_ref().and_then(|p| {
+            let h = p.rec.http.as_ref()?;
+            Some(crate::wasm_exec::record_frame_rules(VerbKind::from_str(&p.rec.kind), &p.rec.route, p.rec.produces.as_ref(), h))
+        });
+        let produces = pinned.as_ref().and_then(|p| p.rec.produces.clone());
+        Ok(Self {
+            wire: WireHttpEntry {
+                method: entry.method().to_string(),
+                kind: entry.wire_kind().to_string(),
+                mark: entry.verified().then(|| VERIFIED_MARK.to_string()),
+                cost_account: entry.account().cloned(),
+                pin: pinned.map(|p| p.digest),
+                redirect_origins: crate::request::current().map(|r| r.redirect_origins().to_vec()).unwrap_or_default(),
+                fields: entry.fields().to_vec(),
+            },
+            rules,
+            produces,
+            refusal,
+            answer: None,
+        })
+    }
+
+    /// The response the parent will serve for a reply: the worker's own, accepted only when D11's checks
+    /// pass against the parent's record. `Err` is a worker-integrity breach.
+    fn accept(&self, http: Option<&WireHttp>, body_len: usize) -> Result<WireHttp, String> {
+        let Some(rules) = &self.rules else {
+            // A verb deployed without `http=true` has no response to assemble: the status is the default.
+            return Ok(WireHttp { status: 200, headers: Vec::new(), content_type: None });
+        };
+        let Some(h) = http else { return Err("the worker returned no response for an HTTP verb".to_string()) };
+        let declared: Vec<&str> = rules.declared_types.iter().map(String::as_str).collect();
+        let listed: Vec<&str> = rules.listed_origins.iter().map(String::as_str).collect();
+        let resp = crate::http_verb::response::AssembledResponse {
+            status: h.status,
+            headers: &h.headers,
+            content_type: h.content_type.as_deref(),
+            body_len,
+        };
+        let r = crate::http_verb::response::ResponseRules {
+            kind: rules.kind,
+            accessor: rules.verb_name.as_deref(),
+            grant: rules.grant,
+            listed_origins: &listed,
+            declared_types: &declared,
+        };
+        match crate::http_verb::response::check_response(&r, &resp) {
+            Ok(sent) => Ok(WireHttp { status: h.status, headers: sent, content_type: h.content_type.clone() }),
+            Err(e) => Err(e.detail),
+        }
+    }
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -217,6 +409,17 @@ pub struct WireResponse {
     /// response with this type, never a later lookup's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_produces: Option<String>,
+    /// The response the worker's root HTTP frame assembled (ADR-0161 D13). For an HTTP outcome the parent
+    /// reads the status and fields from here after checking them, never from `status` above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<WireHttp>,
+    /// The worker found its record differs from the pin: it ran nothing and committed nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
+    /// The worker's commit failed in a way that leaves what landed unknown (ADR-0161 D21). A worker that
+    /// sets it falsely gains nothing a crash would not: the edge keeps its claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown_outcome: bool,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -407,6 +610,7 @@ impl ProcessExecutor {
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
+        http: Option<&mut HttpRun>,
     ) -> (
         Result<Vec<u8>, InvokeError>,
         u64,
@@ -416,7 +620,7 @@ impl ProcessExecutor {
         let _entered = span.enter();
         let metric_start = std::time::Instant::now();
         let (result, consumed, exit, wire_outcome) =
-            self.run_in_worker_inner(route, required, principal, input);
+            self.run_in_worker_inner(route, required, principal, input, http);
         crate::telemetry::facade::record_worker_exit(&span, exit);
         crate::telemetry::facade::record_worker_spawn_duration(exit, metric_start.elapsed().as_secs_f64());
         (result, consumed, wire_outcome)
@@ -520,6 +724,7 @@ impl ProcessExecutor {
         required: Option<VerbKind>,
         principal: &Principal,
         input: Vec<u8>,
+        http: Option<&mut HttpRun>,
     ) -> (
         Result<Vec<u8>, InvokeError>,
         u64,
@@ -576,6 +781,7 @@ impl ProcessExecutor {
                 instance: self.instance.as_ref().map(|i| i.id().to_string()),
                 request_deadline_unix_ms: crate::wasm_exec::request_deadline().map(unix_ms_of),
             }),
+            http_entry: http.as_deref().map(|r| r.wire.clone()),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -724,6 +930,7 @@ impl ProcessExecutor {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
+                    crate::request::mark_unknown_outcome();
                     return (
                         Err(host_err(format!("worker wait: {e}"))),
                         0,
@@ -742,6 +949,7 @@ impl ProcessExecutor {
         let out = match reader.join() {
             Ok(b) => b,
             Err(_) => {
+                crate::request::mark_unknown_outcome();
                 return (
                     Err(host_err("worker stdout reader panicked".into())),
                     0,
@@ -754,6 +962,7 @@ impl ProcessExecutor {
         // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
         // limit (see `charged_fuel`).
         if out.len() > limit {
+            crate::request::mark_unknown_outcome();
             return (
                 Err(over_limit_err(limit)),
                 0,
@@ -765,6 +974,7 @@ impl ProcessExecutor {
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
         if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
+            crate::request::mark_unknown_outcome();
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
@@ -776,6 +986,7 @@ impl ProcessExecutor {
                     .unwrap_or(false);
                 #[cfg(not(unix))]
                 let killed_by_signal = false;
+                crate::request::mark_unknown_outcome();
                 let exit = if killed_by_signal {
                     WorkerExit::Killed
                 } else {
@@ -789,6 +1000,13 @@ impl ProcessExecutor {
                 );
             }
         };
+        if resp.unknown_outcome {
+            crate::request::mark_unknown_outcome();
+        }
+        // The worker ran nothing: its record differed from the pin. The detail is the parent's own.
+        if resp.superseded && http.is_some() {
+            return (Err(InvokeError::Superseded(SUPERSEDED_DETAIL.to_string())), 0, WorkerExit::Ok, None);
+        }
         let consumed = resp.consumed_fuel;
         for (pattern, sha, import) in &resp.unlinkable {
             self.inner.note_worker_unlinkable(pattern, sha, import);
@@ -818,6 +1036,33 @@ impl ProcessExecutor {
         }
         // Republish the worker's events to the PARENT's bus so SSE subscribers see
         // them under process isolation (ADR-0030); the parent assigns the real seq.
+        // An HTTP outcome is the worker's answer checked against the parent's own record; a breach is
+        // answered 500, and the events publish only when the checked status is below 400 (ADR-0161 D10, D13).
+        let ok_body: Option<Vec<u8>> = resp.ok.then(|| unb64(resp.output_b64.as_deref().unwrap_or_default()));
+        let mut breach: Option<String> = None;
+        let mut events_allowed = true;
+        // An HTTP run serves the pinned record's declared type, never the worker's word for it.
+        let http_produces = http.as_ref().map(|r| r.produces.clone());
+        if let (Some(run), Some(body)) = (http, ok_body.as_ref()) {
+            match run.accept(resp.http.as_ref(), body.len()) {
+                Ok(a) => {
+                    events_allowed = a.status < 400;
+                    run.answer = Some(a);
+                }
+                Err(detail) => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WEBHOOK_AUDIT,
+                        "webhook-audit: reason=worker-integrity route={}",
+                        crate::egress::escape_field(route)
+                    );
+                    // The worker may have committed, so the edge accepts its claim rather than releasing it.
+                    crate::request::mark_unknown_outcome();
+                    events_allowed = false;
+                    breach = Some(detail);
+                }
+            }
+        }
+        let worker_events: &[(String, String, String, bool)] = if events_allowed { &resp.events } else { &[] };
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
         let mut lifecycle = 0usize;
@@ -825,14 +1070,14 @@ impl ProcessExecutor {
         // PostgreSQL log's answer; each publish below decides it again under the lock that allocates its seq (the
         // rings' lock in-process, the log's ledger lock with a transport).
         let verdicts = {
-            let mut topics: Vec<String> = resp.events.iter().map(|e| e.0.clone()).collect();
+            let mut topics: Vec<String> = worker_events.iter().map(|e| e.0.clone()).collect();
             topics.sort();
             topics.dedup();
             self.inner.late_verdicts(&topics, spawn_mark, s0)
         };
         let mut dropped_deleted = 0usize;
         let mut gapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (topic, name, data, by_verb) in &resp.events {
+        for (topic, name, data, by_verb) in worker_events {
             match verdicts.get(topic) {
                 // A topic deleted while the worker ran: whatever it wrote there may predate the delete.
                 Some(crate::replay_floor::LateVerdict::Deleted) => {
@@ -942,11 +1187,13 @@ impl ProcessExecutor {
         }
         // The type the response is served with is the one the worker's RAN definition declares.
         if let Some(ctx) = crate::request::current() {
-            ctx.record_ran_produces(resp.ran_produces.clone());
+            ctx.record_ran_produces(http_produces.unwrap_or_else(|| resp.ran_produces.clone()));
         }
-        if resp.ok {
+        if let Some(detail) = breach {
+            (Err(InvokeError::Refused { code: "invalid-verb-response".to_string(), detail }), consumed, WorkerExit::Ok, None)
+        } else if let Some(body) = ok_body {
             (
-                Ok(unb64(&resp.output_b64.unwrap_or_default())),
+                Ok(body),
                 consumed,
                 WorkerExit::Ok,
                 None,
@@ -1467,7 +1714,38 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         input: Vec<u8>,
     ) -> Result<Vec<u8>, InvokeError> {
-        let label = principal.label().to_string();
+        self.invoke_keyed(route, required, principal, input, &CostAccount::principal(principal.label()), None)
+    }
+
+    // The entry's account keys the parent-side quota; the worker runs the same tree as `invoke`.
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+        let account = entry.cost_account(principal.label());
+        let mut run = HttpRun::new(&self.inner, route, &entry, required, principal)?;
+        let body = self.invoke_keyed(route, required, principal, input, &account, Some(&mut run))?;
+        // The response is what the parent checked, never what the worker's reply claims.
+        let a = run.answer.take().unwrap_or(WireHttp { status: 200, headers: Vec::new(), content_type: None });
+        Ok(crate::http_verb::frame::HttpOutcome { status: a.status, headers: a.headers, content_type: a.content_type, body })
+    }
+}
+
+impl ProcessExecutor {
+    /// `Executor::invoke` with the parent-side quota keyed on `account`.
+    fn invoke_keyed(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+        account: &CostAccount,
+        mut http: Option<&mut HttpRun>,
+    ) -> Result<Vec<u8>, InvokeError> {
         // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`
         // seam — under process isolation THIS impl IS that seam (the
         // wasmtime backend's own `invoke` never runs for a process-isolated
@@ -1528,7 +1806,7 @@ impl Executor for ProcessExecutor {
         let _entered = span.as_ref().map(tracing::Span::enter);
         let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
-        if let Some(mut hit) = self.inner.quota_exceeded(&label) {
+        if let Some(mut hit) = self.inner.quota_exceeded_account(account) {
             hit.pre_run = true;
             let result = Err(InvokeError::Quota(hit));
             if let Some(span) = &span {
@@ -1536,6 +1814,25 @@ impl Executor for ProcessExecutor {
                     span,
                     crate::telemetry::facade::invoke_outcome(&result),
                 );
+            }
+            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
+                crate::telemetry::facade::record_invoke_duration_metric(
+                    route,
+                    kind,
+                    tier,
+                    crate::telemetry::facade::invoke_outcome(&result),
+                    caller_kind,
+                    metric_start.elapsed().as_secs_f64(),
+                );
+            }
+            return result;
+        }
+        // A declared header the request got wrong is answered after the quota check and recorded like any
+        // other refusal, the order and the telemetry the in-process backend has.
+        if let Some(refusal) = http.as_deref_mut().and_then(|h| h.refusal.take()) {
+            let result = Err(refusal);
+            if let Some(span) = &span {
+                crate::telemetry::facade::record_invoke_outcome(span, crate::telemetry::facade::invoke_outcome(&result));
             }
             if let Some((route, kind, tier, caller_kind)) = &metric_labels {
                 crate::telemetry::facade::record_invoke_duration_metric(
@@ -1557,7 +1854,7 @@ impl Executor for ProcessExecutor {
         let known = if may_execute { self.inner.known_unlinkable(route, required) } else { None };
         let (result, consumed_fuel, wire_outcome) = match known {
             Some(e) => (Err(e), 0, None),
-            None => self.run_in_worker(route, required, principal, input),
+            None => self.run_in_worker(route, required, principal, input, http),
         };
         // ADR-0138 D7: the parent never takes a worker's word over its own registry. A worker's
         // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
@@ -1573,7 +1870,7 @@ impl Executor for ProcessExecutor {
         // The span and the fuel metric keep reporting what the worker measured (nothing, here):
         // the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
-        self.inner.quota_debit(&label, charged_fuel);
+        self.inner.quota_debit_account(account, charged_fuel);
         // restact#976: the worker's own wall-limit stop (its typed outcome tag, not a code a guest could
         // choose) is the same `Timeout` the in-process executor answers. The charge above stays what
         // the worker measured.
@@ -1653,6 +1950,7 @@ mod tests {
             blob_scope: String::new(),
             replay_epoch: None,
             compile: None,
+            http_entry: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -4867,6 +5165,9 @@ mod tests {
             hook_usage: Vec::new(),
             unlinkable: Vec::new(),
             ran_produces: None,
+            http: None,
+            superseded: false,
+            unknown_outcome: false,
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");

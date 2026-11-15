@@ -76,6 +76,62 @@ A verb's return value becomes the tool result:
   call sees as a tool error — treat a verb's thrown error text as caller-visible, never
   a place to put secrets.
 
+## HTTP verbs: your own status, `Location` and header fields
+
+Deploy with `http: true` when the caller needs more than a body: `201 Created` with a
+`Location`, a `404` or `422` that says why, a redirect, a download name. Only on a host
+whose discovery lists `verb-http-handler` (else `deploy_verb` refuses it before sending
+anything). Without it a verb answers `200` with its output.
+
+- **Entry point.** A JavaScript or Python verb defines `handle(input)` instead of
+  `invoke(input)` and returns `{status?, headers?, body?}`. `headers` is an object of
+  names to strings; only `Content-Type`, `Content-Disposition`, `Cache-Control` (a
+  function only: `no-store`, `must-revalidate`), `Content-Language` and `Location` are accepted. `body` is whatever `invoke` may return.
+  Any other key, or a refused status or header, is `500 invalid-verb-response`.
+- **Statuses.** A function (GET) may answer `200`, `204`, `400`, `403`, `404`, `409`,
+  `410`, `415` and `422`; an action also `201` and `202`. `302` (function) or `303`
+  (action) needs `redirects` set to `same-origin` or `listed-origins` and a `Location`.
+  `401`, `429`, `5xx` and the rest are the host's, never the verb's. A status of `400`
+  or more discards the verb's writes; its body is still sent.
+- **Content type.** The `produces` type, or one named in `http_produces`.
+- **`request_headers`.** `handle` can read only the request headers you list
+  (`request.header("accept-language")`, `null` when absent). A name outside the host's
+  ceiling, or one it never lets a verb read (credentials and the like), fails the deploy
+  `400` naming `request_headers`.
+- **The tool result** is `{status, location?, body?}` in `structuredContent`; read what
+  the verb returned at `structuredContent.body`. A status of `400` or more is a tool
+  error with the same shape, opening "the verb answered NNN". A redirect is reported,
+  never followed.
+- **Redeploying** keeps the HTTP declaration, with or without other options; `http: false` drops it.
+
+```js
+function handle(input) {
+  if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
+  const n = (obj.get("count") || 0) + 1;            // numbers each note
+  obj.set("count", n);
+  obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
+  return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };
+}
+```
+
+Deploy that as an action on `demo` with `http: true` and `http_produces: ["text/plain"]`; the `201` names the
+child it created in `Location`.
+
+### Signed webhooks
+
+A receiver for GitHub, Stripe, Slack or a Standard Webhooks sender deploys with `verify`
+(`github`, `stripe`, `slack` or `standard-webhooks`) and `verify_secret` (a reference under
+the secrets mount whose `verifiers` member lists this route and owner), plus `http: true`,
+an action, a concrete route, `exec: public` and `llm: "deny"` (a script verb is granted `llm`
+by default on a host with mediated egress, and a receiver may not hold it). Only on a host
+whose discovery lists `webhook-verification`.
+The host checks the signature and refuses a replay before the verb
+runs, so the verb sees only verified deliveries. It never lists as a tool: the deploy result
+says `reachable: "signed deliveries only"`, and a call through `/mcp` gets `403`
+`signature-invalid`. Keep the receiver fast: write a work item keyed by an identifier in the
+signed payload, answer `202`, and drain the items from a schedule. The full walk-through is the
+"Receive signed webhooks" guide in the restact docs (`docs/guides/webhooks.md`).
+
 ## Verb-name grammar
 
 A route is `<object>:<verb>`. The verb part must:

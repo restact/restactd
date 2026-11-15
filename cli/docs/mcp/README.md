@@ -70,6 +70,22 @@ describes the route, and otherwise accept any object. Functions are marked read-
 server refuses any write a function attempts. A problem response from the server comes back as a
 tool error carrying the problem JSON.
 
+An HTTP-shaped verb (discovery lists `httpVerb`) answers a status, `Location` and body, so its tool's
+`outputSchema` is the envelope `{status, location?, body?}`, the verb's declared output schema types `body`,
+and `structuredContent` is that envelope. A cross-origin `Location` is marked "(cross-origin; not followed)".
+`invoke_verb` on such a route returns the envelope too.
+The verb's own `400`, `403`, `404`, `409`, `410`, `415` or `422` in one of its declared types is a tool
+error carrying the envelope; any other failure is the problem as for a plain verb. `deploy_verb` takes
+`http`, `request_headers`, `http_produces` and `redirects` for such a verb.
+
+A verb gated by a signature (`httpVerb.verify` in discovery) is reachable only by a signed delivery: it
+is no tool, `invoke_verb` refuses it, and `get_verb` and the deploy result say
+`reachable: "signed deliveries only"` with no `invoke_verb` recipe. `deploy_verb` takes `verify` (a
+scheme, or `none`) and `verify_secret` (the secret reference), refused naming `webhook-verification`
+when the host lacks it. Naming a scheme on a create also sets `exec=public` and `llm=deny`, which the
+host requires: a webhook sender calls anonymously and the signature check is its authentication. It is
+the one place a call without verb admin sets `execute`; a redeploy never does. See DESIGN.md D33.
+
 **Built-in tools.** These are always present unless a setting or a missing server feature says
 otherwise:
 
@@ -190,7 +206,8 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
 - `RESTACT_MCP_ALLOW_DATA_WRITES`: off hides `put_object` and `delete_object` (and so `put_blob`), and refuses `get_blob`'s `overwrite: true` (`invalid_params`; `get_blob` to a new file still works).
   The read tools are not affected. On by default, and independent of `RESTACT_MCP_ALLOW_DEPLOY`.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`: on lists `set_verb_policy` and `set_verb_props`, and adds
-  `runs_as`, `invoker` and `exec` to `deploy_verb`. Off by default.
+  `runs_as`, `invoker` and `exec` to `deploy_verb` and allows `verify: "none"` there (refused at call time
+  while off). Off by default.
 - `RESTACT_MCP_ALLOW_REGISTRATIONS`: on lists `create_schedule`, `create_subscription` and
   `delete_registration` when the server advertises the feature. Off by default.
 - A tool that a setting hides is refused if a client calls it anyway.
@@ -239,10 +256,12 @@ URL.
 ### Redirects
 
 A request that carries the bearer follows no redirect, so a verb that answers `3xx` cannot send
-the token or a request body elsewhere. `invoke_verb` and a verb's own tool report a `302` or
+the token or a request body elsewhere. `invoke_verb` and the tool of a plain verb report a `302` or
 `303` as a success whose `structuredContent` is `{status, location, contentType}`, with one
 `HTTP <status>` line and, for a same-origin `/v1/` target, the `get_object` path to read it with.
-A `301`, `307` or `308` is a tool error naming the status and `Location`. Only requests that
+An HTTP verb's tool reports a `302` from a function or a `303` from an action its `redirects`
+grants as the result envelope described under "What the agent gets". A `301`, `307` or `308`, or a redirect not granted, is a tool
+error naming the status and `Location`. Only requests that
 carry no bearer follow redirects: discovery without a bearer and the OpenAPI document fetches.
 With a bearer, a discovery `3xx` is a failure naming the status and `Location`.
 
@@ -286,7 +305,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m13-prefix.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m14-http-verbs.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 

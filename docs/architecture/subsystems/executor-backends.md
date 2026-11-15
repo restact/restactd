@@ -38,8 +38,11 @@ execution. Two implementations exist, and **every observable behavior must hold 
   as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
   binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/worker.rs`),
   re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
-  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that requires another token
-  until it has one), and the parent sends that set to the worker in `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  stdout. The host gives the executor the feature set the server advertises (it refuses a verb that
+  requires another token until it has one), and the parent sends that set to the worker in
+  `WireRequest`. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. An
+  HTTP-shaped verb's entry, pin and checked response cross this seam too; see the isolation
+  paragraph of [http-verbs](http-verbs.md). Embedder
   registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
   so native verbs resolve the same everywhere. The parent republishes a worker's captured events when it reaps
   it, and drops those on a topic deleted since just before the spawn (the bus's `deletion_mark`; on PostgreSQL also
@@ -127,7 +130,7 @@ own cap is tested before the host's, and an identity already present answers bef
 - **Fs:** the same table plus `webhook-replay.log` (`host/src/webhook_replay_fs.rs`), loaded and
   compacted when the parent builds its `SharedState`, never in `FsStore::open`, so a worker leaves it alone.
   Pending claims are not written, so a restart forgets them.
-- **PostgreSQL:** the `webhook_replay` table (migration 0019). Every time is the database's `now()`:
+- **PostgreSQL:** the `webhook_replay` table (migrations 0019 and 0020). Every time is the database's `now()`:
   a claim stamps `lapse_at`, the start re-stamps it for the holder only, and a node whose claim was lost
   finds no row to update. The caps use counts cached for at most ten seconds plus the node's own claims. The
   prune job deletes an accepted row on its own `retain_until`, and a pending row only once its lease has lapsed too.

@@ -322,6 +322,8 @@ pub enum Invocation {
         bytes: Vec<u8>,
         /// The response's `Content-Type` header, verbatim, when the host sent one.
         content_type: Option<String>,
+        /// The response's `Location` header, verbatim, when the host sent one (a `201`'s).
+        location: Option<String>,
     },
     Problem(Problem),
 }
@@ -907,6 +909,7 @@ impl HostClient {
             .map(str::to_string);
         // Both reads are bounded: a success body at the caller's cap (one byte more proves it
         // is over), a problem body at PROBLEM_BODY_CAP.
+        let mut truncated = false;
         let bytes = if status.is_success() {
             if response.content_length().is_some_and(|len| len > ctx.max_body as u64) {
                 return Err(anyhow::Error::new(BodyTooLarge { cap: ctx.max_body }));
@@ -919,9 +922,13 @@ impl HostClient {
             }
             bytes
         } else {
-            read_capped(&mut response, PROBLEM_BODY_CAP)
+            // One byte more than the cap proves a cut, so the answer can say so.
+            let mut b = read_capped(&mut response, PROBLEM_BODY_CAP + 1)
                 .await
-                .map_err(|err| self.classify(err))?
+                .map_err(|err| self.classify(err))?;
+            truncated = b.len() > PROBLEM_BODY_CAP;
+            b.truncate(PROBLEM_BODY_CAP);
+            b
         };
 
         if status.is_success() {
@@ -946,6 +953,7 @@ impl HostClient {
                 warnings,
                 bytes,
                 content_type,
+                location,
             })
         } else if status.is_redirection() {
             Ok(Invocation::Problem(Problem::redirect(
@@ -954,11 +962,9 @@ impl HostClient {
                 content_type.as_deref(),
             )))
         } else {
-            Ok(Invocation::Problem(Problem::from_http(
-                status.as_u16(),
-                content_type.as_deref(),
-                &bytes,
-            )))
+            let mut p = Problem::from_http(status.as_u16(), content_type.as_deref(), &bytes);
+            p.body_truncated = truncated;
+            Ok(Invocation::Problem(p))
         }
     }
 }

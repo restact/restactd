@@ -27,7 +27,7 @@ written as Internet-Drafts and not yet submitted to the IETF.
 [JavaScript](guides/javascript.md), [Python](guides/python.md), [Rust](guides/rust.md),
 [object data](guides/object-data.md), [composition](guides/composition.md),
 [authentication](guides/authentication.md), [lifecycle hooks](guides/lifecycle-hooks.md),
-[schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md),
+[schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md), [signed webhooks](guides/webhooks.md),
 [AI agents](guides/ai-agents.md), and [embedding the host](building-applications.md). Writing verbs
 across all languages is covered in [authoring verbs](authoring-verbs.md).
 
@@ -48,6 +48,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 | [Building applications](building-applications.md) | Embedding the host as a library, native verbs, custom routes and the query primitive. |
 | [Development](development.md) | Building, running and testing the project. |
 | [Errors](reference/errors.md), [features](reference/features.md), [WIT](reference/wit.md), [conformance](reference/conformance.md) | Lookup tables. |
+| [The wasm-runner](reference/wasm-runner.md) | The Pulley compiler and runner components for hosts without native Wasmtime: what ships, the frame, the host contract and memory. |
 
 ## Architecture
 

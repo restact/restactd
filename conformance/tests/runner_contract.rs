@@ -15,7 +15,7 @@ mod stub;
 
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use stub::{dummy_fixture, run_conformance, run_conformance_args, serve, Reply, Req};
+use stub::{dummy_fixture, run_conformance, run_conformance_args, run_conformance_raw, serve, Reply, Req};
 
 fn discovery_doc(verbs: Value) -> Value {
     json!({
@@ -762,4 +762,56 @@ fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_c
         let target = t.split_once(' ').unwrap().1;
         assert!(target.starts_with("/restact/") && !target.starts_with("/restact/restact"), "request left or doubled the prefix: {t}");
     }
+}
+
+// ---- #1447: machine-readable results, no colour off a terminal ---------------------------------
+
+/// Text output to a pipe carries no ANSI escapes, so a harness can read the table as written.
+#[test]
+fn text_output_off_a_terminal_has_no_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let out = run_conformance_raw(&srv.base, &as_env(&with_all_fixtures(dir.path())), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("  PASS CORE/DISC-03 "), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "stdout is a pipe, so no colour escapes: {stdout:?}");
+}
+
+/// `--format json` prints one JSON object per check and nothing else on stdout; each object agrees
+/// with the text run's verdict, and the exit code is the same.
+#[test]
+fn format_json_prints_one_object_per_check_matching_the_text_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let env = with_all_fixtures(dir.path());
+    let text = run_conformance(&srv.base, &as_env(&env));
+    // Timing is on so a footer leaking into the JSON stream would fail the parse below.
+    let mut json_env = as_env(&env);
+    json_env.push(("RESTACT_CONFORMANCE_TIMING", "1"));
+    let out = run_conformance_raw(&srv.base, &json_env, &["--format", "json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut seen = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("not a JSON line ({e}): {line:?}\n{stdout}"));
+        let id = v["id"].as_str().unwrap_or_else(|| panic!("no string id: {line}")).to_string();
+        let result = v["result"].as_str().unwrap_or_else(|| panic!("no string result: {line}")).to_string();
+        assert!(["PASS", "FAIL", "WARN", "SKIP"].contains(&result.as_str()), "{line}");
+        // The detail is the bare reason: the table line ends ` — <reason>` or ` (<reason>)` around it.
+        let table = text.detail(&id);
+        match v["detail"].as_str() {
+            None => assert!(result == "PASS" && v["detail"].is_null(), "only a PASS has no detail: {line}"),
+            Some(d) => assert!(
+                !d.is_empty() && (table.ends_with(&format!(" — {d}")) || table.ends_with(&format!(" ({d})"))),
+                "{id}: JSON detail {d:?} is not the table's reason in {table:?}"
+            ),
+        }
+        assert!(seen.insert(id.clone(), result).is_none(), "{id} listed twice");
+    }
+    assert_eq!(seen.len(), text.verdicts.len(), "the same checks as the text run:\n{stdout}\n{}", text.dump());
+    for (id, (tag, _)) in &text.verdicts {
+        assert_eq!(seen.get(id), Some(tag), "{id}");
+    }
+    assert_eq!(seen.get("CORE/DISC-03").map(String::as_str), Some("PASS"), "{stdout}");
+    assert!(seen.values().any(|r| r == "FAIL"), "the stub fails at least one check");
+    assert_eq!(out.status.code(), text.code, "the exit code does not depend on the format");
 }

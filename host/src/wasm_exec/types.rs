@@ -580,9 +580,12 @@ pub struct Limits {
     pub wall_clock_ms: u64,
 }
 
+/// A verb's default fuel budget; the webhook account's fuel default is a count of these.
+pub const DEFAULT_VERB_FUEL: u64 = 200_000_000;
+
 impl Default for Limits {
     fn default() -> Self {
-        Limits { fuel: 200_000_000, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
+        Limits { fuel: DEFAULT_VERB_FUEL, memory_bytes: 32 * 1024 * 1024, wall_clock_ms: 2_000 }
     }
 }
 
@@ -596,6 +599,11 @@ impl Default for Limits {
 /// metering-game/overflow surface), so an epoch-dominant verb that requests lots of
 /// fuel to let the wall deadline fire first still works.
 pub const DEFAULT_MAX_VERB_FUEL: u64 = 100_000_000_000; // 500× the default 200M
+/// The webhook account's default per-window caps (ADR-0161 D20), for each of calls and fuel the operator leaves
+/// unset: 65536 calls, and 65536 default verbs' worth of fuel, over a day.
+pub const DEFAULT_WEBHOOK_ACCOUNT_CALLS: u64 = 65_536;
+pub const DEFAULT_WEBHOOK_ACCOUNT_FUEL: u64 = DEFAULT_WEBHOOK_ACCOUNT_CALLS * DEFAULT_VERB_FUEL;
+pub const DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_MAX_VERB_MEMORY_BYTES: usize = 512 * 1024 * 1024; // 16× the default 32 MiB
 pub const DEFAULT_MAX_VERB_WALL_MS: u64 = 30_000; // under the 60s request timeout
 
@@ -688,6 +696,10 @@ pub enum InvokeError {
     /// The host cannot serve the call right now (a compile it needs is waiting on load) → `503` with
     /// `Retry-After: retry_after_secs`.
     Busy { detail: String, retry_after_secs: u64 },
+    /// An isolated worker found the verb's deployment changed between the parent's resolution and its
+    /// own, so it ran nothing and committed nothing (ADR-0161 D13) → `503 unavailable` with
+    /// `Retry-After: 1`. The one error a caller may treat as "the verb never ran".
+    Superseded(String),
     /// The host's own stored data is damaged (a `$blob` reference whose bytes are missing, or fail
     /// content-address verification) → `500`. The message is a fixed sentence: the sha and the
     /// store error go to the log, never the caller (restact#999).
@@ -725,7 +737,7 @@ impl std::fmt::Display for InvokeError {
             InvokeError::Remote { status, code, detail, .. } => write!(f, "remote {status} {code}: {detail}"),
             InvokeError::BadRequest(m) => write!(f, "invalid-input: {m}"),
             InvokeError::Trap(m) => write!(f, "trap: {m}"),
-            InvokeError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            InvokeError::Unavailable(m) | InvokeError::Superseded(m) => write!(f, "unavailable: {m}"),
             InvokeError::Busy { detail, .. } => write!(f, "unavailable: {detail}"),
             InvokeError::Internal(m) => write!(f, "internal: {m}"),
             InvokeError::Refused { code, detail } => write!(f, "{code}: {detail}"),
