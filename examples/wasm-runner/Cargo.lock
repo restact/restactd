@@ -980,7 +980,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
- "wasmparser 0.261.0",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wasmtime-environ",
  "wat",
