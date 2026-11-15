@@ -17,17 +17,20 @@ filler's remainder as a copy. The pad functions start their buffer at the
 width of the result so that a wide `this` or filler does not widen it after
 the fill, a loop nothing polls.
 
+A copy longer than a tick's worth of characters is charged and polled a piece
+at a time, so that one long string cannot hold the thread between two polls.
+
 js_string_repeat gets the exit it lacked: its buffer is freed when it stops, so
 nothing leaks (U2). The pad functions already freed theirs.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 98 ++++++++++++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 82 insertions(+), 16 deletions(-)
+ quickjs.c | 127 +++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 111 insertions(+), 16 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index dc2db83..45d7d10 100644
+index 5e18db4..565d3f5 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8841,8 +8841,8 @@ static no_inline __exception int js_poll_interrupts_n_cold(JSContext *ctx, int64
@@ -41,7 +44,7 @@ index dc2db83..45d7d10 100644
  static inline void js_interrupt_debit_small(JSContext *ctx, int64_t units)
  {
      ctx->interrupt_counter -= (int)units;
-@@ -48534,6 +48534,70 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
+@@ -48534,6 +48534,99 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
      return ret;
  }
  
@@ -71,6 +74,25 @@ index dc2db83..45d7d10 100644
 +    return len >> (b->is_wide_char ? JS_POLL_WIDE_CHARS_SHIFT : JS_POLL_BULK_CHARS_SHIFT);
 +}
 +
++/* Characters in one piece of a long copy: under a tick of work even into a wide buffer. */
++#define JS_POLL_COPY_CHUNK (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_WIDE_CHARS_SHIFT)
++
++/* A copy longer than JS_POLL_COPY_CHUNK, a piece at a time, each charged and polled, so that an interrupt
++   ends it at a piece's boundary. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
++static no_inline int string_buffer_concat_poll_long(JSContext *ctx, StringBuffer *b, JSString *p, int len)
++{
++    int off, n;
++    for (off = 0; off < len; off += n) {
++        n = min_int(len - off, JS_POLL_COPY_CHUNK);
++        if (string_buffer_concat(b, p, off, off + n))
++            return -1;
++        js_interrupt_debit_small(ctx, string_buffer_copy_units(b, n));
++        if (js_poll_debited(ctx))
++            return -1;
++    }
++    return 0;
++}
++
 +/* Append p[0..len) to b, charging the copy and calling the handler if that used the tick up. A copy of under a
 +   unit's worth is left to the call's own charge. Returns 0, or -1 if interrupted or out of memory (the exception is
 +   pending). */
@@ -79,6 +101,8 @@ index dc2db83..45d7d10 100644
 +    int64_t units;
 +    if (likely(len < (1 << JS_POLL_WIDE_CHARS_SHIFT))) /* under a unit in either width */
 +        return string_buffer_concat(b, p, 0, len) ? -1 : 0;
++    if (unlikely(len > JS_POLL_COPY_CHUNK))
++        return string_buffer_concat_poll_long(ctx, b, p, len);
 +    units = string_buffer_copy_units(b, len);
 +    if (string_buffer_concat(b, p, 0, len))
 +        return -1;
@@ -95,6 +119,14 @@ index dc2db83..45d7d10 100644
 +{
 +    int64_t per = 1 + string_buffer_copy_units(b, len);
 +    int chunk, k, per_chunk = max_int(1, (int)(JS_INTERRUPT_POLL_INTERVAL / per));
++    if (unlikely(len > JS_POLL_COPY_CHUNK)) { /* each copy is a long one, polled a piece at a time */
++        while (count-- > 0) {
++            js_interrupt_debit_small(ctx, 1);
++            if (string_buffer_concat_poll_long(ctx, b, p, len))
++                return -1;
++        }
++        return 0;
++    }
 +    while (count > 0) {
 +        chunk = min_int(count, per_chunk);
 +        for (k = 0; k < chunk; k++) {
@@ -112,7 +144,7 @@ index dc2db83..45d7d10 100644
  static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int padEnd)
  {
-@@ -48569,26 +48633,26 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
+@@ -48569,26 +48662,26 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
          JS_ThrowRangeError(ctx, "invalid string length");
          goto fail3;
      }
@@ -149,7 +181,7 @@ index dc2db83..45d7d10 100644
              goto fail;
      }
      JS_FreeValue(ctx, v);
-@@ -48635,15 +48699,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
+@@ -48635,15 +48728,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
      if (string_buffer_init2(ctx, b, n * len, p->is_wide_char))
          goto fail;
      if (len == 1) {

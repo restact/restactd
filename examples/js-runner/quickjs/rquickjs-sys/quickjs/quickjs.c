@@ -47736,7 +47736,7 @@ static int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int f
         i = end;
     }
     if (js_poll_small(ctx, ((i - from) >> JS_POLL_SCAN_SHIFT) + candidates * JS_POLL_CANDIDATE_UNITS +
-                      (work >> JS_POLL_CMP_WORK_SHIFT)))
+                      (work >> JS_POLL_CMP_WORK_SHIFT) + (i >= last ? JS_POLL_MATCH_UNITS : 0)))
         return -2;
     while (i < last) {
         end = min_int(last, i + JS_POLL_SCAN_WINDOW);
@@ -48560,6 +48560,25 @@ static inline int64_t string_buffer_copy_units(StringBuffer *b, int len)
     return len >> (b->is_wide_char ? JS_POLL_WIDE_CHARS_SHIFT : JS_POLL_BULK_CHARS_SHIFT);
 }
 
+/* Characters in one piece of a long copy: under a tick of work even into a wide buffer. */
+#define JS_POLL_COPY_CHUNK (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_WIDE_CHARS_SHIFT)
+
+/* A copy longer than JS_POLL_COPY_CHUNK, a piece at a time, each charged and polled, so that an interrupt
+   ends it at a piece's boundary. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
+static no_inline int string_buffer_concat_poll_long(JSContext *ctx, StringBuffer *b, JSString *p, int len)
+{
+    int off, n;
+    for (off = 0; off < len; off += n) {
+        n = min_int(len - off, JS_POLL_COPY_CHUNK);
+        if (string_buffer_concat(b, p, off, off + n))
+            return -1;
+        js_interrupt_debit_small(ctx, string_buffer_copy_units(b, n));
+        if (js_poll_debited(ctx))
+            return -1;
+    }
+    return 0;
+}
+
 /* Append p[0..len) to b, charging the copy and calling the handler if that used the tick up. A copy of under a
    unit's worth is left to the call's own charge. Returns 0, or -1 if interrupted or out of memory (the exception is
    pending). */
@@ -48568,6 +48587,8 @@ static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSS
     int64_t units;
     if (likely(len < (1 << JS_POLL_WIDE_CHARS_SHIFT))) /* under a unit in either width */
         return string_buffer_concat(b, p, 0, len) ? -1 : 0;
+    if (unlikely(len > JS_POLL_COPY_CHUNK))
+        return string_buffer_concat_poll_long(ctx, b, p, len);
     units = string_buffer_copy_units(b, len);
     if (string_buffer_concat(b, p, 0, len))
         return -1;
@@ -48584,6 +48605,14 @@ static int string_buffer_repeat_poll(JSContext *ctx, StringBuffer *b, JSString *
 {
     int64_t per = 1 + string_buffer_copy_units(b, len);
     int chunk, k, per_chunk = max_int(1, (int)(JS_INTERRUPT_POLL_INTERVAL / per));
+    if (unlikely(len > JS_POLL_COPY_CHUNK)) { /* each copy is a long one, polled a piece at a time */
+        while (count-- > 0) {
+            js_interrupt_debit_small(ctx, 1);
+            if (string_buffer_concat_poll_long(ctx, b, p, len))
+                return -1;
+        }
+        return 0;
+    }
     while (count > 0) {
         chunk = min_int(count, per_chunk);
         for (k = 0; k < chunk; k++) {

@@ -41,7 +41,7 @@ License: MIT
  1 file changed, 308 insertions(+), 36 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c81b60f..173b22f 100644
+index c81b60f..b862d0a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -2209,6 +2209,69 @@ static inline int string_get(JSString *p, int idx) {
@@ -296,7 +296,7 @@ index c81b60f..173b22f 100644
 +        i = end;
 +    }
 +    if (js_poll_small(ctx, ((i - from) >> JS_POLL_SCAN_SHIFT) + candidates * JS_POLL_CANDIDATE_UNITS +
-+                      (work >> JS_POLL_CMP_WORK_SHIFT)))
++                      (work >> JS_POLL_CMP_WORK_SHIFT) + (i >= last ? JS_POLL_MATCH_UNITS : 0)))
 +        return -2;
 +    while (i < last) {
 +        end = min_int(last, i + JS_POLL_SCAN_WINDOW);
