@@ -228,9 +228,15 @@ if [ "$RC" -eq 0 ]; then ok "ALLOW_EMPTY_SERIES with an empty series passes"; el
 fresh; printf 'From: selftest\n\nUpstream: none yet\nLicense: MIT\n---\n--- a/quickjs.h\n+++ b/quickjs.h\n@@ -1 +1 @@\n-a\n+b\n' > "$TMP/m/repo/quickjs/patches/0002-header.patch"; commit "$TMP/m"
 refused "a patch touching a file outside the allowlist (quickjs.h) fails" 1 'changes quickjs/quickjs.h'
 fresh; printf 'diff --git a/quickjs.c b/moved.c\nsimilarity index 100%%\nrename from quickjs.c\nrename to moved.c\n' > "$TMP/m/repo/quickjs/patches/0002-rename.patch"; commit "$TMP/m"
-refused "a rename patch, which has no ---/+++ lines, is still held to the allowlist" 1 'changes quickjs/moved.c'
+refused "a rename patch, which has no ---/+++ lines, is still held to the allowlist" 1 'adds or removes a file.*quickjs/moved.c'
 fresh; printf 'diff --git a/quickjs.c b/quickjs.c\nold mode 100644\nnew mode 100755\n' > "$TMP/m/repo/quickjs/patches/0002-mode.patch"; commit "$TMP/m"
 refused "a mode-change patch fails" 1 'mode change'
+fresh; printf -- '--- /dev/null\n+++ "b/cut\\tils.h"\n@@ -0,0 +1 @@\n+x\n' > "$TMP/m/repo/quickjs/patches/0002-tabname.patch"; commit "$TMP/m"
+refused "a new file whose quoted name hides an allowlisted one fails" 1 'adds or removes a file'
+fresh; printf -- '--- a/quickjs.h\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n' > "$TMP/m/repo/quickjs/patches/0002-delete.patch"; commit "$TMP/m"
+refused "an old-style deletion patch fails" 1 'adds or removes a file.*quickjs/quickjs.h'
+fresh; rm "$TMP/m/repo/$V/quickjs/quickjs.h"; ln -s "$GOOD/repo/$V/quickjs/quickjs.h" "$TMP/m/repo/$V/quickjs/quickjs.h"; commit "$TMP/m"
+refused "a committed symlink in the vendored tree fails (cmp would follow it)" 1 'symlink'
 fresh; printf 'diff --git a/quickjs.h b/quickjs.h\nindex 7898192..6178079 100644\nGIT binary patch\nliteral 2\nJcmYdHdH?\n\nliteral 2\nJcmYdHdH?\n\n' > "$TMP/m/repo/quickjs/patches/0002-binary.patch"; commit "$TMP/m"
 refused "a binary patch fails (review cannot read it)" 1 'binary hunk'
 
@@ -245,6 +251,8 @@ fresh; mkdir -p "$TMP/m/repo/.cargo"; printf '[patch.crates-io]\nrquickjs-sys = 
 refused "a cargo config on an ancestor directory that patches rquickjs-sys fails" 1 'config'
 fresh; mkdir -p "$TMP/m/repo/manifest/.cargo"; printf '[ patch . "crates-io" ]\n"rquickjs-sys" = { path = "/elsewhere" }\n' > "$TMP/m/repo/manifest/.cargo/config.toml"; commit "$TMP/m"
 refused "a cargo config with an unusually spelled [patch] table fails" 1 'config'
+fresh; mkdir -p "$TMP/m/repo/manifest/.cargo"; printf '[patch.crates-io]\n"rquickjs\\u002Dsys" = { path = "/elsewhere" }\n' | sed 's/rquickjs/rquick\\u006Ajs/' > "$TMP/m/repo/manifest/.cargo/config.toml"; commit "$TMP/m"
+refused "a cargo config spelling the crate with \\u escapes fails" 1 'config'
 fresh; printf '\n[[package]]\nname = "rquickjs-sys"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >> "$TMP/m/repo/manifest/Cargo.lock"; commit "$TMP/m"
 refused "a second rquickjs-sys lock entry fails" 1 'exactly one'
 

@@ -72,7 +72,7 @@ set +f
 
 # A patch may only touch files the crate compiles; the public header and the rquickjs Rust code stay pristine.
 # The allowlist is checked on the applied result, not on the patch headers, so no patch format (rename, copy,
-# binary, a header the parser misses) can reach another file.
+# binary, quoted names) can reach another file; adding or removing any file is refused outright.
 ALLOWED="quickjs/quickjs.c quickjs/libunicode.c quickjs/libunicode.h quickjs/libregexp.c quickjs/cutils.h"
 cp -R "$EXP" "$W/pristine" || die2 "cannot copy the pristine crate"
 nseries=0
@@ -86,9 +86,12 @@ for p in "$VDIR"/patches/*.patch; do
 done
 ( cd "$W/pristine" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p0"
 ( cd "$EXP" && find . ! -type d | sed 's|^\./||' | sort ) > "$W/p1"
-{ comm -3 "$W/p0" "$W/p1" | tr -d '\t'
-  comm -12 "$W/p0" "$W/p1" | while IFS= read -r f; do cmp -s "$W/pristine/$f" "$EXP/$f" || echo "$f"; done
-} | while IFS= read -r f; do
+{ comm -23 "$W/p0" "$W/p1"; comm -13 "$W/p0" "$W/p1"; } > "$W/addrm"
+if [ -s "$W/addrm" ]; then
+  sed 's|^|quickjs-vendor: the patch series adds or removes a file (only edits to existing files are allowed): |' "$W/addrm" >&2; rc=1
+fi
+# Names come from the hash-pinned crate here, so the word match below cannot be gamed.
+comm -12 "$W/p0" "$W/p1" | while IFS= read -r f; do cmp -s "$W/pristine/$f" "$EXP/$f" || echo "$f"; done | while IFS= read -r f; do
   case " $ALLOWED " in *" $f "*) ;; *) echo "quickjs-vendor: the patch series changes $f, which is not in the allowlist ($ALLOWED)" >&2; echo "$f" >> "$W/offlimits" ;; esac
 done
 [ ! -s "$W/offlimits" ] || rc=1
@@ -103,6 +106,8 @@ fi
 # Compare the expected tree with what git sees under TREE: tracked, untracked and ignored files all count.
 if [ "$mode" = --check ]; then
   ( cd "$EXP" && find . -type f | sed 's|^\./||' | sort ) > "$W/want"
+  # cmp follows a symlink, so a committed link would pass the content comparison.
+  git ls-files -s -- "$TREE" | grep -q '^120000' && bad "the vendored tree has a symlink; only regular files are allowed"
   git ls-files -c -o -z -- "$TREE" | tr '\0' '\n' | sed "s|^$TREE/||" | sort -u > "$W/have"
   { comm -13 "$W/want" "$W/have" | sed 's|^|unexpected file in the vendored tree: |'
     comm -23 "$W/want" "$W/have" | sed 's|^|file missing from the vendored tree: |'
@@ -129,13 +134,13 @@ blk="$(awk '/^name = "rquickjs-sys"$/{s=1;next} s&&/^(\[\[|$)/{exit} s{print}' "
 d="$(cd "$MDIR" && pwd -P)"; top="$(git rev-parse --show-toplevel 2>/dev/null)"; top="$(cd "$top" 2>/dev/null && pwd -P)"
 while :; do
   for c in "$d"/.cargo/config "$d"/.cargo/config.toml; do
-    [ -f "$c" ] && grep -qi 'rquickjs' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
+    [ -f "$c" ] && grep -qiE 'rquickjs|\\[uU]' "$c" && bad "cargo config $c mentions rquickjs or has a \\u escape (a [patch] there would override the manifest)"
   done
   [ "$d" = "$top" ] || [ "$d" = / ] && break
   d="$(dirname "$d")"
 done
 for c in "${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"/config "${CARGO_HOME:-${HOME:-/nonexistent}/.cargo}"/config.toml; do
-  [ -f "$c" ] && grep -qi 'rquickjs' "$c" && bad "cargo config $c patches rquickjs-sys and would override the manifest"
+  [ -f "$c" ] && grep -qiE 'rquickjs|\\[uU]' "$c" && bad "cargo config $c mentions rquickjs or has a \\u escape (a [patch] there would override the manifest)"
 done
 printf '%s\n' "$blk" | grep -q '^version = "'"$VERSION"'"$' || bad "$lock: rquickjs-sys is not version $VERSION (a bump left the [patch] unused)"
 printf '%s\n' "$blk" | grep -Eq '^(source|checksum) = ' && bad "$lock: rquickjs-sys comes from the registry (source/checksum), not the vendored path"
