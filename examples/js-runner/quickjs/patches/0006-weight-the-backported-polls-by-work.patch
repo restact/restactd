@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
-Date: Sat, 14 Nov 2026 23:29:50 -0600
+Date: Sat, 14 Nov 2026 23:39:39 -0600
 Subject: [PATCH] Weight the backported polls by the work they stand for
 
 The backported polls count one unit per call or per 2048 elements whatever the
@@ -12,12 +12,15 @@ unit table:
 - generic element loops charge the property operations of an iteration (has,
   get, set or delete) in JS_POLL_PROP_OP_UNITS, once per JS_POLL_GENERIC_CHUNK
   iterations where the loop body is cheap enough for a per-iteration test to
-  show in fuel (join, sort's gather, typed-array set);
+  show in fuel (fill, join, sort's gather, typed-array set);
 - fast-array loops run an unchanged inner loop over a chunk of at most
   JS_INTERRUPT_POLL_INTERVAL elements and then charge the values the chunk
   visited, in JS_POLL_VALUES_PER_UNIT; a search that finds its answer debits
   the partial chunk instead, so a short array is charged for what it held and
   the next poll in the caller's loop reads the debit;
+- JSON tokens and default-sort comparisons count down in the parse or sort state
+  and poll once per JS_POLL_GENERIC_CHUNK, charging the chunk, because a poll per
+  item costs more than 2% of an item's fuel;
 - join also charges the characters it appended since the previous poll;
 - JSON.parse charges the length of its text before and after the UTF-8
   conversion, which is linear and polls nothing, so the conversion lies
@@ -30,11 +33,11 @@ helpers' __maybe_unused is dropped now that they have callers.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 130 +++++++++++++++++++++++++++++++++++++-----------------
- 1 file changed, 89 insertions(+), 41 deletions(-)
+ quickjs.c | 168 +++++++++++++++++++++++++++++++++++++-----------------
+ 1 file changed, 115 insertions(+), 53 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f45e8be..7c7b16a 100644
+index c98431b..8a4a4d5 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8705,8 +8705,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -42,8 +45,9 @@ index f45e8be..7c7b16a 100644
  #define JS_POLL_VALUES_PER_UNIT   4 /* JSValue copies or swaps in a fast array */
  #define JS_POLL_MOVES_PER_UNIT   16 /* insertion-sort moves in libunicode */
 -#define JS_POLL_PROP_OP_UNITS     1 /* one Get/Set/Has/Delete on a non-fast object */
+-#define JS_POLL_TOKEN_UNITS       1 /* one JSON token */
 +#define JS_POLL_PROP_OP_UNITS     2 /* one Get/Set/Has/Delete on a non-fast object */
- #define JS_POLL_TOKEN_UNITS       1 /* one JSON token */
++#define JS_POLL_TOKEN_UNITS       4 /* one JSON token */
 +#define JS_POLL_GENERIC_CHUNK    32 /* iterations of a generic element loop per poll; a power of 2 */
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
@@ -66,7 +70,26 @@ index f45e8be..7c7b16a 100644
  {
      int n = js_interrupt_units(units);
      ctx->interrupt_counter = ctx->interrupt_counter > n ? ctx->interrupt_counter - n : 0;
-@@ -43063,8 +43064,6 @@ static int JS_CopySubArray(JSContext *ctx,
+@@ -22459,6 +22460,7 @@ typedef struct JSToken {
+ 
+ typedef struct JSParseState {
+     JSContext *ctx;
++    int json_poll_in; /* JSON tokens until the next poll */
+     int last_line_num;  /* line number of last token */
+     int last_col_num;   /* column number of last token */
+     int line_num;       /* line number of current offset */
+@@ -23794,10 +23796,6 @@ static __exception int json_next_token(JSParseState *s)
+         JS_ThrowStackOverflow(s->ctx);
+         return -1;
+     }
+-    /* must check for timeout: the source can be arbitrarily long */
+-    if (js_poll_interrupts(s->ctx))
+-        return -1;
+-
+     json_free_token(s, &s->token);
+ 
+     p = s->last_ptr = s->buf_ptr;
+@@ -43063,8 +43061,6 @@ static int JS_CopySubArray(JSContext *ctx,
      }
  
      for (i = 0; i < count; ) {
@@ -75,7 +98,7 @@ index f45e8be..7c7b16a 100644
          if (dir < 0) {
              from = from_pos + count - i - 1;
              to = to_pos + count - i - 1;
-@@ -43085,6 +43084,8 @@ static int JS_CopySubArray(JSContext *ctx,
+@@ -43085,6 +43081,8 @@ static int JS_CopySubArray(JSContext *ctx,
              if (dir < 0) {
                  l = min_int64(l, from + 1);
                  l = min_int64(l, to + 1);
@@ -84,7 +107,7 @@ index f45e8be..7c7b16a 100644
                  for(j = 0; j < l; j++) {
                      set_value(ctx, &p->u.array.u.values[to - j],
                                js_dup(p->u.array.u.values[from - j]));
-@@ -43092,6 +43093,8 @@ static int JS_CopySubArray(JSContext *ctx,
+@@ -43092,6 +43090,8 @@ static int JS_CopySubArray(JSContext *ctx,
              } else {
                  l = min_int64(l, len - from);
                  l = min_int64(l, len - to);
@@ -93,7 +116,7 @@ index f45e8be..7c7b16a 100644
                  for(j = 0; j < l; j++) {
                      set_value(ctx, &p->u.array.u.values[to + j],
                                js_dup(p->u.array.u.values[from + j]));
-@@ -43099,6 +43102,9 @@ static int JS_CopySubArray(JSContext *ctx,
+@@ -43099,6 +43099,9 @@ static int JS_CopySubArray(JSContext *ctx,
              }
              i += l;
          } else {
@@ -103,7 +126,25 @@ index f45e8be..7c7b16a 100644
              fromPresent = JS_TryGetPropertyInt64(ctx, obj, from, &val);
              if (fromPresent < 0)
                  goto exception;
-@@ -43875,13 +43881,20 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
+@@ -43843,11 +43846,13 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
+ 
+     /* XXX: should special case fast arrays */
+     while (start < end) {
+-        if (js_poll_interrupts(ctx))
+-            goto exception;
+-        if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
++        int64_t stop = min_int64(end, start + JS_POLL_GENERIC_CHUNK);
++        if (js_poll_interrupts_n(ctx, (stop - start) * JS_POLL_PROP_OP_UNITS))
+             goto exception;
+-        start++;
++        for (; start < stop; start++) {
++            if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
++                goto exception;
++        }
+     }
+     return obj;
+ 
+@@ -43877,13 +43882,20 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -130,7 +171,7 @@ index f45e8be..7c7b16a 100644
              }
          }
          for (; n < len; n++) {
-@@ -43926,12 +43939,17 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -43928,12 +43940,17 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -153,7 +194,7 @@ index f45e8be..7c7b16a 100644
              }
          }
          for (; n < len; n++) {
-@@ -43979,13 +43997,17 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
+@@ -43981,13 +43998,17 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count) && count == len) {
@@ -177,7 +218,7 @@ index f45e8be..7c7b16a 100644
              }
          }
          for (; n >= 0; n--) {
-@@ -44122,7 +44144,7 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -44124,7 +44145,7 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
      JSValue obj, sep = JS_UNDEFINED, el;
      StringBuffer b_s, *b = &b_s;
      JSString *p = NULL;
@@ -186,7 +227,7 @@ index f45e8be..7c7b16a 100644
      int c;
  
      obj = JS_ToObject(ctx, this_val);
-@@ -44143,8 +44165,13 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -44145,8 +44166,13 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
      string_buffer_init(ctx, b, 0);
  
      for(i = 0; i < n; i++) {
@@ -202,7 +243,7 @@ index f45e8be..7c7b16a 100644
          if (i > 0) {
              if (c >= 0) {
                  string_buffer_putc8(b, c);
-@@ -44314,20 +44341,27 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
+@@ -44316,20 +44342,27 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
          uint32_t ll, hh;
  
          if (count32 > 1) {
@@ -237,7 +278,7 @@ index f45e8be..7c7b16a 100644
              goto exception;
          l_present = JS_TryGetPropertyInt64(ctx, obj, l, &lval);
          if (l_present < 0)
-@@ -44476,16 +44510,19 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -44478,16 +44511,19 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
      if (js_get_fast_array(ctx, obj, &arrp, &count32) &&
          js_is_fast_array(ctx, arr)) {
          /* XXX: should share code with fast array constructor */
@@ -262,7 +303,7 @@ index f45e8be..7c7b16a 100644
              goto exception;
          kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
          if (kPresent < 0)
-@@ -44507,7 +44544,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -44509,7 +44545,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                  goto exception;
  
              for (k = len; k-- > new_len; ) {
@@ -271,7 +312,41 @@ index f45e8be..7c7b16a 100644
                      goto exception;
                  if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
                      goto exception;
-@@ -44843,7 +44880,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -44765,6 +44801,7 @@ struct array_sort_context {
+     int exception;
+     int has_method;
+     JSValueConst method;
++    int poll_units; /* units a string's first comparison charges: one per comparison it will take part in */
+ };
+ 
+ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
+@@ -44795,8 +44832,6 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
+             cmp = (val > 0) - (val < 0);
+         }
+     } else {
+-        if (js_poll_interrupts(ctx))
+-            goto exception;
+         /* Not supposed to bypass ToString even for identical objects as
+          * tested in test262/test/built-ins/Array/prototype/sort/bug_596_1.js
+          */
+@@ -44805,12 +44840,16 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
+             if (JS_IsException(str))
+                 goto exception;
+             ap->str = JS_VALUE_GET_STRING(str);
++            if (js_poll_interrupts_n(ctx, psc->poll_units))
++                goto exception;
+         }
+         if (!bp->str) {
+             JSValue str = JS_ToString(ctx, bp->val);
+             if (JS_IsException(str))
+                 goto exception;
+             bp->str = JS_VALUE_GET_STRING(str);
++            if (js_poll_interrupts_n(ctx, psc->poll_units))
++                goto exception;
+         }
+         cmp = js_string_compare(ap->str, bp->str);
+     }
+@@ -44845,7 +44884,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
  
      /* XXX: should special case fast arrays */
      for (i = 0; i < len; i++) {
@@ -281,7 +356,20 @@ index f45e8be..7c7b16a 100644
              goto exception;
          if (pos >= array_size) {
              size_t new_size;
-@@ -44892,7 +44930,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -44870,6 +44910,12 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+         array[pos].pos = i;
+         pos++;
+     }
++    {
++        size_t m;
++        asc.poll_units = 1;
++        for (m = pos; m > 1; m >>= 1)
++            asc.poll_units++;
++    }
+     rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
+     if (asc.exception)
+         goto exception;
+@@ -44894,7 +44940,7 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
              goto fail;
      }
      for (; i < len; i++) {
@@ -290,7 +378,20 @@ index f45e8be..7c7b16a 100644
              goto fail;
          if (JS_DeletePropertyInt64(ctx, obj, i, JS_PROP_THROW) < 0)
              goto fail;
-@@ -51429,10 +51467,19 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
+@@ -51109,6 +51155,12 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
+     if (js_check_stack_overflow(ctx->rt, 0)) {
+         return JS_ThrowStackOverflow(ctx);
+     }
++    /* The source can be arbitrarily long. A value costs its tokens, about two. */
++    if (unlikely(--s->json_poll_in < 0)) {
++        s->json_poll_in = JS_POLL_GENERIC_CHUNK - 1;
++        if (js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * 2 * JS_POLL_TOKEN_UNITS))
++            return JS_EXCEPTION;
++    }
+ 
+     if (pr) {
+         pr->value = JS_UNDEFINED;
+@@ -51431,10 +51483,19 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
      JSValue obj;
      const char *str;
      size_t len;
@@ -310,7 +411,16 @@ index f45e8be..7c7b16a 100644
      if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
          JSONParseRecord pr_s, *pr = &pr_s, *pr1;
          JSValue root;
-@@ -60160,7 +60207,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -51686,7 +51747,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+                 goto exception;
+             string_buffer_putc8(jsc->b, '[');
+             for(i = 0; i < len; i++) {
+-                if (js_poll_interrupts(ctx))
++                if (js_poll_interrupts_n(ctx, 4 * JS_POLL_PROP_OP_UNITS))
+                     goto exception;
+                 if (i > 0)
+                     string_buffer_putc8(jsc->b, ',');
+@@ -60164,7 +60225,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
          }
      }
      for(i = 0; i < src_len; i++) {

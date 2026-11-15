@@ -58,6 +58,11 @@ fn script(setup: &str, call: &str) -> String {
     format!("{setup}\nfunction invoke(i){{ {call}; return 'x'; }}")
 }
 
+/// A builtin's cost: the fuel of the call, setup and start-up cancelled.
+fn cost(engine: &Engine, component: &Component, setup: &str, call: &str) -> u64 {
+    fuel_of(engine, component, &script(setup, call)) - fuel_of(engine, component, &script(setup, ""))
+}
+
 /// (name, setup, call) of each patched builtin at size `n`.
 fn builtin_cases(n: usize) -> Vec<(String, String, &'static str)> {
     let arr = format!("var a = Array({n}).fill(1);");
@@ -70,11 +75,13 @@ fn builtin_cases(n: usize) -> Vec<(String, String, &'static str)> {
         c("fast_reverse", &arr, "a.reverse()"),
         c("fast_splice", &arr, "a.splice(0, 1)"),
         c("fast_slice", &arr, "a.slice()"),
+        c("fill", &format!("var a = Array({n});"), "a.fill(1)"),
         c("join", &arr, "a.join(',')"),
         c("sort_default", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push((i * 7919) % {n});"), "a.sort()"),
         c("arraylike_copywithin", &format!("var o = {{ length: {n} }};"), "Array.prototype.copyWithin.call(o, 0, 1)"),
         c("arraylike_reverse", &format!("var o = {{ length: {n} }};"), "Array.prototype.reverse.call(o)"),
         c("json_parse", &format!("var t = '[' + '1,'.repeat({n} - 1) + '1]';"), "JSON.parse(t)"),
+        c("json_stringify", &arr, "JSON.stringify(a)"),
         c("typedarray_set", &format!("var u = new Uint8Array({n}); var a = Array({n}).fill(1);"), "u.set(a)"),
     ]
 }
@@ -106,9 +113,7 @@ fn print_the_fuel_table() {
     }
     for n in SIZES {
         for (name, setup, call) in builtin_cases(n) {
-            let with = fuel_of(&engine, &component, &script(&setup, call));
-            let without = fuel_of(&engine, &component, &script(&setup, ""));
-            writeln!(table, "{name}\t{}", with - without).unwrap();
+            writeln!(table, "{name}\t{}", cost(&engine, &component, &setup, call)).unwrap();
         }
     }
 }
