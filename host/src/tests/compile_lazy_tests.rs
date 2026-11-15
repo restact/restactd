@@ -31,7 +31,7 @@ use crate::tests::compile_deploy_tests::{call, deploy_at, gone, pids, read_lines
 use crate::tests::grants_tests::uniq;
 use crate::tests::tree_deadline_tests::chain_component;
 use crate::tests::wasi_wall_tests::wait_opts;
-use crate::wasm_exec::{DeployOptions, Limits, WasmtimeExecutor};
+use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
 const CPU_SECONDS: u32 = 2;
@@ -220,6 +220,29 @@ impl Host {
         until(&format!("{what}: the compile child number {n} was never spawned (the parent compiled the stored bytes itself)"), Duration::from_secs(5), || read_lines(&c) >= n)
             .await;
     }
+}
+
+/// A host that serves HTTP verbs (ADR-0161), over a seed whose verbs were deployed HTTP-shaped.
+fn restart_http(seed: Seed) -> Host {
+    let h = restart(seed, false);
+    let Host { st, dir, sched, seed } = h;
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&[], &[], false));
+    let st = Arc::new(st);
+    // The executor refuses a verb that requires `verb-http-handler` until it learns the advertised set.
+    crate::discovery::refresh_advertised_features(&st);
+    Host { st, dir, sched, seed }
+}
+
+/// Deploy each `(route, bytes, kind)` in-process with an HTTP declaration, so the stored record is HTTP-shaped.
+fn seed_http(store: Arc<dyn crate::store::Store>, verbs: &[(&str, Vec<u8>, VerbKind)]) -> Seed {
+    let home = tempfile::tempdir().unwrap();
+    let exec = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).expect("seed executor");
+    for (route, bytes, kind) in verbs {
+        let o = DeployOptions { http: Some(crate::http_verb::HttpDecl::default()), kind: *kind, ..opts(60_000, None) };
+        exec.deploy(route, bytes, o).unwrap_or_else(|e| panic!("seed deploy {route}: {e:?}"));
+    }
+    Seed { store, home }
 }
 
 fn route(tag: &str) -> String {
@@ -734,4 +757,91 @@ async fn the_stub_child_modes_classify_as_the_cells_expect() {
         assert_eq!(r.status.as_u16(), status, "[{mode}] {}", r.text);
     }
     assert_eq!(h.spawned(), 5);
+}
+
+// ------------------------------------------------------- an HTTP-shaped verb's compile ends at the deadline
+
+/// The request deadline reaches the compile of an HTTP-shaped verb on every entry that dispatches one (ADR-0164 D4):
+/// the `:verb` route, the `/mcp` facet and data-plane accessor dispatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
+    let a = route("a");
+    let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(51), VerbKind::Action)]);
+    let h = restart_http(seed);
+    assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(6), h.invoke(&a, Some(Duration::from_millis(1500)))).await;
+    h.flag("go.1", "");
+    let r = r.expect("the call answered at the request deadline; the HTTP verb's compile outlived the request");
+    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
+    assert_eq!(h.spawned(), 1);
+    let pid = pids(h.dir.path())[0];
+    until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
+    let a = format!("lz{}f:run", uniq("v").replace('-', ""));
+    let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(52), VerbKind::Function)]);
+    let h = restart_http(seed);
+    assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let uri = format!("/v1/{a}");
+    let get = call(&h.st, "alice", "GET", &uri, "application/octet-stream", Vec::new(), Some(Duration::from_millis(1500)));
+    let r = tokio::time::timeout(Duration::from_secs(6), get).await;
+    h.flag("go.1", "");
+    let r = r.expect("the call answered at the request deadline; the HTTP verb's compile outlived the request");
+    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
+    assert_eq!(h.spawned(), 1);
+    let pid = pids(h.dir.path())[0];
+    until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() {
+    let a = route("a");
+    let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(53), VerbKind::Action)]);
+    let h = restart_http(seed);
+    assert!(crate::invoke::is_http_route(&h.st, &a), "the verb is served through the HTTP path");
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(6), h.mcp_invoke(&a, Duration::from_millis(1500))).await;
+    h.flag("go.1", "");
+    let (status, text) = r.expect("the /mcp call answered at the request deadline; the HTTP verb's compile outlived the request");
+    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("isError") && text.contains("timeout"), "the tool call reports the timeout: {text}");
+    assert_eq!(h.spawned(), 1);
+    let pid = pids(h.dir.path())[0];
+    until("the /mcp call's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline() {
+    let obj = format!("lzac{}", uniq("v").replace('-', ""));
+    let accessor = format!("{obj}:update");
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    // The object exists before the accessor does, so this write is the data plane's own.
+    let pre = crate::tests::http_tests::mk_state(Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor")), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let put = call(&pre, "alice", "PUT", &format!("/v1/{obj}"), "application/json", br#"{"k":"0"}"#.to_vec(), None).await;
+    assert_eq!(put.status, StatusCode::CREATED, "seed {obj}: {}", put.text);
+    let seed = seed_http(store, &[(&accessor, wat_unique(54), VerbKind::Action)]);
+    let h = restart_http(seed);
+    assert!(crate::invoke::is_http_route(&h.st, &accessor), "the accessor is served through the HTTP path");
+    h.flag("gate.1", "");
+    let t = Instant::now();
+    let uri = format!("/v1/{obj}");
+    let put = call(&h.st, "alice", "PUT", &uri, "application/json", br#"{"k":"9"}"#.to_vec(), Some(Duration::from_millis(1500)));
+    let r = tokio::time::timeout(Duration::from_secs(6), put).await;
+    h.flag("go.1", "");
+    let r = r.expect("the write answered at the request deadline; the accessor's compile outlived the request");
+    assert!(t.elapsed() < Duration::from_secs(3), "answered at the request deadline (1.5 s), not at the child's own backstop: {:?}", t.elapsed());
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{} {}", r.status, r.text);
+    h.child_spawned(1, "the accessor's first use").await;
+    let pid = pids(h.dir.path())[0];
+    until("the accessor's child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
 }
