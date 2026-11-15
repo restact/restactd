@@ -321,6 +321,8 @@ floor_cases! {
     // show here as a tick that costs too little fuel.
     string_indexof_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.indexOf('\\u0100'); }";
     string_includes_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.includes('\\u20ac'); }";
+    // The same in one window of positions, which the usual path answers without the general one.
+    string_split_wide_char_in_short_ascii_in_a_loop => "var s = 'a'.repeat(30000); for (;;) { s.split('\\u0100'); }";
     string_split_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.split('\\u0100'); }";
     string_replace_wide_char_in_ascii_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.replace('\\u0100b', 'x'); }";
     string_indexof_tiny_in_a_loop => "for (;;) { 'ab'.indexOf('b'); }";
@@ -398,14 +400,14 @@ hot_cases! {
     array_lastindexof_long_strings_in_a_loop => "var s = 'a'.repeat(4096), a = Array(4096).fill(s), t = 'a'.repeat(4095) + 'b'; for (;;) { a.lastIndexOf(t); }";
     // A needle of 32 characters that matches its first 31 everywhere: every position compares them, in each width.
     string_split_dense_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + 'b'; for (;;) { s.split(n); }";
-    string_split_dense_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.split(n); }";
+    string_split_dense_wide_in_a_loop => "var s = '\\u0100'.padStart((1 << 20) + 1, 'a'), n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.split(n); }";
     string_replace_dense_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + 'b'; for (;;) { s.replace(n, 'x'); }";
-    string_replace_dense_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.replace(n, 'x'); }";
+    string_replace_dense_wide_in_a_loop => "var s = '\\u0100'.padStart((1 << 20) + 1, 'a'), n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.replace(n, 'x'); }";
     string_indexof_dense_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + 'b'; for (;;) { s.indexOf(n); }";
-    string_indexof_dense_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.indexOf(n); }";
-    string_indexof_dense_narrow_in_wide_in_a_loop => "var s = 'a'.repeat(1 << 20) + '\\u0100', n = 'a'.repeat(31) + 'b'; for (;;) { s.indexOf(n); }";
+    string_indexof_dense_wide_in_a_loop => "var s = '\\u0100'.padStart((1 << 20) + 1, 'a'), n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.indexOf(n); }";
+    string_indexof_dense_narrow_in_wide_in_a_loop => "var s = '\\u0100'.padStart((1 << 20) + 1, 'a'), n = 'a'.repeat(31) + 'b'; for (;;) { s.indexOf(n); }";
     string_indexof_dense_wide_in_narrow_in_a_loop => "var s = 'a'.repeat(1 << 20), n = 'a'.repeat(31) + '\\u0101'; for (;;) { s.indexOf(n); }";
-    string_lastindexof_dense_wide_in_a_loop => "var s = '\\u0100' + 'a'.repeat(1 << 20), n = '\\u0101' + 'a'.repeat(31); for (;;) { s.lastIndexOf(n); }";
+    string_lastindexof_dense_wide_in_a_loop => "var s = '\\u0100'.padEnd((1 << 20) + 1, 'a'), n = '\\u0101' + 'a'.repeat(31); for (;;) { s.lastIndexOf(n); }";
     // The empty pattern matches at every position: a piece, or a copy, each.
     string_split_empty_in_a_loop => "var s = 'a'.repeat(1 << 15); for (;;) { s.split(''); }";
     string_replaceall_empty_in_a_loop => "var s = 'a'.repeat(1 << 15); for (;;) { s.replaceAll('', '-'); }";
