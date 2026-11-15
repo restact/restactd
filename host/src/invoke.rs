@@ -665,6 +665,8 @@ async fn run_http_verb(
     actor: Option<String>,
     mut claim: Option<IdemClaim>,
     mut webhook: Option<WebhookRun>,
+    // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
+    deadline: Option<std::time::Instant>,
 ) -> Result<(HttpRun, Arc<crate::request::RequestContext>, Principal), Box<Response>> {
     let origins = state.http_verbs.as_ref().map(|c| c.redirect_origins.clone()).unwrap_or_default();
     let reqctx = Arc::new(entry.request_context(headers).with_redirect_origins(origins));
@@ -697,7 +699,7 @@ async fn run_http_verb(
         let res = crate::request::with_request(reqctx2.clone(), || {
             crate::delegation::with_invoke_delegated(actor.is_some(), || {
                 crate::delegation::with_invoke_actor(actor, || {
-                    st.exec.invoke_http(&route2, Some(kind), &principal, input, entry)
+                    crate::wasm_exec::with_request_deadline(deadline, || st.exec.invoke_http(&route2, Some(kind), &principal, input, entry))
                 })
             })
         });
@@ -801,8 +803,10 @@ pub(crate) async fn invoke_http_function(
     pre: Preconditions,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
+    deadline: Option<std::time::Instant>,
 ) -> Response {
-    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, None, None).await {
+    match run_http_verb(state, route, VerbKind::Function, entry, principal, body, headers, actor, None, None, deadline).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Function, run, &reqctx, &who, Some(&pre)),
         Err(resp) => *resp,
     }
@@ -821,6 +825,8 @@ pub(crate) async fn invoke_http_action(
     body: Bytes,
     headers: Vec<(String, String)>,
     actor: Option<String>,
+    // When the request ends; a first-use compile of a stored component stops by it (ADR-0164 D4).
+    deadline: Option<std::time::Instant>,
 ) -> Response {
     let (mut entry, mut principal, mut idem, mut actor) = (entry, principal, idem, actor);
     let mut webhook = None;
@@ -846,7 +852,7 @@ pub(crate) async fn invoke_http_action(
         }
         None => None,
     };
-    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, claim, webhook).await {
+    match run_http_verb(state, route, VerbKind::Action, entry, principal, body, headers, actor, claim, webhook, deadline).await {
         Ok((run, reqctx, who)) => http_run_response(state, route, VerbKind::Action, run, &reqctx, &who, None),
         Err(resp) => *resp,
     }
