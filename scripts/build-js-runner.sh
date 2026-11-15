@@ -47,15 +47,16 @@ add_rustflag() {
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$1"
   fi
 }
+# rustc applies the last matching mapping, so the root map goes first: a CARGO_HOME inside the checkout keeps its /cargo form.
+case "$ROOT" in
+  *[[:space:]]*) ;; # warned above
+  *) add_rustflag "--remap-path-prefix=$ROOT=." ;;
+esac
 cargo_home="${CARGO_HOME:-${HOME:+$HOME/.cargo}}"
 case "$cargo_home" in
   "") ;;
   *[[:space:]]*) echo "warning: CARGO_HOME $cargo_home contains whitespace, so it cannot be mapped; this build embeds the path and is not byte-identical across machines" >&2 ;;
   *) add_rustflag "--remap-path-prefix=$cargo_home=/cargo" ;;
-esac
-case "$ROOT" in
-  *[[:space:]]*) ;; # warned above
-  *) add_rustflag "--remap-path-prefix=$ROOT=." ;;
 esac
 cargo component build --locked --release --target wasm32-wasip2
 WASM="target/wasm32-wasip2/release/js_runner.wasm"
