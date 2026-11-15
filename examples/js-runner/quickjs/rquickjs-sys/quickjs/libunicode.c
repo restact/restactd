@@ -982,16 +982,20 @@ static int unicode_get_cc(uint32_t c)
 #define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
 #define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
 #define UNICODE_GET_CC_STEPS 2 /* looking up a combining class, 200 to 800 fuel */
-#define UNICODE_COMPOSE_STEPS 3 /* looking up a pair to compose, about 1300 fuel */
+
+static int unicode_no_interrupt(void *opaque, int steps)
+{
+    return 0;
+}
 
 /* `w` is a counter the caller keeps in a local, `t_` a local int. */
-#define UNICODE_POLL(opaque, w, n) \
+#define UNICODE_POLL(opaque, w, n) /* uses `interrupt` */ \
     (((w) += (n)) >= UNICODE_POLL_WINDOW && \
-     (t_ = unicode_check_interrupt(opaque, (w)), (w) = 0, t_))
+     (t_ = interrupt(opaque, (w)), (w) = 0, t_))
 
 /* return -1 if the interrupt handler stopped it. The buffer is scratch: a
    stop part-way leaves it unsorted and the caller discards it. */
-static int sort_cc(int *buf, int len, void *opaque, int *work)
+static int sort_cc(int *buf, int len, void *opaque, int *work, UnicodeInterruptFunc *interrupt)
 {
     int i, j, k, cc, cc1, start, ch1, w = *work, t_;
 
@@ -1086,7 +1090,8 @@ static int compose_pair(uint32_t c0, uint32_t c1)
 
 int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                       UnicodeNormalizationEnum n_type,
-                      void *opaque, DynBufReallocFunc *realloc_func)
+                      void *opaque, DynBufReallocFunc *realloc_func,
+                      UnicodeInterruptFunc *interrupt)
 {
     int work = 0, *pwork = &work;
     int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len, w, t_;
@@ -1099,6 +1104,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     }
 
     is_compat = n_type >> 1;
+    if (!interrupt)
+        interrupt = unicode_no_interrupt;
 
     dbuf_init2(dbuf, opaque, realloc_func);
     if (dbuf_claim(dbuf, sizeof(int) * src_len))
@@ -1139,7 +1146,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     buf = (int *)dbuf->buf;
     buf_len = dbuf->size / sizeof(int);
 
-    if (sort_cc(buf, buf_len, opaque, pwork))
+    if (sort_cc(buf, buf_len, opaque, pwork, interrupt))
         goto fail;
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
@@ -1170,7 +1177,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                 goto fail;
         }
         if (starter_pos >= 0 &&
-            (w += UNICODE_COMPOSE_STEPS, (p = compose_pair(buf[starter_pos], buf[i])) != 0)) {
+            (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
             buf[starter_pos] = p;
             i++;
         } else {

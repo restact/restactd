@@ -12786,7 +12786,8 @@ static int js_mp_divnorm(JSContext *ctx, js_limb_t *tabq, js_limb_t *taba,
     b1 = tabb[nb - 1];
     if (nb == 1) {
         taba[0] = js_mp_div1norm(tabq, taba, na, b1, 0);
-        return js_bigint_poll_end(ctx, JS_POLL_BIGINT_CALL + na) ? -1 : 0;
+        /* a quotient limb here costs about 120 fuel: four limb steps */
+        return js_bigint_poll_end(ctx, JS_POLL_BIGINT_CALL + 4 * na) ? -1 : 0;
     }
     n = na - nb;
 
@@ -48942,6 +48943,13 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
     return !lre_is_cased(c1);
 }
 
+/* libunicode's poll point: `steps` of table lookups since its last call, a poll unit each */
+static int js_unicode_interrupt(void *opaque, int steps)
+{
+    JSContext *ctx = opaque;
+    return js_poll_interrupts_n(ctx, steps) != 0;
+}
+
 /* return -1 if it ran out of memory or the interrupt handler stopped it */
 static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
 {
@@ -49002,7 +49010,7 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
 
     // TODO(bnoordhuis) skip normalization when input is latin1
     an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
-                           (DynBufReallocFunc *)js_realloc);
+                           (DynBufReallocFunc *)js_realloc, js_unicode_interrupt);
     if (an == -1)
         goto exception;
     if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
@@ -49014,7 +49022,7 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
 
     // TODO(bnoordhuis) skip normalization when input is latin1
     bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
-                           (DynBufReallocFunc *)js_realloc);
+                           (DynBufReallocFunc *)js_realloc, js_unicode_interrupt);
     if (bn == -1)
         goto exception;
     if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
@@ -49178,7 +49186,7 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
     }
 
     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
-                                ctx, (DynBufReallocFunc *)lre_realloc);
+                                ctx, (DynBufReallocFunc *)lre_realloc, js_unicode_interrupt);
     js_free(ctx, buf);
     if (out_len < 0)
         return JS_EXCEPTION;
@@ -50447,12 +50455,6 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
     return js_realloc_rt(ctx->rt, ptr, size);
 }
 
-/* libunicode's poll point: `steps` of table lookups since its last call, a poll unit each */
-int unicode_check_interrupt(void *opaque, int steps)
-{
-    JSContext *ctx = opaque;
-    return js_poll_interrupts_n(ctx, steps) != 0;
-}
 
 static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)

@@ -109,13 +109,14 @@ bool lre_is_id_start(uint32_t c);
 bool lre_is_id_continue(uint32_t c);
 bool lre_is_white_space(uint32_t c);
 
-/* must be provided by the user: `steps` is the table lookups made since the
-   last call; return non zero if the run must stop (it is unwound as an error) */
-int unicode_check_interrupt(void *opaque, int steps);
+/* Called with the table lookups made since the last call; a non zero answer
+   stops the run, which is unwound as an error. */
+typedef int UnicodeInterruptFunc(void *opaque, int steps);
 
 int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                       UnicodeNormalizationEnum n_type,
-                      void *opaque, void *(*realloc_func)(void *opaque, void *ptr, size_t size));
+                      void *opaque, void *(*realloc_func)(void *opaque, void *ptr, size_t size),
+                      UnicodeInterruptFunc *interrupt /* may be NULL */);
 
 /* Unicode character range functions */
 
