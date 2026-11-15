@@ -344,6 +344,61 @@ fn reentrancy_interpreted_loop() {
     }
 }
 
+/// The interrupt is raised by a native frame (regexp backtracking), where the error is built inside
+/// the builtin rather than at a bytecode exception label.
+#[test]
+fn reentrancy_native_trip() {
+    let Some(sh) = shared() else { return };
+    for (hook_name, hook) in HOOKS {
+        for (form, body) in [
+            ("bare", "/(a+)+b/.test('a'.repeat(40));"),
+            ("caught", "try { /(a+)+b/.test('a'.repeat(40)); } catch (e) { return 'caught'; }"),
+        ] {
+            let script = format!("function shrink(){{}} {hook} function invoke(i){{ {body} }}");
+            let r = run_with_ticks(sh, &script, None, Some(3));
+            assert!(
+                r.answer.contains("cpu-budget"),
+                "{hook_name} {form}: a 3-tick cap must end the match with cpu-budget, got: {}",
+                r.answer
+            );
+            assert_eq!(r.callbacks, 0, "{hook_name} {form}: the interrupt error ran script");
+        }
+    }
+}
+
+/// A native iterator close must not call `return` (or read its getter) while an interrupt is pending.
+#[test]
+fn iterator_close_runs_no_return_for_an_interrupt() {
+    let Some(sh) = shared() else { return };
+    let method = "return() { log('cb'); return {}; }";
+    let getter = "get return() { log('cb'); return undefined; }";
+    for (kind, ret) in [("method", method), ("getter", getter)] {
+        for (call_name, call) in [
+            ("Array.from", "Array.from(it, function(x){ for (;;) {} });"),
+            ("new Map", "Map.prototype.set = function(){ for (;;) {} }; new Map(it);"),
+        ] {
+            let script = format!(
+                "var it = {{ [Symbol.iterator]() {{ return {{ next() {{ return {{ value: [1, 2], done: false }}; }}, {ret} }}; }} }}; \
+                 function invoke(i){{ {call} }}"
+            );
+            let r = run_with_ticks(sh, &script, None, Some(3));
+            assert!(r.answer.contains("cpu-budget"), "{call_name} {kind}: expected cpu-budget, got: {}", r.answer);
+            assert_eq!(r.callbacks, 0, "{call_name} {kind}: the iterator close ran script");
+        }
+    }
+}
+
+/// Control: the same `return` does run when the callback throws an ordinary error.
+#[test]
+fn iterator_close_runs_return_for_an_ordinary_error() {
+    let Some(sh) = shared() else { return };
+    let script = "var it = { [Symbol.iterator]() { return { next() { return { value: [1, 2], done: false }; }, \
+                  return() { log('cb'); return {}; } }; } }; \
+                  function invoke(i){ try { Array.from(it, function(x){ throw 1; }); } catch (e) {} return 'done'; }";
+    let r = run_with_ticks(sh, script, None, Some(3));
+    assert!(r.callbacks >= 1, "return() never ran for an ordinary error ({})", r.answer);
+}
+
 /// The intercept is live: the same hooks do run when an ordinary error is built, so a zero count in
 /// the cells above means the interrupt error ran no script, not that the hooks never fire.
 #[test]

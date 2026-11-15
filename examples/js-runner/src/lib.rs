@@ -2377,9 +2377,17 @@ mod interpreted_unwind_tests {
     const LIMIT: &str = "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
     const BARE: &str = "function invoke(i){ for (;;) {} }";
     const CAUGHT: &str = "function invoke(i){ try { for (;;) {} } catch (e) { return 'caught'; } }";
+    // A native frame trips here (regexp backtracking), not a bytecode frame.
+    const RE_BARE: &str = "function invoke(i){ /(a+)+b/.test('a'.repeat(40)); }";
+    const RE_CAUGHT: &str = "function invoke(i){ try { /(a+)+b/.test('a'.repeat(40)); } catch (e) { return 'caught'; } }";
+    // Iterator close runs `return` only for a catchable error; each counts its calls in `cb`.
+    const ITER: &str = "var it = { [Symbol.iterator]() { return { next() { return { value: [1, 2], done: false }; }, \
+        return() { globalThis.cb = (globalThis.cb | 0) + 1; return {}; } }; } };";
+    const ITER_GETTER: &str = "var it = { [Symbol.iterator]() { return { next() { return { value: [1, 2], done: false }; }, \
+        get return() { globalThis.cb = (globalThis.cb | 0) + 1; return undefined; } }; } };";
 
-    /// How many hook callbacks ran during a call the 3-tick cap cut off.
-    fn callbacks_run(script: &str) -> i32 {
+    /// How many hook callbacks ran during a call. `trips` says whether the 3-tick cap must cut it off.
+    fn callbacks_in(script: &str, trips: bool) -> i32 {
         let (rt, tripped) = new_runtime(3, SCRIPT_HEAP_BYTES).unwrap();
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
@@ -2387,16 +2395,17 @@ mod interpreted_unwind_tests {
             ctx.eval::<(), _>(script).catch(&ctx).unwrap();
             let f: Function = ctx.globals().get("invoke").unwrap();
             let r = f.call::<_, Value>((String::new(),)).catch(&ctx);
-            assert!(r.is_err() && tripped.get(), "the loop must be cut off by the 3-tick cap");
+            assert_eq!(tripped.get(), trips, "the 3-tick cap must {}cut the call off", if trips { "" } else { "not " });
+            assert_eq!(r.is_err(), trips);
             ctx.eval::<i32, _>("globalThis.cb | 0").catch(&ctx).unwrap()
         })
     }
 
     macro_rules! cases {
-        ($($name:ident => $hook:expr, $body:expr;)*) => {$(
+        ($($name:ident => $pre:expr, $body:expr;)*) => {$(
             #[test]
             fn $name() {
-                assert_eq!(callbacks_run(&format!("{} {}", $hook, $body)), 0, "the interrupt error ran script");
+                assert_eq!(callbacks_in(&format!("{} {}", $pre, $body), true), 0, "the interrupt error ran script");
             }
         )*};
     }
@@ -2406,6 +2415,31 @@ mod interpreted_unwind_tests {
         prepare_stack_trace_caught => PREPARE, CAUGHT;
         stack_trace_limit_bare => LIMIT, BARE;
         stack_trace_limit_caught => LIMIT, CAUGHT;
+        native_prepare_stack_trace_bare => PREPARE, RE_BARE;
+        native_prepare_stack_trace_caught => PREPARE, RE_CAUGHT;
+        native_stack_trace_limit_bare => LIMIT, RE_BARE;
+        native_stack_trace_limit_caught => LIMIT, RE_CAUGHT;
+        iterator_close_array_from => ITER, "function invoke(i){ Array.from(it, function(x){ for (;;) {} }); }";
+        iterator_close_getter_array_from => ITER_GETTER, "function invoke(i){ Array.from(it, function(x){ for (;;) {} }); }";
+        iterator_close_array_from_caught => ITER, "function invoke(i){ try { Array.from(it, function(x){ for (;;) {} }); } catch (e) {} }";
+        iterator_close_map => ITER, "Map.prototype.set = function(){ for (;;) {} }; function invoke(i){ new Map(it); }";
+    }
+
+    /// Controls: the same hooks and `return` do run for an ordinary error, so a zero above is real.
+    macro_rules! controls {
+        ($($name:ident => $pre:expr, $body:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                assert!(callbacks_in(&format!("{} {}", $pre, $body), false) >= 1, "the hook never ran for an ordinary error");
+            }
+        )*};
+    }
+
+    controls! {
+        control_prepare_stack_trace => PREPARE, "function invoke(i){ try { null.x; } catch (e) {} }";
+        control_stack_trace_limit => LIMIT, "function invoke(i){ try { null.x; } catch (e) {} }";
+        control_iterator_close => ITER, "function invoke(i){ try { Array.from(it, function(x){ throw 1; }); } catch (e) {} }";
+        control_iterator_close_getter => ITER_GETTER, "function invoke(i){ try { Array.from(it, function(x){ throw 1; }); } catch (e) {} }";
     }
 }
 
