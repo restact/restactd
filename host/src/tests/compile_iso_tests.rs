@@ -481,13 +481,15 @@ fn a_worker_compiles_under_the_limits_and_pool_it_was_handed_not_its_own_environ
 #[test]
 fn a_workers_lazy_compile_ends_at_the_request_deadline_the_parent_handed_it() {
     // The worker's compile child parks; without the carried deadline the worker waits for the child's own backstop
-    // (2 x 9 s + 1 s here) instead of the request's 1.5 s, and answers as a deadline does (ADR-0164 D4, D6).
+    // (2 x 9 s + 1 s here) instead of the request's 3 s, and answers as a deadline does (ADR-0164 D4, D6).
+    // 3 s, not less: a cold worker can take most of 1.5 s to start, and a deadline that ends before the worker
+    // reaches its compile spawns no child to observe.
     let (r, b) = verb("a", 171);
     let seed = Seed::new(&[(&r, b)]);
     let h = boot(&seed, 1, true);
     h.flag("gate.1");
     let t = Instant::now();
-    let out = crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(1500)), || h.invoke(&r));
+    let out = crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(3000)), || h.invoke(&r));
     let took = t.elapsed();
     h.flag("go.1");
     h.child_spawned(1, "the worker's compile");
