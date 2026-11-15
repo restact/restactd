@@ -28,11 +28,11 @@ js_bigint_pow leaked its running result when a multiplication failed (U2, U5).
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 198 +++++++++++++++++++++++++++++++++++++++++++-----------
- 1 file changed, 157 insertions(+), 41 deletions(-)
+ quickjs.c | 194 ++++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 153 insertions(+), 41 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 565d3f5..4753af3 100644
+index 565d3f5..8bc5a3a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8803,6 +8803,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -216,7 +216,7 @@ index 565d3f5..4753af3 100644
          /* add one extra limb to have the correct sign*/
          if ((r->tab[len - 1] >> (JS_LIMB_BITS - 1)) != 0)
              r->tab[len++] = 0;
-@@ -13727,19 +13783,26 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13727,18 +13783,23 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
          /* power of two base: no multiplication is needed */
          r->len = n_limbs;
          memset(r->tab, 0, sizeof(r->tab[0]) * n_limbs);
@@ -249,12 +249,9 @@ index 565d3f5..4753af3 100644
 +            if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
 +                goto interrupted;
          }
-+        if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS))
-+            goto interrupted;
      }
      r = js_bigint_normalize(ctx, r);
-     /* XXX: could do it in place */
-@@ -13750,6 +13813,9 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13750,6 +13811,9 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
          r = r1;
      }
      return r;
@@ -264,7 +261,7 @@ index 565d3f5..4753af3 100644
  }
  
  /* 2 <= base <= 36 */
-@@ -13875,6 +13941,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+@@ -13875,6 +13939,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
          if (!is_binary_radix) {
              int len;
              js_limb_t radix_base, v;
@@ -272,7 +269,7 @@ index 565d3f5..4753af3 100644
              radix_base = js_radix_base_table[radix - 2];
              len = r->len;
              for(;;) {
-@@ -13890,25 +13957,36 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+@@ -13890,24 +13955,33 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
                  } else {
                      v = js_mp_div1(r->tab, r->tab, len, radix_base, 0);
                      q = js_limb_to_a(q, v, radix, js_digits_per_limb_table[radix - 2]);
@@ -314,12 +311,9 @@ index 565d3f5..4753af3 100644
 +                if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
 +                    goto interrupted;
              }
-+            if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS))
-+                goto interrupted;
          }
          if (is_neg)
-             *--q = '-';
-@@ -13916,6 +13994,10 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+@@ -13916,6 +13990,10 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
          res = js_new_string8_len(ctx, q, buf_end - q);
          js_free(ctx, buf);
          return res;
@@ -330,7 +324,7 @@ index 565d3f5..4753af3 100644
      }
  }
  
-@@ -14031,11 +14113,22 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+@@ -14031,11 +14109,22 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
          radix = 10;
      is_float = false;
      p_start = p;
@@ -358,7 +352,7 @@ index 565d3f5..4753af3 100644
      }
      if (!(flags & ATOD_INT_ONLY) && radix == 10) {
          if (*p == '.' && (p > p_start || js_to_digit((uint8_t)p[1]) < radix)) {
-@@ -14078,9 +14171,16 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+@@ -14078,9 +14167,16 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
      j = 0;
      if (is_neg)
          buf[j++] = '-';
@@ -378,7 +372,7 @@ index 565d3f5..4753af3 100644
      }
      buf[j] = '\0';
  
-@@ -16195,12 +16295,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+@@ -16195,12 +16291,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
                tag1 == JS_TAG_STRING))) {
              if (tag1 == JS_TAG_STRING) {
                  op1 = JS_StringToBigInt(ctx, op1);
@@ -399,7 +393,7 @@ index 565d3f5..4753af3 100644
                  if (JS_VALUE_GET_TAG(op2) != JS_TAG_BIG_INT &&
                      JS_VALUE_GET_TAG(op2) != JS_TAG_SHORT_BIG_INT) {
                  invalid_bigint_string:
-@@ -16327,12 +16435,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
+@@ -16327,12 +16431,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
              tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) {
              if (tag_is_string(tag1)) {
                  op1 = JS_StringToBigInt(ctx, op1);

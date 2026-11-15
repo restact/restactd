@@ -2426,12 +2426,13 @@ mod builtin_abort_tests {
         assert!(after < before + (1 << 20), "the aborted repeat left {} bytes behind", after - before);
     }
 
-    /// A cut-off operation frees what it was building: the memory in use after the abort is what it was before.
-    /// (A BigInt is not a collected object, so only a count of the bytes in use sees a leak.)
-    fn an_aborted_script_leaves_nothing_behind(script: &str, what: &str) {
+    /// A cut-off operation frees what it was building: the memory in use after the abort is what it was before, the
+    /// operands (built by `setup`, which stays) apart. (A BigInt is not a collected object, so only a count of the bytes
+    /// in use sees a leak.)
+    fn an_aborted_script_leaves_nothing_behind(setup: &str, script: &str, what: &str) {
         let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
         let ctx = rquickjs::Context::full(&rt).unwrap();
-        ctx.with(|c| c.eval::<(), _>("1").unwrap());
+        ctx.with(|c| c.eval::<(), _>(setup).unwrap());
         rt.run_gc();
         let before = rt.memory_usage().malloc_size;
         ctx.with(|c| {
@@ -2440,28 +2441,47 @@ mod builtin_abort_tests {
         });
         rt.run_gc();
         let after = rt.memory_usage().malloc_size;
-        assert!(after < before + (1 << 18), "the aborted {what} left {} bytes behind", after - before);
+        assert!(after < before + (1 << 14), "the aborted {what} left {} bytes behind", after.saturating_sub(before));
     }
 
     /// The running result of `**` is freed when one of its multiplications is cut off.
     #[test]
     fn an_aborted_pow_frees_its_result() {
-        an_aborted_script_leaves_nothing_behind("var a = (1n << 300000n) - 1n; a ** 3n", "pow");
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 300000n) - 1n;", "a ** 3n", "pow");
     }
 
-    /// So are the buffer of a conversion (decimal and binary), a division's temporaries and a normalization's buffer.
+    /// So are the product, a conversion's buffers (decimal and binary), a division's temporaries, a parse's result and a
+    /// normalization's buffer.
     #[test]
-    fn an_aborted_bigint_conversion_frees_its_buffers() {
-        an_aborted_script_leaves_nothing_behind("var a = (1n << 400000n) - 1n; a.toString()", "decimal conversion");
-        an_aborted_script_leaves_nothing_behind("var a = (1n << 1000000n) - 1n; a.toString(2)", "binary conversion");
-        an_aborted_script_leaves_nothing_behind("var a = (1n << 400000n) - 1n, b = (1n << 200000n) + 1n; a / b", "division");
+    fn an_aborted_bigint_operation_frees_its_buffers() {
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 300000n) - 1n;", "a * a", "multiplication");
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 400000n) - 1n;", "a.toString()", "decimal conversion");
+        an_aborted_script_leaves_nothing_behind("var a = (1n << 1000000n) - 1n;", "a.toString(2)", "binary conversion");
+        an_aborted_script_leaves_nothing_behind(
+            "var a = (1n << 400000n) - 1n, b = (1n << 200000n) + 1n;",
+            "a / b",
+            "division",
+        );
+        // 100,000 hex digits: the text's own charges stay under the cap, and the digit loop takes it over.
+        an_aborted_script_leaves_nothing_behind(
+            "var t = 'f'; while (t.length < (1 << 17)) t = t + t; var u = t.slice(0, 100000);",
+            "BigInt('0x' + u)",
+            "parse",
+        );
     }
 
     #[test]
     fn an_aborted_normalize_frees_its_buffer() {
         an_aborted_script_leaves_nothing_behind(
-            "var t = '\\u0323\\u0301'; while (t.length < (1 << 18)) t = t + t; ('a' + t).normalize('NFD')",
+            "var t = '\\u0323\\u0301'; while (t.length < (1 << 16)) t = t + t; var u = 'a' + t; u.charCodeAt(0);",
+            "u.normalize('NFD')",
             "normalization",
+        );
+        // A text so long that its conversion to UTF-32 is cut off first.
+        an_aborted_script_leaves_nothing_behind(
+            "var t = 'a'; while (t.length < (1 << 18)) t = t + t; var u = t + 'b'; u.charCodeAt(0);",
+            "u.normalize()",
+            "conversion to UTF-32",
         );
     }
 

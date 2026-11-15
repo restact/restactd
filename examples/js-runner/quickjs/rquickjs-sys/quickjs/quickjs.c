@@ -13805,8 +13805,6 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
             if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
                 goto interrupted;
         }
-        if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS))
-            goto interrupted;
     }
     r = js_bigint_normalize(ctx, r);
     /* XXX: could do it in place */
@@ -13989,8 +13987,6 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
                 if (js_poll_interrupts_n(ctx, (end - start) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
                     goto interrupted;
             }
-            if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS))
-                goto interrupted;
         }
         if (is_neg)
             *--q = '-';

@@ -593,6 +593,23 @@ fn reentrancy_interpreted_loop() {
     }
 }
 
+/// A builtin that is cut off answers an exception to its caller, which must not keep running: comparing a BigInt with a
+/// string converts the string, and an exception out of that conversion was once taken for "not equal". The statement
+/// after the comparison logs `cb`, and a script that went on would have logged it.
+#[test]
+fn a_cut_off_conversion_in_a_comparison_stops_the_script() {
+    let Some(sh) = shared() else { return };
+    let digits = "(function () { var s = '9'; while (s.length < 300000) s = s + s; return s.slice(0, 300000); })()";
+    for op in ["==", "<", "!=", ">="] {
+        for (side, expr) in [("string last", format!("1n {op} t")), ("string first", format!("t {op} 1n"))] {
+            let script = format!("var t = {digits}; function invoke(i){{ {expr}; log('cb'); return 'done'; }}");
+            let r = run_with_ticks(sh, &script, None, Some(3));
+            assert!(r.answer.contains("cpu-budget"), "{expr} ({side}): must end with cpu-budget, got: {}", r.answer);
+            assert_eq!(r.callbacks, 0, "{expr} ({side}): the script went on after the cut-off conversion");
+        }
+    }
+}
+
 /// The interrupt is raised by a native frame (regexp backtracking), where the error is built inside
 /// the builtin rather than at a bytecode exception label.
 #[test]
