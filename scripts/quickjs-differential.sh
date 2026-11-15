@@ -8,8 +8,9 @@
 # It also runs the cost corpus (host/tests/js_runner_cost.rs): the fuel of each patched builtin on ordinary inputs,
 # pristine against patched (ADR-0173, design section 4). An interpreter-only control must cost exactly the same fuel
 # (fuel counts wasm instructions, so a figure is exact); a patched builtin may cost at most 2% more (ADR-0173
-# Consequences), 3% for string comparison and short-needle search, which means String search and comparison: no patched
-# builtin here is one (COST_EXCEPTIONS, a regexp over case names, is empty; patches 0007 and 0008 will fill it).
+# Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
+# them: the array search by a string, which compares strings for every element, and a split by a two-character
+# separator).
 # A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
 # Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), which cancels the
 # two builds' different data layouts.
@@ -65,7 +66,7 @@ for r in pristine patched; do
     || { tail -n 30 "$W/cost-$r.log" >&2; echo "quickjs-differential: the cost run failed on the $r runner" >&2; exit 1; }
   [ -s "$W/cost-$r.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $r runner)" >&2; exit 1; }
 done
-awk -F'\t' -v exc="${COST_EXCEPTIONS:-^$}" '
+awk -F'\t' -v exc="${COST_EXCEPTIONS:-^(string_array_includes|string_split_two_char)/}" '
   NR == FNR { base[$1] = $2; next }
   { pr = base[$1]; pa = $2
     if (pr == "") { printf "%-32s no pristine figure\n", $1; bad = 1; next }

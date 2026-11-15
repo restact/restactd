@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Sun, 15 Nov 2026 11:09:55 -0600
+Subject: [PATCH] Poll for interrupts in repeat, padStart and padEnd
+
+repeat and the pad functions append in a loop that never reached the handler:
+'x'.repeat(2 ** 30) or a pad of a million copies held the thread for as long as
+the heap allows, and a loop of calls earned one unit per call whatever it built.
+
+A single character is filled, and a longer string appended, in chunks that are
+charged when they are done: a character is 1/JS_POLL_CHARS_PER_UNIT of a unit
+and a copy one unit and a 64th of its characters, and the handler runs if that
+used the tick up. The pad functions also charge the call itself, which allocates.
+
+js_string_repeat gets the exit it lacked: its buffer is freed when it stops, so
+nothing leaks (U2). The pad functions already freed theirs.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 64 +++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 53 insertions(+), 11 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index d132478..bde9b46 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -48457,6 +48457,44 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
+     return ret;
+ }
+ 
++/* Append count characters c to b a chunk at a time, charging each chunk and calling the handler if that used the
++   tick up. Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
++static int string_buffer_fill_poll(JSContext *ctx, StringBuffer *b, int c, int count)
++{
++    int chunk;
++    while (count > 0) {
++        chunk = min_int(count, JS_INTERRUPT_POLL_INTERVAL * JS_POLL_CHARS_PER_UNIT);
++        if (string_buffer_fill(b, c, chunk))
++            return -1;
++        count -= chunk;
++        js_interrupt_debit_small(ctx, 1 + chunk / JS_POLL_CHARS_PER_UNIT); /* one unit for the call, whose result is allocated */
++        if (js_poll_debited(ctx))
++            return -1;
++    }
++    return 0;
++}
++
++/* Append count copies of p[0..len) to b, in chunks: one unit per copy and one per JS_POLL_BULK_CHARS_SHIFT-th of
++   its characters, charged after each chunk, which holds as many copies as fit JS_INTERRUPT_POLL_INTERVAL units.
++   Returns 0, or -1 if interrupted or out of memory (the exception is pending). */
++static int string_buffer_repeat_poll(JSContext *ctx, StringBuffer *b, JSString *p, int len, int count)
++{
++    int64_t per = 1 + (len >> JS_POLL_BULK_CHARS_SHIFT);
++    int chunk, k, per_chunk = max_int(1, (int)(JS_INTERRUPT_POLL_INTERVAL / per));
++    while (count > 0) {
++        chunk = min_int(count, per_chunk);
++        for (k = 0; k < chunk; k++) {
++            if (string_buffer_concat(b, p, 0, len))
++                return -1;
++        }
++        count -= chunk;
++        js_interrupt_debit_small(ctx, chunk * per);
++        if (js_poll_debited(ctx))
++            return -1;
++    }
++    return 0;
++}
++
+ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv, int padEnd)
+ {
+@@ -48500,20 +48538,22 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
+             goto fail;
+     }
+     if (p1) {
+-        while (n > 0) {
+-            int chunk = min_int(n, p1->len);
+-            if (string_buffer_concat(b, p1, 0, chunk))
+-                goto fail;
+-            n -= chunk;
+-        }
++        if (string_buffer_repeat_poll(ctx, b, p1, p1->len, n / p1->len))
++            goto fail;
++        if (string_buffer_concat(b, p1, 0, n % p1->len))
++            goto fail;
+     } else {
+-        if (string_buffer_fill(b, c, n))
++        if (string_buffer_fill_poll(ctx, b, c, n))
+             goto fail;
+     }
+     if (!padEnd) {
+         if (string_buffer_concat(b, p, 0, len))
+             goto fail;
+     }
++    /* the call itself: the buffer, the result */
++    js_interrupt_debit_small(ctx, JS_POLL_CALL_UNITS);
++    if (js_poll_debited(ctx))
++        goto fail;
+     JS_FreeValue(ctx, v);
+     JS_FreeValue(ctx, str);
+     return string_buffer_end(b);
+@@ -48558,15 +48598,17 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
+     if (string_buffer_init2(ctx, b, n * len, p->is_wide_char))
+         goto fail;
+     if (len == 1) {
+-        string_buffer_fill(b, string_get(p, 0), n);
++        if (string_buffer_fill_poll(ctx, b, string_get(p, 0), n))
++            goto fail_buf;
+     } else {
+-        while (n-- > 0) {
+-            string_buffer_concat(b, p, 0, len);
+-        }
++        if (string_buffer_repeat_poll(ctx, b, p, len, n))
++            goto fail_buf;
+     }
+     JS_FreeValue(ctx, str);
+     return string_buffer_end(b);
+ 
++fail_buf:
++    string_buffer_free(b);
+ fail:
+     JS_FreeValue(ctx, str);
+     return JS_EXCEPTION;
+-- 
+2.56.0
+
