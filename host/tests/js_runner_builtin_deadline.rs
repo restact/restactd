@@ -301,17 +301,24 @@ floor_cases! {
     json_parse_small_in_a_loop => "for (;;) { JSON.parse('1'); }";
     join_small_in_a_loop => "for (;;) { [1].join(); }";
     sort_small_strings_in_a_loop => "for (;;) { ['b', 'a', 'c'].sort(); }";
+    sort_of_100k_short_strings => "var w = []; for (var j = 0; j < 1000; j++) w.push('s' + j); var a = []; for (var i = 0; i < 100000; i++) a.push(w[(i * 7919) % 1000]); for (;;) { a.sort(); a.reverse(); }";
+    sort_of_100k_numbers => "var a = []; for (var i = 0; i < 100000; i++) a.push((i * 7919) % 100003); for (;;) { a.sort(); a.reverse(); }";
+    // A double becomes its string on the first comparison it takes part in, about 4k fuel each.
+    sort_of_100k_doubles => "var a = []; for (var i = 0; i < 100000; i++) a.push(((i * 7919) % 100003) / 7 + 0.5); for (;;) { a.sort(); a.reverse(); }";
     typedarray_set_one_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.set([1]); }";
 }
 
 // The default sort has no clock read of its own to lean on after its first pass: 100k elements of two kinds.
 hot_cases! {
-    sort_of_100k_short_strings => "var w = []; for (var j = 0; j < 1000; j++) w.push('s' + j); var a = []; for (var i = 0; i < 100000; i++) a.push(w[(i * 7919) % 1000]); for (;;) { a.sort(); a.reverse(); }";
-    sort_of_100k_numbers => "var a = []; for (var i = 0; i < 100000; i++) a.push((i * 7919) % 100003); for (;;) { a.sort(); a.reverse(); }";
     sort_write_back_in_a_loop => "var a = []; for (var i = 0; i < 200000; i++) a.push((i * 7919) % 200003); for (;;) { a.sort(); a.reverse(); }";
+    fast_slice_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i); for (;;) { a.slice(); }";
+    sort_undefined_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(undefined); for (;;) { a.sort(); }";
+    sort_trailing_delete_in_a_loop => "for (;;) { Array.prototype.sort.call({ length: 1000000, 0: 'a' }); }";
     join_long_strings_in_a_loop => "var s = 'x'.repeat(65536), a = []; for (var i = 0; i < 20; i++) a.push(s); for (;;) { a.join(''); }";
     join_wide_strings_in_a_loop => "var s = 'x'.repeat(65536), a = ['\\u0100' + s]; for (var i = 0; i < 19; i++) a.push(s); for (;;) { a.join(''); }";
-    json_parse_rope_in_a_loop => "var t = '[' + '1,'.repeat(16383) + '1]'; for (;;) { JSON.parse(t); }";
+    // 384 KiB built by concatenation only (a rope), so its conversion is visible between two clock reads.
+    json_parse_rope_in_a_loop => "var t = '1,'; for (var i = 0; i < 17; i++) t = t + t; t = '[' + t + '1,'.repeat(65536) + '1]'; for (;;) { JSON.parse(t); }";
+    json_parse_long_strings_in_a_loop => "var x = 'x'.repeat(16384), p = []; for (var i = 0; i < 64; i++) p.push('\"' + x + '\"'); var t = '[' + p.join(',') + ']'; for (;;) { JSON.parse(t); }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
 }
 
@@ -370,16 +377,21 @@ reentrancy_cases! {
 /// The victim builders of the abort and reentrancy cells (doubling with concat) must themselves finish under the
 /// same 3-tick cap: if an upstream change polls concat, a cell would otherwise end in its builder and pass without
 /// ever reaching the builtin it is about.
+/// The run returned a value (`Ok`), not an error or a trap.
+fn builder_ok(r: &Run) -> bool {
+    matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")) && !r.answer.contains("cpu-budget")
+}
+
 #[test]
 fn the_victim_builders_finish_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
-    for bits in [16, 18, 19] {
+    for bits in [13, 16, 18, 19] {
         let build = format!("(function () {{ var a = [1]; while (a.length < (1 << {bits})) a = a.concat(a); return a; }})()");
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
-        assert!(!r.answer.contains("cpu-budget"), "the 2**{bits} builder is cut off by the 3-tick cap: {}", r.answer);
+        assert!(builder_ok(&r), "the 2**{bits} builder does not finish under the 3-tick cap: {}", r.answer);
     }
     let r = run_with_ticks(sh, "var v = new Uint8Array(1 << 19); function invoke(i){ return 'done'; }", None, Some(3));
-    assert!(!r.answer.contains("cpu-budget"), "the typed-array victim is cut off by the 3-tick cap: {}", r.answer);
+    assert!(builder_ok(&r), "the typed-array victim does not finish under the 3-tick cap: {}", r.answer);
 }
 
 /// The same, with no builtin in play: an interpreted loop that trips under a 3-tick cap builds the
