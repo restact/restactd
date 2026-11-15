@@ -2363,7 +2363,7 @@ mod builtin_abort_tests {
         bigint_multiply => "var a = (1n << 480000n) - 1n; a * a";
         bigint_divide => "var a = (1n << 1000000n) - 1n, b = (1n << 500000n) + 1n; a / b";
         bigint_to_string => "((1n << 1000000n) - 1n).toString()";
-        bigint_parse => "BigInt('9'.repeat(300000))";
+        bigint_parse => "var t = '9'; while (t.length < 300000) t = t + t; BigInt(t.slice(0, 300000))";
         arraylike_copywithin => "Array.prototype.copyWithin.call({ length: 2 ** 53 - 1 }, 0, 1)";
         arraylike_reverse => "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })";
         arraylike_splice => "Array.prototype.splice.call({ length: 2 ** 53 - 1 }, 0, 1)";
@@ -2429,6 +2429,7 @@ mod builtin_abort_tests {
             expect_ok("string victim", &format!("function invoke(i){{ var s = 'a'; while (s.length < (1 << {bits})) s = s + s; return 'done'; }}"));
         }
         // The victims of the JSON, normalize and sort cells, which `repeat` would trip under the cap.
+        expect_ok("bigint digits", "function invoke(i){ var t = '9'; while (t.length < 300000) t = t + t; t = t.slice(0, 300000); return 'done'; }");
         expect_ok("json text", "function invoke(i){ var t = '{\"a\":[1,2]},'; while (t.length < (1 << 18)) t = t + t; return 'done'; }");
         expect_ok("normalize text", "function invoke(i){ var t = '\\u0301\\u0323'; while (t.length < (1 << 17)) t = t + t; return 'done'; }");
         expect_ok("flat 1 MiB string", "function invoke(i){ var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); return 'done'; }");

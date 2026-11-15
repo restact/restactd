@@ -439,6 +439,17 @@ hot_cases! {
     // A failed candidate after a long scan charges the scan; a miss in a short string charges the call.
     string_split_failed_candidate_in_a_loop => "var s = 'a'.repeat(30000) + 'bx'; for (;;) { s.split('by'); }";
     string_split_short_miss_in_a_loop => "for (;;) { 'ab'.split('ac'); }";
+    // One long copy is charged and polled a piece at a time: of `this`, of the filler's remainder, of each full copy.
+    string_padend_long_this_into_wide_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.padEnd(s.length + 1, '\\u0100'); }";
+    string_padstart_long_this_into_wide_in_a_loop => "var s = 'a'.repeat(1 << 20); for (;;) { s.padStart(s.length + 1, '\\u0100'); }";
+    string_padend_huge_this_into_wide_in_a_loop => "var s = 'a'.repeat(1 << 22); for (;;) { s.padEnd(s.length + 1, '\\u0100'); }";
+    string_padend_1m_wide_this_in_a_loop => "var s = '\\u0100'.repeat(1 << 20); for (;;) { s.padEnd(s.length + 1); }";
+    string_padstart_long_filler_copies_in_a_loop => "var f = 'ab'.repeat(1 << 19); for (;;) { '\\u0100'.padStart(1 << 21, f); }";
+    string_padstart_long_filler_remainder_in_a_loop => "var f = 'ab'.repeat(1 << 19); for (;;) { '\\u0100'.padStart(1 << 20, f); }";
+    string_repeat_long_wide_in_a_loop => "var p = '\\u0100'.padEnd(1 << 20, 'b'); for (;;) { p.repeat(3); }";
+    string_padstart_filler_remainder_into_wide_in_a_loop => "var f = 'ab'.repeat(4096); for (;;) { '\\u0100'.padStart(8192, f); }";
+    // A candidate that fails at the last position still charges the call.
+    string_split_miss_at_the_end_in_a_loop => "for (;;) { 'aab'.split('ac'); }";
     string_padstart_in_a_loop => "for (;;) { 'x'.padStart(1000000, 'ab').length; }";
     string_repeat_one_char_in_a_loop => "for (;;) { 'x'.repeat(1 << 20).length; }";
     json_parse_long_keys_in_a_loop => "var x = 'x'.repeat(4096), p = []; for (var i = 0; i < 64; i++) p.push('\"k' + i + x + '\":1'); var t = '{' + p.join(',') + '}'; for (;;) { JSON.parse(t); }";
