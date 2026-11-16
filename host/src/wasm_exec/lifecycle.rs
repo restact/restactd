@@ -232,6 +232,8 @@ impl WasmtimeExecutor {
             compile_sched: None,
             compile_negative: Arc::new(Mutex::new(crate::compile_cache::sched::NegativeCache::new())),
             census: Default::default(),
+            lazy_negative: Arc::new(Mutex::new(crate::compile_cache::sched::LazyNegativeCache::new())),
+            lazy_flights: Arc::new(crate::compile_cache::lazy::Flights::default()),
             compile_parallel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             seams: Arc::new(crate::compile_cache::TestSeams::default()),

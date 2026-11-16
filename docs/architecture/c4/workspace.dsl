@@ -413,6 +413,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_ancestry_guard = restactd.host.wasm_exec -> restactd.host.ancestry_guard "uses"
         r_wasm_exec_app_state = restactd.host.wasm_exec -> restactd.host.app_state "uses" "" "Minor"
         r_wasm_exec_auth = restactd.host.wasm_exec -> restactd.host.auth "uses"
+        r_wasm_exec_compile_cache = restactd.host.wasm_exec -> restactd.host.compile_cache "uses"
+        r_wasm_exec_compile_child = restactd.host.wasm_exec -> restactd.host.compile_child "uses" "" "Minor"
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses"
@@ -624,6 +626,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.ancestry_guard
             include restactd.host.auth
             include restactd.host.budget
+            include restactd.host.compile_cache
             include restactd.host.egress
             include restactd.host.executors
             include restactd.host.http_verb
@@ -640,6 +643,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_ancestry_guard_store
             exclude r_budget_auth
             exclude r_budget_store
+            exclude r_compile_cache_telemetry
+            exclude r_compile_cache_wasm_exec
             exclude r_egress_auth
             exclude r_egress_store
             exclude r_executors_auth
@@ -742,6 +747,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
             exclude r_compile_cache_wasm_exec
+            exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_management
             autoLayout tb
         }
