@@ -347,6 +347,10 @@ impl Drop for HostProc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failing test shows why the host misbehaved, e.g. why a runner did not register (#1485).
+        if std::thread::panicking() {
+            eprintln!("--- host stderr ---\n{}", self.stderr_text());
+        }
     }
 }
 
