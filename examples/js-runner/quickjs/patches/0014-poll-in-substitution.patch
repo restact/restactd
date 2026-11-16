@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Charge and poll the work of GetSubstitution
+
+The expansion of a replacement pattern (`$<name>`, `$1`, `$&`, ...) ran to the
+end without reaching the handler. Each unterminated `$<` scanned the rest of
+the pattern for a `>`, so a pattern of 200,000 of them was quadratic in one
+call (18 seconds, no handler call); each match of a global replace expanded the
+pattern again, 200,000 tokens a match; and `$&`, the text before and after the
+match and a captured string were copied whole.
+
+The loop polls every 32 tokens. The `$` and `>` scans look at a chunk of 4,096
+characters at a time and poll between chunks, a scan or a copy of 256
+characters or more is charged for what it covered, and a copy of more than a
+chunk goes a chunk at a time with a poll between. The last chunk is polled when
+the expansion ends, and a stop frees the buffer as the failure exits do.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 96 +++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 86 insertions(+), 10 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 5a1ba26..e5914c4 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8820,6 +8820,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
+ #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
++#define JS_POLL_SUBST_TOKENS_UNITS 64 /* 32 tokens of a replacement pattern (about 1,000 fuel each) */
+ 
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+    operand cannot skip the handler. */
+@@ -48335,6 +48336,51 @@ static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p,
+     return js_buffer_append_big(ctx, b, p, from, to);
+ }
+ 
++/* The same for a value a replacement pattern names: a flat string is copied as above; a rope or a value to convert
++   goes the way it always did. */
++static int js_buffer_append_value(JSContext *ctx, StringBuffer *b, JSValueConst v)
++{
++    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING)
++        return js_buffer_append(ctx, b, JS_VALUE_GET_STRING(v), 0, JS_VALUE_GET_STRING(v)->len);
++    return string_buffer_concat_value(b, v);
++}
++
++/* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
++   -2 if interrupted. */
++static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
++{
++    int end, j;
++    while (from < to) {
++        end = to - from > JS_POLL_SCAN_WINDOW ? from + JS_POLL_SCAN_WINDOW : to;
++        j = string_indexof_char_to(p, c, from, end);
++        if (js_poll_interrupts_n(ctx, ((j >= 0 ? j : end) - from) >> JS_POLL_SCAN_SHIFT))
++            return -2;
++        if (j >= 0)
++            return j;
++        from = end;
++    }
++    return -1;
++}
++
++static no_inline int js_find_char_far(JSContext *ctx, JSString *p, int c, int from, int to, int end, int j)
++{
++    int n = (j >= 0 ? j : end) - from;
++    if (n >= 256)
++        js_interrupt_debit_small(ctx, n >> JS_POLL_SCAN_SHIFT);
++    if (j >= 0 || end == to)
++        return j;
++    return js_find_char_big(ctx, p, c, end, to); /* nothing in the first chunk: the rest a window at a time */
++}
++
++static inline int js_find_char(JSContext *ctx, JSString *p, int c, int from, int to)
++{
++    int end = to - from > JS_POLL_APPEND_CHUNK ? from + JS_POLL_APPEND_CHUNK : to;
++    int j = string_indexof_char_to(p, c, from, end);
++    if (likely(j >= 0 && j - from < 256))
++        return j;
++    return js_find_char_far(ctx, p, c, from, to, end, j);
++}
++
+ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
+                                            int argc, JSValueConst *argv)
+ {
+@@ -48346,6 +48392,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+     int c, c1;
+     StringBuffer b_s, *b = &b_s;
+     JSString *sp, *rp;
++    int tokens = 0;
+ 
+     matched = argv[0];
+     str = argv[1];
+@@ -48374,21 +48421,29 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+     len = rp->len;
+     i = 0;
+     for(;;) {
+-        j = string_indexof_char(rp, '$', i);
+-        if (j < 0 || j + 1 >= len)
++        j = i + 1 < len ? js_find_char(ctx, rp, '$', i, len - 1) : -1;
++        if (j == -2)
++            goto exception;
++        if (j < 0)
+             break;
+-        string_buffer_concat(b, rp, i, j);
++        /* a token's lookup and copy are about 1,000 fuel; the unit is 550 of them or more */
++        if ((++tokens & 31) == 0 && js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS_UNITS))
++            goto exception;
++        if (js_buffer_append(ctx, b, rp, i, j))
++            goto exception;
+         j0 = j++;
+         c = string_get(rp, j++);
+         if (c == '$') {
+             string_buffer_putc8(b, '$');
+         } else if (c == '&') {
+-            if (string_buffer_concat_value(b, matched))
++            if (js_buffer_append_value(ctx, b, matched))
+                 goto exception;
+         } else if (c == '`') {
+-            string_buffer_concat(b, sp, 0, position);
++            if (js_buffer_append(ctx, b, sp, 0, position))
++                goto exception;
+         } else if (c == '\'') {
+-            string_buffer_concat(b, sp, position + matched_len, sp->len);
++            if (js_buffer_append(ctx, b, sp, position + matched_len, sp->len))
++                goto exception;
+         } else if (c >= '0' && c <= '9') {
+             k = c - '0';
+             if (j < len) {
+@@ -48409,25 +48464,45 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+                 if (JS_IsException(s))
+                     goto exception;
+                 if (!JS_IsUndefined(s)) {
+-                    if (string_buffer_concat_value_free(b, s))
++                    if (JS_VALUE_GET_TAG(s) == JS_TAG_STRING) {
++                        if (js_buffer_append_value(ctx, b, s)) {
++                            JS_FreeValue(ctx, s);
++                            goto exception;
++                        }
++                        JS_FreeValue(ctx, s);
++                    } else if (string_buffer_concat_value_free(b, s)) {
+                         goto exception;
++                    }
+                 }
+             } else {
+                 goto norep;
+             }
+         } else if (c == '<' && !JS_IsUndefined(namedCaptures)) {
+-            k = string_indexof_char(rp, '>', j);
++            /* each unterminated `<` reads to the end of the pattern */
++            k = j < len ? js_find_char(ctx, rp, '>', j, len) : -1;
++            if (k == -2)
++                goto exception;
+             if (k < 0)
+                 goto norep;
+             name = js_sub_string(ctx, rp, j, k);
+             if (JS_IsException(name))
+                 goto exception;
++            /* the name is copied and then hashed to find the group */
++            if (unlikely(k - j >= 256))
++                js_interrupt_debit_small(ctx, (k - j) >> JS_POLL_SCAN_SHIFT);
+             capture = JS_GetPropertyValue(ctx, namedCaptures, name);
+             if (JS_IsException(capture))
+                 goto exception;
+             if (!JS_IsUndefined(capture)) {
+-                if (string_buffer_concat_value_free(b, capture))
++                if (JS_VALUE_GET_TAG(capture) == JS_TAG_STRING) {
++                    if (js_buffer_append_value(ctx, b, capture)) {
++                        JS_FreeValue(ctx, capture);
++                        goto exception;
++                    }
++                    JS_FreeValue(ctx, capture);
++                } else if (string_buffer_concat_value_free(b, capture)) {
+                     goto exception;
++                }
+             }
+             j = k + 1;
+         } else {
+@@ -48436,7 +48511,8 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
+         }
+         i = j;
+     }
+-    string_buffer_concat(b, rp, i, rp->len);
++    if (js_buffer_append(ctx, b, rp, i, rp->len) || js_poll_debited(ctx))
++        goto exception;
+     return string_buffer_end(b);
+ exception:
+     string_buffer_free(b);
+-- 
+2.56.0
+

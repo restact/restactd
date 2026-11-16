@@ -74,6 +74,15 @@ typedef enum {
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
 #define INTERRUPT_COUNTER_INIT 10000
+/* An exec that reports to the embedder takes its steps (a loop iteration, a backtrack, 8 compared characters) from a
+   count the embedder keeps and hands over a window of them at a time. */
+#define LRE_STEPS_WINDOW 256
+/* characters of a back-reference compared per poll, and the characters one
+   step stands for (a compare is a few instructions a character; a step is a
+   loop iteration or a backtrack, about 8 times as much) */
+#define LRE_BACKREF_CHUNK 2048
+#define LRE_BACKREF_CHARS_SHIFT 3
+#define LRE_BACKREF_SMALL 64 /* bytes of a capture compared without a charge of its own */
 
 /* unicode code points */
 #define CP_LS   0x2028
@@ -2787,7 +2796,9 @@ typedef struct {
     int cbuf_type;
     int capture_count;
     bool is_unicode;
-    int interrupt_counter;
+    int interrupt_counter; /* the count of an exec that reports to nobody */
+    int *pending; /* steps left in the window: the embedder's count, or interrupt_counter */
+    LREChargeFunc *charge; /* NULL: lre_check_timeout */
     void *opaque; /* used for stack overflow check */
 
     StackElem *stack_buf;
@@ -2795,13 +2806,32 @@ typedef struct {
     StackElem static_stack_buf[32]; /* static stack to avoid allocation in most cases */
 } REExecContext;
 
+/* The window of steps is used up: hand it to the embedder, or ask lre_check_timeout. Nonzero means stop. */
+static no_inline int lre_expired(REExecContext *s)
+{
+    int steps;
+    if (!s->charge) {
+        *s->pending = INTERRUPT_COUNTER_INIT;
+        return lre_check_timeout(s->opaque) != 0;
+    }
+    steps = LRE_STEPS_WINDOW - *s->pending;
+    *s->pending = LRE_STEPS_WINDOW;
+    return s->charge(s->opaque, steps) != 0;
+}
+
 static int lre_poll_timeout(REExecContext *s)
 {
-    if (unlikely(--s->interrupt_counter <= 0)) {
-        s->interrupt_counter = INTERRUPT_COUNTER_INIT;
-        if (lre_check_timeout(s->opaque))
-            return LRE_RET_TIMEOUT;
-    }
+    if (unlikely(--*s->pending <= 0) && lre_expired(s))
+        return LRE_RET_TIMEOUT;
+    return 0;
+}
+
+/* `steps` of work done by an opcode that loops inside itself. */
+static int lre_poll_steps(REExecContext *s, int steps)
+{
+    *s->pending -= steps;
+    if (unlikely(*s->pending <= 0) && lre_expired(s))
+        return LRE_RET_TIMEOUT;
     return 0;
 }
 
@@ -3234,10 +3264,14 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
         case REOP_backward_back_reference:
         case REOP_backward_back_reference_i:
             {
-                const uint8_t *cptr1, *cptr1_end, *cptr1_start;
+                const uint8_t *cptr1, *cptr1_end, *cptr1_start, *chunk_start = NULL;
                 const uint8_t *pc1;
                 uint32_t c1, c2;
                 int i, n;
+                size_t chunk_bytes = (size_t)LRE_BACKREF_CHUNK << (cbuf_type != 0);
+/* steps for the bytes of text a chunk compared: at least one for a character */
+#define BACKREF_STEPS(bytes) \
+    ((int)((((bytes) >> (cbuf_type != 0)) + (1 << LRE_BACKREF_CHARS_SHIFT) - 1) >> LRE_BACKREF_CHARS_SHIFT))
 
                 n = *pc++;
                 pc1 = pc;
@@ -3251,41 +3285,98 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                     cptr1_end = capture[2 * val + 1];
                     /* test the first not empty capture */
                     if (cptr1_start && cptr1_end) {
+                        if ((size_t)(cptr1_end - cptr1_start) <= LRE_BACKREF_SMALL) {
+                            /* a short capture is compared as it always was: the backtrack that led here is a step */
+                            if (opcode == REOP_back_reference ||
+                                opcode == REOP_back_reference_i) {
+                                cptr1 = cptr1_start;
+                                while (cptr1 < cptr1_end) {
+                                    if (cptr >= cbuf_end)
+                                        goto no_match;
+                                    GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
+                                    GET_CHAR(c2, cptr, cbuf_end, cbuf_type);
+                                    if (opcode == REOP_back_reference_i) {
+                                        c1 = lre_canonicalize(c1, s->is_unicode);
+                                        c2 = lre_canonicalize(c2, s->is_unicode);
+                                    }
+                                    if (c1 != c2)
+                                        goto no_match;
+                                }
+                            } else {
+                                cptr1 = cptr1_end;
+                                while (cptr1 > cptr1_start) {
+                                    if (cptr == s->cbuf)
+                                        goto no_match;
+                                    GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
+                                    GET_PREV_CHAR(c2, cptr, s->cbuf, cbuf_type);
+                                    if (opcode == REOP_backward_back_reference_i) {
+                                        c1 = lre_canonicalize(c1, s->is_unicode);
+                                        c2 = lre_canonicalize(c2, s->is_unicode);
+                                    }
+                                    if (c1 != c2)
+                                        goto no_match;
+                                }
+                            }
+                            break;
+                        }
                         if (opcode == REOP_back_reference ||
                             opcode == REOP_back_reference_i) {
                             cptr1 = cptr1_start;
                             while (cptr1 < cptr1_end) {
-                                if (cptr >= cbuf_end)
-                                    goto no_match;
-                                GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
-                                GET_CHAR(c2, cptr, cbuf_end, cbuf_type);
-                                if (opcode == REOP_back_reference_i) {
-                                    c1 = lre_canonicalize(c1, s->is_unicode);
-                                    c2 = lre_canonicalize(c2, s->is_unicode);
+                                const uint8_t *stop = cptr1_end;
+                                if ((size_t)(cptr1_end - cptr1) > chunk_bytes)
+                                    stop = cptr1 + chunk_bytes;
+                                chunk_start = cptr1;
+                                while (cptr1 < stop) {
+                                    if (cptr >= cbuf_end)
+                                        goto back_reference_stop;
+                                    GET_CHAR(c1, cptr1, cptr1_end, cbuf_type);
+                                    GET_CHAR(c2, cptr, cbuf_end, cbuf_type);
+                                    if (opcode == REOP_back_reference_i) {
+                                        c1 = lre_canonicalize(c1, s->is_unicode);
+                                        c2 = lre_canonicalize(c2, s->is_unicode);
+                                    }
+                                    if (c1 != c2)
+                                        goto back_reference_stop;
                                 }
-                                if (c1 != c2)
-                                    goto no_match;
+                                if (lre_poll_steps(s, BACKREF_STEPS(cptr1 - chunk_start)))
+                                    return LRE_RET_TIMEOUT;
                             }
                         } else {
                             cptr1 = cptr1_end;
                             while (cptr1 > cptr1_start) {
-                                if (cptr == s->cbuf)
-                                    goto no_match;
-                                GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
-                                GET_PREV_CHAR(c2, cptr, s->cbuf, cbuf_type);
-                                if (opcode == REOP_backward_back_reference_i) {
-                                    c1 = lre_canonicalize(c1, s->is_unicode);
-                                    c2 = lre_canonicalize(c2, s->is_unicode);
+                                const uint8_t *stop = cptr1_start;
+                                if ((size_t)(cptr1 - cptr1_start) > chunk_bytes)
+                                    stop = cptr1 - chunk_bytes;
+                                chunk_start = cptr1;
+                                while (cptr1 > stop) {
+                                    if (cptr == s->cbuf)
+                                        goto back_reference_stop;
+                                    GET_PREV_CHAR(c1, cptr1, cptr1_start, cbuf_type);
+                                    GET_PREV_CHAR(c2, cptr, s->cbuf, cbuf_type);
+                                    if (opcode == REOP_backward_back_reference_i) {
+                                        c1 = lre_canonicalize(c1, s->is_unicode);
+                                        c2 = lre_canonicalize(c2, s->is_unicode);
+                                    }
+                                    if (c1 != c2)
+                                        goto back_reference_stop;
                                 }
-                                if (c1 != c2)
-                                    goto no_match;
+                                if (lre_poll_steps(s, BACKREF_STEPS(chunk_start - cptr1)))
+                                    return LRE_RET_TIMEOUT;
                             }
                         }
                         break;
                     }
                 }
+                break;
+            back_reference_stop:
+                /* the chunk that ended the compare: charge what it compared */
+                if (lre_poll_steps(s, BACKREF_STEPS(cptr1 > chunk_start ? cptr1 - chunk_start : chunk_start - cptr1)))
+                    return LRE_RET_TIMEOUT;
+                goto no_match;
             }
             break;
+#undef BACKREF_STEPS
         case REOP_range:
         case REOP_range_i:
             {
@@ -3383,9 +3474,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
 /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
    starting position of the match and must be such as 0 <= cindex <=
    clen. */
-int lre_exec(uint8_t **capture,
-             const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
-             int cbuf_type, void *opaque)
+int lre_exec_charged(uint8_t **capture,
+                     const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+                     int cbuf_type, void *opaque, int *pending, LREChargeFunc *charge)
 {
     REExecContext s_s, *s = &s_s;
     int re_flags, i, ret;
@@ -3399,7 +3490,13 @@ int lre_exec(uint8_t **capture,
     s->cbuf_type = cbuf_type;
     if (s->cbuf_type == 1 && s->is_unicode)
         s->cbuf_type = 2;
-    s->interrupt_counter = INTERRUPT_COUNTER_INIT;
+    if (charge) {
+        s->pending = pending;
+    } else {
+        s->interrupt_counter = INTERRUPT_COUNTER_INIT;
+        s->pending = &s->interrupt_counter;
+    }
+    s->charge = charge;
     s->opaque = opaque;
 
     s->stack_buf = s->static_stack_buf;
@@ -3421,6 +3518,14 @@ int lre_exec(uint8_t **capture,
     if (s->stack_buf != s->static_stack_buf)
         lre_realloc(s->opaque, s->stack_buf, 0);
     return ret;
+}
+
+int lre_exec(uint8_t **capture,
+             const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+             int cbuf_type, void *opaque)
+{
+    return lre_exec_charged(capture, bc_buf, cbuf, cindex, clen, cbuf_type,
+                            opaque, NULL, NULL);
 }
 
 int lre_get_alloc_count(const uint8_t *bc_buf)

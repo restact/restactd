@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Mon, 16 Nov 2026 13:12:49 -0600
+Subject: [PATCH] Poll for interrupts in the array iterator's step over an
+ array-like
+
+JS_IteratorNext2 calls a built-in iterator's next function directly, so no
+JS_CallInternal runs and nothing polls: every native consumer of an array
+iterator (Iterator.prototype.includes, join, drop, Math.sumPrecise, the Set
+methods through a set-like's keys()) walked an array-like of 2**53-1 items
+without reaching the handler, 35 seconds in one call.
+
+The array iterator's step charges 2 units, a generic Get of the length and of
+the element, when the object it walks is not a fast array: an array-like or a
+sparse array has as many steps as its length says, and a fast array holds what
+it yields and steps as cheaply as a loop iteration, so for-of over one gains
+nothing. One poll in the step covers every consumer, present and future.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index 3af9738..73aee18 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8815,6 +8815,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
+ #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
+ #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
++#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like: a generic Get of the length and of the element (about 500 fuel) */
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ 
+ /* A charge is at most one tick, so the int counter cannot overflow and a huge
+@@ -45510,6 +45511,11 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
+         }
+         len = p->u.array.count;
+     } else {
++        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds, and a step
++           is not a call, so JS_CallInternal does not poll for it. A real array's step is as cheap as a loop
++           iteration and the array holds what it yields. */
++        if (!p->fast_array && js_poll_small(ctx, JS_POLL_VIRTUAL_STEP_UNITS))
++            goto fail1;
+         if (js_get_length32(ctx, &len, it->obj)) {
+         fail1:
+             *pdone = false;
+-- 
+2.56.0
+

@@ -606,6 +606,7 @@ struct JSContext {
 
     /* when the counter reaches zero, JSRutime.interrupt_handler is called */
     int interrupt_counter;
+    int regexp_steps; /* steps of a regexp match's window not yet handed to interrupt_counter */
 
     struct list_head loaded_modules; /* list of JSModuleDef.link */
 
@@ -8815,7 +8816,20 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
 #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
 #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
+#define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like: a generic Get of the length and of the element (about 500 fuel) */
 #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+#define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
+#define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
+#define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
+#define JS_POLL_KEYS_LOOKUP_STEPS  32 /* the flags of one target property (about 800 fuel) */
+#define JS_POLL_KEYS_SCAN_SHIFT    3 /* the final pass over the keys: 8 keys a step (about 3 fuel each) */
+#define JS_POLL_NAMES_ITEM_UNITS   2 /* one name of a proxy's ownKeys made into a value and stored by Object.keys, Reflect.ownKeys and the like (about 1,700 fuel) */
+#define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
+#define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
+#define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
+#define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
+#define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
+#define JS_POLL_SUBST_TOKENS_UNITS 64 /* 32 tokens of a replacement pattern (about 1,000 fuel each) */
 
 /* A charge is at most one tick, so the int counter cannot overflow and a huge
    operand cannot skip the handler. */
@@ -41936,6 +41950,10 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
         goto exception;
     for(j = i = 0; i < len; i++) {
         JSAtom atom = atoms[i].atom;
+        /* a proxy's ownKeys hands back as many names as it likes, checked above and made into values here */
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 && p->class_id == JS_CLASS_PROXY &&
+            js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_NAMES_ITEM_UNITS))
+            goto exception;
         if (flags & JS_GPN_ENUM_ONLY) {
             int desc_flags, res;
 
@@ -45510,6 +45528,11 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
         }
         len = p->u.array.count;
     } else {
+        /* An array-like, or a sparse array, has as many steps as its length says, which nothing bounds, and a step
+           is not a call, so JS_CallInternal does not poll for it. A real array's step is as cheap as a loop
+           iteration and the array holds what it yields. */
+        if (!p->fast_array && js_poll_small(ctx, JS_POLL_VIRTUAL_STEP_UNITS))
+            goto fail1;
         if (js_get_length32(ctx, &len, it->obj)) {
         fail1:
             *pdone = false;
@@ -48296,6 +48319,81 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
     return result;
 }
 
+/* Text a replacement pattern names is copied, and the pattern scanned, in pieces that are usually a few characters. A
+   piece of 256 or more is charged (a character copied is an eighth of one scanned, about 8 fuel), one of more than a
+   chunk is copied and scanned a chunk at a time with a poll between, and the loops that call these poll every 32
+   tokens, so a debit never waits long. `work` is the charge of the chunks, in scanned characters. */
+static no_inline int js_buffer_append_big(JSContext *ctx, StringBuffer *b, JSString *p, uint32_t from, uint32_t to)
+{
+    uint32_t n;
+    int shift = b->is_wide_char ? 0 : JS_POLL_COPY_SHIFT;
+    while (to > from) {
+        n = min_uint32(to - from, JS_POLL_APPEND_CHUNK);
+        if (string_buffer_concat(b, p, from, from + n))
+            return -1;
+        from += n;
+        if (from < to) {
+            if (js_poll_interrupts_n(ctx, n >> (shift + JS_POLL_SCAN_SHIFT)))
+                return -1;
+        } else {
+            js_interrupt_debit_small(ctx, n >> (shift + JS_POLL_SCAN_SHIFT));
+        }
+    }
+    return 0;
+}
+
+static inline int js_buffer_append(JSContext *ctx, StringBuffer *b, JSString *p, uint32_t from, uint32_t to)
+{
+    if (likely(to - from - 1 < 256))
+        return string_buffer_concat(b, p, from, to);
+    return js_buffer_append_big(ctx, b, p, from, to);
+}
+
+/* The same for a value a replacement pattern names: a flat string is copied as above; a rope or a value to convert
+   goes the way it always did. */
+static int js_buffer_append_value(JSContext *ctx, StringBuffer *b, JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING)
+        return js_buffer_append(ctx, b, JS_VALUE_GET_STRING(v), 0, JS_VALUE_GET_STRING(v)->len);
+    return string_buffer_concat_value(b, v);
+}
+
+/* The first position of c in p[from, to) like string_indexof_char_to, a window at a time when it is long: -1 if none,
+   -2 if interrupted. */
+static no_inline int js_find_char_big(JSContext *ctx, JSString *p, int c, int from, int to)
+{
+    int end, j;
+    while (from < to) {
+        end = to - from > JS_POLL_SCAN_WINDOW ? from + JS_POLL_SCAN_WINDOW : to;
+        j = string_indexof_char_to(p, c, from, end);
+        if (js_poll_interrupts_n(ctx, ((j >= 0 ? j : end) - from) >> JS_POLL_SCAN_SHIFT))
+            return -2;
+        if (j >= 0)
+            return j;
+        from = end;
+    }
+    return -1;
+}
+
+static no_inline int js_find_char_far(JSContext *ctx, JSString *p, int c, int from, int to, int end, int j)
+{
+    int n = (j >= 0 ? j : end) - from;
+    if (n >= 256)
+        js_interrupt_debit_small(ctx, n >> JS_POLL_SCAN_SHIFT);
+    if (j >= 0 || end == to)
+        return j;
+    return js_find_char_big(ctx, p, c, end, to); /* nothing in the first chunk: the rest a window at a time */
+}
+
+static inline int js_find_char(JSContext *ctx, JSString *p, int c, int from, int to)
+{
+    int end = to - from > JS_POLL_APPEND_CHUNK ? from + JS_POLL_APPEND_CHUNK : to;
+    int j = string_indexof_char_to(p, c, from, end);
+    if (likely(j >= 0 && j - from < 256))
+        return j;
+    return js_find_char_far(ctx, p, c, from, to, end, j);
+}
+
 static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                            int argc, JSValueConst *argv)
 {
@@ -48307,6 +48405,7 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
     int c, c1;
     StringBuffer b_s, *b = &b_s;
     JSString *sp, *rp;
+    int tokens = 0;
 
     matched = argv[0];
     str = argv[1];
@@ -48335,21 +48434,29 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
     len = rp->len;
     i = 0;
     for(;;) {
-        j = string_indexof_char(rp, '$', i);
-        if (j < 0 || j + 1 >= len)
+        j = i + 1 < len ? js_find_char(ctx, rp, '$', i, len - 1) : -1;
+        if (j == -2)
+            goto exception;
+        if (j < 0)
             break;
-        string_buffer_concat(b, rp, i, j);
+        /* a token's lookup and copy are about 1,000 fuel; the unit is 550 of them or more */
+        if ((++tokens & 31) == 0 && js_poll_interrupts_n(ctx, JS_POLL_SUBST_TOKENS_UNITS))
+            goto exception;
+        if (js_buffer_append(ctx, b, rp, i, j))
+            goto exception;
         j0 = j++;
         c = string_get(rp, j++);
         if (c == '$') {
             string_buffer_putc8(b, '$');
         } else if (c == '&') {
-            if (string_buffer_concat_value(b, matched))
+            if (js_buffer_append_value(ctx, b, matched))
                 goto exception;
         } else if (c == '`') {
-            string_buffer_concat(b, sp, 0, position);
+            if (js_buffer_append(ctx, b, sp, 0, position))
+                goto exception;
         } else if (c == '\'') {
-            string_buffer_concat(b, sp, position + matched_len, sp->len);
+            if (js_buffer_append(ctx, b, sp, position + matched_len, sp->len))
+                goto exception;
         } else if (c >= '0' && c <= '9') {
             k = c - '0';
             if (j < len) {
@@ -48370,25 +48477,45 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
                 if (JS_IsException(s))
                     goto exception;
                 if (!JS_IsUndefined(s)) {
-                    if (string_buffer_concat_value_free(b, s))
+                    if (JS_VALUE_GET_TAG(s) == JS_TAG_STRING) {
+                        if (js_buffer_append_value(ctx, b, s)) {
+                            JS_FreeValue(ctx, s);
+                            goto exception;
+                        }
+                        JS_FreeValue(ctx, s);
+                    } else if (string_buffer_concat_value_free(b, s)) {
                         goto exception;
+                    }
                 }
             } else {
                 goto norep;
             }
         } else if (c == '<' && !JS_IsUndefined(namedCaptures)) {
-            k = string_indexof_char(rp, '>', j);
+            /* each unterminated `<` reads to the end of the pattern */
+            k = j < len ? js_find_char(ctx, rp, '>', j, len) : -1;
+            if (k == -2)
+                goto exception;
             if (k < 0)
                 goto norep;
             name = js_sub_string(ctx, rp, j, k);
             if (JS_IsException(name))
                 goto exception;
+            /* the name is copied and then hashed to find the group */
+            if (unlikely(k - j >= 256))
+                js_interrupt_debit_small(ctx, (k - j) >> JS_POLL_SCAN_SHIFT);
             capture = JS_GetPropertyValue(ctx, namedCaptures, name);
             if (JS_IsException(capture))
                 goto exception;
             if (!JS_IsUndefined(capture)) {
-                if (string_buffer_concat_value_free(b, capture))
+                if (JS_VALUE_GET_TAG(capture) == JS_TAG_STRING) {
+                    if (js_buffer_append_value(ctx, b, capture)) {
+                        JS_FreeValue(ctx, capture);
+                        goto exception;
+                    }
+                    JS_FreeValue(ctx, capture);
+                } else if (string_buffer_concat_value_free(b, capture)) {
                     goto exception;
+                }
             }
             j = k + 1;
         } else {
@@ -48397,7 +48524,8 @@ static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val
         }
         i = j;
     }
-    string_buffer_concat(b, rp, i, rp->len);
+    if (js_buffer_append(ctx, b, rp, i, rp->len) || js_poll_debited(ctx))
+        goto exception;
     return string_buffer_end(b);
 exception:
     string_buffer_free(b);
@@ -50498,6 +50626,21 @@ int lre_check_timeout(void *opaque)
             rt->interrupt_handler(rt, rt->interrupt_opaque));
 }
 
+/* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
+   a match does not run on a private budget that each exec resets. Nonzero stops the match; the caller raises the
+   interrupt error. */
+static int js_regexp_charge(void *opaque, int steps)
+{
+    JSContext *ctx = opaque;
+    JSRuntime *rt = ctx->rt;
+    ctx->interrupt_counter -= steps >> 1;
+    if (ctx->interrupt_counter > 0)
+        return 0;
+    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    return (rt->interrupt_handler &&
+            rt->interrupt_handler(rt, rt->interrupt_opaque));
+}
+
 void *lre_realloc(void *opaque, void *ptr, size_t size)
 {
     JSContext *ctx = opaque;
@@ -50619,9 +50762,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
     if (last_index > str->len) {
         rc = 2;
     } else {
-        rc = lre_exec(capture, re_bytecode,
-                      str_buf, last_index, str->len,
-                      shift, ctx);
+        rc = lre_exec_charged(capture, re_bytecode,
+                              str_buf, last_index, str->len,
+                              shift, ctx, &ctx->regexp_steps, js_regexp_charge);
+    }
+    if (rc == 1) {
+        /* the result and its captures, built for each match */
+        if (js_poll_small(ctx, JS_POLL_CALL_UNITS))
+            goto fail;
     }
     if (rc != 1) {
         if (rc >= 0) {
@@ -50839,8 +50987,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         if (last_index > str->len)
             break;
 
-        ret = lre_exec(capture, re_bytecode,
-                       str_buf, last_index, str->len, shift, ctx);
+        ret = lre_exec_charged(capture, re_bytecode,
+                               str_buf, last_index, str->len, shift, ctx,
+                               &ctx->regexp_steps, js_regexp_charge);
         if (ret != 1) {
             if (ret >= 0) {
                 if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
@@ -50869,10 +51018,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         start = (capture[0] - str_buf) >> shift;
         end = (capture[1] - str_buf) >> shift;
         last_index = end;
-        if (next_src_pos < start) {
-            if (string_buffer_concat(b, str, next_src_pos, start))
-                goto fail;
-        }
+        if (js_buffer_append(ctx, b, str, next_src_pos, start))
+            goto fail;
         next_src_pos = end;
         if (!(re_flags & LRE_FLAG_GLOBAL)) {
             if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
@@ -50889,7 +51036,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
         }
         last_index = end;
     }
-    if (string_buffer_concat(b, str, next_src_pos, str->len))
+    if (js_buffer_append(ctx, b, str, next_src_pos, str->len) || js_poll_debited(ctx))
         goto fail;
     JS_FreeValue(ctx, str_val);
     js_free(ctx, capture);
@@ -52548,6 +52695,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             string_buffer_putc8(jsc->b, '{');
             has_content = false;
             for(i = 0; i < len; i++) {
+                /* a key of the replacer's list the object does not have costs a lookup and nothing else */
+                if (js_poll_interrupts_n(ctx, JS_POLL_JSON_KEY_UNITS))
+                    goto exception;
                 JS_FreeValue(ctx, prop);
                 prop = JS_GetPropertyInt64(ctx, tab, i);
                 if (JS_IsException(prop))
@@ -52573,6 +52723,9 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                     if (js_json_to_str(ctx, jsc, val, v, indent1))
                         goto exception;
                     has_content = true;
+                    /* the member written: its quoted key, separators and value */
+                    if (js_poll_interrupts_n(ctx, JS_POLL_JSON_MEMBER_UNITS))
+                        goto exception;
                 }
             }
             if (has_content && JS_VALUE_GET_STRING(jsc->gap)->len != 0) {
@@ -52665,6 +52818,10 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                 goto exception;
             for (i = j = 0; i < n; i++) {
                 JSValue present;
+                /* the length of a sparse array is not bounded by what it holds */
+                if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
+                    js_poll_interrupts_n(ctx, JS_POLL_GENERIC_CHUNK * JS_POLL_REPLACER_ITEM_UNITS))
+                    goto exception;
                 v = JS_GetPropertyInt64(ctx, replacer, i);
                 if (JS_IsException(v))
                     goto exception;
@@ -52699,6 +52856,9 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                     JS_FreeValue(ctx, v);
                 }
             }
+            js_interrupt_debit_small(ctx, JS_POLL_TAIL(n) * JS_POLL_REPLACER_ITEM_UNITS);
+            if (js_poll_debited(ctx))
+                goto exception;
         }
     }
     space = js_dup(space0);
@@ -53619,6 +53779,17 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
 }
 
 /* return the index of the property or -1 if not found */
+/* the scan of the invariant check, out of line: kept in the big function it compiles to a slower loop */
+static no_inline int find_prop_key_noinline(const JSPropertyEnum *tab, int n, JSAtom atom)
+{
+    int i;
+    for(i = 0; i < n; i++) {
+        if (tab[i].atom == atom)
+            return i;
+    }
+    return -1;
+}
+
 static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
 {
     int i;
@@ -53628,6 +53799,17 @@ static int find_prop_key(const JSPropertyEnum *tab, int n, JSAtom atom)
     }
     return -1;
 }
+
+/* The work of ownKeys' checks is counted in steps, one key compared (about 7 fuel) or a fraction of a lookup or an
+   atom made, and charged a window of them at a time. Nonzero means the handler stopped it. */
+static no_inline __exception int js_keys_flush(JSContext *ctx, int *work)
+{
+    int w = *work;
+    *work = w & ((1 << JS_POLL_KEYS_STEP_SHIFT) - 1);
+    return js_poll_interrupts_n(ctx, w >> JS_POLL_KEYS_STEP_SHIFT);
+}
+#define JS_KEYS_POLL(ctx, work, steps) \
+    (((work) += (steps)) >= JS_POLL_KEYS_WINDOW && unlikely(js_keys_flush(ctx, &(work))))
 
 static int js_proxy_get_own_property_names(JSContext *ctx,
                                            JSPropertyEnum **ptab,
@@ -53640,6 +53822,7 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
     JSPropertyEnum *tab, *tab2;
     JSAtom atom;
     int res, is_extensible, idx;
+    int work = 0;
 
     s = get_proxy_method(ctx, &method, obj, JS_ATOM_ownKeys);
     if (!s)
@@ -53666,6 +53849,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
     if (js_get_length32(ctx, &target_len, prop_array))
         goto fail;
     for(i = 0; i < target_len; i++) {
+        if ((i & (JS_POLL_GENERIC_CHUNK - 1)) == 0 && i != 0 &&
+            JS_KEYS_POLL(ctx, work, JS_POLL_GENERIC_CHUNK * JS_POLL_KEYS_NEW_KEY_STEPS))
+            goto fail;
         val = JS_GetPropertyUint32(ctx, prop_array, i);
         if (JS_IsException(val))
             goto fail;
@@ -53707,6 +53893,9 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
             JS_ThrowTypeError(ctx, "proxy: duplicate property");
             goto fail;
         }
+        /* a scan is as long as the keys so far, which memory bounds */
+        if (JS_KEYS_POLL(ctx, work, i))
+            goto fail;
     }
 
     is_extensible = JS_IsExtensible(ctx, s->target);
@@ -53727,14 +53916,15 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
             goto fail;
         }
         {
-            int desc_flags;
+            int desc_flags, steps = JS_POLL_KEYS_LOOKUP_STEPS;
             res = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, JS_VALUE_GET_OBJ(s->target),
                                     tab2[i].atom);
             if (res < 0)
                 goto fail;
             if (res) {  /* safety, property should be found */
                 if (!(desc_flags & JS_PROP_CONFIGURABLE) || !is_extensible) {
-                    idx = find_prop_key(tab, len, tab2[i].atom);
+                    idx = find_prop_key_noinline(tab, len, tab2[i].atom);
+                    steps += idx >= 0 ? idx + 1 : len;
                     if (idx < 0) {
                         JS_ThrowTypeError(ctx, "proxy: target property must be present in proxy ownKeys");
                         goto fail;
@@ -53744,6 +53934,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                         tab[idx].is_enumerable = true;
                 }
             }
+            if (JS_KEYS_POLL(ctx, work, steps))
+                goto fail;
         }
     }
     if (!is_extensible) {
@@ -53754,6 +53946,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
                 goto fail;
             }
         }
+        if (JS_KEYS_POLL(ctx, work, len >> JS_POLL_KEYS_SCAN_SHIFT))
+            goto fail;
     }
 
     js_free_prop_enum(ctx, tab2, len2);

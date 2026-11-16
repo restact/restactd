@@ -61,6 +61,14 @@ const char *lre_get_groupnames(const uint8_t *bc_buf);
 int lre_exec(uint8_t **capture,
              const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
              int cbuf_type, void *opaque);
+/* lre_exec that reports its work instead of calling lre_check_timeout once per 10,000 steps. Each loop iteration,
+   backtrack and a few compared characters take from *pending, which the embedder keeps between calls; when it runs
+   out, charge gets the steps done (a window of them) and refills it, and a non zero answer stops the match
+   (LRE_RET_TIMEOUT). */
+typedef int LREChargeFunc(void *opaque, int steps);
+int lre_exec_charged(uint8_t **capture,
+                     const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
+                     int cbuf_type, void *opaque, int *pending, LREChargeFunc *charge);
 
 int lre_parse_escape(const uint8_t **pp, int allow_utf16);
 /* lre_is_space() is provided as an inline in libunicode.h */
