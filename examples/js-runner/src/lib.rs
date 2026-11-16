@@ -2440,14 +2440,14 @@ mod builtin_abort_tests {
         typedarray_lastindexof => "new Uint8Array(1 << 23).lastIndexOf(1)";
         typedarray_includes => "new Uint8Array(1 << 23).includes(1)";
         typedarray_reverse => "new Uint8Array(1 << 23).reverse()";
-        typedarray_fill_wide_elements => "new Float64Array(1 << 20).fill(1.5)";
-        // A bulk copy is one instruction whatever its length, so a loop of calls is what runs past the cap.
+        typedarray_fill_wide_elements => "var f = new Float64Array(1 << 20); for (var j = 0; j < 10; j++) f.fill(1.5)";
+        // A loop of calls on 4 MiB: one call is a few units under the cap whatever the calibration, so the loop is what trips it.
         typedarray_fill_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.fill(7)";
         typedarray_copywithin_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.copyWithin(0, 1)";
         typedarray_slice_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.slice()";
         typedarray_set_typedarray_bulk => "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.set(v)";
         arraybuffer_slice_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 200; j++) b.slice(1)";
-        arraybuffer_transfer_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 200; j++) b = b.transfer()";
+        arraybuffer_transfer_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 100; j++) { b = b.transfer(1); b = b.transfer(1 << 22); }";
         arraybuffer_resize_bulk => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 }); for (var j = 0; j < 200; j++) { b.resize(1 << 22); b.resize(1); }";
         // Linear passes over a few million characters (the text is built by doubling).
         string_trim_start => "var s = ' '; while (s.length < (1 << 22)) s = s + s; (s + 'a').trimStart()";
@@ -2927,7 +2927,7 @@ mod value_crossing_tests {
     fn a_tripped_interrupt_inside_stringify_is_not_turned_into_invalid_input() {
         // The array is built by doubling, which a 3-tick cap does not trip in; stringifying it does.
         let m = pending_message("(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()");
-        assert!(!m.contains("invalid-input"), "the interrupt was replaced by a catchable invalid-input: {m:?}");
+        assert_eq!(m, "interrupted", "the interrupt was replaced (a catchable invalid-input, or another error)");
     }
 
     /// Control: a value with no JSON form is still `invalid-input`, which is the one thing that maps to it.

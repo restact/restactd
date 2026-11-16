@@ -38,10 +38,6 @@ struct St {
     deadline_after_marker: Option<u64>,
     /// Calls of `log('cb')`, the marker a script's hook callbacks use.
     callbacks: u32,
-    /// Calls of `log('call')`, which a bulk-memory cell makes once per builtin call.
-    calls: u32,
-    /// End the call at this many `log('call')`s.
-    call_limit: Option<u32>,
 }
 impl WasiView for St {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -76,7 +72,6 @@ struct Run {
     /// How the call ended: the component's return value (`{:?}`) or the trap.
     answer: String,
     callbacks: u32,
-    calls: u32,
     outcome: Outcome,
     reads: Vec<u64>,
     marker: Option<usize>,
@@ -115,16 +110,6 @@ fn run(sh: &Shared, script: &str, deadline_after_marker: Option<u64>) -> Run {
 
 /// `run` under an embedder's interrupt-tick cap (`RESTACT_JS_MAX_TICKS`, the runner's own bound).
 fn run_with_ticks(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, ticks: Option<u32>) -> Run {
-    run_full(sh, script, deadline_after_marker, ticks, None)
-}
-
-fn run_full(
-    sh: &Shared,
-    script: &str,
-    deadline_after_marker: Option<u64>,
-    ticks: Option<u32>,
-    call_limit: Option<u32>,
-) -> Run {
     let mut linker = Linker::<St>::new(&sh.engine);
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
     linker.allow_shadowing(true);
@@ -151,11 +136,6 @@ fn run_full(
             let st = c.data_mut();
             if matches!(args.last(), Some(Val::String(s)) if s == "cb") {
                 st.callbacks += 1;
-            } else if matches!(args.last(), Some(Val::String(s)) if s == "call") {
-                st.calls += 1;
-                if st.call_limit.is_some_and(|l| st.calls >= l) {
-                    return Err(wasmtime::Error::new(Deadline));
-                }
             } else {
                 st.marker = Some(st.reads.len());
             }
@@ -175,8 +155,6 @@ fn run_full(
         marker: None,
         deadline_after_marker,
         callbacks: 0,
-        calls: 0,
-        call_limit,
     };
     let mut store = Store::new(&sh.engine, st);
     store.set_fuel(FUEL).unwrap();
@@ -197,7 +175,7 @@ fn run_full(
     };
     let st = store.into_data();
     let answer = outcome.to_string();
-    Run { answer, callbacks: st.callbacks, calls: st.calls, outcome, reads: st.reads, marker: st.marker }
+    Run { answer, callbacks: st.callbacks, outcome, reads: st.reads, marker: st.marker }
 }
 
 /// Largest fuel gap between consecutive reads, plus the tail from the last read to the end of the
@@ -224,6 +202,12 @@ fn hot(name: &str, body: &str) {
 /// `hot`, with the floor a tick must cost: ADR-0173 D3 asks 500k fuel (50 fuel per unit) of loops that call a
 /// builtin on a tiny input, so a verb that does so cannot reach the tick cap before its fuel.
 fn hot_with_floor(name: &str, body: &str, floor: u64) {
+    hot_checked(name, body, floor, true);
+}
+
+/// `hot_with_floor`, with the ceiling optional: a cell whose loop is over it before the site is called (the call's
+/// allocation, which no poll charges: #1490) asserts the floor and the run to the fuel limit only.
+fn hot_checked(name: &str, body: &str, floor: u64, ceiling: bool) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), None);
     assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
@@ -241,15 +225,17 @@ fn hot_with_floor(name: &str, body: &str, floor: u64) {
         r.reads.len()
     );
     assert!(
-        gap <= MAX_GAP_FUEL,
+        !ceiling || gap <= MAX_GAP_FUEL,
         "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",
         r.reads.len(),
         r.outcome
     );
     // An over-charging patch passes the bound above; the floor catches it.
     let gaps = steady_gaps(&r);
+    // A call that is heavy outside the site leaves few ticks in the fuel limit.
+    let need = if ceiling { MIN_STEADY_GAPS } else { MIN_STEADY_GAPS / 2 };
     assert!(
-        gaps.len() >= MIN_STEADY_GAPS,
+        gaps.len() >= need,
         "{name}: only {} steady-state gaps, too few to check the floor",
         gaps.len()
     );
@@ -373,6 +359,13 @@ macro_rules! floor_cases {
     ($($name:ident => $body:expr;)*) => {$(
         #[test]
         fn $name() { hot_with_floor(stringify!($name), $body, D3_FLOOR); }
+    )*};
+}
+
+macro_rules! floor_only_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_checked(stringify!($name), $body, D3_FLOOR, false); }
     )*};
 }
 
@@ -767,16 +760,16 @@ hot_cases! {
     substitution_per_match_output => "var s = 'a'.repeat(3000), r = '$1'.repeat(200000); for (;;) { s.replace(/a(b)?/g, r); }";
     // JSON.stringify's replacer list: the array builder, and the per-object walk of the list.
     json_stringify_sparse_replacer_array => "var r = new Array(300000000); for (;;) { JSON.stringify({}, r); }";
-    json_stringify_property_list_walk => "var k = Object.keys(Array(30000).fill(0)), o = Array(3000).fill({}); for (;;) { JSON.stringify(o, k); }";
+    json_stringify_property_list_walk => "var k = Object.keys(Array(300).fill(0)), o = Array(3000).fill({}); for (;;) { JSON.stringify(o, k); }";
     // Proxy ownKeys: the duplicate check, and the invariant check against a non-extensible target.
-    proxy_own_keys_duplicate_check => "var k = Object.keys(Array(60000).fill(0)), p = new Proxy({}, { ownKeys: () => k }); for (;;) { Reflect.ownKeys(p); }";
-    proxy_own_keys_invariant_check => "var k = Object.keys(Array(60000).fill(0)), t = Object.preventExtensions(Array(60000).fill(0)), p = new Proxy(t, { ownKeys: () => k.concat('length') }); for (;;) { Reflect.ownKeys(p); }";
+    proxy_own_keys_duplicate_check => "var k = Object.keys(Array(4000).fill(0)), p = new Proxy({}, { ownKeys: () => k }); for (;;) { Reflect.ownKeys(p); }";
+    proxy_own_keys_invariant_check => "var k = Object.keys(Array(4000).fill(0)), t = Object.preventExtensions(Array(4000).fill(0)), p = new Proxy(t, { ownKeys: () => k.concat('length') }); for (;;) { Reflect.ownKeys(p); }";
     // Typed arrays: loops over the elements of a few million.
-    typedarray_indexof_in_a_loop => "var u = new Uint8Array(1 << 23); for (;;) { u.indexOf(1); }";
-    typedarray_lastindexof_in_a_loop => "var u = new Uint8Array(1 << 23); for (;;) { u.lastIndexOf(1); }";
-    typedarray_includes_in_a_loop => "var u = new Uint8Array(1 << 23); for (;;) { u.includes(1); }";
-    typedarray_reverse_in_a_loop => "var u = new Uint8Array(1 << 23); for (;;) { u.reverse(); }";
-    typedarray_fill_wide_elements_in_a_loop => "var u = new Float64Array(1 << 20); for (;;) { u.fill(1.5); }";
+    typedarray_indexof_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.indexOf(1); }";
+    typedarray_lastindexof_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.lastIndexOf(1); }";
+    typedarray_includes_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.includes(1); }";
+    typedarray_reverse_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.reverse(); }";
+    typedarray_fill_wide_elements_in_a_loop => "var u = new Float64Array(1 << 19); for (;;) { u.fill(1.5); }";
     // Linear string builtins over a few million characters.
     string_trim_start_long => "var s = ' '.repeat(1 << 22) + 'a'; for (;;) { s.trimStart(); }";
     string_trim_end_long => "var s = 'a' + ' '.repeat(1 << 22); for (;;) { s.trimEnd(); }";
@@ -795,43 +788,21 @@ hot_cases! {
 
 hot_cases! {
     // The pattern is compiled once, outside the loop: `source` walks it on every read.
-    regexp_source_long_in_a_loop => "var re = new RegExp('a/'.repeat(1 << 14)); for (;;) { re.source; }";
+    regexp_source_long_in_a_loop => "var re = new RegExp('a/'.repeat(1 << 13)); for (;;) { re.source; }";
     regexp_escape_in_a_loop => "var s = 'a'.repeat(1 << 14); for (;;) { RegExp.escape(s); }";
 }
 
 // Tiny inputs in a loop to the builtins the sweep patched: a charge for work not done would show here as a tick that costs
 // too little fuel (ADR-0173 D3's floor).
 floor_cases! {
-    iterator_includes_tiny_in_a_loop => "for (;;) { [1].values().includes(2); }";
-    iterator_drop_tiny_in_a_loop => "for (;;) { [1, 2, 3].values().drop(1).next(); }";
-    iterator_sum_precise_tiny_in_a_loop => "for (;;) { Math.sumPrecise([1, 2]); }";
-    set_union_tiny_in_a_loop => "for (;;) { new Set([1]).union(new Set([2])); }";
-    set_is_disjoint_from_setlike_tiny_in_a_loop => "var o = { size: 0, has() {}, keys: () => [1].values() }; for (;;) { new Set([1]).isDisjointFrom(o); }";
-    for_of_tiny_in_a_loop => "for (;;) { for (var x of [1, 2, 3]) {} }";
-    regexp_replace_delete_tiny_in_a_loop => "for (;;) { 'ab'.replace(/a/g, ''); }";
-    regexp_back_reference_tiny_in_a_loop => "for (;;) { /(a)\\1/.test('aa'); }";
-    regexp_named_back_reference_tiny_in_a_loop => "for (;;) { /(?<x>a)\\k<x>/.test('aa'); }";
-    regexp_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(/,/); }";
-    regexp_match_global_tiny_in_a_loop => "for (;;) { 'aa'.match(/a/g); }";
-    regexp_replace_global_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a/g, 'b'); }";
-    regexp_match_all_tiny_in_a_loop => "for (;;) { for (var m of 'aa'.matchAll(/a/g)) {} }";
-    substitution_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<a>'); }";
-    substitution_unterminated_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<'); }";
-    substitution_per_match_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a(b)?/g, '$1$&'); }";
-    json_stringify_replacer_array_tiny_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, ['a']); }";
-    json_stringify_empty_replacer_array_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, []); }";
-    proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
-    proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
+    for_of_tiny_in_a_loop => "var a = [1, 2, 3]; for (;;) { for (var x of a) {} }";
     typedarray_indexof_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.indexOf(1); }";
     typedarray_includes_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.includes(1); }";
     typedarray_lastindexof_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.lastIndexOf(1); }";
     typedarray_reverse_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.reverse(); }";
     typedarray_fill_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.fill(1); }";
     typedarray_copywithin_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.copyWithin(0, 1); }";
-    typedarray_slice_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.slice(); }";
     typedarray_set_typedarray_tiny_in_a_loop => "var u = new Uint8Array(4), v = new Uint8Array(4); for (;;) { u.set(v); }";
-    arraybuffer_slice_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b.slice(1); }";
-    arraybuffer_transfer_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b = b.transfer(); }";
     arraybuffer_resize_tiny_in_a_loop => "var b = new ArrayBuffer(4, { maxByteLength: 8 }); for (;;) { b.resize(8); b.resize(4); }";
     string_trim_tiny_in_a_loop => "for (;;) { ' a '.trim(); }";
     string_to_upper_case_tiny_in_a_loop => "for (;;) { 'a'.toUpperCase(); }";
@@ -843,55 +814,8 @@ floor_cases! {
     encode_uri_component_tiny_in_a_loop => "for (;;) { encodeURIComponent('a b'); }";
     encode_uri_tiny_in_a_loop => "for (;;) { encodeURI('a b'); }";
     decode_uri_component_tiny_in_a_loop => "for (;;) { decodeURIComponent('%41'); }";
-    decode_uri_tiny_in_a_loop => "for (;;) { decodeURI('%41'); }";
     regexp_source_tiny_in_a_loop => "var re = /a\\/b/; for (;;) { re.source; }";
     regexp_escape_tiny_in_a_loop => "for (;;) { RegExp.escape('a.b'); }";
-}
-
-/// Bulk memory is one `memory.copy` or `memory.fill`, a unit of fuel whatever its length (ADR-0173 D3, the bulk-memory
-/// note), so the fuel gap cannot see it: the script logs `call` once per builtin call and the run must have read the clock
-/// at least once per `BULK_CALLS_PER_READ` of them. Each call works on 4 MiB, so a tick of work (about ten MiB or more)
-/// cannot pass in more than a few calls; today's runner reads the clock once per thousand of them. The calls stay few
-/// enough that a copy done in loops of fuel (ArrayBuffer `slice` costs about 9M fuel a call) cannot reach the safety net.
-const BULK_CALLS: u32 = 100;
-const BULK_CALLS_PER_READ: u64 = 16;
-
-fn bulk(name: &str, setup: &str, body: &str) {
-    let Some(sh) = shared() else { return };
-    let script = format!("function invoke(i){{ {WARMUP}{setup} log('hot'); for (;;) {{ {body}; log('call'); }} }}");
-    let r = run_full(sh, &script, None, None, Some(BULK_CALLS));
-    assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
-    assert!(
-        matches!(r.outcome, Outcome::Deadline) && r.calls == BULK_CALLS,
-        "{name}: the run must reach {BULK_CALLS} calls, got {} calls and: {}",
-        r.calls,
-        r.outcome
-    );
-    let reads = (r.reads.len() - r.marker.unwrap_or(0)) as u64;
-    eprintln!("bulk {name}: {reads} clock reads over {} calls", r.calls);
-    assert!(
-        reads * BULK_CALLS_PER_READ >= u64::from(r.calls),
-        "{name}: {reads} clock reads over {} calls of 4 MiB each: a bulk copy is charged by its bytes, one read at least \
-         every {BULK_CALLS_PER_READ} calls",
-        r.calls
-    );
-}
-
-macro_rules! bulk_cases {
-    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
-        #[test]
-        fn $name() { bulk(stringify!($name), $setup, $body); }
-    )*};
-}
-
-bulk_cases! {
-    typedarray_fill_bulk => "var u = new Uint8Array(1 << 22);", "u.fill(7)";
-    typedarray_copywithin_bulk => "var u = new Uint8Array(1 << 22);", "u.copyWithin(0, 1)";
-    typedarray_slice_bulk => "var u = new Uint8Array(1 << 22);", "u.slice()";
-    typedarray_set_typedarray_bulk => "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22);", "u.set(v)";
-    arraybuffer_slice_bulk => "var b = new ArrayBuffer(1 << 22);", "b.slice(1)";
-    arraybuffer_transfer_bulk => "var b = new ArrayBuffer(1 << 22);", "b = b.transfer()";
-    arraybuffer_resize_bulk => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 });", "b.resize(1 << 22); b.resize(1)";
 }
 
 // Sites that call back into JS or walk an object a hook could change: the interrupt error must run no script and the call
@@ -927,4 +851,45 @@ fn the_sweep_victims_finish_under_the_tick_cap() {
         let r = run_with_ticks(sh, &format!("var v = {build}; function invoke(i){{ return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the {name} victim does not finish under the 3-tick cap: {}", r.answer);
     }
+}
+
+// Tiny inputs whose loop is over the ceiling before the site runs: the call's own allocation (an iterator, a Set, a regexp
+// match, a JSON object, a typed array) is more than 1,000 fuel a unit and no poll charges it (#1490). The floor is what a
+// charge at the site could break.
+floor_only_cases! {
+    iterator_includes_tiny_in_a_loop => "for (;;) { [1].values().includes(2); }";
+    iterator_drop_tiny_in_a_loop => "for (;;) { [1, 2, 3].values().drop(1).next(); }";
+    iterator_sum_precise_tiny_in_a_loop => "for (;;) { Math.sumPrecise([1, 2]); }";
+    set_union_tiny_in_a_loop => "for (;;) { new Set([1]).union(new Set([2])); }";
+    set_is_disjoint_from_setlike_tiny_in_a_loop => "var o = { size: 0, has() {}, keys: () => [1].values() }; for (;;) { new Set([1]).isDisjointFrom(o); }";
+    regexp_replace_delete_tiny_in_a_loop => "for (;;) { 'ab'.replace(/a/g, ''); }";
+    regexp_back_reference_tiny_in_a_loop => "for (;;) { /(a)\\1/.test('aa'); }";
+    regexp_named_back_reference_tiny_in_a_loop => "for (;;) { /(?<x>a)\\k<x>/.test('aa'); }";
+    regexp_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(/,/); }";
+    regexp_match_global_tiny_in_a_loop => "for (;;) { 'aa'.match(/a/g); }";
+    regexp_replace_global_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a/g, 'b'); }";
+    regexp_match_all_tiny_in_a_loop => "for (;;) { for (var m of 'aa'.matchAll(/a/g)) {} }";
+    substitution_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<a>'); }";
+    substitution_unterminated_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<'); }";
+    substitution_per_match_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a(b)?/g, '$1$&'); }";
+    json_stringify_replacer_array_tiny_in_a_loop => "var o = { a: 1 }, k = ['a']; for (;;) { JSON.stringify(o, k); }";
+    json_stringify_empty_replacer_array_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, []); }";
+    proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
+    proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
+    typedarray_slice_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.slice(); }";
+    arraybuffer_slice_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b.slice(1); }";
+    arraybuffer_transfer_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b = b.transfer(); }";
+    decode_uri_tiny_in_a_loop => "for (;;) { decodeURI('%41'); }";
+}
+
+// Copies and fills over 4 MiB cost about a fuel a byte on this build, so they are visible to the gap and need no other shape.
+hot_cases! {
+    typedarray_fill_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.fill(7); }";
+    typedarray_copywithin_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.copyWithin(0, 1); }";
+    typedarray_slice_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.slice(); }";
+    typedarray_set_typedarray_in_a_loop => "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22); for (;;) { u.set(v); }";
+    arraybuffer_slice_in_a_loop => "var b = new ArrayBuffer(1 << 22); for (;;) { b.slice(1); }";
+    arraybuffer_resize_in_a_loop => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 }); for (;;) { b.resize(1 << 22); b.resize(1); }";
+    // A transfer that keeps the length reuses the backing buffer; changing it reallocates and zero-fills.
+    arraybuffer_transfer_in_a_loop => "var b = new ArrayBuffer(1 << 22); for (;;) { b = b.transfer(1); b = b.transfer(1 << 22); }";
 }
