@@ -165,6 +165,7 @@ impl<V> PreCache<V> {
         }
     }
 
+    #[cfg(test)]
     pub fn bound(&self) -> u64 {
         self.bound
     }
@@ -282,6 +283,17 @@ impl<V> PreCache<V> {
         released
     }
 
+    /// Remove `lang` from every pin except `keep`'s; a sha left with no language is dropped with a ghost.
+    pub fn unpin_lang(&mut self, lang: &str, keep: Option<&str>) -> Vec<Arc<V>> {
+        let shas: Vec<String> =
+            self.pinned.iter().filter(|(s, p)| p.langs.contains(lang) && Some(s.as_str()) != keep).map(|(s, _)| s.clone()).collect();
+        let mut released = Vec::new();
+        for sha in shas {
+            released.extend(self.unpin(&sha, lang));
+        }
+        released
+    }
+
     /// Drop an entry no route references: its charge goes and it leaves a ghost. A pinned sha is
     /// untouched, and a sha with neither entry nor ghost leaves nothing behind.
     pub fn drop_sha(&mut self, sha: &str) -> Vec<Arc<V>> {
@@ -306,43 +318,54 @@ impl<V> PreCache<V> {
         released
     }
 
+    #[cfg(test)]
     pub fn contains(&self, sha: &str) -> bool {
         self.entries.contains_key(sha) || self.pinned.contains_key(sha)
     }
     pub fn is_pinned(&self, sha: &str) -> bool {
         self.pinned.contains_key(sha)
     }
+    #[cfg(test)]
     pub fn key_of(&self, sha: &str) -> Option<Key> {
         self.entries.get(sha).map(|e| (*e.key).clone())
     }
+    #[cfg(test)]
     pub fn is_ghost(&self, sha: &str) -> bool {
         self.ghosts.contains(sha)
     }
     /// Bytes charged to unpinned entries.
+    #[cfg(test)]
     pub fn retained_bytes(&self) -> u64 {
         self.retained
     }
+    #[cfg(test)]
     pub fn pinned_bytes(&self) -> u64 {
         self.pinned_bytes
     }
+    #[cfg(test)]
     pub fn key_bytes(&self, key: &Key) -> u64 {
         self.key_ids.get(key).and_then(|id| self.keys.get(id)).map_or(0, |k| k.bytes)
     }
     /// Unpinned entries.
+    #[cfg(test)]
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
+    #[cfg(test)]
     pub fn ghost_count(&self) -> usize {
         self.ghosts.len()
     }
     /// Entries in the weak map, dead ones included until cleared.
+    #[cfg(test)]
     pub fn weak_count(&self) -> usize {
         self.weak.len()
     }
+    #[cfg(test)]
     pub fn is_saturated(&self) -> bool {
         self.saturated
     }
     /// How many times the saturation warning has been logged since the process started.
+    #[cfg(test)]
     pub fn saturation_warnings(&self) -> u32 {
         self.warnings
     }

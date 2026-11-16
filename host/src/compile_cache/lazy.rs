@@ -17,7 +17,7 @@ use super::markers::Markers;
 use super::sched::{LazyNegativeCache, Remembered, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
-use crate::wasm_exec::component_charge::CensusPolicy;
+use crate::wasm_exec::component_charge::{Census, CensusPolicy};
 use crate::sync::LockExt;
 
 /// The detail a refused or memory-capped stored component answers with.
@@ -168,7 +168,7 @@ impl LazyCompiler {
         &self,
         bytes: &[u8],
         deadline: Option<Instant>,
-    ) -> Result<(Component, Option<PendingEntry>), LazyFailure> {
+    ) -> Result<(Component, Census, Option<PendingEntry>), LazyFailure> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let mut seen = super::Seen::Miss;
@@ -176,7 +176,7 @@ impl LazyCompiler {
         if let Some(cache) = &self.cache {
             let path = cache.cfg.root.join("v1").join(cache.fp.prefix()).join(format!("{hex}.cwasm"));
             match super::lookup_entry(&self.policy, cache, &self.engine, &digest, &path) {
-                Ok((c, _census)) => return Ok((c, None)),
+                Ok((c, census)) => return Ok((c, census, None)),
                 Err(s) => seen = s,
             }
             entry_path = Some(path);
@@ -203,7 +203,7 @@ impl LazyCompiler {
             if let Some(path) = &entry_path {
                 if let Some(cache) = &self.cache {
                     match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
-                        Ok((c, _census)) => return Ok((c, None)),
+                        Ok((c, census)) => return Ok((c, census, None)),
                         Err(s) => seen = s,
                     }
                 }
@@ -236,9 +236,9 @@ impl LazyCompiler {
         super::deploy_handoff_pause();
         let out = super::child_compile(&self.policy, &self.cfg, cache_entry, fp, &self.engine, &digest, bytes, opts, None, Some(&mut pending));
         match out {
-            Ok((c, _census)) => {
+            Ok((c, census)) => {
                 self.negative.record_ok(tuple);
-                Ok((c, pending))
+                Ok((c, census, pending))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor
             // remembers it under the ceiling-keyed tuple, so it stays out of the limit-keyed cache.

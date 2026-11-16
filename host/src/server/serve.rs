@@ -268,6 +268,14 @@ pub(crate) async fn serve(
             return Err(BootError::refused(format!("compile cache: {e}")));
         }
     };
+    // ADR-0168: the loaded-component bound, resolved once; an unusable value refuses boot.
+    let loaded_bound = match wasm_exec::component_charge::resolve(|k| std::env::var(k).ok()) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            return Err(BootError::refused(e));
+        }
+    };
     // ADR-0071 A4: the page-token key is created (insert-if-absent) HERE, once, at server boot,
     // before the executor is built; a bad key file is a fatal refusal, like a bad cache key.
     let page_token_key = match page_token::server_key(store.as_ref()) {
@@ -308,7 +316,7 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, wasi_limits, loaded_bound)?;
     let compile_hold = wexec.hold_compile_cache();
     let compile_parallel = install_compile_ceiling(&mut wexec, builder.compile_child_exe.clone())?;
     wexec.set_max_component_functions(max_component_functions);

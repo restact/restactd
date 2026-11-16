@@ -66,7 +66,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default())
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// Tests only: [`new`](Self::new) with explicit WASI and table caps.
@@ -75,7 +75,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, limits, component_charge::default_bound())
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -87,7 +87,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default())
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// Tests only: [`new_with_compile_cache`](Self::new_with_compile_cache) with the loaded-component bound
@@ -98,9 +98,10 @@ impl WasmtimeExecutor {
         cache: Option<crate::compile_cache::CompileCacheConfig>,
         bound: u64,
     ) -> Result<Self> {
-        // Stub: the bound has no effect until the executor's cache takes it.
-        let _ = bound;
-        Self::new_with_compile_cache(store, cache)
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default(), bound)
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -116,11 +117,12 @@ impl WasmtimeExecutor {
         role: StoreRole,
     ) -> Result<Self> {
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, WasiLimits::default())
+        Self::with_backends_and_cache(store, coordinator, quotas, role, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound())
     }
 
     /// `with_backends` with an explicit ADR-0119 disk cache (production passes its own), which must exist
     /// before the store rehydrates because rehydration compiles the script runners.
+    #[allow(clippy::too_many_arguments)]
     pub fn with_backends_and_cache(
         store: Arc<dyn VerbStore>,
         coordinator: Arc<dyn Coordinator>,
@@ -129,8 +131,9 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
         wasi_limits: WasiLimits,
+        loaded_bound: u64,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, wasi_limits, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, wasi_limits, loaded_bound, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -143,7 +146,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), true, false)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound(), true, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -153,7 +156,7 @@ impl WasmtimeExecutor {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, WasiLimits::default(), component_charge::default_bound(), false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -165,6 +168,7 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
         wasi_limits: WasiLimits,
+        loaded_bound: u64,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
     ) -> Result<Self> {
@@ -253,7 +257,9 @@ impl WasmtimeExecutor {
             seams: Arc::new(crate::compile_cache::TestSeams::default()),
             page_token_key: Arc::new(page_token_key),
             linker,
-            pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            // The anonymous share follows whether authentication is configured, which the cache learns where the
+            // invoking key is carried to the load; the constructor has only the bound.
+            pre_cache: Arc::new(Mutex::new(super::pre_cache::PreCache::new(loaded_bound, false))),
             unlinkable: Arc::new(Mutex::new(HashMap::new())),
             unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
             unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
@@ -480,7 +486,8 @@ impl WasmtimeExecutor {
             }
             None => {
                 let (object_path, verb) = split_route(route);
-                self.ctx.registry.remove_exact(object_path, verb);
+                let (_, gone) = self.ctx.registry.remove_exact_gone(object_path, verb);
+                self.ctx.drop_unreferenced(gone);
             }
         }
         Ok(())
@@ -575,7 +582,8 @@ impl WasmtimeExecutor {
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
                 let (object_path, verb) = split_route(route);
-                self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
+                let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
+                self.ctx.drop_unreferenced(gone);
             }
         }
         Ok(())
@@ -619,7 +627,8 @@ impl WasmtimeExecutor {
             }
             match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
                 Ok(None) => {
-                    self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
+                    let (_, gone) = self.ctx.registry.remove_exact_unless_newer_gone(object_path, verb, floor);
+                    self.ctx.drop_unreferenced(gone);
                 }
                 Ok(Some(_)) => {}
                 Err(e) => {
@@ -805,7 +814,7 @@ impl WasmtimeExecutor {
             .map(|p| p.to_def())
             .collect();
         let (object_path, verb) = split_route(&rec.route);
-        self.ctx.registry.insert(
+        let gone = self.ctx.registry.insert(
             object_path,
             verb,
             DeployedVerb {
@@ -835,6 +844,7 @@ impl WasmtimeExecutor {
                 native: None,
             },
         );
+        self.ctx.drop_unreferenced(gone);
         Ok(())
     }
 
@@ -920,8 +930,8 @@ impl WasmtimeExecutor {
     pub(crate) fn compile_code(
         &self,
         bytes: &[u8],
-    ) -> std::result::Result<(Component, Vec<String>), DeployError> {
-        let component = match &self.ctx.compile_mode {
+    ) -> std::result::Result<(Component, Vec<String>, u64), DeployError> {
+        let (component, census) = match &self.ctx.compile_mode {
             crate::compile_child::CompileMode::InProcess => {
                 // Compile memory grows with function count, so refuse before compiling (ADR-0082).
                 check_component_count(bytes, self.ctx.max_component_functions).map_err(|(_, e)| e)
@@ -936,12 +946,12 @@ impl WasmtimeExecutor {
                         self.ctx.compile_parallel.load(std::sync::atomic::Ordering::Relaxed) || crate::compile_child::reseed_threads_active(),
                     );
                 crate::compile_cache::load_component_under(&self.ctx.census, &mode, self.ctx.compile_cache.as_deref(), &self.ctx.engine, bytes)
-                    .map(|(component, _census)| component)
                     .map_err(deploy_error_of)?
             }
         };
         let imports = self.import_names(&component);
-        Ok((component, imports))
+        let charge = component_charge::component_charge(&component, &census);
+        Ok((component, imports, charge))
     }
 
     /// The interface ids a component imports (e.g. `wasi:sockets/tcp@0.2.6`).

@@ -55,9 +55,7 @@ mod types;
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
 mod ancestry;
 mod clocks;
-// Charged-bytes rule for the loaded-component cache (ADR-0168). The bound's configuration items are read only by
-// tests until the cache applies them.
-#[allow(dead_code)]
+// Charged-bytes rule for the loaded-component cache (ADR-0168).
 pub(crate) mod component_charge;
 mod data;
 mod deploy;
@@ -72,8 +70,6 @@ pub(crate) use lifecycle::parse_max_component_functions;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
-// The policy has no caller until the cache is moved onto it.
-#[allow(dead_code)]
 mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
@@ -191,6 +187,15 @@ fn refuse_nul(path: Option<&str>, name: &str, values: &[&serde_json::Value]) -> 
 /// A pre-instantiated verb component, ready to instantiate into a fresh store.
 type VerbPre = Arc<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>;
 
+/// The cache key a deploy is charged to: its deployer, or the host when none is named.
+fn deployer_key(deployed_by: Option<&str>) -> pre_cache::Key {
+    match deployed_by {
+        None => pre_cache::Key::Host,
+        Some("anonymous") => pre_cache::Key::Anonymous,
+        Some(s) => pre_cache::Key::Principal(s.to_string()),
+    }
+}
+
 /// A registered source-language runtime (ADR-0024): the shared interpreter
 /// component that backs every verb authored in some source media type. Built
 /// once at bootstrap; every script verb reuses its compiled artifact.
@@ -238,7 +243,8 @@ pub(crate) struct ExecCtx {
     /// boot, a worker loads it); the constructor does no key I/O.
     page_token_key: Arc<PageTokenKey>,
     linker: Arc<Linker<HostState>>,
-    pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    /// The loaded-component cache (ADR-0168): byte-bounded, fair-share evicting; runner shas are pinned.
+    pre_cache: Arc<Mutex<pre_cache::PreCache<PluginObjectComposeEventLlmHttpHandlerPre<HostState>>>>,
     /// Component content hash -> the import that does not link, for a stored verb the host can no
     /// longer link. Consulted before `pre_cache` so a repeat call neither loads nor links again;
     /// its insertion is also the once-per-hash guard for the operator log line. Keyed by the
@@ -250,7 +256,7 @@ pub(crate) struct ExecCtx {
     /// during the request, reported to the parent on the wire.
     unlinkable_reports: Arc<Mutex<Vec<(String, String, String)>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
-    /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
+    /// a pinned `pre_cache` entry it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
     /// bounded by the number of distinct runner builds registered over the process lifetime,
     /// never by uploads.
@@ -597,11 +603,18 @@ impl ExecCtx {
     /// child take it; an isolation worker compiles in a child like its parent (ADR-0164 D4).
     fn pre_for_sha_in_process(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
-        if let Some(p) = cache.get(sha) {
-            let p = p.clone();
-            drop(cache);
-            self.note_cache_use(sha);
-            return Ok(p);
+        match cache.classify(sha, &pre_cache::Key::Host) {
+            pre_cache::Classified::Hit(p) => {
+                drop(cache);
+                self.note_cache_use(sha);
+                return Ok(p);
+            }
+            pre_cache::Classified::Revive(ins) => {
+                drop(cache);
+                self.note_cache_use(sha);
+                return Ok(ins.value);
+            }
+            _ => {}
         }
         // A component refused for its charge is remembered, so a repeat call neither reads nor compiles it again.
         let refused = digest_of_hex(sha).map(|d| self.census_tuple(&d));
@@ -609,7 +622,7 @@ impl ExecCtx {
             return Err(InvokeError::Trap(detail).into());
         }
         let bytes = self.load_blob(sha)?;
-        let (component, _census, pending) =
+        let (component, census, pending) =
             match crate::compile_cache::load_component_deferred_under(&self.census, self.compile_cache.as_deref(), &self.engine, &bytes) {
                 Ok(loaded) => loaded,
                 Err(f) => {
@@ -621,13 +634,18 @@ impl ExecCtx {
                     return Err(InvokeError::Trap(f.detail).into());
                 }
             };
-        let built = self.pre_of(&component);
-        if let Ok(pre) = &built {
-            cache.insert(sha.to_string(), pre.clone());
+        let mut built = self.pre_of(&component);
+        let mut released = Vec::new();
+        if let Ok(pre) = &mut built {
+            // Lazy loads are charged to the host until the invoking key is carried to the load.
+            let ins = cache.insert(sha, pre.clone(), component_charge::component_charge(&component, &census), &pre_cache::Key::Host);
+            *pre = ins.value;
+            released = ins.released;
         }
         // The entry's write can wait on the bound lock, so it runs after the guard drops: a warm call
-        // never queues behind a cold load (ADR-0172 D9).
+        // never queues behind a cold load (ADR-0172 D9). What the cache let go drops after it too.
         drop(cache);
+        drop(released);
         if let (Some(pending), Some(disk)) = (pending, self.compile_cache.as_deref()) {
             pending.store(disk);
         }
@@ -654,6 +672,56 @@ impl ExecCtx {
         }
     }
 
+    /// A loaded component for `sha`: a hit, or a value a call still held when the cache let it go (inserted
+    /// again, charged to the host until the invoking key is carried to the load).
+    fn cached(&self, sha: &str) -> Option<VerbPre> {
+        let classified = self.pre_cache.lock_safe().classify(sha, &pre_cache::Key::Host);
+        match classified {
+            pre_cache::Classified::Hit(p) => Some(p),
+            pre_cache::Classified::Revive(ins) => Some(ins.value),
+            _ => None,
+        }
+    }
+
+    /// Insert into the cache charged `charge` to `key`; what it lets go drops after the lock. Returns the value to use.
+    fn cache_insert(&self, sha: &str, pre: VerbPre, charge: u64, key: &pre_cache::Key) -> VerbPre {
+        let ins = self.pre_cache.lock_safe().insert(sha, pre, charge, key);
+        drop(ins.released);
+        ins.value
+    }
+
+    /// Pin `sha` for the script language `lang`: never evicted, charged to no key, and kept by `reset`.
+    fn pin_loaded(&self, sha: &str, pre: VerbPre, charge: u64, lang: &str) {
+        let released = self.pre_cache.lock_safe().pin(sha, pre, charge, lang);
+        drop(released);
+    }
+
+    /// `lang` stops holding any pin except `keep`'s; a runner nothing else pins is dropped with a ghost.
+    fn unpin_runners(&self, lang: &str, keep: Option<&str>) {
+        let released = self.pre_cache.lock_safe().unpin_lang(lang, keep);
+        drop(released);
+    }
+
+    /// The charge of a component compiled outside this executor (the deploy scheduler's child), whose census
+    /// did not travel with it: read from its serialized form, which this process's Wasmtime just produced.
+    fn charge_of_compiled(&self, component: &Component) -> std::result::Result<u64, DeployError> {
+        let image = component.serialize().map_err(|e| DeployError::Internal(format!("component image: {e}")))?;
+        let census = component_charge::census_of(&image).map_err(DeployError::Internal)?;
+        Ok(component_charge::component_charge(component, &census))
+    }
+
+    /// The shas no route references any more leave the cache (a pinned one stays); each leaves a ghost.
+    fn drop_unreferenced(&self, shas: Vec<String>) {
+        let mut released = Vec::new();
+        {
+            let mut cache = self.pre_cache.lock_safe();
+            for sha in &shas {
+                released.extend(cache.drop_sha(sha));
+            }
+        }
+        drop(released);
+    }
+
     /// How a first use compiles in a child; `None` when this executor compiles in process.
     fn lazy_compiler(&self) -> Option<crate::compile_cache::lazy::LazyCompiler> {
         let crate::compile_child::CompileMode::Child(cfg) = &self.compile_mode else { return None };
@@ -677,8 +745,7 @@ impl ExecCtx {
         use crate::compile_cache::lazy::{Role, Shared};
         let deadline = lazy_deadline();
         loop {
-            let hit = self.pre_cache.lock_safe().get(sha).cloned();
-            if let Some(p) = hit {
+            if let Some(p) = self.cached(sha) {
                 self.note_cache_use(sha);
                 return Ok(p);
             }
@@ -702,8 +769,7 @@ impl ExecCtx {
     ) -> std::result::Result<VerbPre, PreError> {
         use crate::compile_cache::lazy::Shared;
         // A flight that ended between this caller's miss and its election has already cached the sha.
-        let hit = self.pre_cache.lock_safe().get(sha).cloned();
-        if let Some(p) = hit {
+        if let Some(p) = self.cached(sha) {
             lead.finish(Some(Shared::Built));
             return Ok(p);
         }
@@ -726,7 +792,7 @@ impl ExecCtx {
                 return Err(e.into());
             }
         };
-        let (component, pending) = match lazy.compile(&bytes, deadline) {
+        let (component, census, pending) = match lazy.compile(&bytes, deadline) {
             Ok(x) => x,
             Err(f) => {
                 if f.charge {
@@ -738,9 +804,9 @@ impl ExecCtx {
                 return Err(lazy_invoke_error(&f).into());
             }
         };
-        let built = self.pre_of(&component);
-        if let Ok(pre) = &built {
-            self.pre_cache.lock_safe().insert(sha.to_string(), pre.clone());
+        let mut built = self.pre_of(&component);
+        if let Ok(pre) = &mut built {
+            *pre = self.cache_insert(sha, pre.clone(), component_charge::component_charge(&component, &census), &pre_cache::Key::Host);
         }
         lead.finish(match &built {
             Ok(_) => Some(Shared::Built),
@@ -769,9 +835,8 @@ impl ExecCtx {
 
     /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
     /// The only way a component is compiled (D1).
-    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<Component> {
+    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<crate::compile_cache::Loaded> {
         crate::compile_cache::load_component_under(&self.census, &crate::compile_child::CompileMode::InProcess, self.compile_cache.as_deref(), &self.engine, bytes)
-            .map(|(component, _census)| component)
             .map_err(|f| anyhow::anyhow!("{}", f.detail))
     }
 
@@ -5908,9 +5973,10 @@ impl WasmtimeExecutor {
     /// See [`crate::executors::Executor::reset`] — the operator clean-reset
     /// (ADR-0047). Order: registry first, so new invocations 404 immediately
     /// while the rest of the wipe proceeds; then the execution caches, the
-    /// store, and the event rings. Three caches deliberately SURVIVE: `pre_cache`
-    /// and `runner_imports` (both keyed by content hash of immutable bytes — they can never
-    /// serve wrong code, and keeping them leaves the runners warm) and `locks` (an in-flight
+    /// store, and the event rings. The loaded-component cache drops every unpinned entry and ghost
+    /// but keeps the pinned runners; two caches deliberately SURVIVE: `runner_imports` (keyed by
+    /// content hash of immutable bytes, so it can never serve wrong code, and it keeps the runners warm)
+    /// and `locks` (an in-flight
     /// frame holds an `Arc<Mutex>` cloned out of that map; clearing it would
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
@@ -5918,7 +5984,10 @@ impl WasmtimeExecutor {
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
         let (_reconcile, _) = self.ctx.registry.begin_reconcile();
-        self.ctx.registry.clear();
+        let gone = self.ctx.registry.clear();
+        self.ctx.drop_unreferenced(gone);
+        let released = self.ctx.pre_cache.lock_safe().reset();
+        drop(released);
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
         self.ctx.source_cache.lock_safe().clear();

@@ -110,7 +110,7 @@ pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the fixture uses");
     let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("world"));
     let sha = format!("invoke-http-test:{object}:{verb}");
-    exec.ctx.pre_cache.lock_safe().insert(sha.clone(), pre);
+    exec.ctx.pre_cache.lock_safe().insert(&sha, pre, 0, &super::pre_cache::Key::Host);
     exec.ctx.registry.insert(
         object,
         verb,

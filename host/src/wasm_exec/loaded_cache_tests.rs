@@ -21,35 +21,39 @@ use crate::policy::Policy;
 use crate::store::MemStore;
 use crate::tests::require_artifact::{missing, Artifact};
 
-/// Reads of `ExecCtx::pre_cache`. Each body is written over the cache as it is today (a plain map of
-/// entries, no charges, ghosts or pins), so a cell fails on its assertion, not on a missing type.
+/// Reads of `ExecCtx::pre_cache`: the one seam over the cache's accessors.
 mod probe {
     use super::*;
 
     pub fn value(e: &WasmtimeExecutor, sha: &str) -> Option<VerbPre> {
-        e.ctx.pre_cache.lock_safe().get(sha).cloned()
+        let mut c = e.ctx.pre_cache.lock_safe();
+        if c.contains(sha) {
+            c.get(sha)
+        } else {
+            None
+        }
     }
     pub fn contains(e: &WasmtimeExecutor, sha: &str) -> bool {
-        e.ctx.pre_cache.lock_safe().contains_key(sha)
+        e.ctx.pre_cache.lock_safe().contains(sha)
     }
-    pub fn is_ghost(_e: &WasmtimeExecutor, _sha: &str) -> bool {
-        false
+    pub fn is_ghost(e: &WasmtimeExecutor, sha: &str) -> bool {
+        e.ctx.pre_cache.lock_safe().is_ghost(sha)
     }
-    pub fn ghost_count(_e: &WasmtimeExecutor) -> usize {
-        0
+    pub fn ghost_count(e: &WasmtimeExecutor) -> usize {
+        e.ctx.pre_cache.lock_safe().ghost_count()
     }
-    pub fn weak_count(_e: &WasmtimeExecutor) -> usize {
-        0
+    pub fn weak_count(e: &WasmtimeExecutor) -> usize {
+        e.ctx.pre_cache.lock_safe().weak_count()
     }
     /// Bytes charged to unpinned entries.
-    pub fn retained_bytes(_e: &WasmtimeExecutor) -> u64 {
-        0
+    pub fn retained_bytes(e: &WasmtimeExecutor) -> u64 {
+        e.ctx.pre_cache.lock_safe().retained_bytes()
     }
-    pub fn pinned_bytes(_e: &WasmtimeExecutor) -> u64 {
-        0
+    pub fn pinned_bytes(e: &WasmtimeExecutor) -> u64 {
+        e.ctx.pre_cache.lock_safe().pinned_bytes()
     }
-    pub fn is_pinned(_e: &WasmtimeExecutor, _sha: &str) -> bool {
-        false
+    pub fn is_pinned(e: &WasmtimeExecutor, sha: &str) -> bool {
+        e.ctx.pre_cache.lock_safe().is_pinned(sha)
     }
 }
 

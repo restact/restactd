@@ -796,7 +796,8 @@ impl WasmtimeExecutor {
                                 .into(),
                         }
                     })?;
-                    self.ctx.registry.remove_exact(op, v);
+                    let (_, gone) = self.ctx.registry.remove_exact_gone(op, v);
+                    self.ctx.drop_unreferenced(gone);
                     // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                     self.ctx.coordinator.notify_registry_change(&store_route);
                     let def_path = split_route(&store_route).0.to_string();
