@@ -435,7 +435,7 @@ fn prepared_from(
         Resolved::Skip | Resolved::Source => return None,
         Resolved::Gone => Err(GateOrDeploy::Busy(BUSY_DETAIL.to_string())),
         Resolved::Free(e) => Err(GateOrDeploy::Deploy(e)),
-        Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, c).map_err(GateOrDeploy::Deploy),
+        Resolved::Component(c) => exec.prepare_deploy_compiled(verb, bytes, opts, *c).map_err(GateOrDeploy::Deploy),
         Resolved::Turned(a) => Err(match a.kind {
             AdmissionKind::QueueFull => GateOrDeploy::Gate { status: StatusCode::TOO_MANY_REQUESTS, code: "quota", detail: a.detail },
             _ => GateOrDeploy::Busy(BUSY_DETAIL.to_string()),
@@ -2150,7 +2150,7 @@ pub(crate) async fn plan_property_write(
     let sha = digest.map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default();
     let carried = |outcome| Some(PreparedReplace::compiled(sha.clone(), outcome));
     match resolved {
-        Resolved::Component(c) => carried(Ok(c)),
+        Resolved::Component(c) => carried(Ok(*c)),
         Resolved::Failed(f) => carried(Err(match f.class.deploy_status() {
             503 => DeployError::Busy(crate::compile_cache::sched::BUSY_DETAIL.to_string()),
             504 => DeployError::CompileTimeout("the compile did not finish before the request deadline".to_string()),

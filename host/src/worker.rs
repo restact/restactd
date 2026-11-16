@@ -26,7 +26,7 @@ fn build_worker_executor(
     wasi_limits: wasi_limits::WasiLimits,
 ) -> anyhow::Result<WasmtimeExecutor> {
     // The parent refused a bad value at boot; the worker reads the same variable from its inherited environment.
-    let loaded_bound = wasm_exec::component_charge::resolve(|k| std::env::var(k).ok()).unwrap_or_else(|_| wasm_exec::component_charge::default_bound());
+    let loaded_bound = wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())).unwrap_or_else(|_| wasm_exec::component_charge::default_bound());
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()

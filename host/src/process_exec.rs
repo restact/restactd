@@ -1321,7 +1321,7 @@ impl Executor for ProcessExecutor {
         route: &str,
         bytes: &[u8],
         opts: &DeployOptions,
-        component: wasmtime::component::Component,
+        component: crate::compile_cache::Loaded,
     ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.inner.prepare_deploy_compiled(route, bytes, opts, component)
     }

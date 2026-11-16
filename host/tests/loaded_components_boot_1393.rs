@@ -18,7 +18,7 @@ const VAR: &str = "RESTACT_LOADED_COMPONENTS_MAX_BYTES";
 /// The floor: twice the artifact cap.
 const FLOOR: u64 = 134_217_728;
 
-fn spawn(data: &std::path::Path, value: &str) -> Child {
+fn spawn(data: &std::path::Path, value: &std::ffi::OsStr) -> Child {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in [VAR, "RESTACT_JWT_SECRET", "RESTACT_DATABASE_URL"] {
         c.env_remove(v);
@@ -44,6 +44,10 @@ fn drain(mut stream: impl Read + Send + 'static) -> Log {
 
 /// Boot with the variable set to `value`; it must exit 1 by itself with a `fatal:` line naming the variable.
 fn assert_refuses_boot(value: &str) -> String {
+    assert_refuses_boot_os(std::ffi::OsStr::new(value))
+}
+
+fn assert_refuses_boot_os(value: &std::ffi::OsStr) -> String {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), value);
     let _out = drain(child.stdout.take().expect("stdout"));
@@ -83,4 +87,11 @@ fn a_loaded_components_bound_below_the_floor_refuses_boot_and_names_the_floor() 
         let e = assert_refuses_boot(&low);
         assert!(e.contains(&FLOOR.to_string()), "{VAR}={low}: the line must name the floor, {FLOOR}; stderr:\n{e}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_loaded_components_bound_refuses_boot_and_names_the_variable() {
+    use std::os::unix::ffi::OsStrExt;
+    assert_refuses_boot_os(std::ffi::OsStr::from_bytes(b"\xff"));
 }

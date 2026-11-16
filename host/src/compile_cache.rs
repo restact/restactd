@@ -949,7 +949,7 @@ pub(crate) enum Free {
 
 /// How the deploy's compile came out. Only the cache hit and a refusal that ran work arm the charge.
 pub(crate) enum Resolved {
-    Component(Component),
+    Component(Box<Loaded>),
     Failed(CompileFailure),
     Free(crate::wasm_exec::DeployError),
     Skip,
@@ -1107,7 +1107,7 @@ impl DeployCompiler {
                             }
                             deploy_hit_pause();
                             charge.arm();
-                            return Err((Resolved::Component(c.0), Some(digest)));
+                            return Err((Resolved::Component(Box::new(c)), Some(digest)));
                         }
                         Err(s) => seen = s,
                     }
@@ -1198,7 +1198,7 @@ impl DeployCompiler {
         };
         drop(cancel);
         match outcome {
-            Ok((c, _)) => (Resolved::Component(c), Some(digest)),
+            Ok(c) => (Resolved::Component(Box::new(c)), Some(digest)),
             Err(None) => (Resolved::Gone, Some(digest)),
             Err(Some(f)) => {
                 if matches!(f.class, Class::Refused | Class::Memory) {

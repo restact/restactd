@@ -702,14 +702,6 @@ impl ExecCtx {
         drop(released);
     }
 
-    /// The charge of a component compiled outside this executor (the deploy scheduler's child), whose census
-    /// did not travel with it: read from its serialized form, which this process's Wasmtime just produced.
-    fn charge_of_compiled(&self, component: &Component) -> std::result::Result<u64, DeployError> {
-        let image = component.serialize().map_err(|e| DeployError::Internal(format!("component image: {e}")))?;
-        let census = component_charge::census_of(&image).map_err(DeployError::Internal)?;
-        Ok(component_charge::component_charge(component, &census))
-    }
-
     /// The shas no route references any more leave the cache (a pinned one stays); each leaves a ghost.
     fn drop_unreferenced(&self, shas: Vec<String>) {
         let mut released = Vec::new();

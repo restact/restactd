@@ -283,7 +283,7 @@ enum ReplaceKind {
     Prepared { key: ReplaceKey, result: std::result::Result<PreparedDeploy, DeployError> },
     /// Compiled under the compile scheduler from bytes with this sha256; only the option and import checks
     /// are left for the commit, so a registration change does not recompile (ADR-0164 D4).
-    Compiled { sha256: String, outcome: std::result::Result<Component, DeployError> },
+    Compiled { sha256: String, outcome: std::result::Result<crate::compile_cache::Loaded, DeployError> },
     /// The write was planned and carries nothing: a gate refused it then, or it is source.
     NoPlan,
     /// A rollback the plan found no component for. A component target compiles nothing at the commit.
@@ -299,7 +299,7 @@ pub(crate) const WRITE_RACE_DETAIL: &str = "the verb changed while this write wa
 
 impl PreparedReplace {
     /// A component compiled (or refused) under the scheduler from the bytes whose sha256 is `sha256`.
-    pub(crate) fn compiled(sha256: String, outcome: std::result::Result<Component, DeployError>) -> Self {
+    pub(crate) fn compiled(sha256: String, outcome: std::result::Result<crate::compile_cache::Loaded, DeployError>) -> Self {
         PreparedReplace(ReplaceKind::Compiled { sha256, outcome })
     }
 
@@ -516,15 +516,14 @@ impl WasmtimeExecutor {
         route: &str,
         wasm: &[u8],
         opts: &DeployOptions,
-        compiled: Option<Component>,
+        compiled: Option<crate::compile_cache::Loaded>,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         let kind = opts.kind;
         self.precheck_deploy(route, opts)?;
         let (component, imports, charge) = match compiled {
-            Some(c) => {
+            Some((c, census)) => {
                 let imports = self.import_names(&c);
-                // A caller-compiled component carries no census: the charge is read from its compiled form.
-                let charge = self.ctx.charge_of_compiled(&c)?;
+                let charge = component_charge::component_charge(&c, &census);
                 (c, imports, charge)
             }
             None => {

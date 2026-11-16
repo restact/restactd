@@ -269,7 +269,7 @@ pub(crate) async fn serve(
         }
     };
     // ADR-0168: the loaded-component bound, resolved once; an unusable value refuses boot.
-    let loaded_bound = match wasm_exec::component_charge::resolve(|k| std::env::var(k).ok()) {
+    let loaded_bound = match wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())) {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
