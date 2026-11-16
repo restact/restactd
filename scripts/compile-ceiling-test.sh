@@ -76,7 +76,7 @@ cleanup() { local rc=$?; stop_host; [ "$rc" -ne 0 ] && [ -f "$LOG" ] && { echo "
 trap cleanup EXIT
 for t in python3 curl openssl; do command -v $t >/dev/null 2>&1 || { echo "this test needs $t"; exit 2; }; done
 for f in "$DEMO" "$ALT" "$JS_RUNNER"; do
-  [ -n "$PG_ONLY" ] && break
+  [ -n "$PG_ONLY" ] && [ "$f" != "$DEMO" ] && continue  # the PG leg's isolation row deploys only the demo
   [ -f "$f" ] || { echo "this test needs $f; run scripts/build-examples.sh and scripts/build-js-runner.sh"; exit 2; }
 done
 [ -x "$BIN" ] || { echo "this test needs $BIN (cargo build -p restactd)"; exit 2; }
