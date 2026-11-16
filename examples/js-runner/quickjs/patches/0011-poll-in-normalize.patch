@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
-Date: Sun, 15 Nov 2026 16:10:23 -0600
+Date: Sun, 15 Nov 2026 18:57:57 -0600
 Subject: [PATCH] Poll for interrupts in String.prototype.normalize and
  localeCompare
 
@@ -11,14 +11,15 @@ fuel of insertion sort in sort_cc, and the linear passes around it cost 500 to
 billion fuel between two polls, and a loop of calls earned one unit per call.
 
 unicode_normalize takes an optional callback, which quickjs.c points at the
-context's poll counter (lre-test and other users of libunicode pass NULL). The
-decomposition (a chunk of source characters at a time), the insertion sort (each move, and the characters between runs a chunk
-at a time), the composition (each character and each step of its scan back over
-the preceding marks) and NFC's latin1 shortcut (the test and the copy a chunk
-at a time) count their lookups and hand them over a window at a time, two steps
-for a combining-class lookup, and the callback
-charges them as poll units. A stop frees the buffer (the failure exit also
-leaked it when an allocation failed) and answers -1.
+context's poll counter; a caller that passes NULL polls nothing. The
+decomposition (a chunk of source characters at a time), the insertion sort
+(each move, and the characters between runs a chunk at a time), the
+composition (each character and each step of its scan back over the preceding
+marks) and NFC's latin1 shortcut (the test and the copy a chunk at a time)
+count their lookups and hand them over a window at a time, two steps for a
+combining-class lookup (a character outside a run of marks, one). The steps left in the window when a decomposition or
+composition ends are handed over too. A stop frees the buffer (the failure
+exit also leaked it when an allocation failed) and answers -1.
 
 In quickjs.c the conversions to and from UTF-32 and localeCompare's final
 comparison run a chunk at a time with a poll, and each call charges itself,
@@ -28,13 +29,13 @@ normalize and localeCompare pass the context as libunicode's opaque pointer.
 Upstream: none yet
 License: MIT
 ---
- libunicode.c | 130 ++++++++++++++++++++++++++++++++++++++-------------
+ libunicode.c | 133 ++++++++++++++++++++++++++++++++++++++-------------
  libunicode.h |   7 ++-
- quickjs.c    |  74 +++++++++++++++++++++++++----
- 3 files changed, 170 insertions(+), 41 deletions(-)
+ quickjs.c    |  73 ++++++++++++++++++++++++----
+ 3 files changed, 172 insertions(+), 41 deletions(-)
 
 diff --git a/libunicode.c b/libunicode.c
-index 6d53933..21d946f 100644
+index 6d53933..09bcba6 100644
 --- a/libunicode.c
 +++ b/libunicode.c
 @@ -973,42 +973,84 @@ static int unicode_get_cc(uint32_t c)
@@ -50,7 +51,7 @@ index 6d53933..21d946f 100644
 +#define UNICODE_NFD_CHUNK 64 /* source characters decomposed per poll */
 +#define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
 +#define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
-+#define UNICODE_GET_CC_STEPS 2 /* looking up a combining class, 200 to 800 fuel */
++#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 800 inside it; two steps keep the dear ones under 1,000 fuel a unit */
 +
 +static int unicode_no_interrupt(void *opaque, int steps)
  {
@@ -121,7 +122,7 @@ index 6d53933..21d946f 100644
              }
 -            i = j;
          }
-+        if (UNICODE_POLL(opaque, w, (i - from - runs) * UNICODE_GET_CC_STEPS))
++        if (UNICODE_POLL(opaque, w, i - from - runs))
 +            goto stop;
      }
 +    *work = w;
@@ -176,7 +177,7 @@ index 6d53933..21d946f 100644
  
      dbuf_init2(dbuf, opaque, realloc_func);
      if (dbuf_claim(dbuf, sizeof(int) * src_len))
-@@ -1067,27 +1113,41 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+@@ -1067,41 +1113,60 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
  
      /* common case: latin1 is unaffected by NFC */
      if (n_type == UNICODE_NFC) {
@@ -225,7 +226,11 @@ index 6d53933..21d946f 100644
  
      if (buf_len <= 1 || (n_type & 1) != 0) {
          /* NFD / NFKD */
-@@ -1097,11 +1157,14 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
++        if (*pwork && interrupt(opaque, *pwork))
++            goto fail;
+         *pdst = (uint32_t *)buf;
+         return buf_len;
+     }
  
      i = 1;
      out_len = 1;
@@ -240,7 +245,7 @@ index 6d53933..21d946f 100644
          while (starter_pos >= 0) {
              cc = unicode_get_cc(buf[starter_pos]);
              if (cc == 0)
-@@ -1110,6 +1173,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+@@ -1110,6 +1175,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                  goto next;
              last_cc = 256;
              starter_pos--;
@@ -249,11 +254,12 @@ index 6d53933..21d946f 100644
          }
          if (starter_pos >= 0 &&
              (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
-@@ -1120,6 +1185,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+@@ -1120,6 +1187,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
              buf[out_len++] = buf[i++];
          }
      }
-+    *pwork = w;
++    if (w && interrupt(opaque, w))
++        goto fail;
      *pdst = (uint32_t *)buf;
      return out_len;
  }
@@ -278,7 +284,7 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index affa2d3..5e9f7f6 100644
+index 60e2466..5eac978 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -292,7 +298,7 @@ index affa2d3..5e9f7f6 100644
  #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
-@@ -48971,6 +48975,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
+@@ -48989,6 +48993,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
      return !lre_is_cased(c1);
  }
  
@@ -307,7 +313,7 @@ index affa2d3..5e9f7f6 100644
  static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
  {
      uint32_t *b;
-@@ -48979,9 +48991,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+@@ -48997,9 +49009,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
      j = -1;
      n = p->len;
      b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
@@ -335,7 +341,7 @@ index affa2d3..5e9f7f6 100644
      *pbuf = b;
      return j;
  }
-@@ -49015,24 +49042,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+@@ -49033,24 +49060,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
  
      // TODO(bnoordhuis) skip normalization when input is latin1
      an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
@@ -380,7 +386,7 @@ index affa2d3..5e9f7f6 100644
      if (i < n)
          cmp = compare_u32(as[i], bs[i]);
      else
-@@ -49105,7 +49149,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
+@@ -49123,7 +49167,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
      StringBuffer b_s, *b = &b_s;
      if (string_buffer_init(ctx, b, len))
          return JS_EXCEPTION;
@@ -398,7 +404,7 @@ index affa2d3..5e9f7f6 100644
          if (string_buffer_putc(b, buf[i]))
              goto fail;
      }
-@@ -49165,10 +49218,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -49183,10 +49236,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
      }
  
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
@@ -414,14 +420,6 @@ index affa2d3..5e9f7f6 100644
      val = JS_NewUTF32String(ctx, out_buf, out_len);
      js_free(ctx, out_buf);
      return val;
-@@ -50430,6 +50487,7 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
-     return js_realloc_rt(ctx->rt, ptr, size);
- }
- 
-+
- static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
-                                 int argc, JSValueConst *argv)
- {
 -- 
 2.56.0
 

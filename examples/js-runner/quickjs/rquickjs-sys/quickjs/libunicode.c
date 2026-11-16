@@ -981,7 +981,7 @@ static int unicode_get_cc(uint32_t c)
 #define UNICODE_NFD_CHUNK 64 /* source characters decomposed per poll */
 #define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
 #define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
-#define UNICODE_GET_CC_STEPS 2 /* looking up a combining class, 200 to 800 fuel */
+#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 800 inside it; two steps keep the dear ones under 1,000 fuel a unit */
 
 static int unicode_no_interrupt(void *opaque, int steps)
 {
@@ -1032,7 +1032,7 @@ static int sort_cc(int *buf, int len, void *opaque, int *work, UnicodeInterruptF
                 i = j;
             }
         }
-        if (UNICODE_POLL(opaque, w, (i - from - runs) * UNICODE_GET_CC_STEPS))
+        if (UNICODE_POLL(opaque, w, i - from - runs))
             goto stop;
     }
     *work = w;
@@ -1151,6 +1151,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
         /* NFD / NFKD */
+        if (*pwork && interrupt(opaque, *pwork))
+            goto fail;
         *pdst = (uint32_t *)buf;
         return buf_len;
     }
@@ -1185,7 +1187,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
             buf[out_len++] = buf[i++];
         }
     }
-    *pwork = w;
+    if (w && interrupt(opaque, w))
+        goto fail;
     *pdst = (uint32_t *)buf;
     return out_len;
 }

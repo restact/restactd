@@ -14,25 +14,30 @@ division, the digit-group loops of the decimal conversions and the digit loops
 of the power-of-two radices count the limbs and digits they handle and charge
 them a window at a time (an eighth of a unit per limb step, a fourth per binary
 digit, about 30 to 40 fuel each), and the handler runs if that used the tick up.
-An operation on a heap BigInt also charges the call. A cut-off operation frees
-its temporaries and answers NULL (or an exception for the conversion), which
-every caller already treats as an exception.
+An operation on a heap BigInt also charges the call, and a power-of-two radix
+converts in 64-bit windows so that no digit tests for a limb boundary. A
+cut-off operation frees its temporaries and answers NULL (or an exception for
+the conversion), which every caller already treats as an exception.
 
 js_atof scans and copies the text of a number a chunk at a time and polls, so a
 string of 300,000 digits no longer costs 24 million fuel before the first limb.
 
-Two exits that dropped the exception are fixed: `==` and the relational
-operators answered false when converting a string to a BigInt failed, and
-js_bigint_pow leaked its running result when a multiplication failed (U2, U5).
+Three exits are fixed. js_bigint_pow leaked its running result when a
+multiplication failed. `==` and the relational operators answered false when
+the interrupt handler stopped converting a string to a BigInt, so the script
+went on; the stop now reaches the caller, and any other failure of the
+conversion (a string over the size limit) keeps answering false. A division of
+a short number by a long one, which divides nothing but copies both operands,
+and the text of a number that is all spaces or zeros are charged too.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 236 ++++++++++++++++++++++++++++++++++++++++++++----------
- 1 file changed, 192 insertions(+), 44 deletions(-)
+ quickjs.c | 254 ++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 210 insertions(+), 44 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 565d3f5..affa2d3 100644
+index 565d3f5..60e2466 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8803,6 +8803,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -161,7 +166,17 @@ index 565d3f5..affa2d3 100644
      /* correct the result if negative operands (no overflow is
         possible) */
      if (js_bigint_sign(a))
-@@ -13184,7 +13226,12 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
+@@ -13153,6 +13195,9 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
+     if (na < nb) {
+         js_free(ctx, r);
+         js_free(ctx, tabb);
++        /* nothing to divide, but both operands were copied (4 to 28 fuel a limb) and three blocks allocated */
++        if (js_poll_interrupts_n(ctx, 2 * JS_POLL_CALL_UNITS + ((a->len + b->len) >> 4)))
++            return NULL;
+         if (is_rem) {
+             /* r = a */
+             r = js_bigint_new(ctx, a->len);
+@@ -13184,7 +13229,12 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
  
      //    js_bigint_dump1(ctx, "a", r->tab, na);
      //    js_bigint_dump1(ctx, "b", tabb, nb);
@@ -175,7 +190,7 @@ index 565d3f5..affa2d3 100644
      js_free(ctx, tabb);
  
      if (is_rem) {
-@@ -13396,14 +13443,18 @@ static JSBigInt *js_bigint_pow(JSContext *ctx, const JSBigInt *a, JSBigInt *b)
+@@ -13396,14 +13446,18 @@ static JSBigInt *js_bigint_pow(JSContext *ctx, const JSBigInt *a, JSBigInt *b)
      memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
      for(i = n_bits - 2; i >= 0; i--) {
          r1 = js_bigint_mul(ctx, r, r);
@@ -196,15 +211,15 @@ index 565d3f5..affa2d3 100644
              js_free(ctx, r);
              r = r1;
          }
-@@ -13694,6 +13745,7 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13694,6 +13748,7 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
          return NULL;
      if (radix == 10) {
          int digits_per_limb = JS_LIMB_DIGITS;
-+        int work = JS_POLL_BIGINT_CALL;
++        int work = 0;
          len = 1;
          r->tab[0] = 0;
          for(;;) {
-@@ -13716,7 +13768,11 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13716,7 +13771,11 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
                      r->tab[len++] = h;
                  }
              }
@@ -216,7 +231,7 @@ index 565d3f5..affa2d3 100644
          /* add one extra limb to have the correct sign*/
          if ((r->tab[len - 1] >> (JS_LIMB_BITS - 1)) != 0)
              r->tab[len++] = 0;
-@@ -13727,18 +13783,23 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13727,18 +13786,23 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
          /* power of two base: no multiplication is needed */
          r->len = n_limbs;
          memset(r->tab, 0, sizeof(r->tab[0]) * n_limbs);
@@ -251,7 +266,7 @@ index 565d3f5..affa2d3 100644
          }
      }
      r = js_bigint_normalize(ctx, r);
-@@ -13750,6 +13811,9 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
+@@ -13750,6 +13814,9 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
          r = r1;
      }
      return r;
@@ -261,7 +276,7 @@ index 565d3f5..affa2d3 100644
  }
  
  /* 2 <= base <= 36 */
-@@ -13823,6 +13887,37 @@ static const js_limb_t js_radix_base_table[JS_RADIX_MAX - 1] = {
+@@ -13823,6 +13890,47 @@ static const js_limb_t js_radix_base_table[JS_RADIX_MAX - 1] = {
   0x5c13d840, 0x6d91b519, 0x81bf1000,
  };
  
@@ -281,17 +296,27 @@ index 565d3f5..affa2d3 100644
 +        }
 +        return q;
 +    }
-+    for(i = from; i < to; i++) {
-+        bit_pos = i * log2_radix;
++    {
++        /* a digit may straddle two limbs: the next bits wait in a 64-bit window */
++        uint64_t acc;
++        int avail;
++        bit_pos = from * log2_radix;
 +        pos = bit_pos / JS_LIMB_BITS;
 +        shift = bit_pos % JS_LIMB_BITS;
-+        c = r->tab[pos] >> shift;
-+        if ((shift + log2_radix) > JS_LIMB_BITS &&
-+            (pos + 1) < r->len) {
-+            c |= r->tab[pos + 1] << (JS_LIMB_BITS - shift);
++        acc = r->tab[pos] >> shift;
++        avail = JS_LIMB_BITS - shift;
++        pos++;
++        for(i = from; i < to; i++) {
++            if (avail < log2_radix) {
++                if (pos < r->len)
++                    acc |= (uint64_t)r->tab[pos] << avail;
++                pos++;
++                avail += JS_LIMB_BITS;
++            }
++            *--q = digits[acc & (radix - 1)];
++            acc >>= log2_radix;
++            avail -= log2_radix;
 +        }
-+        c &= (radix - 1);
-+        *--q = digits[c];
 +    }
 +    return q;
 +}
@@ -299,7 +324,7 @@ index 565d3f5..affa2d3 100644
  static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
  {
      if (JS_VALUE_GET_TAG(val) == JS_TAG_SHORT_BIG_INT) {
-@@ -13875,6 +13970,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+@@ -13875,6 +13983,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
          if (!is_binary_radix) {
              int len;
              js_limb_t radix_base, v;
@@ -307,7 +332,7 @@ index 565d3f5..affa2d3 100644
              radix_base = js_radix_base_table[radix - 2];
              len = r->len;
              for(;;) {
-@@ -13890,24 +13986,22 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+@@ -13890,24 +13999,22 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
                  } else {
                      v = js_mp_div1(r->tab, r->tab, len, radix_base, 0);
                      q = js_limb_to_a(q, v, radix, js_digits_per_limb_table[radix - 2]);
@@ -337,13 +362,13 @@ index 565d3f5..affa2d3 100644
 +            for(i = 0; i < n_digits; ) {
 +                int end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
 +                q = js_bigint_digits_pow2(r, q, i, end, log2_radix, radix);
-+                if (js_poll_interrupts_n(ctx, (end - i) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
++                if (js_poll_interrupts_n(ctx, (end - i) / JS_POLL_BIGINT_DIGITS_PER_UNIT + (i == 0 ? JS_POLL_CALL_UNITS : 0)))
 +                    goto interrupted;
 +                i = end;
              }
          }
          if (is_neg)
-@@ -13916,6 +14010,10 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
+@@ -13916,6 +14023,10 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
          res = js_new_string8_len(ctx, q, buf_end - q);
          js_free(ctx, buf);
          return res;
@@ -354,7 +379,7 @@ index 565d3f5..affa2d3 100644
      }
  }
  
-@@ -14031,11 +14129,31 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+@@ -14031,11 +14142,31 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
          radix = 10;
      is_float = false;
      p_start = p;
@@ -391,7 +416,7 @@ index 565d3f5..affa2d3 100644
      }
      if (!(flags & ATOD_INT_ONLY) && radix == 10) {
          if (*p == '.' && (p > p_start || js_to_digit((uint8_t)p[1]) < radix)) {
-@@ -14078,9 +14196,23 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+@@ -14078,9 +14209,23 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
      j = 0;
      if (is_neg)
          buf[j++] = '-';
@@ -418,11 +443,23 @@ index 565d3f5..affa2d3 100644
      }
      buf[j] = '\0';
  
-@@ -16195,12 +16327,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+@@ -15273,6 +15418,11 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
+     JS_FreeValue(ctx, val);
+     if (!str)
+         return JS_EXCEPTION;
++    /* the conversion read every character (about 30 fuel each); spaces and leading zeros are charged nothing else */
++    if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
++        JS_FreeCString(ctx, str);
++        return JS_EXCEPTION;
++    }
+     p = str;
+     p += skip_spaces(p);
+     if ((p - str) == len) {
+@@ -16195,12 +16345,20 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
                tag1 == JS_TAG_STRING))) {
              if (tag1 == JS_TAG_STRING) {
                  op1 = JS_StringToBigInt(ctx, op1);
-+                if (JS_IsException(op1)) {
++                if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
 +                    JS_FreeValue(ctx, op2);
 +                    goto exception;
 +                }
@@ -432,18 +469,18 @@ index 565d3f5..affa2d3 100644
              }
              if (tag2 == JS_TAG_STRING) {
                  op2 = JS_StringToBigInt(ctx, op2);
-+                if (JS_IsException(op2)) {
++                if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
 +                    JS_FreeValue(ctx, op1);
 +                    goto exception;
 +                }
                  if (JS_VALUE_GET_TAG(op2) != JS_TAG_BIG_INT &&
                      JS_VALUE_GET_TAG(op2) != JS_TAG_SHORT_BIG_INT) {
                  invalid_bigint_string:
-@@ -16327,12 +16467,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
+@@ -16327,12 +16485,20 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
              tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) {
              if (tag_is_string(tag1)) {
                  op1 = JS_StringToBigInt(ctx, op1);
-+                if (JS_IsException(op1)) {
++                if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
 +                    JS_FreeValue(ctx, op2);
 +                    goto exception;
 +                }
@@ -453,7 +490,7 @@ index 565d3f5..affa2d3 100644
              }
              if (tag_is_string(tag2)) {
                  op2 = JS_StringToBigInt(ctx, op2);
-+                if (JS_IsException(op2)) {
++                if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
 +                    JS_FreeValue(ctx, op1);
 +                    goto exception;
 +                }

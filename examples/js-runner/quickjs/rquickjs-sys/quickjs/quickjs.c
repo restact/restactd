@@ -13199,6 +13199,9 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
     if (na < nb) {
         js_free(ctx, r);
         js_free(ctx, tabb);
+        /* nothing to divide, but both operands were copied (4 to 28 fuel a limb) and three blocks allocated */
+        if (js_poll_interrupts_n(ctx, 2 * JS_POLL_CALL_UNITS + ((a->len + b->len) >> 4)))
+            return NULL;
         if (is_rem) {
             /* r = a */
             r = js_bigint_new(ctx, a->len);
@@ -13749,7 +13752,7 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
         return NULL;
     if (radix == 10) {
         int digits_per_limb = JS_LIMB_DIGITS;
-        int work = JS_POLL_BIGINT_CALL;
+        int work = 0;
         len = 1;
         r->tab[0] = 0;
         for(;;) {
@@ -13907,17 +13910,27 @@ static no_inline char *js_bigint_digits_pow2(const JSBigInt *r, char *q, int fro
         }
         return q;
     }
-    for(i = from; i < to; i++) {
-        bit_pos = i * log2_radix;
+    {
+        /* a digit may straddle two limbs: the next bits wait in a 64-bit window */
+        uint64_t acc;
+        int avail;
+        bit_pos = from * log2_radix;
         pos = bit_pos / JS_LIMB_BITS;
         shift = bit_pos % JS_LIMB_BITS;
-        c = r->tab[pos] >> shift;
-        if ((shift + log2_radix) > JS_LIMB_BITS &&
-            (pos + 1) < r->len) {
-            c |= r->tab[pos + 1] << (JS_LIMB_BITS - shift);
+        acc = r->tab[pos] >> shift;
+        avail = JS_LIMB_BITS - shift;
+        pos++;
+        for(i = from; i < to; i++) {
+            if (avail < log2_radix) {
+                if (pos < r->len)
+                    acc |= (uint64_t)r->tab[pos] << avail;
+                pos++;
+                avail += JS_LIMB_BITS;
+            }
+            *--q = digits[acc & (radix - 1)];
+            acc >>= log2_radix;
+            avail -= log2_radix;
         }
-        c &= (radix - 1);
-        *--q = digits[c];
     }
     return q;
 }
@@ -14003,7 +14016,7 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
             for(i = 0; i < n_digits; ) {
                 int end = min_int(n_digits, i + JS_POLL_BIGINT_DIGIT_CHUNK);
                 q = js_bigint_digits_pow2(r, q, i, end, log2_radix, radix);
-                if (js_poll_interrupts_n(ctx, (end - i) / JS_POLL_BIGINT_DIGITS_PER_UNIT))
+                if (js_poll_interrupts_n(ctx, (end - i) / JS_POLL_BIGINT_DIGITS_PER_UNIT + (i == 0 ? JS_POLL_CALL_UNITS : 0)))
                     goto interrupted;
                 i = end;
             }
@@ -15409,6 +15422,11 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
     JS_FreeValue(ctx, val);
     if (!str)
         return JS_EXCEPTION;
+    /* the conversion read every character (about 30 fuel each); spaces and leading zeros are charged nothing else */
+    if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
+        JS_FreeCString(ctx, str);
+        return JS_EXCEPTION;
+    }
     p = str;
     p += skip_spaces(p);
     if ((p - str) == len) {
@@ -16331,7 +16349,7 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
               tag1 == JS_TAG_STRING))) {
             if (tag1 == JS_TAG_STRING) {
                 op1 = JS_StringToBigInt(ctx, op1);
-                if (JS_IsException(op1)) {
+                if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
                     JS_FreeValue(ctx, op2);
                     goto exception;
                 }
@@ -16341,7 +16359,7 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
             }
             if (tag2 == JS_TAG_STRING) {
                 op2 = JS_StringToBigInt(ctx, op2);
-                if (JS_IsException(op2)) {
+                if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
                     JS_FreeValue(ctx, op1);
                     goto exception;
                 }
@@ -16471,7 +16489,7 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
             tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) {
             if (tag_is_string(tag1)) {
                 op1 = JS_StringToBigInt(ctx, op1);
-                if (JS_IsException(op1)) {
+                if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
                     JS_FreeValue(ctx, op2);
                     goto exception;
                 }
@@ -16481,7 +16499,7 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
             }
             if (tag_is_string(tag2)) {
                 op2 = JS_StringToBigInt(ctx, op2);
-                if (JS_IsException(op2)) {
+                if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
                     JS_FreeValue(ctx, op1);
                     goto exception;
                 }
@@ -50486,7 +50504,6 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
     /* No JS exception is raised here */
     return js_realloc_rt(ctx->rt, ptr, size);
 }
-
 
 static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)
