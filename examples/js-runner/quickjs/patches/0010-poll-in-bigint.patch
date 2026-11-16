@@ -37,7 +37,7 @@ License: MIT
  1 file changed, 210 insertions(+), 44 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 565d3f5..60e2466 100644
+index 565d3f5..1070c93 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -8803,6 +8803,15 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -447,7 +447,7 @@ index 565d3f5..60e2466 100644
      JS_FreeValue(ctx, val);
      if (!str)
          return JS_EXCEPTION;
-+    /* the conversion read every character (about 30 fuel each); spaces and leading zeros are charged nothing else */
++    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else */
 +    if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
 +        JS_FreeCString(ctx, str);
 +        return JS_EXCEPTION;

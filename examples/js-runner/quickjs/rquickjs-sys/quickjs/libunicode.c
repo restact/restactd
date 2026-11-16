@@ -981,7 +981,8 @@ static int unicode_get_cc(uint32_t c)
 #define UNICODE_NFD_CHUNK 64 /* source characters decomposed per poll */
 #define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
 #define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
-#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 800 inside it; two steps keep the dear ones under 1,000 fuel a unit */
+#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 1,200 inside it */
+#define UNICODE_SCAN_HALF_STEPS 3 /* a character outside a run of marks, in half steps: one lookup and the loop around it */
 
 static int unicode_no_interrupt(void *opaque, int steps)
 {
@@ -1032,7 +1033,7 @@ static int sort_cc(int *buf, int len, void *opaque, int *work, UnicodeInterruptF
                 i = j;
             }
         }
-        if (UNICODE_POLL(opaque, w, i - from - runs))
+        if (UNICODE_POLL(opaque, w, ((i - from - runs) * UNICODE_SCAN_HALF_STEPS) >> 1))
             goto stop;
     }
     *work = w;

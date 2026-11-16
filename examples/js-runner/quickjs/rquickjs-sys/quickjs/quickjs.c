@@ -15422,7 +15422,7 @@ static JSValue JS_StringToBigInt(JSContext *ctx, JSValue val)
     JS_FreeValue(ctx, val);
     if (!str)
         return JS_EXCEPTION;
-    /* the conversion read every character (about 30 fuel each); spaces and leading zeros are charged nothing else */
+    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else */
     if (js_poll_interrupts_n(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;

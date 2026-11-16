@@ -318,7 +318,6 @@ hot_cases! {
     string_normalize_long_class_lookup => "var s = '\\u{1e02d}'.repeat(1 << 16); for (;;) { s.normalize('NFD'); }";
     // A short text that composes leaves its steps in the last window unless they are handed over when it ends.
     string_normalize_short_text_in_a_loop => "var s = '\\u4e00'.repeat(10); for (;;) { s.normalize('NFC'); }";
-    string_normalize_astral => "var s = '\\u{1f600}'.repeat(1 << 16); for (;;) { s.normalize('NFC'); }";
     // A one-limb divisor takes the single-pass division: one call is about a million fuel.
     bigint_divide_one_limb => "var a = (1n << 1000000n) - 1n; for (;;) { a / 3n; }";
     bigint_pow => "var a = (1n << 300000n) - 1n; for (;;) { a ** 3n; }";
@@ -395,6 +394,8 @@ floor_cases! {
     string_normalize_compose_tiny_in_a_loop => "for (;;) { 'e\\u0301'.normalize('NFC'); }";
     string_normalize_ascii_tiny_in_a_loop => "for (;;) { 'a'.normalize('NFD'); }";
     string_locale_compare_tiny_in_a_loop => "for (;;) { '\\u00e9'.localeCompare('e'); }";
+    // Past the table a class lookup returns at once: the text must not be charged as if it scanned it.
+    string_normalize_astral => "var s = '\\u{1f600}'.repeat(1 << 16); for (;;) { s.normalize('NFC'); }";
     string_indexof_tiny_in_a_loop => "for (;;) { 'ab'.indexOf('b'); }";
     string_includes_tiny_in_a_loop => "for (;;) { 'ab'.includes('b'); }";
     string_split_tiny_in_a_loop => "for (;;) { 'a,b'.split(','); }";
