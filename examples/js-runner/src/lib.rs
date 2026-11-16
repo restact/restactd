@@ -2409,6 +2409,89 @@ mod builtin_abort_tests {
         sort_of_aliased_long_strings => "var x = 'a'; while (x.length < (1 << 19)) x = x + x; var s = [x, x].join(''); (function () { var a = [s]; while (a.length < 4096) a = a.concat(a); return a; })().sort()";
     }
 
+    // The sweep's sites. Setup is by doubling and by builtins that a 3-tick cap does not trip in (see
+    // `the_sweep_victims_finish_under_the_cap`): a cell that ended in its own setup would pass without reaching its builtin.
+    abort_cases! {
+        // A virtual iterator over an array-like of 2**53-1 items, walked by a native consumer.
+        iterator_includes => "Array.prototype.keys.call({ length: 2 ** 53 - 1 }).includes(-1)";
+        iterator_drop => "Array.prototype.keys.call({ length: 2 ** 53 - 1 }).drop(2 ** 53 - 2).next()";
+        iterator_join => "Array.prototype.values.call({ length: 2 ** 53 - 1 }).join('')";
+        iterator_sum_precise => "Math.sumPrecise(Array.prototype.keys.call({ length: 2 ** 53 - 1 }))";
+        set_is_disjoint_from => "new Set([1]).isDisjointFrom({ size: 0, has() {}, keys: () => Array.prototype.values.call({ length: 2 ** 53 - 1 }) })";
+        set_union => "new Set([1]).union({ size: 0, has() {}, keys: () => Array.prototype.values.call({ length: 2 ** 53 - 1 }) })";
+        // Each match runs under a private 10,000-step budget that starts over, so no match polls and the sum is unbounded.
+        regexp_replace_delete => "var s = 'a'; while (s.length < (1 << 15)) s = s + s; s.replace(/a(?:a{0,4000}b)?/g, '')";
+        regexp_replace_collect => "var s = 'a'; while (s.length < (1 << 14)) s = s + s; s.replace(/a(?:a{0,4000}b)?/g, 'x')";
+        regexp_split_collect => "var s = 'a'; while (s.length < (1 << 14)) s = s + s; s.split(/a{0,4000}b/)";
+        regexp_match_collect => "var s = 'a'; while (s.length < (1 << 14)) s = s + s; s.match(/a(?:a{0,4000}b)?/g)";
+        // One opcode compares a capture that long, and steps are all the regexp counted.
+        regexp_back_reference => concat!("/^(a*)\\1b/.test(", big!(12), ")");
+        regexp_named_back_reference => concat!("/^(?<x>a*)\\k<x>b/.test(", big!(12), ")");
+        // Each unterminated `$<` is searched for to the end of the replacement, and each match expands the replacement.
+        substitution_unterminated_named_group => "var r = '$<'; while (r.length < (1 << 18)) r = r + r; 'x'.replace(/(?<a>x)/, r)";
+        substitution_per_match_output => "var s = 'a'; while (s.length < (1 << 12)) s = s + s; var r = '$1'; while (r.length < (1 << 17)) r = r + r; s.replace(/a(b)?/g, r)";
+        json_stringify_sparse_replacer_array => "JSON.stringify({}, new Array(300000000))";
+        // 300 distinct keys (their deduplication stays under the cap) walked for each of 1,500 objects.
+        json_stringify_property_list_walk => "var k = Object.keys(Array(300).fill(0)); JSON.stringify(Array(1500).fill({}), k)";
+        proxy_own_keys_duplicate_check => "var k = Object.keys(Array(10000).fill(0)); Reflect.ownKeys(new Proxy({}, { ownKeys: () => k }))";
+        proxy_own_keys_invariant_check => "var k = Object.keys(Array(5000).fill(0)), t = Object.preventExtensions(Array(5000).fill(0)); Reflect.ownKeys(new Proxy(t, { ownKeys: () => k.concat('length') }))";
+        // Element loops over a few million elements.
+        typedarray_indexof => "new Uint8Array(1 << 23).indexOf(1)";
+        typedarray_lastindexof => "new Uint8Array(1 << 23).lastIndexOf(1)";
+        typedarray_includes => "new Uint8Array(1 << 23).includes(1)";
+        typedarray_reverse => "new Uint8Array(1 << 23).reverse()";
+        typedarray_fill_wide_elements => "new Float64Array(1 << 20).fill(1.5)";
+        // A bulk copy is one instruction whatever its length, so a loop of calls is what runs past the cap.
+        typedarray_fill_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.fill(7)";
+        typedarray_copywithin_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.copyWithin(0, 1)";
+        typedarray_slice_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.slice()";
+        typedarray_set_typedarray_bulk => "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.set(v)";
+        arraybuffer_slice_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 200; j++) b.slice(1)";
+        arraybuffer_transfer_bulk => "var b = new ArrayBuffer(1 << 22); for (var j = 0; j < 200; j++) b = b.transfer()";
+        arraybuffer_resize_bulk => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 }); for (var j = 0; j < 200; j++) { b.resize(1 << 22); b.resize(1); }";
+        // Linear passes over a few million characters (the text is built by doubling).
+        string_trim_start => "var s = ' '; while (s.length < (1 << 22)) s = s + s; (s + 'a').trimStart()";
+        string_trim_end => "var s = ' '; while (s.length < (1 << 22)) s = s + s; ('a' + s).trimEnd()";
+        string_to_upper_case => concat!(big!(22), ".toUpperCase()");
+        string_to_lower_case_wide => "var s = '\\u0100'; while (s.length < (1 << 21)) s = s + s; s.toLowerCase()";
+        string_is_well_formed_wide => "var s = '\\u0100'; while (s.length < (1 << 21)) s = s + s; s.isWellFormed()";
+        string_to_well_formed_wide => "var s = '\\u0100'; while (s.length < (1 << 21)) s = s + s; s.toWellFormed()";
+        global_escape => concat!("escape(", big!(21), ")");
+        global_unescape => "var s = '%41'; while (s.length < 700000) s = s + s; unescape(s)";
+        encode_uri_component => concat!("encodeURIComponent(", big!(21), ")");
+        encode_uri => concat!("encodeURI(", big!(21), ")");
+        decode_uri_component => "var s = '%41'; while (s.length < 700000) s = s + s; decodeURIComponent(s)";
+        decode_uri => "var s = '%41'; while (s.length < 700000) s = s + s; decodeURI(s)";
+        regexp_escape => concat!("RegExp.escape(", big!(21), ")");
+        // The pattern is compiled once; `source` walks it on every read.
+        regexp_source_in_a_loop => "var s = 'a/'; while (s.length < (1 << 15)) s = s + s; var re = new RegExp(s); for (var j = 0; j < 100; j++) re.source";
+    }
+
+    /// The victims of the sweep's cells finish under the cap on their own: the doubling loops, and the builtins that build
+    /// the keys and the typed arrays, trip no cap of 3 ticks.
+    #[test]
+    fn the_sweep_victims_finish_under_the_cap() {
+        for (name, setup) in [
+            ("distinct keys", "var k = Object.keys(Array(10000).fill(0));"),
+            ("keys and a non-extensible target", "var k = Object.keys(Array(5000).fill(0)), t = Object.preventExtensions(Array(5000).fill(0));"),
+            ("property list", "var k = Object.keys(Array(300).fill(0)), a = Array(1500).fill({});"),
+            ("sparse array", "var a = new Array(300000000);"),
+            ("two typed arrays", "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22);"),
+            ("8 MiB typed array", "var w = new Uint8Array(1 << 23);"),
+            ("float64 array", "var f = new Float64Array(1 << 20);"),
+            ("array buffers", "var b = new ArrayBuffer(1 << 22), c = new ArrayBuffer(1, { maxByteLength: 1 << 22 });"),
+            ("space string", "var s = ' '; while (s.length < (1 << 22)) s = s + s;"),
+            ("wide string", "var s = '\\u0100'; while (s.length < (1 << 21)) s = s + s;"),
+            ("escape string", "var s = '%41'; while (s.length < 700000) s = s + s;"),
+            ("replacement strings", "var r = '$<'; while (r.length < (1 << 18)) r = r + r; var q = '$1'; while (q.length < (1 << 17)) q = q + q;"),
+            ("regexp text", "var s = 'a'; while (s.length < (1 << 15)) s = s + s; var m = 'a'; while (m.length < (1 << 12)) m = m + m;"),
+            ("regexp pattern", "var s = 'a/'; while (s.length < (1 << 15)) s = s + s; var re = new RegExp(s);"),
+            ("array-like iterator", "var it = Array.prototype.keys.call({ length: 2 ** 53 - 1 }), o = { size: 0, has() {}, keys: () => it };"),
+        ] {
+            expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
+        }
+    }
+
     /// A repeat that is cut off frees the buffer it was filling: the memory in use after the abort is what it was before.
     #[test]
     fn an_aborted_repeat_frees_its_buffer() {
@@ -2805,5 +2888,65 @@ mod builtin_boundary_tests {
              return 'bad:' + bad.join(','); }}"
         );
         assert_eq!(eval(&script), "bad:");
+    }
+}
+
+/// A value crossing into the object capability becomes JSON by `JSON.stringify`. An exception that stringify leaves pending
+/// (a `toJSON` that throws, or the interrupt tripping inside it) reaches the script as it was raised; only a value with no
+/// JSON form is `invalid-input`. Turning every failure into `invalid-input` would make a tripped interrupt catchable.
+#[cfg(test)]
+mod value_crossing_tests {
+    use super::js_to_pv;
+
+    /// The message of the exception `js_to_pv` left pending, or a failure if it returned a value.
+    fn pending_message(script: &str) -> String {
+        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            let v: rquickjs::Value = c.eval(script).unwrap();
+            match js_to_pv(&c, v) {
+                Ok(_) => panic!("{script}: the value crossed"),
+                Err(rquickjs::Error::Exception) => {
+                    let e = c.catch();
+                    rquickjs::Exception::from_value(e.clone())
+                        .map(|x| x.message())
+                        .ok().flatten().unwrap_or_else(|| format!("{e:?}"))
+                }
+                Err(e) => panic!("{script}: not a pending exception: {e}"),
+            }
+        })
+    }
+
+    #[test]
+    fn a_throwing_to_json_reaches_the_script_as_raised() {
+        let m = pending_message("({ toJSON() { throw new RangeError('boom'); } })");
+        assert_eq!(m, "boom", "the pending exception was replaced");
+    }
+
+    #[test]
+    fn a_tripped_interrupt_inside_stringify_is_not_turned_into_invalid_input() {
+        // The array is built by doubling, which a 3-tick cap does not trip in; stringifying it does.
+        let m = pending_message("(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a; })()");
+        assert!(!m.contains("invalid-input"), "the interrupt was replaced by a catchable invalid-input: {m:?}");
+    }
+
+    /// Control: a value with no JSON form is still `invalid-input`, which is the one thing that maps to it.
+    #[test]
+    fn a_value_with_no_json_form_is_invalid_input() {
+        let m = pending_message("(function () {})");
+        assert!(m.contains("invalid-input"), "got {m:?}");
+    }
+
+    /// Control: the victim of the interrupt cell is built under the cap, so the cell reaches stringify.
+    #[test]
+    fn the_stringify_victim_is_built_under_the_cap() {
+        let (rt, _) = crate::new_runtime(3, 24 << 20).unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            let n: usize = c
+                .eval("(function () { var a = [1]; while (a.length < (1 << 19)) a = a.concat(a); return a.length; })()")
+                .unwrap();
+            assert_eq!(n, 1 << 19);
+        });
     }
 }
