@@ -5984,8 +5984,7 @@ impl WasmtimeExecutor {
         // re-add the verbs the wipe is about to remove. (`refresh_held` takes no reconcile lock
         // and can, on PostgreSQL only; the next resync heals it.)
         let (_reconcile, _) = self.ctx.registry.begin_reconcile();
-        let gone = self.ctx.registry.clear();
-        self.ctx.drop_unreferenced(gone);
+        self.ctx.registry.clear();
         let released = self.ctx.pre_cache.lock_safe().reset();
         drop(released);
         self.ctx.quotas.reset();

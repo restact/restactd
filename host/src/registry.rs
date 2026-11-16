@@ -328,12 +328,8 @@ impl Registry {
     /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
     /// lock, so on PostgreSQL only it can re-add a cleared verb from a row not yet wiped; the
     /// next resync heals that.
-    /// Returns the shas no route references any more.
-    pub fn clear(&self) -> Vec<String> {
-        let mut w = self.inner.write_safe();
-        let gone = unreferenced(&w, w.iter().filter(|e| !e.is_native).map(|e| e.dv.sha256.clone()).collect());
-        w.clear();
-        gone
+    pub fn clear(&self) {
+        self.inner.write_safe().clear();
     }
 
     /// Find a data-property `name` in `names` that is already declared by a
