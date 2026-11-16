@@ -49,6 +49,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 }
                 group "Executor backends" {
                     boot = component "boot" "Process environment to running backends: env checks, data-dir lock, coordinator and store selection." "Rust module" "Component"
+                    compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
                     coordinator = component "coordinator" "The Coordinator seam: object-write coordination + server-initiated-work claims behind a trait." "Rust module" "Component"
                     executors = component "executors" "The Executor seam." "Rust module" "Component"
                     pg = component "pg" "Optional PostgreSQL backend: durable, cross-node shared state for active-active horizontal scaling." "Rust module" "Component"
@@ -72,7 +73,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
-                    compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
                     compile_child = component "compile_child" "Compile untrusted component bytes in a re-executed copy of this binary under an OS memory ceiling and a CPU…" "Rust module" "Component"
                     datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
@@ -692,8 +692,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostExecutorBackends" {
             include restactd.host.boot
+            include restactd.host.compile_cache
+            include restactd.host.compile_child
             include restactd.host.coordinator
             include restactd.host.executors
+            include restactd.host.management
             include restactd.host.pg
             include restactd.host.process_exec
             include restactd.host.shared_state
@@ -703,12 +706,15 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.webhook_replay
             include restactd.host.webhook_replay_fs
             include restactd.host.worker
+            exclude r_compile_cache_telemetry
             exclude r_coordinator_store
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
             exclude r_pg_wasm_exec
             exclude r_telemetry_wasm_exec
+            exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
+            exclude r_wasm_exec_management
             exclude r_wasm_exec_process_exec
             exclude r_webhook_replay_fs_store
             autoLayout tb
@@ -731,7 +737,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.compile_child
             include restactd.host.datadir_lock
-            include restactd.host.management
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_admin_reown_wasm_exec
@@ -744,12 +749,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_checkpoint_store
             exclude r_cli_wasm_exec
             exclude r_wasm_exec_compile_child
-            exclude r_wasm_exec_management
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
-            include restactd.host.cli
-            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.demo
             include restactd.host.egress
@@ -761,15 +763,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.keyfile
             include restactd.host.llm
             include restactd.host.main
+            include restactd.host.mcp_facet
             include restactd.host.quota
             include restactd.host.secrets
             include restactd.host.store
             include restactd.host.wasm_exec
-            exclude r_cli_egress
-            exclude r_cli_wasm_exec
             exclude r_egress_secrets
             exclude r_egress_store
             exclude r_llm_wasm_exec
+            exclude r_mcp_facet_invoke
+            exclude r_mcp_facet_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_secrets_store
@@ -777,7 +780,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostSupport3" {
             include restactd.host.http_verb
-            include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
@@ -787,9 +789,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.reown
             include restactd.host.request
             include restactd.host.runner_pin
+            include restactd.host.secrets
             include restactd.host.wasm_exec
             exclude r_http_verb_request
-            exclude r_mcp_facet_wasm_exec
             exclude r_quota_http_verb
             exclude r_quota_wasm_exec
             exclude r_reown_wasm_exec
@@ -800,10 +802,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostSupport4" {
             include restactd.host.boot_error
-            include restactd.host.http_verb
             include restactd.host.pg
             include restactd.host.process_exec
-            include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.server
             include restactd.host.strict_json
@@ -812,12 +812,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasi_limits
             include restactd.host.wasm_exec
-            exclude r_http_verb_sync
-            exclude r_pg_http_verb
             exclude r_pg_sync
             exclude r_pg_wasm_exec
-            exclude r_process_exec_http_verb
-            exclude r_secrets_boot_error
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_process_exec
             exclude r_wasm_exec_sync

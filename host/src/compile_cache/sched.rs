@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+use super::slots::{SlotFiles, SlotGuard};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
 
@@ -83,12 +84,16 @@ pub struct Scheduler {
     slots: usize,
     cpu_seconds: u32,
     state: Mutex<State>,
+    /// Under isolation the instance's slot files: a lease also holds one, so the parent and its workers share a pool.
+    files: Option<SlotFiles>,
 }
 
 /// A slot. Its drop frees the slot and grants the next waiter; whoever owns the compile holds it until the
 /// child is reaped and the hand-off is done.
 pub struct Lease {
     sched: Arc<Scheduler>,
+    /// Dropped after the in-process count is released.
+    _file: Option<SlotGuard>,
 }
 
 impl Drop for Lease {
@@ -99,7 +104,26 @@ impl Drop for Lease {
 
 impl Scheduler {
     pub fn new(slots: usize, cpu_seconds: u32) -> Arc<Self> {
-        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()) })
+        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: None })
+    }
+
+    /// A scheduler whose every lease also holds one of `files`' slots (isolation).
+    pub fn with_slot_files(slots: usize, cpu_seconds: u32, files: SlotFiles) -> Arc<Self> {
+        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: Some(files) })
+    }
+
+    /// Finish a grant: take a slot file within what is left of `wait`, or give the grant back.
+    async fn with_file(self: &Arc<Self>, started: Instant, wait: Duration) -> Option<Lease> {
+        let lease = Lease { sched: self.clone(), _file: None };
+        let Some(files) = &self.files else { return Some(lease) };
+        let guard = files.acquire_async(wait.saturating_sub(started.elapsed())).await?;
+        let mut lease = lease;
+        lease._file = Some(guard);
+        Some(lease)
+    }
+
+    pub fn slots(&self) -> usize {
+        self.slots
     }
 
     #[cfg(test)]
@@ -152,40 +176,46 @@ impl Scheduler {
     pub async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission> {
         #[cfg(debug_assertions)]
         assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
-        let (rx, id) = {
-            let mut st = self.state.lock_safe();
-            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {
-                st.running += 1;
-                return Ok(Lease { sched: self.clone() });
-            }
-            let depth = st.queues.get(key).map_or(0, VecDeque::len);
-            if depth >= QUEUE_DEPTH {
-                let detail = if key == "anonymous" {
-                    "too many compiles are waiting from anonymous callers, who share one queue on this host"
-                } else {
-                    "too many compiles are waiting for this caller"
-                };
-                return Err(Admission { kind: AdmissionKind::QueueFull, detail: detail.to_string() });
-            }
-            if st.waiting >= HOST_WAITING {
-                return Err(Admission { kind: AdmissionKind::HostFull, detail: BUSY_DETAIL.to_string() });
-            }
-            let (tx, rx) = oneshot::channel();
-            let id = st.next_id;
-            st.next_id += 1;
-            if depth == 0 {
-                st.ring.push_back(key.to_string());
-            }
-            st.queues.entry(key.to_string()).or_default().push_back(Waiter { id, grant: tx });
-            st.waiting += 1;
-            (rx, id)
-        };
-        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true, priority: false };
+        let started = Instant::now();
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
         let wait = match deadline {
             Some(d) => d.saturating_sub(cpu),
             None => cpu,
         };
+        let queued = {
+            let mut st = self.state.lock_safe();
+            if st.running < self.slots && st.waiting == 0 && st.priority.is_empty() {
+                st.running += 1;
+                None
+            } else {
+                let depth = st.queues.get(key).map_or(0, VecDeque::len);
+                if depth >= QUEUE_DEPTH {
+                    let detail = if key == "anonymous" {
+                        "too many compiles are waiting from anonymous callers, who share one queue on this host"
+                    } else {
+                        "too many compiles are waiting for this caller"
+                    };
+                    return Err(Admission { kind: AdmissionKind::QueueFull, detail: detail.to_string() });
+                }
+                if st.waiting >= HOST_WAITING {
+                    return Err(Admission { kind: AdmissionKind::HostFull, detail: BUSY_DETAIL.to_string() });
+                }
+                let (tx, rx) = oneshot::channel();
+                let id = st.next_id;
+                st.next_id += 1;
+                if depth == 0 {
+                    st.ring.push_back(key.to_string());
+                }
+                st.queues.entry(key.to_string()).or_default().push_back(Waiter { id, grant: tx });
+                st.waiting += 1;
+                Some((rx, id))
+            }
+        };
+        let busy = || Admission { kind: AdmissionKind::NoSlot, detail: BUSY_DETAIL.to_string() };
+        let Some((rx, id)) = queued else {
+            return self.with_file(started, wait).await.ok_or_else(busy);
+        };
+        let mut guard = WaitGuard { sched: self.clone(), key: key.to_string(), id, rx, armed: true, priority: false };
         let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(())) => true,
             // The grant can land as the timer fires.
@@ -193,10 +223,10 @@ impl Scheduler {
         };
         if granted {
             guard.armed = false;
-            return Ok(Lease { sched: self.clone() });
+            return self.with_file(started, wait).await.ok_or_else(busy);
         }
         drop(guard);
-        Err(Admission { kind: AdmissionKind::NoSlot, detail: BUSY_DETAIL.to_string() })
+        Err(busy())
     }
 }
 
@@ -224,17 +254,22 @@ impl Scheduler {
     async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
         #[cfg(debug_assertions)]
         assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
-        let (rx, id) = {
+        let started = Instant::now();
+        let queued = {
             let mut st = self.state.lock_safe();
             if st.running < self.slots && st.priority.is_empty() {
                 st.running += 1;
-                return Some(Lease { sched: self.clone() });
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let id = st.next_id;
+                st.next_id += 1;
+                st.priority.push_back(Waiter { id, grant: tx });
+                Some((rx, id))
             }
-            let (tx, rx) = oneshot::channel();
-            let id = st.next_id;
-            st.next_id += 1;
-            st.priority.push_back(Waiter { id, grant: tx });
-            (rx, id)
+        };
+        let Some((rx, id)) = queued else {
+            return self.with_file(started, wait).await;
         };
         let mut guard = WaitGuard { sched: self.clone(), key: String::new(), id, rx, armed: true, priority: true };
         let granted = match tokio::time::timeout(wait, &mut guard.rx).await {
@@ -243,7 +278,7 @@ impl Scheduler {
         };
         if granted {
             guard.armed = false;
-            return Some(Lease { sched: self.clone() });
+            return self.with_file(started, wait).await;
         }
         None
     }
