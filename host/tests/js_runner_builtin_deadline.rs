@@ -316,6 +316,8 @@ hot_cases! {
     string_normalize_long_insertion => "var s = 'a' + '\\u0301'.repeat(1 << 18) + '\\u0323'; for (;;) { s.normalize('NFD'); }";
     // A starter whose class lookup scans 24 blocks of the table: about 1,200 fuel a character.
     string_normalize_long_class_lookup => "var s = '\\u{1e02d}'.repeat(1 << 16); for (;;) { s.normalize('NFD'); }";
+    // The same starter under NFC: each pair is also looked up in the composition table, a binary search of about 2,000 fuel.
+    string_normalize_long_class_lookup_composed => "var s = '\\u{1e02d}'.repeat(1 << 14); for (;;) { s.normalize('NFC'); }";
     // A short text that composes leaves its steps in the last window unless they are handed over when it ends.
     string_normalize_short_text_in_a_loop => "var s = '\\u4e00'.repeat(10); for (;;) { s.normalize('NFC'); }";
     // A one-limb divisor takes the single-pass division: one call is about a million fuel.
