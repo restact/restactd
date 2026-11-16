@@ -982,6 +982,7 @@ static int unicode_get_cc(uint32_t c)
 #define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
 #define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
 #define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 1,200 inside it */
+#define UNICODE_COMPOSE_STEPS 2 /* looking a pair up in the composition table: a binary search, about 2,000 fuel */
 #define UNICODE_SCAN_HALF_STEPS 3 /* a character outside a run of marks, in half steps: one lookup and the loop around it */
 
 static int unicode_no_interrupt(void *opaque, int steps)
@@ -1180,7 +1181,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                 goto fail;
         }
         if (starter_pos >= 0 &&
-            (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
+            (w += UNICODE_COMPOSE_STEPS, p = compose_pair(buf[starter_pos], buf[i])) != 0) {
             buf[starter_pos] = p;
             i++;
         } else {

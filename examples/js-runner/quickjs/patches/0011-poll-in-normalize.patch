@@ -17,9 +17,9 @@ decomposition (a chunk of source characters at a time), the insertion sort
 composition (each character and each step of its scan back over the preceding
 marks) and NFC's latin1 shortcut (the test and the copy a chunk at a time)
 count their lookups and hand them over a window at a time: two steps for a
-combining-class lookup, a step and a half for a character outside a run of
-marks. The steps left in the window when a decomposition or composition ends
-are handed over too. A stop frees the buffer (the failure
+combining-class lookup or a pair looked up to compose, a step and a half for a
+character outside a run of marks. The steps left in the window when a
+decomposition or composition ends are handed over too. A stop frees the buffer (the failure
 exit also leaked it when an allocation failed) and answers -1.
 
 In quickjs.c the conversions to and from UTF-32 and localeCompare's final
@@ -30,16 +30,16 @@ normalize and localeCompare pass the context as libunicode's opaque pointer.
 Upstream: none yet
 License: MIT
 ---
- libunicode.c | 134 +++++++++++++++++++++++++++++++++++++++------------
+ libunicode.c | 137 ++++++++++++++++++++++++++++++++++++++-------------
  libunicode.h |   7 ++-
- quickjs.c    |  73 +++++++++++++++++++++++++---
- 3 files changed, 173 insertions(+), 41 deletions(-)
+ quickjs.c    |  73 ++++++++++++++++++++++++---
+ 3 files changed, 175 insertions(+), 42 deletions(-)
 
 diff --git a/libunicode.c b/libunicode.c
-index 6d53933..03fbd63 100644
+index 6d53933..783671f 100644
 --- a/libunicode.c
 +++ b/libunicode.c
-@@ -973,42 +973,85 @@ static int unicode_get_cc(uint32_t c)
+@@ -973,42 +973,86 @@ static int unicode_get_cc(uint32_t c)
      }
  }
  
@@ -53,6 +53,7 @@ index 6d53933..03fbd63 100644
 +#define UNICODE_LATIN1_CHUNK 4096 /* characters tested for NFC's shortcut per poll */
 +#define UNICODE_LATIN1_SHIFT 3 /* a step per 8 characters tested and copied (about 24 fuel each) */
 +#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 1,200 inside it */
++#define UNICODE_COMPOSE_STEPS 2 /* looking a pair up in the composition table: a binary search, about 2,000 fuel */
 +#define UNICODE_SCAN_HALF_STEPS 3 /* a character outside a run of marks, in half steps: one lookup and the loop around it */
 +
 +static int unicode_no_interrupt(void *opaque, int steps)
@@ -147,7 +148,7 @@ index 6d53933..03fbd63 100644
      for(i = 0; i < src_len; i++) {
          c = src[i];
          if (c >= 0xac00 && c < 0xd7a4) {
-@@ -1022,7 +1065,7 @@ static void to_nfd_rec(DynBuf *dbuf,
+@@ -1022,7 +1066,7 @@ static void to_nfd_rec(DynBuf *dbuf,
          } else {
              l = unicode_decomp_char(res, c, is_compat);
              if (l) {
@@ -156,7 +157,7 @@ index 6d53933..03fbd63 100644
              } else {
                  dbuf_put_u32(dbuf, c);
              }
-@@ -1048,9 +1091,11 @@ static int compose_pair(uint32_t c0, uint32_t c1)
+@@ -1048,9 +1092,11 @@ static int compose_pair(uint32_t c0, uint32_t c1)
  
  int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                        UnicodeNormalizationEnum n_type,
@@ -170,7 +171,7 @@ index 6d53933..03fbd63 100644
      bool is_compat;
      DynBuf dbuf_s, *dbuf = &dbuf_s;
      
-@@ -1060,6 +1105,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+@@ -1060,6 +1106,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
      }
  
      is_compat = n_type >> 1;
@@ -179,7 +180,7 @@ index 6d53933..03fbd63 100644
  
      dbuf_init2(dbuf, opaque, realloc_func);
      if (dbuf_claim(dbuf, sizeof(int) * src_len))
-@@ -1067,41 +1114,60 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+@@ -1067,41 +1115,60 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
  
      /* common case: latin1 is unaffected by NFC */
      if (n_type == UNICODE_NFC) {
@@ -247,7 +248,7 @@ index 6d53933..03fbd63 100644
          while (starter_pos >= 0) {
              cc = unicode_get_cc(buf[starter_pos]);
              if (cc == 0)
-@@ -1110,6 +1176,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+@@ -1110,9 +1177,11 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                  goto next;
              last_cc = 256;
              starter_pos--;
@@ -255,8 +256,12 @@ index 6d53933..03fbd63 100644
 +                goto fail;
          }
          if (starter_pos >= 0 &&
-             (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
-@@ -1120,6 +1188,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
+-            (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
++            (w += UNICODE_COMPOSE_STEPS, p = compose_pair(buf[starter_pos], buf[i])) != 0) {
+             buf[starter_pos] = p;
+             i++;
+         } else {
+@@ -1120,6 +1189,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
              buf[out_len++] = buf[i++];
          }
      }
