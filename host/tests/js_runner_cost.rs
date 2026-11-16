@@ -138,6 +138,30 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("string_normalize_compose", &format!("var s = 'e\\u0301'.repeat({n} / 2);"), "s.normalize('NFC')"),
         c("string_locale_compare", &format!("var s = 'a'.repeat({n}), t = 'a'.repeat({n});"), "s.localeCompare(t)"),
         c("string_array_includes", &format!("var a = []; for (var i = 0; i < {n}; i++) a.push('k' + i); var t = 'k' + {n};"), "a.includes(t)"),
+        // the iterator step, which a bytecode for-of pays too (budget 1%)
+        c("for_of_array", &arr, "for (var x of a) {}"),
+        c("for_of_set", &format!("var st = new Set(Array({n}).fill(0).map((v, i) => i));"), "for (var x of st) {}"),
+        c("iterator_includes", &arr, "a.values().includes(2)"),
+        c("set_union_setlike", &format!("var o = {{ size: 1, has() {{}}, keys: () => Array({n}).fill(1).values() }}, st = new Set([1]);"), "st.union(o)"),
+        // libregexp's steps and the per-match work around them
+        c("regexp_replace_delete", &format!("var s = 'ab'.repeat({n} / 2);"), "s.replace(/a/g, '')"),
+        c("regexp_replace_global", &format!("var s = 'ab'.repeat({n} / 2);"), "s.replace(/a/g, 'c')"),
+        c("regexp_match_global", &format!("var s = 'ab'.repeat({n} / 2);"), "s.match(/a/g)"),
+        c("regexp_split", &format!("var s = 'ab'.repeat({n} / 2);"), "s.split(/b/)"),
+        c("regexp_scan", &s, "/b/.test(s)"),
+        c("regexp_back_reference", &s, "/(a*)\\1b/.test(s.slice(0, 64))"),
+        c("regexp_back_reference_long", &format!("var s = 'a'.repeat({m}) + 'a'.repeat({m});", m = n.min(3000)), "/^(a+)\\1$/.test(s)"),
+        // GetSubstitution
+        c("substitution_tokens", &format!("var r = 'item $1, '.repeat({n} / 9);"), "'x'.replace(/(x)/, r)"),
+        c("substitution_match", &format!("var r = 'on [$&] at $`, '.repeat({n} / 18);"), "'x'.replace(/x/, r)"),
+        c("substitution_text", &format!("var r = 'y'.repeat({n});"), "'x'.replace(/x/, r)"),
+        c("substitution_named", &format!("var r = 'name $<a>, '.repeat({n} / 12);"), "'x'.replace(/(?<a>x)/, r)"),
+        // JSON.stringify's replacer list
+        c("json_replacer_array", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), o = {{ k1: 1 }};", m = n.min(3000)), "JSON.stringify(o, k)"),
+        c("json_object_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o['k' + i] = i;"), "JSON.stringify(o)"),
+        // Proxy ownKeys (quadratic checks, so a smaller size)
+        c("proxy_own_keys", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), p = new Proxy({{}}, {{ ownKeys: () => k }});", m = n.min(2000)), "Reflect.ownKeys(p)"),
+        c("proxy_own_keys_non_extensible", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), t = {{}}; k.forEach(n => t[n] = 1); Object.preventExtensions(t); var p = new Proxy(t, {{ ownKeys: () => k }});", m = n.min(1000)), "Reflect.ownKeys(p)"),
     ]
 }
 

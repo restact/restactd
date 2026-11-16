@@ -33,7 +33,7 @@ unpatched registry crate.
 
 Make the change in a quickjs-ng clone at `QUICKJS_NG_COMMIT`, regenerate the file with `git format-patch`, then
 `scripts/quickjs-vendor.sh --write` and `--check`. A patch touches only files the crate compiles (`quickjs.c`,
-`libunicode.c`/`.h`, `libregexp.c`, `cutils.h`); `--check` refuses a patch that touches anything else. The first patch
+`libunicode.c`/`.h`, `libregexp.c`/`.h`, `cutils.h`); `--check` refuses a patch that touches anything else. The first patch
 also deletes `ALLOW_EMPTY_SERIES` from `SOURCE`; `--check` fails while both exist.
 
 ## Bumping rquickjs

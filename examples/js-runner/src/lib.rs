@@ -297,9 +297,11 @@ fn js_to_pv<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<object::Prop
     if v.is_undefined() || v.is_null() {
         return Err(bad());
     }
-    match ctx.json_stringify(v) {
-        Ok(Some(j)) => Ok(object::PropertyValue::Json(j.to_string()?)),
-        _ => Err(bad()),
+    // A failure of stringify itself (a `toJSON` that throws, the interrupt tripping) stays pending as raised; only a
+    // value with no JSON form is `invalid-input`, or a tripped interrupt would become a catchable error.
+    match ctx.json_stringify(v)? {
+        Some(j) => Ok(object::PropertyValue::Json(j.to_string()?)),
+        None => Err(bad()),
     }
 }
 
