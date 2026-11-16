@@ -314,6 +314,10 @@ hot_cases! {
     string_normalize_nfkc_expanding => "for (;;) { '\\ufdfa'.normalize('NFKC'); }";
     // One mark inserted before a quarter of a million others: a single insertion of that many moves.
     string_normalize_long_insertion => "var s = 'a' + '\\u0301'.repeat(1 << 18) + '\\u0323'; for (;;) { s.normalize('NFD'); }";
+    // A starter whose class lookup scans 24 blocks of the table: about 1,200 fuel a character.
+    string_normalize_long_class_lookup => "var s = '\\u{1e02d}'.repeat(1 << 16); for (;;) { s.normalize('NFD'); }";
+    // A short text that composes leaves its steps in the last window unless they are handed over when it ends.
+    string_normalize_short_text_in_a_loop => "var s = '\\u4e00'.repeat(10); for (;;) { s.normalize('NFC'); }";
     string_normalize_astral => "var s = '\\u{1f600}'.repeat(1 << 16); for (;;) { s.normalize('NFC'); }";
     // A one-limb divisor takes the single-pass division: one call is about a million fuel.
     bigint_divide_one_limb => "var a = (1n << 1000000n) - 1n; for (;;) { a / 3n; }";
