@@ -290,4 +290,5 @@ big parse and print = [true,"10000:-1745463317","3213:-1238098449",5000,"6:14819
 too large = throws RangeError: BigInt is too large to allocate
 too large multiply = throws RangeError: BigInt is too large to allocate
 typeof and compare = ["bigint",true,true,true,false,true,true,["1n","2n","3n"],"f",true]
+compare with a string over the size limit = [false,false,false,false,false,true]
 toLocaleString = true

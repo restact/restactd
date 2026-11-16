@@ -32,6 +32,7 @@ function invoke(i) {
   t('too large', function () { return 1n << (1n << 40n); });
   t('too large multiply', function () { var a = (1n << 600000n) - 1n; return a * a; });
   t('typeof and compare', function () { return [typeof 1n, 1n < 2, 2 > 1n, 1n == 1, 1n === 1, '1' == 1n, 10n > '9', [3n, 1n, 2n].sort(), 0n ? 't' : 'f', -0n === 0n]; });
+  t('compare with a string over the size limit', function () { var s = '9'.repeat(320000); return [1n == s, s == 1n, 1n < s, s > 1n, 1n >= s, 1n != s]; });
   t('toLocaleString', function () { return (1234567n).toLocaleString('en-US').length > 0; });
   return LOG.join('\n');
 }

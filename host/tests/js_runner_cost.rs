@@ -126,7 +126,10 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("bigint_divide", &format!("var a = (1n << {}n) - 1n, b = (1n << {}n) + 1n;", 64 * n.min(3000), 32 * n.min(3000)), "a / b"),
         c("bigint_pow", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(500)), "a ** 3n"),
         c("bigint_to_string", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a.toString()"),
-        c("bigint_to_string_binary", &format!("var a = (1n << {n}n) - 1n;"), "a.toString(2)"),
+        c("bigint_to_string_binary", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a.toString(2)"),
+        c("bigint_to_string_octal", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a.toString(8)"),
+        c("bigint_to_string_radix32", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a.toString(32)"),
+        c("bigint_to_string_radix36", &format!("var a = (1n << {}n) - 1n;", 32 * n.min(3000)), "a.toString(36)"),
         c("bigint_parse", &format!("var t = '9'.repeat({});", n.min(20000)), "BigInt(t)"),
         c("bigint_parse_hex", &format!("var t = '0x' + 'f'.repeat({n});"), "BigInt(t)"),
         // Normalization: NFC's latin1 shortcut, NFD, and NFC with a mark to compose in every other character.

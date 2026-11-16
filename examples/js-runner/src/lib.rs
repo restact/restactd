@@ -2366,7 +2366,7 @@ mod builtin_abort_tests {
         bigint_parse => "var t = '9'; while (t.length < 300000) t = t + t; BigInt(t.slice(0, 300000))";
         bigint_pow => "((1n << 300000n) - 1n) ** 3n";
         bigint_to_string_binary => "((1n << 1000000n) - 1n).toString(2)";
-        bigint_parse_hex => "var t = 'f'; while (t.length < 262144) t = t + t; BigInt('0x' + t)";
+        bigint_parse_hex => "var t = 'f'; while (t.length < 262144) t = t + t; BigInt('0x' + t.slice(0, 250000))";
         // A string that fails to convert is an exception, never "not equal": the abort must reach the caller.
         bigint_equals_string => "var t = '9'; while (t.length < 300000) t = t + t; 1n == t.slice(0, 300000)";
         bigint_less_than_string => "var t = '9'; while (t.length < 300000) t = t + t; 1n < t.slice(0, 300000)";

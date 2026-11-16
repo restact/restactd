@@ -287,6 +287,34 @@ hot_cases! {
     typedarray_set_from_arraylike => "var u = new Uint8Array(1 << 20); for (;;) { u.set({ length: 1 << 20 }); }";
     string_normalize => r"('a' + '̣́'.repeat(1 << 16)).normalize('NFD');";
     sort_of_aliased_long_strings => "var s = 'a'.repeat(1 << 20); var a = Array(4096).fill(s); for (;;) { a.slice().sort(); }";
+    // A dividend shorter than the divisor divides nothing, but both operands are copied and three blocks allocated.
+    bigint_divide_small_by_huge => "var a = 5n, b = (1n << 1000000n) + 1n; for (;;) { a / b; }";
+    bigint_remainder_small_by_huge => "var a = 5n, b = (1n << 1000000n) + 1n; for (;;) { a % b; }";
+    bigint_remainder_mid_by_huge => "var a = (1n << 500000n) + 7n, b = (1n << 1000000n) + 1n; for (;;) { a % b; }";
+    bigint_divide_negatives_small_by_huge => "var a = -5n, b = -((1n << 1000000n) + 1n); for (;;) { a / b; }";
+    bigint_divide_small_by_two_limbs => "var a = 3n, b = 1n << 40n; for (;;) { a / b; }";
+    // Text that is not turned into limbs is still read: spaces, zeros, a prefix.
+    bigint_parse_spaces => "var t = ' '.repeat(2040); for (;;) { BigInt(t); }";
+    bigint_parse_many_spaces => "var t = [' '.repeat(65536), '1'].join(''); for (;;) { BigInt(t); }";
+    bigint_parse_hex_zeros => "var t = ['0x', '0'.repeat(2040), '1'].join(''); for (;;) { BigInt(t); }";
+    bigint_parse_zeros => "var t = ['0'.repeat(2040), '1'].join(''); for (;;) { BigInt(t); }";
+    bigint_equals_zeros => "var t = ['0'.repeat(2040), '1'].join(''); for (;;) { 1n == t; }";
+    bigint_parse_spaces_then_digit => "var t = [' '.repeat(2040), '1'].join(''); for (;;) { BigInt(t); }";
+    bigint_less_than_spaces_then_digit => "var t = [' '.repeat(2040), '1'].join(''); for (;;) { 1n < t; }";
+    bigint_parse_hex_prefix => "for (;;) { BigInt('0x1'); }";
+    bigint_parse_binary_prefix => "for (;;) { BigInt('0b1'); }";
+    bigint_parse_octal_prefix => "for (;;) { BigInt('0o7'); }";
+    bigint_equals_hex_string => "for (;;) { 1n == '0x1'; }";
+    // A power-of-two radix is charged its call like the decimal one.
+    bigint_to_string_radix32_in_a_loop => "var a = 1n << 33n; for (;;) { a.toString(32); }";
+    bigint_to_string_radix36_in_a_loop => "var a = 1n << 33n; for (;;) { a.toString(36); }";
+    bigint_to_string_negative_hex_in_a_loop => "var a = -(1n << 33n); for (;;) { a.toString(16); }";
+    // A text that expands to a few characters leaves most of its steps in the last window.
+    string_normalize_nfkd_expanding => "for (;;) { '\\ufdfa'.normalize('NFKD'); }";
+    string_normalize_nfkc_expanding => "for (;;) { '\\ufdfa'.normalize('NFKC'); }";
+    // One mark inserted before a quarter of a million others: a single insertion of that many moves.
+    string_normalize_long_insertion => "var s = 'a' + '\\u0301'.repeat(1 << 18) + '\\u0323'; for (;;) { s.normalize('NFD'); }";
+    string_normalize_astral => "var s = '\\u{1f600}'.repeat(1 << 16); for (;;) { s.normalize('NFC'); }";
     // A one-limb divisor takes the single-pass division: one call is about a million fuel.
     bigint_divide_one_limb => "var a = (1n << 1000000n) - 1n; for (;;) { a / 3n; }";
     bigint_pow => "var a = (1n << 300000n) - 1n; for (;;) { a ** 3n; }";
@@ -594,7 +622,7 @@ fn reentrancy_interpreted_loop() {
 }
 
 /// A builtin that is cut off answers an exception to its caller, which must not keep running: comparing a BigInt with a
-/// string converts the string, and an exception out of that conversion was once taken for "not equal". The statement
+/// string converts the string, and an exception out of that conversion was read as "not equal". The statement
 /// after the comparison logs `cb`, and a script that went on would have logged it.
 #[test]
 fn a_cut_off_conversion_in_a_comparison_stops_the_script() {
