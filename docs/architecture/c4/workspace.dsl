@@ -710,6 +710,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.webhook_replay_fs
             include restactd.host.worker
             exclude r_compile_cache_telemetry
+            exclude r_compile_cache_wasm_exec
             exclude r_coordinator_store
             exclude r_coordinator_wasm_exec
             exclude r_executors_store

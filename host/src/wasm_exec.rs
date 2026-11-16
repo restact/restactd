@@ -72,6 +72,9 @@ pub(crate) use lifecycle::parse_max_component_functions;
 pub(crate) use component_count::check_component_count;
 pub(crate) use lifecycle::{engine_config, CompileLimits};
 mod manage;
+// The policy has no caller until the cache is moved onto it.
+#[allow(dead_code)]
+mod pre_cache;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look
 // unused; they become live API once the crate is consumed as a library (Phase 3) and
@@ -7380,6 +7383,9 @@ mod js_tick_env_tests;
 
 #[cfg(test)]
 mod js_heap_cap_tests;
+
+#[cfg(test)]
+mod pre_cache_tests;
 
 #[cfg(test)]
 mod frame_boundary_tests {
