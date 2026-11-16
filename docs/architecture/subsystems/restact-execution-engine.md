@@ -49,6 +49,8 @@ shared pool at each compose call (C3, ADR-0022). It also shadows the two `monoto
 principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
 cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
 
+The loaded-component cache (`ExecCtx::pre_cache`, policy in `wasm_exec/pre_cache.rs`) is byte-bounded by `RESTACT_LOADED_COMPONENTS_MAX_BYTES`, each entry charged what `component_charge.rs` computes for its compiled image and census. A deploy's warm entry is charged to the deployer, and a load a call triggers to the host until the invoking key is carried to the load. When the last route referencing a sha is deleted, replaced or resynced away, `registry.rs` reports the sha and the executor drops its entry, leaving a ghost; `reset` drops every unpinned entry and ghost. A script runner's registration pins its sha for its language (never evicted, not counted), and re-registration or withdrawal unpins it. Evicted and dropped values are dropped after the cache's mutex is released (ADR-0168).
+
 The inherent `impl WasmtimeExecutor` is split by concern across `host/src/wasm_exec/`
 (`lifecycle`, `deploy` — including `validate_function_call_edges` — `manage`, `data`, `native`, and `component_count`, the pure compiled-unit count that the wasm-runner shares by `#[path]`),
 with the `Executor` trait impl in `executor_impl.rs` and pure helpers in `types.rs`/`frame.rs`/
