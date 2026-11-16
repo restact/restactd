@@ -827,7 +827,7 @@ reentrancy_cases! {
     reentrancy_proxy_own_keys => "(function () { globalThis.k = Object.keys(Array(10000).fill(0)); return new Proxy({}, { ownKeys: () => k }); })()", "k.length = 0", "Reflect.ownKeys(v)";
     reentrancy_regexp_replace_delete => big!(15), "void 0", "v.replace(/a(?:a{0,4000}b)?/g, '')";
     reentrancy_regexp_back_reference => big!(14), "void 0", "/(a*)\\1b/.test(v)";
-    // A bulk copy is charged after it, so the loop of calls is what reaches the cap.
+    // One 4 MiB call can stay under the cap at a coarse calibration; a loop of them trips it anywhere in D3's window.
     reentrancy_typedarray_fill => "new Uint8Array(1 << 22)", "v.buffer.transfer()", "for (var j = 0; j < 100; j++) v.fill(7)";
     reentrancy_typedarray_copywithin => "new Uint8Array(1 << 22)", "v.buffer.transfer()", "for (var j = 0; j < 100; j++) v.copyWithin(0, 1)";
     reentrancy_typedarray_slice => "new Uint8Array(1 << 22)", "v.buffer.transfer()", "for (var j = 0; j < 100; j++) v.slice()";
@@ -887,7 +887,7 @@ hot_cases! {
     typedarray_fill_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.fill(7); }";
     typedarray_copywithin_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.copyWithin(0, 1); }";
     typedarray_slice_in_a_loop => "var u = new Uint8Array(1 << 22); for (;;) { u.slice(); }";
-    typedarray_set_typedarray_in_a_loop => "var u = new Uint8Array(1 << 22), v = new Uint8Array(1 << 22); for (;;) { u.set(v); }";
+    typedarray_set_typedarray_in_a_loop => "var u = new Uint8Array(1 << 21), v = new Uint8Array(1 << 21); for (;;) { u.set(v); }";
     arraybuffer_slice_in_a_loop => "var b = new ArrayBuffer(1 << 22); for (;;) { b.slice(1); }";
     arraybuffer_resize_in_a_loop => "var b = new ArrayBuffer(1, { maxByteLength: 1 << 22 }); for (;;) { b.resize(1 << 22); b.resize(1); }";
     // A transfer that keeps the length reuses the backing buffer; changing it reallocates and zero-fills.

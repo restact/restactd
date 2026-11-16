@@ -2441,7 +2441,7 @@ mod builtin_abort_tests {
         typedarray_includes => "new Uint8Array(1 << 23).includes(1)";
         typedarray_reverse => "new Uint8Array(1 << 23).reverse()";
         typedarray_fill_wide_elements => "var f = new Float64Array(1 << 20); for (var j = 0; j < 10; j++) f.fill(1.5)";
-        // A loop of calls on 4 MiB: one call is a few units under the cap whatever the calibration, so the loop is what trips it.
+        // One 4 MiB call can stay under the cap at a coarse calibration; a loop of them trips it anywhere in D3's window.
         typedarray_fill_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.fill(7)";
         typedarray_copywithin_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.copyWithin(0, 1)";
         typedarray_slice_bulk => "var u = new Uint8Array(1 << 22); for (var j = 0; j < 200; j++) u.slice()";
