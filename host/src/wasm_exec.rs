@@ -7388,6 +7388,9 @@ mod js_heap_cap_tests;
 mod pre_cache_tests;
 
 #[cfg(test)]
+mod loaded_cache_tests;
+
+#[cfg(test)]
 mod frame_boundary_tests {
     use super::*;
 

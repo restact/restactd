@@ -90,6 +90,19 @@ impl WasmtimeExecutor {
         Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key, WasiLimits::default())
     }
 
+    /// Tests only: [`new_with_compile_cache`](Self::new_with_compile_cache) with the loaded-component bound
+    /// set to `bound` bytes, below the boot floor.
+    #[cfg(test)]
+    pub fn new_with_loaded_bound(
+        store: Arc<dyn VerbStore>,
+        cache: Option<crate::compile_cache::CompileCacheConfig>,
+        bound: u64,
+    ) -> Result<Self> {
+        // Stub: the bound has no effect until the executor's cache takes it.
+        let _ = bound;
+        Self::new_with_compile_cache(store, cache)
+    }
+
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
     /// coordination and `quotas` for the per-tenant ledger (ADR-0050) — the parent
     /// injects the PostgreSQL backends here when clustered and shares the same `Arc`s
