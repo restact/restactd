@@ -26,6 +26,9 @@ use wasmtime::component::Component;
 use wasmtime::Engine;
 
 pub mod sched;
+pub mod slots;
+pub(crate) mod instance;
+pub mod markers;
 mod bound;
 mod charge;
 pub(crate) mod lazy;
@@ -194,7 +197,6 @@ impl CompileCacheConfig {
         self
     }
 
-    #[cfg(test)]
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -699,6 +699,7 @@ jobs:
             examples/js-runner -> target
             examples/obj-probe -> target
             examples/http-probe -> target
+            examples/demo -> target
       # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
       # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
       # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
@@ -765,6 +766,9 @@ jobs:
       # and required, so a missing artifact fails the step instead of skipping every test.
       - name: Build obj-probe (for the binary reaction tests)
         run: cd examples/obj-probe && cargo component build --release
+      # postgres-test.sh's compile-ceiling phase deploys the demo in its isolation compile row.
+      - name: Build demo (for the compile-ceiling isolation row)
+        run: cd examples/demo && cargo component build --release
       - name: binary reaction tests against PostgreSQL (JS and obj-probe required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact

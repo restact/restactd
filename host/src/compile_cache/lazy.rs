@@ -7,13 +7,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
-use super::sched::{LazyNegativeCache, Scheduler};
+use super::markers::Markers;
+use super::sched::{LazyNegativeCache, Remembered, Scheduler};
 use super::{CompileCache, PendingEntry};
 use crate::compile_child::{ChildConfig, Class, CompileFailure, Refusal};
 use crate::wasm_exec::component_charge::CensusPolicy;
@@ -67,6 +68,51 @@ fn cpu_detail(cpu_s: u32) -> String {
     format!("compiling the component needs more CPU time than this host allows (RESTACT_COMPILE_CPU_SECONDS = {cpu_s})")
 }
 
+/// Where a host remembers refusals of stored components: in memory, or as marker files its isolation workers share.
+#[derive(Clone)]
+pub(crate) enum Negative {
+    Memory(Arc<Mutex<LazyNegativeCache>>),
+    Files(Markers),
+}
+
+impl Negative {
+    fn get(&self, tuple: [u8; 32]) -> Option<Remembered> {
+        match self {
+            Negative::Memory(m) => m.lock_safe().get(tuple, Instant::now()),
+            Negative::Files(f) => f.get(tuple, SystemTime::now()),
+        }
+    }
+
+    fn record_ok(&self, tuple: [u8; 32]) {
+        match self {
+            Negative::Memory(m) => m.lock_safe().record_ok(tuple),
+            Negative::Files(f) => f.record_ok(tuple),
+        }
+    }
+
+    /// Note a refusal and return what is now remembered for the tuple.
+    fn record(&self, tuple: [u8; 32], class: Class) -> Option<Remembered> {
+        match self {
+            Negative::Memory(m) => {
+                let mut neg = m.lock_safe();
+                let now = Instant::now();
+                neg.record(tuple, class, now);
+                neg.get(tuple, now)
+            }
+            Negative::Files(f) => {
+                let now = SystemTime::now();
+                f.record(tuple, class, now);
+                f.get(tuple, now)
+            }
+        }
+    }
+
+    /// Workers in other processes share what is remembered, so one that waited for a slot asks again afterwards.
+    fn shared(&self) -> bool {
+        matches!(self, Negative::Files(_))
+    }
+}
+
 /// Everything a lazy compile needs, shared by every caller of one executor.
 #[derive(Clone)]
 pub(crate) struct LazyCompiler {
@@ -76,7 +122,7 @@ pub(crate) struct LazyCompiler {
     pub(crate) engine: Engine,
     pub(crate) cache: Option<Arc<CompileCache>>,
     pub(crate) sched: Arc<Scheduler>,
-    pub(crate) negative: Arc<Mutex<LazyNegativeCache>>,
+    pub(crate) negative: Negative,
     #[cfg(test)]
     pub(crate) seams: Option<Arc<super::TestSeams>>,
 }
@@ -111,7 +157,7 @@ impl LazyCompiler {
     /// a remembered refusal costs no store read and no hashing.
     pub(crate) fn remembered(&self, digest: &[u8; 32]) -> Option<LazyFailure> {
         let (_, cpu_s, _) = self.cfg.limits();
-        let r = self.negative.lock_safe().get(self.tuple(digest), Instant::now())?;
+        let r = self.negative.get(self.tuple(digest))?;
         let detail = if r.class == Class::Cpu { cpu_detail(cpu_s) } else { STORED_DETAIL.to_string() };
         Some(LazyFailure { class: r.class, detail, retry_after: r.retry_after, charge: false })
     }
@@ -152,11 +198,27 @@ impl LazyCompiler {
                 LazyFailure::busy()
             });
         };
+        // Another worker may have compiled or refused the bytes while this one waited for the slot.
+        if self.negative.shared() {
+            if let Some(path) = &entry_path {
+                if let Some(cache) = &self.cache {
+                    match super::lookup_entry(&self.policy, cache, &self.engine, &digest, path) {
+                        Ok((c, _census)) => return Ok((c, None)),
+                        Err(s) => seen = s,
+                    }
+                }
+            }
+            if let Some(f) = self.remembered(&digest) {
+                return Err(f);
+            }
+        }
         let mut opts = self.cfg.drive_options();
         if let Some(d) = deadline {
             opts.deadline = opts.deadline.min(left(d));
         }
         opts.lease = Some(Box::new(lease));
+        // A test parks the compile with its child spawned and its request unsent (debug builds only).
+        opts.on_spawn = Some(Box::new(super::deploy_handoff_pause));
         #[cfg(test)]
         {
             opts.seams = self.seams.clone();
@@ -175,7 +237,7 @@ impl LazyCompiler {
         let out = super::child_compile(&self.policy, &self.cfg, cache_entry, fp, &self.engine, &digest, bytes, opts, None, Some(&mut pending));
         match out {
             Ok((c, _census)) => {
-                self.negative.lock_safe().record_ok(tuple);
+                self.negative.record_ok(tuple);
                 Ok((c, pending))
             }
             // A charge refusal is the ceiling's verdict on the compiled form, not a compile limit: the executor
@@ -185,12 +247,7 @@ impl LazyCompiler {
                 Err(LazyFailure { class: f.class, detail: f.detail, retry_after: 0, charge: true })
             }
             Err(f) => {
-                let now = Instant::now();
-                let remembered = {
-                    let mut neg = self.negative.lock_safe();
-                    neg.record(tuple, f.class, now);
-                    neg.get(tuple, now)
-                };
+                let remembered = self.negative.record(tuple, f.class);
                 self.log(f.class, &hex, bytes.len(), started, f.status.as_deref());
                 let mut failure = self.failure_of(f);
                 // The refusal that creates a stored entry tells the caller how long it will last.
