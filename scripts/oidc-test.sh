@@ -198,7 +198,9 @@ code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X P
 
 say "Reserved external subjects (restact#325): OIDC, prefix agent:"
 stop_host
-# The checks below read which subject was accepted, so verbs see real identities here (ADR-0173 D1).
+# The checks below read which subject was accepted, so verbs see real identities here (ADR-0173 D1); the store
+# records the mode, so the switch is the operator's act.
+RESTACT_DATA_DIR="$DATA" ./target/debug/restactd identity-key mode real >>"$LOG" 2>&1 || { echo "identity-key mode real failed; see $LOG"; exit 2; }
 start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
 for t in AGENT COLON SPACE ZWSP; do
   tok="${!t}"

@@ -394,3 +394,16 @@ fn the_snapshots_key_id_is_installed_and_the_live_key_is_kept() {
     assert_eq!(fs::read_to_string(w.data.join("identity.key")).unwrap(), "live:identity-key", "the live key stays in place");
     assert!(!w.previous.join("identity.key").exists(), "and is not moved aside with the artifacts");
 }
+
+/// The snapshot's identity mode replaces the live one, so a restored store reads under the mode its data was written under.
+#[test]
+fn the_snapshots_identity_mode_is_installed() {
+    let w = world();
+    fs::write(w.data.join("identity.mode"), "pairwise").unwrap();
+    fs::write(w.staging.join("identity.mode"), "real").unwrap();
+
+    let mut rename = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut rename).unwrap();
+
+    assert_eq!(fs::read_to_string(w.data.join("identity.mode")).unwrap(), "real", "the snapshot's mode is installed");
+}

@@ -118,6 +118,16 @@ pub(crate) fn claims_from(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<St
     Ok(out)
 }
 
+/// What a verb reads of its caller's identity: a per-owner identifier, or the real subject
+/// (`RESTACT_IDENTITY_DISCLOSE_REAL`). The store records the mode its data was written under.
+// Dead in non-test builds until the boot resolution and the command read it; the implementer removes the allow.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityMode {
+    Pairwise,
+    Real,
+}
+
 /// The boot resolution of the identity key (ADR-0173 D3): the key a host runs with, and whether this boot
 /// created it.
 pub(crate) struct BootKey {

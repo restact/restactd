@@ -1801,6 +1801,12 @@ impl Store for PgStore {
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         self.put_host_key("identity-id", id, true)
     }
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        Ok(None)
+    }
+    fn put_identity_mode(&self, _mode: crate::identity::IdentityMode) -> io::Result<()> {
+        Ok(())
+    }
 
     fn checkpoint(&self, _dest: &Path) -> io::Result<()> {
         // Postgres has its own point-in-time backup story (pg_dump, WAL archiving,

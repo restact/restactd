@@ -2032,6 +2032,14 @@ pub trait Store: Send + Sync {
     /// Record the key id.
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()>;
 
+    /// The identity mode the store's data was written under, if recorded (ADR-0173 D3).
+    #[allow(dead_code)] // unread until the boot resolution lands
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>>;
+
+    /// Record the identity mode: an upsert.
+    #[allow(dead_code)] // unwritten until the boot resolution lands
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> io::Result<()>;
+
     /// Whether the store holds a deployment or an object (`@shared` rows included): the places verb data keyed
     /// by pairwise subjects can live. Registrations, grants and blobs alone cannot.
     fn holds_data(&self) -> io::Result<bool> {
@@ -2912,6 +2920,12 @@ impl Store for MemStore {
     }
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         *self.identity_key_id.lock_safe() = Some(*id);
+        Ok(())
+    }
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        Ok(None)
+    }
+    fn put_identity_mode(&self, _mode: crate::identity::IdentityMode) -> io::Result<()> {
         Ok(())
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
@@ -4735,6 +4749,12 @@ impl Store for FsStore {
     fn put_identity_key_id(&self, id: &[u8; 32]) -> io::Result<()> {
         write_atomic(&self.root_dir().join(IDENTITY_KEY_ID_FILE), id)
     }
+    fn identity_mode(&self) -> io::Result<Option<crate::identity::IdentityMode>> {
+        Ok(None)
+    }
+    fn put_identity_mode(&self, _mode: crate::identity::IdentityMode) -> io::Result<()> {
+        Ok(())
+    }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // The hold keeps every blob that the copied `state/` may name on disk until the copy ends.
         let _hold = self.begin_reclaim_hold()?;
@@ -4786,6 +4806,9 @@ pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
 /// the id is one, and a store without it is still a store.
 pub(crate) const IDENTITY_KEY_FILE: &str = "identity.key";
 pub(crate) const IDENTITY_KEY_ID_FILE: &str = "identity.key-id";
+/// The identity mode a store was written under: `pairwise` or `real` (ADR-0173 D3).
+#[allow(dead_code)] // read by the tests until the Fs store uses it
+pub(crate) const IDENTITY_MODE_FILE: &str = "identity.mode";
 
 /// The layout stamp's file name, and the layout this host reads (ADR-0048).
 pub(crate) const FORMAT_FILE: &str = "format.json";
@@ -7890,6 +7913,70 @@ mod tests {
             "the checkpoint carries the key id"
         );
         assert!(!dest.join(IDENTITY_KEY_FILE).exists(), "a checkpoint must not carry the identity key");
+    }
+
+    // ---- ADR-0173 D3: the recorded identity mode --------------------------------------
+
+    use super::IDENTITY_MODE_FILE;
+    use crate::identity::IdentityMode::{Pairwise, Real};
+
+    #[test]
+    fn identity_mode_mem_round_trips_and_upserts() {
+        let store = MemStore::new();
+        assert!(store.identity_mode().unwrap().is_none(), "a fresh store records no mode");
+        store.put_identity_mode(Pairwise).unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Pairwise));
+        store.put_identity_mode(Real).unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "a second put replaces the first");
+        store.wipe_all().unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "wipe_all keeps the mode beside the key");
+    }
+
+    #[test]
+    fn identity_mode_fs_round_trips_upserts_and_survives_reopen_and_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert!(store.identity_mode().unwrap().is_none(), "a fresh store records no mode");
+        store.put_identity_mode(Pairwise).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(IDENTITY_MODE_FILE)).unwrap().trim(), "pairwise");
+        assert_eq!(FsStore::open(dir.path()).unwrap().identity_mode().unwrap(), Some(Pairwise), "survives a reopen");
+        store.put_identity_mode(Real).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(IDENTITY_MODE_FILE)).unwrap().trim(), "real");
+        assert_eq!(store.identity_mode().unwrap(), Some(Real));
+
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+        store.wipe_all().unwrap();
+        assert_eq!(store.identity_mode().unwrap(), Some(Real), "wipe_all keeps the mode, as it keeps the key and its id");
+    }
+
+    #[test]
+    fn identity_mode_fs_refuses_a_malformed_file_and_does_not_read_it_as_absent() {
+        for (what, bytes) in [("an unknown word", &b"disclosed"[..]), ("empty", &b""[..]), ("binary", &[0xFFu8, 0xFE][..])] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            // Control: a well-formed file reads.
+            std::fs::write(dir.path().join(IDENTITY_MODE_FILE), b"real").unwrap();
+            assert_eq!(store.identity_mode().unwrap(), Some(Real), "control: a good file reads ({what})");
+            std::fs::write(dir.path().join(IDENTITY_MODE_FILE), bytes).unwrap();
+            assert!(store.identity_mode().is_err(), "{what} must be refused, not read as absent");
+        }
+    }
+
+    #[test]
+    fn identity_mode_checkpoint_carries_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_identity_mode(Real).unwrap();
+        store.put_attrs("things/1", &some_attrs()).unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("snap");
+        store.checkpoint(&dest).unwrap();
+        assert!(dest.join("objects.json").exists(), "precondition: the checkpoint was written");
+        assert_eq!(
+            std::fs::read_to_string(dest.join(IDENTITY_MODE_FILE)).expect("the checkpoint carries the mode").trim(),
+            "real"
+        );
     }
 
     #[test]
