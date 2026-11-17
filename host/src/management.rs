@@ -191,6 +191,7 @@ fn declared_call_entries(raw_query: Option<&str>) -> Result<Vec<String>, ()> {
 /// segments (so `a/:x` and `/a:x` are `a:x`), `:`, the verb name. A `*:` pattern and an entry with no
 /// `:` are left as written; `{x}` is kept, since on a concrete entry it names an object (ADR-0043).
 pub(crate) fn canonical_call_entry(e: &str) -> String {
+    let e = &*crate::registry::join_verb_alias(e);
     if e.starts_with('*') || !e.contains(':') {
         return e.to_string();
     }
@@ -1021,7 +1022,7 @@ fn delegated_write(
 /// request; D4).
 pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
-    p: Query<UploadParams>,
+    mut p: Query<UploadParams>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
     // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
@@ -1031,6 +1032,8 @@ pub(crate) async fn upload_module(
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
+    // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
+    p.0.verb = crate::registry::join_verb_alias(&p.0.verb).into_owned();
     let auth_span = crate::telemetry::facade::auth_span();
     // ADR-0100 D4: `restact.verb.deploy` wraps the rest of the handler
     // and is a CHILD of `restact.auth` — but `authenticate_request` (which
@@ -3721,3 +3724,17 @@ mod skipped_prepare_tests {
     }
 }
 
+
+#[cfg(test)]
+mod call_entry_tests {
+    use super::canonical_call_entry;
+
+    /// A declared entry takes the same alias spelling a route does, so `a/:x` and `*/:x` match the
+    /// `a:x` and `*:x` a discovery entry writes.
+    #[test]
+    fn call_entries_join_the_verb_alias() {
+        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
+            assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
+        }
+    }
+}

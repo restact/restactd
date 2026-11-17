@@ -971,6 +971,28 @@ pub(crate) fn canonical_route(route: &str) -> String {
     render_route(&parse_pattern(object_path), verb)
 }
 
+/// Rewrites the alias `/a/:x` to `/a:x`: joins a `:verb` segment onto a preceding name segment while the route
+/// holds no verb. A leading, post-empty, `.`, `..` or `@` position is left for its own refusal.
+pub(crate) fn join_verb_alias(route: &str) -> std::borrow::Cow<'_, str> {
+    if !route.contains("/:") {
+        return std::borrow::Cow::Borrowed(route);
+    }
+    let mut out = String::with_capacity(route.len());
+    let mut verb_seen = false;
+    let mut prev_name = false;
+    for (i, seg) in route.split('/').enumerate() {
+        let joined = i > 0 && seg.starts_with(':') && prev_name && !verb_seen;
+        if i > 0 && !joined {
+            out.push('/');
+        }
+        out.push_str(seg);
+        let has_verb = joined || seg.contains(':');
+        verb_seen |= has_verb;
+        prev_name = !seg.is_empty() && !verb_seen && seg != "." && seg != ".." && !seg.starts_with('@');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Multi-node twin of `Registry::property_conflict` (restact#1168): the first of `names` that a
 /// DIFFERENT stored verb on the same object pattern already declares, read from the shared store
 /// (the registry may lag a peer). The caller holds `props:<pattern>`.
@@ -1053,6 +1075,41 @@ mod tests {
         }
         for (a, b) in [("a/x:go", "a/{x}:go"), ("t/a{b}:v", "t/{b}:v"), ("a/{x}/b:go", "a/{y}/c:go"), ("a/b:go", "a/b:run")] {
             assert_ne!(canonical_route(a), canonical_route(b), "{a:?} and {b:?} are different routes");
+        }
+    }
+
+    /// `join_verb_alias` joins exactly the `/a/:x` alias and nothing else.
+    #[test]
+    fn join_verb_alias_rewrites_only_the_alias() {
+        for (raw, want) in [
+            ("a/:x", "a:x"),
+            ("a/b/:x", "a/b:x"),
+            ("a/b/:x/code", "a/b:x/code"),
+            ("a/:x/meta", "a:x/meta"),
+            ("things/{id}/:x", "things/{id}:x"),
+            ("a/:x:y", "a:x:y"),
+            ("*:x", "*:x"),
+            ("*/:x", "*:x"),
+            ("a:x", "a:x"),
+            ("a/b", "a/b"),
+            ("", ""),
+            // A leading verb is the unbound root verb; an empty segment before one is left to its refusal.
+            (":x", ":x"),
+            ("/:x", "/:x"),
+            ("a//:x", "a//:x"),
+            ("a/b//:x", "a/b//:x"),
+            // A second verb stays a second verb.
+            ("a:x/:y", "a:x/:y"),
+            ("a:x/meta/:y", "a:x/meta/:y"),
+            ("a/:x/:y", "a:x/:y"),
+            ("a/:x/meta/:y", "a:x/meta/:y"),
+            ("a:x//:y", "a:x//:y"),
+            ("t/../:x/:y", "t/../:x/:y"),
+            ("t/./:x", "t/./:x"),
+            ("t/@h/:x", "t/@h/:x"),
+        ] {
+            assert_eq!(join_verb_alias(raw), want, "join_verb_alias({raw:?})");
+            assert_eq!(join_verb_alias(want), want, "idempotent on {want:?}");
         }
     }
 
