@@ -13,6 +13,10 @@ FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
 TAG="v9.9.9-fixture"
 REV="0123456789abcdef0123456789abcdef01234567"
 
+# shellcheck source=testlib-install-rules.sh
+# shellcheck source-path=SCRIPTDIR
+. "$REPO_ROOT/plugins/tools/testlib-install-rules.sh"
+
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-update-restact-pins.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 PINS="$TMP/restact-pins.env"
@@ -212,6 +216,203 @@ elif grep -q '40-character commit' "$TMP/badrev.err" && [ ! -e "$TMP/badrev.env"
   pass "--rev that is not a 40-character commit id is refused, and nothing is written"
 else
   fail "--rev main: wrong failure: $(cat "$TMP/badrev.err")"
+fi
+
+# --- 12. the install lines in the plugin docs follow the rev ----------------------
+# The updater finds its tree from its own location, so it runs from a scratch copy of the
+# plugin docs: the real files are never touched. A command is pinned by commit, never tag.
+# shellcheck disable=SC2016 # the literal text of a shell expansion, as the docs write it
+XR='"${XDG_CACHE_HOME:-$HOME/.cache}"/restact/restact/cargo-install'
+OLD_REV="9999999999999999999999999999999999999999"
+REV_B="fedcba9876543210fedcba9876543210fedcba98"
+# norm: the docs with every pin removed, so a tree that already carries one compares equal
+# to one that does not.
+norm() { sed -E 's/ --(rev|tag) [^ ]+//g; s#cargo-install/[0-9a-f]{40}#cargo-install/head#g' "$@"; }
+mk_tree() { # <name> [real] -> $TMP/<name>/: the updater, docs and the pins file; real=1 copies the plugin docs (pins stripped)
+  local t="$TMP/$1" f u=https://github.com/stackumi/restactd
+  mkdir -p "$t/plugins/tools" "$t/plugins/restact-client/mcp" "$t/plugins/restact-client/skills/a" "$t/plugins/zz-fixture"
+  cp "$UPDATER" "$REPO_ROOT"/plugins/tools/lib-*.sh "$t/plugins/tools/"
+  cp "$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env" "$t/plugins/restact-client/mcp/"
+  if [ -n "${2:-}" ]; then
+    while IFS= read -r f; do
+      mkdir -p "$t/$(dirname "$f")"; norm "$REPO_ROOT/$f" >"$t/$f"
+    done < <(cd "$REPO_ROOT" && git ls-files 'plugins/*.md')
+  else
+    # Docs in every accepted form: a fenced line with --root, an inline span, a quoted span, a list item.
+    printf '%s\n' '```sh' "cargo install --locked --git $u --root \"\${XDG_CACHE_HOME:-\$HOME/.cache}\"/restact/restact/cargo-install/head restact" '```' >"$t/plugins/README.md"
+    # shellcheck disable=SC2016 # literal backticks in the fixture
+    printf '%s\n' "Install it with \`cargo install --locked --git $u restact\`." \
+      "> Or with \`cargo install --locked --git $u restactd\`, the same release." \
+      "- Build: \`cargo install --locked --git $u restact\`" >"$t/plugins/restact-client/skills/a/SKILL.md"
+  fi
+  # Prose that links the repository but names no install, cargo or --git is not a command.
+  printf '%s\n' "Source: $u for the code." "The release notes live at $u/releases." >"$t/plugins/zz-fixture/FIXTURE.md"
+  # Already pinned to an older rev, with a --root under it: both move to the new rev.
+  printf '%s\n' '```sh' \
+    "cargo install --locked --rev $OLD_REV --git $u --root $XR/$OLD_REV restact" '```' >"$t/plugins/zz-fixture/ROOT.md"
+}
+tree_problems() { ti_problems "$TMP/$1/plugins" "$TMP/$1/plugins/restact-client/mcp/restact-pins.env"; }
+rev_count() { find "$TMP/$1/plugins" -name '*.md' -exec cat {} + | grep -c -- "--rev $2"; }
+run_up() { # <tree> <rev> [extra args]
+  local t="$1" r="$2"; shift 2
+  "$TMP/$t/plugins/tools/update-restact-pins.sh" "$TAG" --rev "$r" --checksums-file "$FIXTURE" "$@"
+}
+mk_tree up1 real
+cp "$TMP/up1/plugins/zz-fixture/FIXTURE.md" "$TMP/up1-fixture.orig"
+run_up up1 "$REV" >/dev/null 2>"$TMP/up1.err" || true
+if [ -z "$(tree_problems up1)" ] && [ "$(rev_count up1 "$REV")" -ge 5 ] \
+  && ! find "$TMP/up1/plugins" -name '*.md' -exec grep -l -- '--tag' {} + >/dev/null; then
+  pass "write mode: every cargo install line in the docs is pinned to --rev <rev>, none to a tag"
+else
+  fail "write mode: install lines not all pinned to --rev $REV: $(tree_problems up1 | head -3) (stderr: $(cat "$TMP/up1.err"))"
+fi
+same=1
+while IFS= read -r f; do
+  rel="${f#"$TMP/up1/"}"
+  case "$rel" in plugins/zz-fixture/*) continue ;; esac
+  if ! diff -q <(norm "$f") <(norm "$REPO_ROOT/$rel") >/dev/null; then same=0; echo "changed beyond the install lines: $rel" >&2; fi
+done < <(find "$TMP/up1/plugins" -name '*.md' | sort)
+if [ "$same" = 1 ] && [ "$(rev_count up1 "$REV")" -ge 1 ]; then
+  pass "write mode: the docs differ from the originals only by the pins"
+else
+  fail "write mode: the docs were not rewritten, or changed beyond the install lines"
+fi
+if [ "$(grep -c 'cargo-install/head' "$TMP/up1/plugins/README.md")" -eq 0 ] && grep -q "cargo-install/$REV " "$TMP/up1/plugins/README.md"; then
+  pass "write mode: the README --root block moves to cargo-install/<rev>"
+else
+  fail "write mode: the README --root block still names cargo-install/head under a pin"
+fi
+if cmp -s "$TMP/up1/plugins/zz-fixture/FIXTURE.md" "$TMP/up1-fixture.orig"; then
+  pass "write mode: prose that links the repository, naming no command, is left untouched"
+else
+  fail "write mode: rewrote prose that names no command: $(cat "$TMP/up1/plugins/zz-fixture/FIXTURE.md")"
+fi
+if grep -q "cargo-install/$REV restact" "$TMP/up1/plugins/zz-fixture/ROOT.md" && ! grep -q "$OLD_REV" "$TMP/up1/plugins/zz-fixture/ROOT.md"; then
+  pass "write mode: a command pinned to an older rev, and its --root, move to the new rev"
+else
+  fail "write mode: the older rev or its --root survived: $(cat "$TMP/up1/plugins/zz-fixture/ROOT.md")"
+fi
+if run_up up1 "$REV" --check >/dev/null 2>"$TMP/up1k.err"; then
+  pass "--check accepts the rewritten tree, prose split from its URL by a blank line included"
+else
+  fail "--check rejects the rewritten tree: $(grep -v '^ok' "$TMP/up1k.err" | head -5)"
+fi
+mkdir -p "$TMP/up1-snap" && cp -r "$TMP/up1/plugins" "$TMP/up1-snap/"
+run_up up1 "$REV" >/dev/null 2>&1 || true
+if diff -r "$TMP/up1-snap/plugins" "$TMP/up1/plugins" >/dev/null && [ "$(rev_count up1 "$REV")" -ge 5 ]; then
+  pass "write mode: a second run changes nothing"
+else
+  fail "write mode: a second run changed files, or the first never pinned them"
+fi
+if run_up up1 "$REV" --check >/dev/null 2>"$TMP/up1c.err"; then
+  pass "--check passes after the rewrite"
+else
+  fail "--check failed after the rewrite: $(cat "$TMP/up1c.err")"
+fi
+# The second release: a tree that already carries rev A is moved to rev B, and only the rev changes.
+mk_tree up4
+run_up up4 "$REV" >/dev/null 2>&1 || true
+mkdir -p "$TMP/up4-snap" && cp -r "$TMP/up4/plugins" "$TMP/up4-snap/"
+run_up up4 "$REV_B" >/dev/null 2>"$TMP/up4.err" || true
+SNAPCAT="$(cd "$TMP/up4-snap" && find plugins -name '*.md' | sort | xargs cat | sed "s/$REV/$REV_B/g")"
+NOWCAT="$(cd "$TMP/up4" && find plugins -name '*.md' | sort | xargs cat)"
+if [ -z "$(tree_problems up4)" ] && [ "$(rev_count up4 "$REV_B")" -ge 5 ] && [ "$(rev_count up4 "$REV")" -eq 0 ] && [ "$SNAPCAT" = "$NOWCAT" ]; then
+  pass "second release: a tree pinned to rev A moves to rev B and only the rev changes"
+else
+  fail "second release: not moved cleanly from $REV to $REV_B: $(tree_problems up4 | head -3) (stderr: $(cat "$TMP/up4.err"))"
+fi
+# A line that already carries an old --tag is not exactly the command, so the writer leaves it
+# alone (byte for byte, never adding a --rev beside it) and --check refuses it. The pins file
+# itself is written, so it is left out of the comparison.
+mk_tree up2
+find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
+cp -r "$TMP/up2/plugins/restact-client" "$TMP/up2-orig"
+run_up up2 "$REV" >/dev/null 2>&1 || true
+if diff -r -x restact-pins.env "$TMP/up2-orig" "$TMP/up2/plugins/restact-client" >/dev/null && ! run_up up2 "$REV" --check >/dev/null 2>&1; then
+  pass "write mode: a command carrying an old --tag is left alone, and --check refuses it"
+else
+  fail "write mode: a command carrying an old --tag was rewritten, or --check accepted it"
+fi
+# A line the rule does not accept is never pinned: the writer leaves it byte for byte, and
+# --check refuses the tree for that line alone (it passes once the line is gone). Each case is
+# a command a parser could be talked into pinning while cargo installs a moving ref.
+N=0
+UR=https://github.com/stackumi/restactd
+leave_alone() { # <label> <line>...
+  local label="$1" f name; shift
+  N=$((N + 1)); name="la$N"
+  mk_tree "$name"; f="$TMP/$name/plugins/zz-fixture/BAD.md"
+  printf '%s\n' "$@" >"$f"; cp "$f" "$TMP/$name.orig"
+  run_up "$name" "$REV" >/dev/null 2>&1 || true
+  if ! cmp -s "$f" "$TMP/$name.orig"; then
+    fail "write mode, $label: the line was rewritten: $(cat "$f")"
+  elif run_up "$name" "$REV" --check >/dev/null 2>&1; then
+    fail "--check accepted the tree with the line ($label)"
+  else
+    rm -f "$f"
+    if run_up "$name" "$REV" --check >/dev/null 2>"$TMP/$name.err"; then
+      pass "write mode, $label: left alone, and --check refuses it"
+    else
+      fail "--check refused the tree for more than the line ($label): $(grep -v '^ok' "$TMP/$name.err" | head -3)"
+    fi
+  fi
+}
+# shellcheck disable=SC2016 # literal backticks and shell expansions in the fixtures
+{
+  leave_alone "a --branch after the URL" "Moving: \`cargo install --locked --git $UR --branch main restact\`."
+  leave_alone "a crate spelled cargo, then --branch" "A: \`cargo install --locked --git $UR restact cargo --branch main\`."
+  leave_alone "a quoted program" "B: \`\"cargo\" install --locked --git $UR restact\`."
+  leave_alone "a bare word after the crate" "C: \`cargo install --locked --git $UR restact main\`."
+  leave_alone "a \${CARGO:-cargo} program" 'D: `"${CARGO:-cargo}" install --locked --git '"$UR"' restact`.'
+  leave_alone "a command wrapped after cargo install (inline)" 'Inline: `cargo install' "--locked --git $UR restact\`."
+  leave_alone "a command wrapped after cargo install (quoted)" '> Quoted: `cargo install' "> --locked --git $UR restactd\`."
+  leave_alone "a span in the middle of the command" "cargo install --locked --git $UR \`--branch main\` restact"
+  leave_alone "two spans on a line" "\`cargo install --locked --git $UR restact\` \`--branch main\`"
+  leave_alone "--root with \${IFS}" "cargo install --locked --git $UR --root $XR/head"'${IFS}--branch${IFS}main restact'
+  leave_alone "--root with a quoted ;" "cargo install --locked --git $UR --root \"x restact;\" restact --branch=main"
+  leave_alone "--force after the URL" "cargo install --locked --git $UR --force restact"
+  leave_alone "another repository's command beside ours" "cargo install --git https://github.com/other/x thing && cargo install --locked --git $UR restact"
+  leave_alone "the command split from its URL by a blank line" 'Build it with cargo install --locked --git' '' "$UR restact is the repository."
+  leave_alone "a crates.io install" "cargo install restact"
+  # shellcheck disable=SC1003 # the trailing backslash is the text under test
+  leave_alone "a command line after a backslash line" 'cargo install --branch main \' "cargo install --locked --git $UR restact"
+  leave_alone "a backslash continuation" '```sh' "cargo install --locked --git $UR \\" 'restact' '```'
+}
+# Prose that names cargo-install/head outside the span is never rewritten.
+mk_tree up9
+PR9="$TMP/up9/plugins/zz-fixture/PROSE.md"
+printf '%s\n' "Cached under cargo-install/head by default: \`cargo install --locked --git $UR --root $XR/head restact\`." >"$PR9"
+run_up up9 "$REV" >/dev/null 2>&1 || true
+WANT9="Cached under cargo-install/head by default: \`cargo install --locked --rev $REV --git $UR --root $XR/$REV restact\`."
+if [ "$(cat "$PR9")" = "$WANT9" ]; then
+  pass "write mode: prose naming cargo-install/head outside the span is untouched; the span's rev and root key move"
+else
+  fail "write mode: expected '$WANT9', got '$(cat "$PR9")'"
+fi
+# The rewrite touches only the --rev and the --root key: every other byte of the line stays.
+mk_tree up8
+EX="$TMP/up8/plugins/zz-fixture/EXACT.md"
+# shellcheck disable=SC2016 # literal backticks in the fixture
+printf '%s\r\n' "> - Install: \`cargo install --locked --git $UR restact\`, then run it." \
+  "  cargo install --locked --rev $OLD_REV --git $UR --root $XR/$OLD_REV restactd" >"$EX"
+run_up up8 "$REV" >/dev/null 2>&1 || true
+# shellcheck disable=SC2016
+WANT="$(printf '%s\r\n' "> - Install: \`cargo install --locked --rev $REV --git $UR restact\`, then run it." \
+  "  cargo install --locked --rev $REV --git $UR --root $XR/$REV restactd")"
+if [ "$(cat "$EX")" = "$WANT" ]; then
+  pass "write mode: only the --rev and the --root key change; quote, list marker, indentation, text and CRLF stay"
+else
+  fail "write mode: expected exactly $(printf '%s' "$WANT" | od -c | head -3), got $(od -c "$EX" | head -3)"
+fi
+# Pins already current but the docs unpinned: --check must name the lines and fail.
+mk_tree up3
+cp "$TMP/up1/plugins/restact-client/mcp/restact-pins.env" "$TMP/up3/plugins/restact-client/mcp/"
+if run_up up3 "$REV" --check >/dev/null 2>"$TMP/up3.err"; then
+  fail "--check passed with current pins but unpinned install lines in the docs"
+elif grep -q -- '--rev' "$TMP/up3.err"; then
+  pass "--check fails, naming --rev, when a docs install line does not match"
+else
+  fail "--check failed for the wrong reason: $(cat "$TMP/up3.err")"
 fi
 
 if [ "$FAILURES" -gt 0 ]; then

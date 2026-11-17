@@ -806,7 +806,7 @@ impl RestactMcpServer {
                 .map(|vi| {
                     serde_json::json!({
                         "route": vi.route,
-                        "verb": crate::discovery::verb_descriptor_redacted(&st, vi),
+                        "verb": crate::discovery::verb_descriptor_redacted(vi),
                     })
                 })
                 .collect()

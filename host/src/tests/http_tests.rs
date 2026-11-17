@@ -10667,7 +10667,7 @@ async fn deploy_js_llm_grant_follows_connector_availability() {
         assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
         let vi = st.exec.verb_info("g932:act").expect("deployed");
         assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
-        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let d = crate::discovery::verb_descriptor_json(&vi);
         let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
             .as_array()
             .unwrap()

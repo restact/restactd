@@ -131,6 +131,8 @@ ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip
 ring = "0.17"
 # Spec-correct URL parsing for `redact_url` (ADR-0100 D10); already in the tree, adds no crate.
 url = "2.5.8"
+# General categories for the Content-Disposition file name rule.
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 # Zeroize-on-drop secret values (ADR-0087); already in the tree, adds no crate.
 zeroize = { version = "1", features = ["serde"] }

@@ -596,6 +596,229 @@ async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// restactd#1487: a `set` then a `remove` at a free path leaves nothing there. The invocation's
+// later calls see no object (as if neither call had been made) and the commit creates none, unless
+// another buffered write leaves a property or a binary value set at that path.
+// ---------------------------------------------------------------------------------------------
+
+/// Bound path: `set n`, `remove n`, then a removal of another name answers `not-found`.
+#[tokio::test]
+async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (tomb, untouched) = (fx.p("t1-tomb"), fx.p("t1-untouched"));
+            let out = fx.run("bob", "run", &tomb, "set n 1\nrm n\nrm m");
+            assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
+            assert_eq!(code(&out[2]), "not-found", "[{n}] a path whose only buffered writes cancel holds no object: {out:?}");
+            let control = fx.run("bob", "run", &untouched, "rm m");
+            assert_eq!(code(&control[0]), "not-found", "[{n}] control: an untouched free path answers not-found: {control:?}");
+            for p in [&tomb, &untouched] {
+                assert_eq!(fx.get(Some(&fx.alice), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
+                assert!(fx.stored(p).is_none(), "[{n}] {p} has no stored record");
+            }
+        }
+    }
+}
+
+/// Every buffered property cancelled, in either order of removal: still no object in view, none created.
+#[tokio::test]
+async fn vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let o = fx.p("t2");
+            let out = fx.run("bob", "run", &o, "set a 1\nset n 2\nrm n\nrm a\nrm m\nget a");
+            assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
+            assert_eq!(code(&out[4]), "not-found", "[{n}] every buffered property was removed: {out:?}");
+            assert_eq!(out[5], "<none>", "[{n}] {out:?}");
+            assert_eq!(fx.get(Some(&fx.alice), &o).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
+            assert!(fx.stored(&o).is_none(), "[{n}]");
+            let t = fx.trace(&o).await;
+            assert_eq!((t.change_events, t.create_events), (0, 0), "[{n}] no event: {t:?}");
+        }
+    }
+}
+
+/// Guard: a property that is still set keeps the object in view and the commit creates it.
+#[tokio::test]
+async fn vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let o = fx.p("t3");
+            let out = fx.run("bob", "run", &o, "set a 1\nset n 2\nrm n\nrm m\nget n\nget a");
+            assert_eq!(out, ["ok", "ok", "ok", "ok", "<none>", "1"], "[{n}] a removal of an unset name succeeds while a is set: {out:?}");
+            assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] the commit creates the object holding a");
+        }
+    }
+}
+
+/// A foreign free path under atomic-invocation: the same rule through `set-at` / `remove-at`.
+#[tokio::test]
+async fn vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, None).await;
+        let (home, p, untouched) = (fx.p("t4-home"), fx.p("t4-free"), fx.p("t4-untouched"));
+        fx.seed(&home, json!({"k":"0"})).await;
+        let out = fx.run("bob", "run", &home, &format!("setat {p} n 1\nrmat {p} n\nrmat {p} m\nrmat {untouched} m"));
+        assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
+        assert_eq!(code(&out[2]), "not-found", "[{n}] the buffered set and removal cancel: {out:?}");
+        assert_eq!(code(&out[3]), "not-found", "[{n}] control: an untouched free path: {out:?}");
+        for q in [&p, &untouched] {
+            assert_eq!(fx.get(Some(&fx.alice), q).await.status, StatusCode::NOT_FOUND, "[{n}] {q} was not created");
+            assert!(fx.stored(q).is_none(), "[{n}] {q}");
+        }
+    }
+}
+
+/// Guard and negative at a foreign path: a property left set keeps it in view and the commit creates it;
+/// with every property removed the commit creates none and the last removal is `not-found`.
+#[tokio::test]
+async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, None).await;
+        let (home, kept, gone) = (fx.p("t5-home"), fx.p("t5-kept"), fx.p("t5-gone"));
+        fx.seed(&home, json!({"k":"0"})).await;
+        let out = fx.run("bob", "run", &home, &format!("setat {kept} a 1\nsetat {kept} n 2\nrmat {kept} n\nrmat {kept} m"));
+        assert_eq!(out, ["ok", "ok", "ok", "ok"], "[{n}] a is still set, so a removal of an unset name succeeds: {out:?}");
+        assert_eq!(fx.members(&kept).await, json!({"a":"1"}), "[{n}] the commit creates the object holding a");
+        let out = fx.run("bob", "run", &home, &format!("setat {gone} a 1\nsetat {gone} n 2\nrmat {gone} n\nrmat {gone} a\nrmat {gone} m"));
+        assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
+        assert_eq!(code(&out[4]), "not-found", "[{n}] every buffered property was removed: {out:?}");
+        assert_eq!(fx.get(Some(&fx.alice), &gone).await.status, StatusCode::NOT_FOUND, "[{n}] the commit creates none");
+        assert!(fx.stored(&gone).is_none(), "[{n}]");
+    }
+}
+
+/// The per-owner object-count cap counts only paths that commit as an object. Bob's cap is one, so a
+/// cancelled path must not use it up.
+fn capped_one() -> Arc<dyn Store> {
+    Arc::new(crate::store::MemStore::with_object_cap(Some(1)))
+}
+
+/// Control for the cap cells: two real creations against a cap of one are refused, so the cells below
+/// fail for the miscount and not because the cap is not enforced.
+#[tokio::test]
+async fn vr1487_cap_control_two_real_creations_exceed_a_cap_of_one() {
+    for atomic in [false, true] {
+        let n = format!("atomic={atomic}");
+        let fx = Fx::new(capped_one(), atomic, None).await;
+        let (bound, foreign) = (fx.p("c0-bound"), fx.p("c0-foreign"));
+        let out = fx.run("bob", "run", &bound, &format!("set a 1\nsetat {foreign} a 1"));
+        assert_eq!(out[0], "ok", "[{n}] {out:?}");
+        assert_eq!(code(&out[1]), "quota", "[{n}] the second creation is over the cap: {out:?}");
+    }
+}
+
+/// A bound `set` then `remove` is not a pending create for the foreign write that follows.
+#[tokio::test]
+async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
+    for atomic in [false, true] {
+        let n = format!("atomic={atomic}");
+        let fx = Fx::new(capped_one(), atomic, None).await;
+        let (bound, foreign) = (fx.p("c1-bound"), fx.p("c1-foreign"));
+        let out = fx.run("bob", "run", &bound, &format!("set n 1\nrm n\nsetat {foreign} a 1"));
+        assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
+        assert_eq!(out[2], "ok", "[{n}] the cancelled bound path creates nothing, so one creation fits the cap: {out:?}");
+        assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}]");
+        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+    }
+}
+
+/// A cancelled foreign path is not a pending create for a later foreign creation.
+#[tokio::test]
+async fn vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create() {
+    let fx = Fx::new(capped_one(), true, None).await;
+    let (home, p, q) = (fx.p("c2-home"), fx.p("c2-cancelled"), fx.p("c2-real"));
+    let out = fx.run("bob", "run", &home, &format!("setat {p} n 1\nrmat {p} n\nsetat {q} a 1"));
+    assert_eq!(&out[..2], ["ok", "ok"], "{out:?}");
+    assert_eq!(out[2], "ok", "a later foreign creation fits the cap: {out:?}");
+    assert_eq!(fx.members(&q).await, json!({"a":"1"}));
+    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND, "the cancelled path was not created");
+}
+
+/// The same cancelled foreign path, then the bound creation.
+#[tokio::test]
+async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation() {
+    let fx = Fx::new(capped_one(), true, None).await;
+    let (bound, p) = (fx.p("c3-bound"), fx.p("c3-cancelled"));
+    let out = fx.run("bob", "run", &bound, &format!("setat {p} n 1\nrmat {p} n\nset a 1"));
+    assert_eq!(&out[..2], ["ok", "ok"], "{out:?}");
+    assert_eq!(out[2], "ok", "the bound creation fits the cap: {out:?}");
+    assert_eq!(fx.members(&bound).await, json!({"a":"1"}));
+}
+
+/// Guard: after a cancelled `set`/`remove`, the invocation's other reads answer as at an untouched free
+/// path. The foreign half is atomic-invocation only: at `conditional` a `set-at` commits at the call, so
+/// there is no buffered path to cancel.
+#[tokio::test]
+async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (tomb, untouched, home) = (fx.p("t7-tomb"), fx.p("t7-untouched"), fx.p("t7-home"));
+            fx.seed(&home, json!({"k":"0"})).await;
+            let a = fx.run("bob", "run", &tomb, "set n 1\nrm n\nget n");
+            let c = fx.run("bob", "run", &untouched, "get n");
+            assert_eq!(&a[..2], ["ok", "ok"], "[{n}] {a:?}");
+            assert_eq!(a[2], c[0], "[{n}] get n: {a:?} vs {c:?}");
+            if atomic {
+                let a = fx.run("bob", "run", &tomb, &format!("setat {home}x n 1\nrmat {home}x n\ngetat {home}x n"));
+                let c = fx.run("bob", "run", &untouched, &format!("getat {home}y n"));
+                assert_eq!(&a[..2], ["ok", "ok"], "[{n}] {a:?}");
+                assert_eq!(a[2], c[0], "[{n}] get-at n: {a:?} vs {c:?}");
+            }
+        }
+    }
+}
+
+/// A cancelled path's cached creation admission is forgotten: re-creating it re-runs the owner-count
+/// check, so with a cap of one the second real creation is refused at the call, as if the cancelled pair
+/// never ran, and the other creation still commits.
+#[tokio::test]
+async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
+    for atomic in [false, true] {
+        let n = format!("atomic={atomic}");
+        let fx = Fx::new(capped_one(), atomic, None).await;
+        let (bound, foreign) = (fx.p("c4-bound"), fx.p("c4-foreign"));
+        let out = fx.run("bob", "run", &bound, &format!("set n 1\nrm n\nsetat {foreign} a 1\nset n 1"));
+        assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] {out:?}");
+        assert_eq!(code(&out[3]), "quota", "[{n}] the re-creation is the second creation: {out:?}");
+        assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}] the foreign creation commits");
+        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+    }
+}
+
+#[tokio::test]
+async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation() {
+    let fx = Fx::new(capped_one(), true, None).await;
+    let (bound, p) = (fx.p("c5-bound"), fx.p("c5-cancelled"));
+    let out = fx.run("bob", "run", &bound, &format!("setat {p} a 1\nrmat {p} a\nset n 1\nsetat {p} a 1"));
+    assert_eq!(&out[..3], ["ok", "ok", "ok"], "{out:?}");
+    assert_eq!(code(&out[3]), "quota", "{out:?}");
+    assert_eq!(fx.members(&bound).await, json!({"n":"1"}));
+    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation() {
+    let fx = Fx::new(capped_one(), true, None).await;
+    let (home, p, q) = (fx.p("c6-home"), fx.p("c6-cancelled"), fx.p("c6-real"));
+    let out = fx.run("bob", "run", &home, &format!("setat {p} a 1\nrmat {p} a\nsetat {q} a 1\nsetat {p} a 1"));
+    assert_eq!(&out[..3], ["ok", "ok", "ok"], "{out:?}");
+    assert_eq!(code(&out[3]), "quota", "{out:?}");
+    assert_eq!(fx.members(&q).await, json!({"a":"1"}));
+    assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
+}
+
 /// D1 step 4: a bound `remove` of a `shared` name skips the existence check, and clears the verb's
 /// shared state, which is keyed on the definition and not on `this`.
 #[tokio::test]
