@@ -1038,7 +1038,6 @@ cargo install --locked --git http://github.com/stackumi/restactd restact
 cargo install --locked --git ssh://git@github.com/stackumi/restactd restact
 cargo install --locked --git git@github.com:stackumi/restactd.git restact
 cargo +stable install --locked --git $U restact
-cargo  install --locked --git $U restact
 cargo install restact --locked --git $U
 cargo binstall --git $U restact
 EOF2
@@ -1052,15 +1051,43 @@ for pr in "" "$RA"; do
   line_case "post-rev-$lab" "$pr" fail "$head_ --rev $RC restact"
   line_case "post-features-$lab" "$pr" fail "$head_ --features x restact"
   line_case "post-branch-eq-$lab" "$pr" fail "$head_ --branch=main restact"
-  line_case "post-control-$lab" "$pr" pass "$head_ --force --root /c/cargo-install/${pr:-head} restact"
+  line_case "post-control-$lab" "$pr" pass "$head_ --root /c/cargo-install/${pr:-head} --force restact"
+  line_case "post-force-$lab" "$pr" pass "$head_ --force restactd"
+  # Only --force is canonical (no -f), in the one fixed order (--root before --force).
+  line_case "short-force-$lab" "$pr" fail "$head_ -f restact"
+  line_case "force-root-order-$lab" "$pr" fail "$head_ --force --root /c/cargo-install/${pr:-head} restact"
   # Other spellings of the program word are refused too, never skipped.
   line_case "exe-$lab" "$pr" fail "cargo.exe install --locked${pr:+ --rev $pr} --git $U restact"
   # shellcheck disable=SC2016 # the literal text of a shell variable in a doc
   line_case "var-$lab" "$pr" fail '$CARGO'" install --locked${pr:+ --rev $pr} --git $U restact"
-  # A command ends at the next `cargo`: the other repository's command before it is not ours.
+  # Commands split at the shell separators: the other repository's command beside ours is not ours.
   line_case "break-$lab" "$pr" pass "cargo install --git https://github.com/other/x thing && $head_ restact"
-  # A span with no `install` word is not an install command.
-  line_case "noinstall-$lab" "$pr" pass "cargo doc --git $U"
+  # A segment naming our repository and `cargo` must be the exact command, `install` word or not.
+  line_case "noinstall-$lab" "$pr" fail "cargo doc --git $U"
+  # Nothing but the exact command is accepted: a crate spelled cargo, a second command, a
+  # bare word, a glued separator all hide a trailing flag from a parser.
+  line_case "crate-cargo-$lab" "$pr" fail "$head_ restact cargo --branch main"
+  line_case "crate-cargo-install-$lab" "$pr" fail "$head_ restact cargo install --tag v1"
+  line_case "quoted-cargo-$lab" "$pr" fail "\"cargo\" install --locked${pr:+ --rev $pr} --git $U restact"
+  # shellcheck disable=SC2016 # the literal text of a shell expansion in a doc
+  line_case "cargo-var-default-$lab" "$pr" fail '"${CARGO:-cargo}"'" install --locked${pr:+ --rev $pr} --git $U restact"
+  line_case "binstall-$lab" "$pr" fail "cargo-binstall --git $U restact"
+  line_case "extra-word-$lab" "$pr" fail "$head_ restact main"
+  # Whitespace is collapsed before the match, and a separator ends the segment: a trailing
+  # `;--branch main` is its own segment, which names no repository and is not ours.
+  line_case "twospace-$lab" "$pr" pass "cargo  install --locked${pr:+ --rev $pr} --git $U restact"
+  line_case "separated-$lab" "$pr" pass "$head_ restact;--branch main"
+  line_case "glued-url-$lab" "$pr" fail "${head_};--branch main restact"
+  # A double-backtick span with a nested command substitution.
+  mkdir -p "$CONS/nested-$lab/plugins"
+  good="cargo install --locked${pr:+ --rev $pr} --git $U restact"
+  # shellcheck disable=SC2016 # literal backticks
+  printf 'Good: `%s`.\n\nNested: ``%s `echo --branch main` ``.\n' "$good" "$head_ restact" >"$CONS/nested-$lab/plugins/README.md"
+  check_case "nested-$lab" "$pr" fail "a double-backtick span with a nested command substitution, $lab"
+  # Separate fenced lines are separate units: the second line is not part of the command.
+  mkdir -p "$CONS/fence-$lab/plugins"
+  printf '%s\n' '```sh' "$head_ restact" 'restact --version' '```' >"$CONS/fence-$lab/plugins/README.md"
+  check_case "fence-$lab" "$pr" pass "a fenced block with the command and, on the next line, restact --version, $lab"
 done
 # No install commands at all is a failure of its own, not a pass.
 mkdir -p "$CONS/zero/plugins"

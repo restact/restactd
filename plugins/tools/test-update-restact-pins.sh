@@ -346,14 +346,35 @@ if cmp -s "$BR" "$TMP/up5-branch.orig" && ! run_up up5 "$REV" --check >/dev/null
 else
   fail "a command with --branch after the URL was rewritten (now: $(cat "$BR")), or --check accepted it"
 fi
-# An already-pinned line (a rev or an old tag) is repinned, never given a second pin.
+# A line that already carries an old --tag is not exactly the command, so the writer leaves it
+# alone (byte for byte, never adding a --rev beside it) and --check refuses it.
 mk_tree up2
 find "$TMP/up2/plugins/restact-client" -name '*.md' -exec sed -i 's/cargo install --locked --git/cargo install --locked --tag v0.0.1 --git/' {} +
+cp -r "$TMP/up2/plugins/restact-client" "$TMP/up2-orig"
 run_up up2 "$REV" >/dev/null 2>&1 || true
-if ! tree_problems up2 | grep -v zz-fixture/WRAP | grep -q . && ! find "$TMP/up2/plugins" -name '*.md' -exec grep -l -- 'v0.0.1' {} + >/dev/null; then
-  pass "write mode: an existing --tag is replaced by the --rev, never doubled"
+if diff -r "$TMP/up2-orig" "$TMP/up2/plugins/restact-client" >/dev/null && ! run_up up2 "$REV" --check >/dev/null 2>&1; then
+  pass "write mode: a command carrying an old --tag is left alone, and --check refuses it"
 else
-  fail "write mode: an existing --tag was not replaced cleanly: $(tree_problems up2 | grep -v zz-fixture/WRAP | head -3)"
+  fail "write mode: a command carrying an old --tag was rewritten, or --check accepted it"
+fi
+# A segment that is not exactly the command (a crate spelled cargo, a quoted program, a bare
+# word after the crate) is never pinned: the writer leaves the doc byte for byte.
+mk_tree up6
+UN="$TMP/up6/plugins/zz-fixture/UNSAFE.md"
+{
+  U6="https://github.com/stackumi/restactd"
+  # shellcheck disable=SC2016 # literal backticks and a shell expansion in the fixture
+  printf '%s\n' "A: \`cargo install --locked --git $U6 restact cargo --branch main\`." \
+    "B: \`\"cargo\" install --locked --git $U6 restact\`." \
+    "C: \`cargo install --locked --git $U6 restact main\`." \
+    'D: `"${CARGO:-cargo}" install --locked --git '"$U6"' restact`.'
+} >"$UN"
+cp "$UN" "$TMP/up6-unsafe.orig"
+run_up up6 "$REV" >/dev/null 2>&1 || true
+if cmp -s "$UN" "$TMP/up6-unsafe.orig"; then
+  pass "write mode: segments that are not exactly the command are left byte for byte"
+else
+  fail "write mode: rewrote a segment that is not exactly the command: $(cat "$UN")"
 fi
 # Pins already current but the docs unpinned: --check must name the lines and fail.
 mk_tree up3
