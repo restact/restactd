@@ -134,7 +134,7 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
             let st = st.clone();
             let t = t.to_string();
             async move {
-                let d = raw(&st, "GET", "/v1", Some(&token("alice")), None, "").await;
+                let d = raw(&st, "GET", "/.well-known/restact", Some(&token("alice")), None, "").await;
                 d.json["verbs"].as_array().expect("verbs").iter().filter_map(|v| v["route"].as_str()).filter(|r| r.starts_with(&t)).map(String::from).collect::<Vec<_>>()
             }
         };
@@ -500,7 +500,7 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:pv"), "kind=action&exec=owner", &returns("secret-out")).await;
         let mut seen = Vec::new();
-        for tail in [format!("{t}//:pv"), format!("{t}/:pv/"), format!("/{t}/:pv"), format!("/:pv"), format!("{t}//:pv/code"), format!("{t}/:pv//code")] {
+        for tail in [format!("{t}//:pv"), format!("{t}/:pv/"), format!("/{t}/:pv"), "/:pv".to_string(), format!("{t}//:pv/code"), format!("{t}/:pv//code")] {
             for who in [Some("bob"), None] {
                 let r = req(&st, "POST", &tail, who).await;
                 assert!(!r.text.contains("secret-out"), "[{n}] POST /v1/{tail} ran an owner-only verb for {who:?}: {}", r.text);

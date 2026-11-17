@@ -503,7 +503,7 @@ async fn create_registration(
         }
     }
     let target = match v.get("target").and_then(|t| t.as_str()) {
-        Some(t) if !t.is_empty() => t.to_string(),
+        Some(t) if !t.is_empty() => crate::registry::join_verb_alias(t).into_owned(),
         _ => {
             return problem(
                 StatusCode::BAD_REQUEST,
