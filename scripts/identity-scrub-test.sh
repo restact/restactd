@@ -4,22 +4,22 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Refusal details name no principal (restactd#1495, the refusal-detail scrub).
 #
-# A verb that provokes a refusal it knows will happen reads the host's message. Today that message
-# names the CALLER's real subject (`'<subject>' may not write '<path>'`), so a verb with only
-# `object` or `compose` learns who is calling it, which the pairwise-identity design forbids.
-# The fix rewrites the text at its source; HTTP clients get the same text and already know who they are.
+# A verb that provokes a refusal it knows will happen reads the host's message, so a message naming the
+# CALLER's subject would tell a verb with only `object` or `compose` who is calling it, which the
+# pairwise-identity design forbids. Details name the path, property or route, never a principal;
+# HTTP clients get the same text. Logs and audit lines keep the subject.
 #
 # This black-box suite starts its own HS256 host and calls as the marker subject `zzmark1495`:
 #   (1) JS probe verbs provoke every refusal a verb can reach (foreign set-at, get-at, a property ACL,
 #       a reserved `$policy` write, a governed prefix, remove-at, set-at-if, query, a compose execute
 #       refusal, a callee's refusal relayed through compose, a runs-as-owner caller's refusal, and the
-#       bound set/remove) and return each `code` and `message`;
+#       bound set/remove, including a declared property under an object grant) and return each `code` and `message`;
 #   (2) a Python probe repeats the object refusals (the py runner maps errors separately);
 #   (3) each refusal is asserted PROVOKED (the expected code came back), so the suite cannot pass
 #       by provoking nothing;
-#   (4) the marker appears in no returned code or message, and in no HTTP error body of a direct
-#       data-plane refusal by the same caller (PUT, blob PUT, DELETE, governed-prefix create,
-#       property ACL, reserved path);
+#   (4) neither the caller, the fixtures' owner nor the other owner appears in any returned code or
+#       message, nor in the HTTP error body of a direct data-plane, management or
+#       registration-cap refusal by the same caller;
 #   (5) the same matrix under process isolation.
 set -u
 
@@ -64,6 +64,10 @@ start_host() {
   curl -sf "$B/healthz" >/dev/null 2>&1 && { bad "something already answers on $B; refusing to reuse it"; return 1; }
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-identity-scrub.XXXXXX")"
+  launch_host "$@"
+}
+# launch_host [KEY=VAL...]: a host on the current data directory.
+launch_host() {
   # An authenticated host defaults to strict binding; the fixtures deploy onto absent objects, so pin implicit.
   env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
       RESTACT_POLICY_INHERITANCE=1 RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
@@ -82,6 +86,7 @@ function invoke(i){ return JSON.stringify({
   setat:  R(function(){ obj.setAt("fw/1","k","v"); }),
   getat:  R(function(){ obj.getAt("hid/1","k"); }),
   prop:   R(function(){ obj.setAt("dd/1","doc","x"); }),
+  declo:  R(function(){ obj.setAt("fp/1","pk","v"); }),
   policy: R(function(){ obj.setAt("pw/1","$policy",JSON.stringify({read:["public"]})); }),
   gov:    R(function(){ obj.setAt("gv/new","k","v"); }),
   rmat:   R(function(){ obj.removeAt("fw/1","k"); }),
@@ -101,6 +106,12 @@ function invoke(i){ return JSON.stringify({
   remove: R(function(){ obj.remove("k"); }),
   cas:    R(function(){ obj.setAtIf("fw/1","k","v",null); })
 }); }'
+# Bound to dd/1 (the caller may write the object, not the declared property `doc`) and to fp/1 (the caller may
+# write neither the object nor its declared property `pk`).
+JS_BDD="$JS_HEAD"'
+function invoke(i){ return JSON.stringify({ set: R(function(){ obj.set("doc","x"); }) }); }'
+JS_BFP="$JS_HEAD"'
+function invoke(i){ return JSON.stringify({ set: R(function(){ obj.set("pk","v"); }) }); }'
 # The relayed refusal: this callee runs as the caller and is refused, and the composing probe sees the message.
 JS_INNER='function invoke(i){ obj.setAt("fw/1","k","v"); return "wrote"; }'
 # A runs-as-owner verb composes into a verb whose execute policy excludes its owner.
@@ -135,10 +146,14 @@ expect() {
   local got; got="$(printf '%s' "$2" | jq -r "$3.code" 2>/dev/null)"
   [ "$got" = "$4" ] && ok "$1 provoked ($4)" || bad "$1 not provoked: wanted code '$4', got '$got'"
 }
-# clean <label> <text>: neither the caller's marker nor the fixtures' owner appears.
+# clean <label> <text>: no principal of the suite appears: not the caller, the fixtures' owner or the other owner.
+# (The actor of a delegation grant is checked by name in delegated_frame.)
 clean() {
-  case "$2" in *"$MARK"*) bad "$1 leaks the caller '$MARK': $2"; return;; esac
-  ok "$1 never names the caller"
+  local who
+  for who in "$MARK" "$OWN" "$OTH"; do
+    case "$2" in *"$who"*) bad "$1 leaks '$who': $2"; return;; esac
+  done
+  ok "$1 names no principal"
 }
 
 # A frame running under a delegated token carries the grantor as subject and the grantee as actor;
@@ -182,6 +197,11 @@ matrix() {
   deploy "$OT" "dd:decl" action text/javascript "$JS_NOP" '&exec=public'
   code "[$p] declare dd props" 204 "${O[@]}" -X PUT "${J[@]}" --data '[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]' "$B/v1/dd:decl/props"
   code "[$p] dd/1" 201 "${O[@]}" -X PUT "${J[@]}" --data "{\"editor\":\"$OWN\",\"\$policy\":{\"read\":[\"public\"],\"write\":[\"public\"]}}" "$B/v1/dd/1"
+  code "[$p] fp/1 (owner-write, one declared property)" 201 "${O[@]}" -X PUT "${J[@]}" --data '{"pk":"orig","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/fp/1"
+  deploy "$OT" "fp:decl" action text/javascript "$JS_NOP" '&exec=public'
+  code "[$p] declare fp props" 204 "${O[@]}" -X PUT "${J[@]}" --data '[{"name":"pk","acl":{"read":["public"],"write":["public"]}}]' "$B/v1/fp:decl/props"
+  deploy "$OT" "dd/{id}:bound" action text/javascript "$JS_BDD" '&exec=public'
+  deploy "$OT" "fp/{id}:bound" action text/javascript "$JS_BFP" '&exec=public'
   deploy "$OT" "ex/{id}:locked" function text/javascript "$JS_NOP"          # execute defaults to owner-only
   deploy "$(mint "$OTH")" "ex2/{id}:other" function text/javascript "$JS_NOP"   # execute defaults to owner-only: the owner of ro is refused
   deploy "$OT" "cal:inner" action text/javascript "$JS_INNER" '&exec=public'
@@ -200,6 +220,7 @@ matrix() {
   expect "[$p] get-at without read answers absent, no refusal" "$R" .getat none
   code "[$p] control: hid/1 is unreadable to $MARK" 404 "${M[@]}" "$B/v1/hid/1"
   expect "[$p] property ACL"          "$R" .prop   forbidden
+  expect "[$p] declared property under an object grant (set-at)" "$R" .declo forbidden
   expect "[$p] \$policy write"        "$R" .policy forbidden
   expect "[$p] governed prefix"       "$R" .gov    forbidden
   expect "[$p] remove-at"             "$R" .rmat   forbidden
@@ -213,10 +234,10 @@ matrix() {
   expect "[$p] set-at into a reserved delegation path"    "$R" .rsv1  forbidden
   expect "[$p] set-at into the reserved exchange path"    "$R" .rsv2  forbidden
   expect "[$p] set-at-if into a reserved delegation path" "$R" .rsvat forbidden
-  for k in setat getat prop policy gov rmat cas comp relay owner rsv1 rsv2 rsvat; do
+  for k in setat getat prop declo policy gov rmat cas comp relay owner rsv1 rsv2 rsvat; do
     clean "[$p] JS $k message" "$(printf '%s' "$R" | jq -r ".$k.msg")"
   done
-  # A runs-as-owner refusal is worded with the owner's label; it names no principal either.
+  # The runs-as-owner refusal names neither the owner nor the caller.
   case "$(printf '%s' "$R" | jq -r .owner.msg)" in *"$OWN"*) bad "[$p] the runs-as-owner refusal names the owner '$OWN'";; *) ok "[$p] the runs-as-owner refusal names no principal";; esac
 
   say "[$p] bound JS probe"
@@ -225,6 +246,14 @@ matrix() {
   expect "[$p] bound remove" "$R" .remove forbidden
   expect "[$p] bound set-at-if" "$R" .cas forbidden
   clean "[$p] the bound probe response" "$R"
+
+  say "[$p] bound set of a declared property: the property ACL, then the object grant"
+  R="$(curl -gs "${M[@]}" -X POST "$B/v1/dd/1:bound")"
+  expect "[$p] bound set of a property whose ACL excludes the caller" "$R" .set forbidden
+  clean "[$p] the bound property-ACL probe response" "$R"
+  R="$(curl -gs "${M[@]}" -X POST "$B/v1/fp/1:bound")"
+  expect "[$p] bound set of a declared property on an object the caller may not write" "$R" .set forbidden
+  clean "[$p] the bound object-grant probe response" "$R"
 
   say "[$p] bound set on a reserved delegation path (reached through compose)"
   R="$(curl -gs "${M[@]}" -X POST "$B/v1/rv:run")"
@@ -261,6 +290,8 @@ matrix() {
   hit "DELETE fw/1"              403 "${M[@]}" -X DELETE "$B/v1/fw/1"
   hit "PUT fw/1 with \$owner"     403 "${M[@]}" -X PUT "${J[@]}" --data '{"$owner":"x"}' "$B/v1/fw/1"
   hit "PUT gv/new (governed)"    403 "${M[@]}" -X PUT "${J[@]}" --data '{"k":"x"}' "$B/v1/gv/new"
+  hit "PUT fw/1 with no properties" 403 "${M[@]}" -X PUT "${J[@]}" --data '{}' "$B/v1/fw/1"
+  hit "PUT fp/1 pk (declared, object grant)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"pk":"x"}' "$B/v1/fp/1"
   hit "PUT dd/1 doc (prop ACL)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"doc":"x"}' "$B/v1/dd/1"
 
   say "[$p] HTTP verb invocation, management and sub-token refusals: the body names no caller"
@@ -268,6 +299,37 @@ matrix() {
   hit "POST modules over cal:inner"       403 "${M[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$JS_NOP" "$B/v1/modules?verb=cal:inner&kind=action&lang=text/javascript&$WALL"
   hit "PUT cal:inner/policy (management)" 403 "${M[@]}" -X PUT "${J[@]}" --data '{"execute":["public"]}' "$B/v1/cal:inner/policy"
   hit "POST tokens/sub for an unreadable prefix" 403 "${M[@]}" -X POST "${J[@]}" --data '{"prefix":"hid/1"}' "$B/v1/tokens/sub"
+
+  say "[$p] the per-owner registration cap (1): the 429 body names no caller"
+  code "[$p] first schedule is admitted" 201 "${M[@]}" -X POST "${J[@]}" --data '{"target":"cal:inner","intervalSeconds":3600}' "$B/v1/schedules"
+  hit "POST schedules past the cap" 429 "${M[@]}" -X POST "${J[@]}" --data '{"target":"cal:inner","intervalSeconds":3600}' "$B/v1/schedules"
+  code "[$p] first subscription is admitted" 201 "${M[@]}" -X POST "${J[@]}" --data '{"topic":"fw/1","target":"cal:inner"}' "$B/v1/subscriptions"
+  hit "POST subscriptions past the cap" 429 "${M[@]}" -X POST "${J[@]}" --data '{"topic":"fw/1","target":"cal:inner"}' "$B/v1/subscriptions"
+}
+
+# An existing object that lost its `$owner` (legacy data): a bound write under a governed anchor is refused
+# without naming the caller. Only a store edit makes one, so the host is stopped while the record is rewritten.
+legacy_cells() { # legacy_cells <label> [KEY=VAL...]: the flags the host was started with
+  local p="$1" OT MT R; shift
+  OT="$(mint "$OWN")"; MT="$(mint "$MARK")"
+  say "[$p] an ownerless existing object under a governed anchor: the bound write names no caller"
+  deploy "$OT" "gv/{id}:bound" action text/javascript "$JS_BOUND" '&exec=public'
+  code "[$p] seed gv/legacy" 201 -H "Authorization: Bearer $OT" -X PUT -H 'Content-Type: application/json' --data '{"k":"x"}' "$B/v1/gv/legacy"
+  stop_host
+  python3 -I - "$DATA/state" gv/legacy <<'PY' || { bad "[$p] could not rewrite the stored record"; return 1; }
+import hashlib, json, sys
+state, path = sys.argv[1:3]
+f = "%s/%s.json" % (state, hashlib.sha256(path.encode()).hexdigest())
+d = json.load(open(f))
+assert "$owner" in d, f
+del d["$owner"]
+json.dump(d, open(f, "w"))
+PY
+  launch_host "$@" || return 1
+  R="$(curl -gs -H "Authorization: Bearer $MT" -X POST "$B/v1/gv/legacy:bound")"
+  printf '%s\n' "$R" | jq . >/dev/null 2>&1 || { bad "[$p] the legacy probe did not return JSON: $R"; return; }
+  expect "[$p] bound set on an ownerless existing object" "$R" .set forbidden
+  clean "[$p] the legacy probe response" "$R"
 }
 
 # Strict binding refuses a deploy onto an existing object the caller reads but does not own.
@@ -285,12 +347,14 @@ strict_binding() {
 }
 
 say "In-process"
-start_host || exit 1
+start_host RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1 || exit 1
 matrix inproc
+legacy_cells inproc RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
 
 say "Under process isolation"
-start_host RESTACT_ISOLATION=process || exit 1
+start_host RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1 || exit 1
 matrix isolation
+legacy_cells isolation RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
 
 strict_binding
 

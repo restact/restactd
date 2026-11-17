@@ -1406,6 +1406,69 @@ mod tests {
         }
     }
 
+    // ---- refusal details name no principal -------------------------------
+    // `llm.complete` hands a budget refusal's detail to the calling verb verbatim, so a detail that
+    // named the caller or an owner would tell the verb whose call it is (restactd#1495).
+
+    fn refused_detail(e: &InvokeError) -> &str {
+        match e {
+            InvokeError::Refused { detail, .. } => detail.as_str(),
+            other => panic!("expected InvokeError::Refused, got {other:?}"),
+        }
+    }
+
+    const CALLER: &str = "zzcaller1495";
+    const BUDGET_OWNER: &str = "zzbudgetowner1495";
+    const CONNECTOR_OWNER: &str = "zzconnector1495";
+
+    fn assert_names_no_principal(case: &str, e: &InvokeError, code: &str) {
+        assert_eq!(refused_code(e), code, "{case}");
+        let d = refused_detail(e);
+        for who in [CALLER, BUDGET_OWNER, CONNECTOR_OWNER] {
+            assert!(!d.contains(who), "{case}: the detail names '{who}': {d}");
+        }
+    }
+
+    #[test]
+    fn a_sub_ceiling_refusal_names_no_principal() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("ceilingUsdMicros".to_string(), serde_json::Value::from("1000000".to_string()));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({ CALLER: {"ceilingUsdMicros": "100"} }).to_string()));
+        seed_state(&e, "ws/b", BUDGET_OWNER, attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), BUDGET_OWNER).expect("resolves");
+        let err = reserve(e.ctx(), &b, req(CALLER, 1, 101), WALL, 1_000, FOLD_AFTER).expect_err("over the sub-ceiling");
+        assert_names_no_principal("sub-ceiling", &err, BUDGET_EXHAUSTED);
+        assert!(refused_detail(&err).contains("sub-ceiling"), "the refusal is the sub-ceiling one: {}", refused_detail(&err));
+    }
+
+    #[test]
+    fn an_owner_mismatch_refusal_names_no_principal() {
+        let e = exec();
+        seed_state(
+            &e,
+            "ws/b",
+            BUDGET_OWNER,
+            BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]),
+        );
+        let err = resolve_budget(e.ctx(), Some("ws/b"), CONNECTOR_OWNER).expect_err("owner mismatch");
+        assert_names_no_principal("owner mismatch", &err, BUDGET_UNCONFIGURED);
+        assert!(refused_detail(&err).contains("ws/b"), "the refusal names the budget path: {}", refused_detail(&err));
+    }
+
+    #[test]
+    fn a_malformed_caller_sub_ceiling_entry_names_no_principal() {
+        let e = exec();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))));
+        attrs.insert("subCeilings".to_string(), serde_json::Value::from(json!({ CALLER: "100" }).to_string()));
+        seed_state(&e, "ws/b", BUDGET_OWNER, attrs);
+        let b = resolve_budget(e.ctx(), Some("ws/b"), BUDGET_OWNER).expect("resolves");
+        let err = reserve(e.ctx(), &b, req(CALLER, 1, 10), WALL, 1_000, FOLD_AFTER).expect_err("a caller entry that is not an object");
+        assert_names_no_principal("malformed entry", &err, BUDGET_UNCONFIGURED);
+    }
+
     // ---- resolve_budget --------------------------------------------------
 
     #[test]
