@@ -5691,6 +5691,22 @@ mod tests {
     }
 
     #[test]
+    fn no_otel_spelling_the_parent_holds_reaches_a_worker() {
+        // The nine spellings are the OTEL names in WORKER_NEVER; counted so one cannot be dropped from it.
+        let spellings: Vec<(&str, &str)> = WORKER_NEVER.iter().copied().filter(|n| n.starts_with("OTEL")).map(|n| (n, "canary-otel")).collect();
+        assert_eq!(spellings.len(), 9, "ADR-0100 D9 names nine OTEL spellings: {spellings:?}");
+        let Some((seen, _)) = env_seen_by_worker(false, &spellings) else { return };
+        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: this is the worker command");
+        for (k, _) in &spellings {
+            assert!(!seen.contains_key(*k), "{k} reached the worker: {:?}", seen.keys().collect::<Vec<_>>());
+        }
+        // The test process cannot hold an OTEL name safely (no env mutation in parallel tests), so the
+        // inheritance path is observed through a variable it does hold: a command that inherits shows it.
+        assert!(std::env::var_os("PATH").is_some(), "control: the test process holds no PATH");
+        assert!(!seen.contains_key("PATH"), "the worker inherited the parent's environment, so any OTEL name the parent holds would reach it");
+    }
+
+    #[test]
     fn a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings() {
         let mut vars: Vec<(&str, &str)> = SECRET_CANARIES.to_vec();
         vars.push(("RESTACT_DATABASE_URL", "postgres://canary-user@canary-host/db"));
@@ -5772,7 +5788,7 @@ mod tests {
             ("RESTACT_DEMO_NATIVE", "1"),
             ("RESTACT_FUTURE_SECRET_TOKEN", "x"),
             ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
-            ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=x"),
+            ("OTEL_SDK_DISABLED", "true"),
             ("HOME", "/home/x"),
             ("PATH", "/usr/bin"),
             ("USER", "x"),
