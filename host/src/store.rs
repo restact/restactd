@@ -1204,6 +1204,33 @@ pub(crate) fn storage_quota_error(owner: &str) -> io::Error {
     io::Error::other(ObjectQuotaRefusal { owner: owner.to_string(), dimension: QuotaDimension::Storage })
 }
 
+// Stubs the probe-deadline tests compile against; the implementation replaces them and drops the cfg.
+
+/// Scopes the deadline the ancestor-creation probe on this thread must end by (ADR-0118).
+#[cfg(test)]
+#[must_use]
+pub(crate) struct ProbeDeadline;
+
+#[cfg(test)]
+impl ProbeDeadline {
+    /// Make `deadline` this thread's probe deadline until the guard drops, which restores the previous one.
+    pub(crate) fn enter(_deadline: Option<std::time::Instant>) -> ProbeDeadline {
+        todo!("scoped probe deadline")
+    }
+}
+
+/// Whether this thread's probe deadline has passed (`false` with none set).
+#[cfg(test)]
+pub(crate) fn probe_deadline_passed() -> bool {
+    todo!("probe deadline predicate")
+}
+
+/// Whether `e` is the probe's typed deadline error (kind `TimedOut` carrying the marker).
+#[cfg(test)]
+pub(crate) fn is_probe_timeout(_e: &io::Error) -> bool {
+    todo!("typed probe timeout marker")
+}
+
 /// The bytes a row charges its owner (ADR-0152 D1): N when `$owner` and `$blob` are JSON
 /// strings and the text of `$blob-size` (a string's contents or a number's literal) is 1 to 18
 /// decimal digits, else 0. `pg/store.rs` `ROW_CHARGE_SQL` is the same rule for PostgreSQL.
