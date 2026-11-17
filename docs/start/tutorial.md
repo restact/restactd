@@ -75,7 +75,7 @@ curl -i -X PUT -H 'Content-Type: application/json' \
 ```
 
 ```json
-{"detail":"'bob' may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":"","status":403,"title":"Forbidden","type":"about:blank"}
+{"detail":"may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":"","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
 ```http
@@ -226,7 +226,7 @@ curl -X POST -H "Authorization: Bearer $BOB" \
 ```
 
 ```json
-{"detail":"'bob' may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
+{"detail":"may not write 'links/rust-book'","restact_code":"forbidden","restact_verb":":add","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
 The same write check that blocked Bob's direct `PUT` in step 3 applies inside the verb. A verb can never do more than its caller. See [Identity and authority](../concepts/identity-and-authority.md).
