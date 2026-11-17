@@ -6733,6 +6733,196 @@ mod tests {
         );
     }
 
+    // ---- request-scoped ancestor reads: one raw read per ancestor per listing ----
+
+    /// `prefix` + `depth` filler segments + `leaf`; the filler is shared by every row of one prefix.
+    fn deep_path(prefix: &str, depth: usize, leaf: &str) -> String {
+        format!("{prefix}{}{leaf}", "s/".repeat(depth))
+    }
+
+    /// Declare `n` unset-by-default `inherit` properties on `prefix` (one verb each).
+    fn declare_inherit_props(exec: &WasmtimeExecutor, prefix: &str, n: usize) {
+        for i in 0..n {
+            let mut pd = acl_pdef(&format!("p{i}"), PropScope::Instance, Subject::Public, Subject::Public);
+            pd.inherit = true;
+            exec.ctx.registry.insert(prefix, &format!("decl{i}"), verb_owned_by("alice", pd));
+        }
+    }
+
+    fn list_all(
+        exec: &WasmtimeExecutor,
+        prefix: &str,
+        predicate: Option<(&str, &str)>,
+        who: &Principal,
+        bound_scan: usize,
+    ) -> (Vec<crate::store::QueryObject>, Option<String>) {
+        exec.ctx
+            .query_objects_capped(TokenPlane::Listing, prefix, None, false, predicate, 1000, None, who, bound_scan)
+            .expect("listing")
+    }
+
+    /// Rows that share every ancestor under one denying anchor: the governing-policy walk reads each
+    /// shared ancestor once per listing, not once per row.
+    #[test]
+    fn listing_under_a_denying_anchor_reads_each_shared_ancestor_once() {
+        const N: usize = 50;
+        const D: usize = 40;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        for i in 0..N {
+            seed(&exec, &deep_path("ws/", D, &format!("r{i:03}")), "alice", &[("body", "x")]);
+        }
+        let before = mem.read_calls();
+        let (rows, _) = list_all(&exec, "ws/", None, &bob(), 10_000);
+        let reads = mem.read_calls() - before;
+        assert!(rows.is_empty(), "the anchor denies bob every row");
+        assert!(reads <= N + D + 20, "{reads} store reads for {N} rows at depth {D}; shared ancestors must be read once");
+    }
+
+    /// Value inheritance with policy inheritance off: P unset inherit properties cost one ancestor
+    /// walk, not P.
+    #[test]
+    fn single_read_walks_ancestors_once_however_many_inherit_properties_are_unset() {
+        const D: usize = 40;
+        const P: usize = 8;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", P);
+        let path = deep_path("t/", D, "leaf");
+        seed(&exec, &path, "alice", &[("body", "x")]);
+        let before = mem.read_calls();
+        let got = exec.ctx.read_object_checked(&path, &bob()).expect("no fault").expect("readable");
+        let reads = mem.read_calls() - before;
+        assert_eq!(got.get("body").and_then(|v| v.as_str()), Some("x"));
+        assert!(reads <= D + 10, "{reads} store reads for one object at depth {D} with {P} unset inherit properties");
+    }
+
+    #[test]
+    fn listing_with_unset_inherit_properties_reads_each_shared_ancestor_once() {
+        const N: usize = 50;
+        const D: usize = 40;
+        const P: usize = 8;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", P);
+        for i in 0..N {
+            seed(&exec, &deep_path("t/", D, &format!("r{i:03}")), "alice", &[("body", "x")]);
+        }
+        let before = mem.read_calls();
+        let (rows, _) = list_all(&exec, "t/", Some(("body", "never")), &bob(), 10_000);
+        let reads = mem.read_calls() - before;
+        assert!(rows.is_empty(), "the predicate matches nothing");
+        assert!(reads <= 2 * N + D + 20, "{reads} store reads for {N} rows at depth {D} with {P} unset inherit properties");
+    }
+
+    /// Rows with disjoint deep ancestries share no memo entry, so the per-listing read bound is what
+    /// ends the page: a short page with a token, and the pages together are the unbounded listing.
+    #[test]
+    fn listing_with_disjoint_deep_ancestries_ends_the_page_at_the_read_bound() {
+        const N: usize = 80;
+        const D: usize = 450;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 1);
+        let mut want: Vec<String> = Vec::new();
+        for i in 0..N {
+            let p = deep_path(&format!("t/d{i:03}/"), D, "leaf");
+            assert!(p.len() <= 1024, "fixture path within the path cap");
+            seed(&exec, &p, "alice", &[("body", "x")]);
+            want.push(p);
+        }
+        want.sort();
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let before = mem.read_calls();
+            let (page, next) = exec
+                .ctx
+                .query_objects_capped(TokenPlane::Listing, "t/", None, false, None, 1000, token.as_deref(), &bob(), 10_000)
+                .expect("page");
+            let reads = mem.read_calls() - before;
+            pages += 1;
+            if pages == 1 {
+                assert!(next.is_some(), "the first page must end at the read bound with a token ({} rows, {reads} reads)", page.len());
+                assert!(page.len() < N, "the first page is short, got {}", page.len());
+            }
+            assert!(!page.is_empty() || next.is_none(), "every page examines at least one row");
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            token = next;
+            if token.is_none() || pages > 200 {
+                break;
+            }
+        }
+        assert!(token.is_none(), "pagination terminates");
+        assert!(pages > 1, "the bound split the listing");
+        assert_eq!(seen, want, "same rows, same order, no duplicates");
+    }
+
+    /// The memo shares raw reads only; the ACL verdict stays per row and per caller.
+    #[test]
+    fn listing_and_single_read_agree_on_inherited_values_and_denied_holders() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut pd = acl_pdef("x", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("a/", "decl", verb_owned_by("alice", pd.clone()));
+        exec.ctx.registry.insert("g/", "decl", verb_owned_by("alice", pd));
+        // `a` holds x but denies carol; `g` holds x and is public.
+        put_protected(&exec, "a", "alice", r#"{"read":["owner"]}"#, &[("x", "ancestor-secret")]);
+        put_protected(&exec, "g", "alice", r#"{"read":["public"]}"#, &[("x", "granted")]);
+        for p in ["a/b", "a/c", "g/b", "g/c"] {
+            put_protected(&exec, p, "bob", r#"{"read":["public"]}"#, &[("note", "n")]);
+        }
+        for (prefix, who, expect) in [
+            ("a/", carol(), None),
+            ("a/", alice(), Some("ancestor-secret")),
+            ("g/", carol(), Some("granted")),
+        ] {
+            let (rows, _) = list_all(&exec, prefix, None, &who, 10_000);
+            assert_eq!(rows.len(), 2, "{prefix} {:?}", who.subject);
+            for r in &rows {
+                assert_eq!(r.readable.str_of("x"), expect, "listing {} as {:?}", r.path, who.subject);
+                let single = exec.ctx.read_object_checked(&r.path, &who).expect("no fault").expect("readable");
+                assert_eq!(single.get("x").and_then(|v| v.as_str()), expect, "single read {} as {:?}", r.path, who.subject);
+            }
+        }
+    }
+
+    /// A store fault on an ancestor never reads as "no holder": the single read is `Unavailable`
+    /// and the listing omits the row.
+    #[test]
+    fn ancestor_store_fault_still_fails_closed_for_listing_and_single_read() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem);
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut pd = acl_pdef("x", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("h/", "decl", verb_owned_by("alice", pd));
+        put_protected(&exec, "h", "alice", r#"{"read":["public"]}"#, &[("x", "held")]);
+        for p in ["h/r1", "h/r2"] {
+            seed(&exec, p, "alice", &[("note", "n")]);
+        }
+        let (rows, _) = list_all(&exec, "h/", None, &bob(), 10_000);
+        assert_eq!(rows.len(), 2, "control: both rows list");
+        assert_eq!(rows[0].readable.str_of("x"), Some("held"), "control: the held value is inherited");
+
+        fs.fail_get_attrs("h");
+        let (rows, _) = list_all(&exec, "h/", None, &bob(), 10_000);
+        assert!(rows.is_empty(), "a faulted ancestor omits the rows: {:?}", rows.iter().map(|r| &r.path).collect::<Vec<_>>());
+        let single = exec.ctx.read_object_checked("h/r1", &bob());
+        assert!(matches!(single, Err(InvokeError::Unavailable(_))), "single read is Unavailable, got {single:?}");
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+    }
+
     // ---- restact#291 / ADR-0071 amendment: sealed cursors ---------------------------
 
     fn token_chars_ok(t: &str) -> bool {
