@@ -1,5 +1,5 @@
 //! `FRAME_RUN`, in order: header, hash and load (`artifact.rs`), store limits, instantiate against the
-//! forwarding linker, call `invoke`, classify the outcome.
+//! forwarding linker, call `invoke`, classify the outcome, then settle the frame's unused fuel.
 use wasmtime::component::{HasSelf, Linker};
 use wasmtime::{Store, Trap};
 

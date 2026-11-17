@@ -1,7 +1,8 @@
 package restactd:wasm-runner@0.1.0;
 
 /// The verb's compose with fuel accounting, imported by the runtime build only. No verb can
-/// import it: the runner's allowlist (src/policy.rs) refuses every interface outside rest-act:plugin.
+/// import it: the runner's allowlist (src/policy.rs) admits only rest-act:plugin and five wasi:
+/// prefixes, so it refuses every restactd: interface.
 interface fuel {
     use rest-act:plugin/types@0.1.0.{payload, invocation-error};
 
@@ -18,7 +19,7 @@ interface fuel {
     settle: func(left: u64);
 }
 
-/// The runtime build's world: today's plugin-object-compose-event-llm minus compose, plus fuel.
+/// The runtime build's world: the standard plugin-object-compose-event-llm minus compose, plus fuel.
 world runner {
     include rest-act:plugin/plugin-object-event@0.1.0;  // host, object, identity, event, export invoke
     import rest-act:plugin/llm@0.1.0;

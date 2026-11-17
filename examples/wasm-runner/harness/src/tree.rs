@@ -1,16 +1,17 @@
 //! A composition tree's fuel, from the host's side (ADR-0162 H16). The ledger is the reference
 //! algorithm a host ports; [`Tree`] drives a whole tree through the runner pair on it, and
-//! [`DirectTree`] drives the same tree natively so a test can hold the two to one answer.
+//! [`DirectTree`] drives a tree natively on any [`Fuel`], so a test can hold the ledger to restactd's
+//! own algorithm ([`Restactd`]). It does not run the pair: comparing the pair with a native run is
+//! a test's job.
 //!
-//! The pair's trace (`Doubles::trace`) is the verb's calls. What the ledger saw, in order, is
-//! [`Event`].
+//! What the ledger saw, in order, is [`Event`].
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use wasmtime::StoreContextMut;
 
 use crate::bindings::rest_act::plugin::types::InvocationError;
-use crate::doubles::{Doubles, Failure, Trace};
+use crate::doubles::{Doubles, Failure};
 use crate::direct::Direct;
 use crate::engine::{Inv, LinkHook, State};
 use crate::fixtures;
@@ -51,6 +52,7 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// `budget` is the root verb's fuel B: the pool every frame of the tree draws from.
     pub fn new(budget: u64, mode: Mode) -> Self {
         Self { mode, budget, pool: budget, held: Vec::new(), events: Vec::new() }
     }
@@ -70,7 +72,7 @@ impl Ledger {
     }
 
     /// A frame that gets its verb's own fuel and charges no pool: what a host without the ledger does.
-    pub fn start_fresh(&mut self, verb: &str, verb_fuel: u64) -> Option<(FrameId, u64)> {
+    fn start_fresh(&mut self, verb: &str, verb_fuel: u64) -> Option<(FrameId, u64)> {
         if verb_fuel == 0 {
             self.events.push(Event::Refused { verb: verb.into() });
             return None;
@@ -167,8 +169,6 @@ pub struct Outcome {
     pub result: Result<Vec<u8>, Inv>,
     pub consumed: u64,
     pub events: Vec<Event>,
-    /// The root frame's own trace of interface calls.
-    pub trace: Trace,
 }
 
 impl Outcome {
@@ -206,6 +206,7 @@ pub struct Tree {
     routes: Routes,
     ledger: Arc<Mutex<Ledger>>,
     withheld: bool,
+    corrupt_hash: bool,
 }
 
 fn forbidden() -> Failure {
@@ -214,7 +215,7 @@ fn forbidden() -> Failure {
 
 impl Tree {
     pub fn new(budget: u64, mode: Mode) -> Self {
-        Self { routes: Routes::default(), ledger: Arc::new(Mutex::new(Ledger::new(budget, mode))), withheld: false }
+        Self { routes: Routes::default(), ledger: Arc::new(Mutex::new(Ledger::new(budget, mode))), withheld: false, corrupt_hash: false }
     }
 
     /// Make `verb` reach `wasm` under `fuel` and the harness's usual memory.
@@ -237,6 +238,13 @@ impl Tree {
         self
     }
 
+    /// Every frame's header carries a hash the artifact does not match, so the runner refuses it
+    /// before it builds a store.
+    pub fn with_wrong_hash(mut self) -> Self {
+        self.corrupt_hash = true;
+        self
+    }
+
     pub fn ledger(&self) -> MutexGuard<'_, Ledger> {
         self.ledger.lock().expect("ledger")
     }
@@ -246,8 +254,8 @@ impl Tree {
         let reply = self.run_frame(verb, input.as_bytes());
         let ledger = self.ledger();
         match reply {
-            Ok(r) => Outcome { result: r.result, trace: r.trace, consumed: ledger.consumed(), events: ledger.events().to_vec() },
-            Err((code, message)) => Outcome { result: Err(Inv { code, message }), trace: Trace::default(), consumed: ledger.consumed(), events: ledger.events().to_vec() },
+            Ok(r) => Outcome { result: r.result, consumed: ledger.consumed(), events: ledger.events().to_vec() },
+            Err((code, message)) => Outcome { result: Err(Inv { code, message }), consumed: ledger.consumed(), events: ledger.events().to_vec() },
         }
     }
 
@@ -268,7 +276,11 @@ impl Tree {
     }
 
     fn run_granted(&self, frame: FrameId, grant: u64, route: &Route, input: &[u8]) -> crate::engine::Reply {
-        let header = RunHeader { expected_sha256: route.envelope.sha256, ..RunHeader::new(&route.envelope.artifact, grant, route.memory) };
+        let mut sha = route.envelope.sha256;
+        if self.corrupt_hash {
+            sha[0] ^= 0x01;
+        }
+        let header = RunHeader { expected_sha256: sha, ..RunHeader::new(&route.envelope.artifact, grant, route.memory) };
         Pair::get().run(&header, &route.envelope.artifact, input, self.doubles(frame))
     }
 

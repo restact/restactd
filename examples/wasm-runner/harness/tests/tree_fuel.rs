@@ -11,6 +11,8 @@ use wasm_runner_harness::Pair;
 
 const N: u64 = 1_000_000;
 const FUEL_IMPORT: &str = "restactd:wasm-runner/fuel@0.1.0";
+/// The WASI release the runtime build's std links; the calibration host binds the same set (calibration/node/lib.mjs).
+const WASI: &str = "0.2.12";
 
 /// What `burn N` costs one frame, measured natively so the tree is sized from a real figure.
 fn k() -> u64 {
@@ -26,6 +28,11 @@ fn slack() -> u64 {
 fn demo_tree(budget: u64) -> Tree {
     let demo = fixtures::demo();
     Tree::new(budget, Mode::Tree).route("burn:a", &demo, FUEL).route("burn:b", &demo, FUEL)
+}
+
+/// Fuel never appears from nowhere: what the pool and the frames hold never exceeds the budget.
+fn conserved(l: &Ledger) {
+    assert!(l.pool() + l.held_total() <= l.budget(), "fuel appeared from nowhere: {:?}", l.events());
 }
 
 fn burn_then_call() -> String {
@@ -44,10 +51,8 @@ fn the_runtime_build_imports_fuel_and_not_compose() {
         !imports.iter().any(|i| i.starts_with("rest-act:plugin/compose")),
         "the runtime build serves the verb's compose itself and must not import it: {imports:?}"
     );
-    // The standard world minus compose: nothing else may appear or go missing, or a verb's world
-    // would stop being linkable.
-    let mut plugin: Vec<&str> = imports.iter().map(String::as_str).filter(|i| i.starts_with("rest-act:plugin/")).collect();
-    plugin.sort_unstable();
+    // The standard world minus compose, plus the WASI interfaces the runtime build's own code pulls
+    // in: nothing else may appear or go missing, or a verb's world would stop being linkable.
     let want = [
         "rest-act:plugin/event@0.1.0",
         "rest-act:plugin/host@0.1.0",
@@ -55,26 +60,39 @@ fn the_runtime_build_imports_fuel_and_not_compose() {
         "rest-act:plugin/llm@0.1.0",
         "rest-act:plugin/object@0.1.0",
         "rest-act:plugin/types@0.1.0",
+        FUEL_IMPORT,
     ];
-    assert_eq!(plugin, want);
-    let own: Vec<&str> = imports.iter().map(String::as_str).filter(|i| i.starts_with("restactd:")).collect();
-    assert_eq!(own, [FUEL_IMPORT], "the fuel interface is the runner's only private import");
+    let wasi = [
+        "cli/environment", "cli/exit", "cli/stderr", "cli/stdin", "cli/stdout", "cli/terminal-input", "cli/terminal-output",
+        "cli/terminal-stderr", "cli/terminal-stdin", "cli/terminal-stdout", "clocks/monotonic-clock", "clocks/wall-clock",
+        "filesystem/preopens", "filesystem/types", "io/error", "io/poll", "io/streams", "random/insecure-seed", "random/insecure",
+        "random/random",
+    ]
+    .map(|i| format!("wasi:{i}@{WASI}"));
+    let wasi: Vec<&str> = wasi.iter().map(String::as_str).collect();
+    let mut want: Vec<&str> = want.into_iter().chain(wasi).collect();
+    want.sort_unstable();
+    let mut got: Vec<&str> = imports.iter().map(String::as_str).collect();
+    got.sort_unstable();
+    assert_eq!(got, want);
 }
 
 #[test]
 fn a_tree_over_its_budget_answers_cpu_budget() {
     let budget = k() + k() / 2;
     for (name, input) in [("burn then compose", burn_then_call()), ("compose then burn", call_then_burn())] {
-        let out = demo_tree(budget).run("burn:a", &input);
+        let tree = demo_tree(budget);
+        let out = tree.run("burn:a", &input);
         assert_eq!(out.err().code, "cpu-budget", "{name}: two K-sized frames must not both run under 1.5K: {:?}", out.events);
-        assert!(out.consumed <= budget, "{name}: the tree consumed {} of {budget}", out.consumed);
+        conserved(&tree.ledger());
     }
 }
 
 #[test]
 fn a_tree_within_its_budget_charges_the_sum() {
     let budget = 3 * k();
-    let out = demo_tree(budget).run("burn:a", &burn_then_call());
+    let tree = demo_tree(budget);
+    let out = tree.run("burn:a", &burn_then_call());
     assert_eq!(out.ok(), format!("burned {N}").as_bytes());
 
     let grants = out.grants();
@@ -95,7 +113,7 @@ fn a_tree_within_its_budget_charges_the_sum() {
     assert!((k()..=k() + slack()).contains(&child_spent), "the root resumes with the loan less the child's spend: {child_spent}");
 
     assert!((2 * k()..=2 * k() + 2 * slack()).contains(&out.consumed), "consumed {} is the two frames' sum, K {}", out.consumed, k());
-    assert!(out.consumed <= budget);
+    conserved(&tree.ledger());
 }
 
 #[test]
@@ -161,7 +179,7 @@ fn settle_runs_once_per_run_on_every_outcome() {
         let (grant, left) = (out.grants()[0].2, out.settles()[0].1);
         assert!(left <= grant, "{what}: left {left} of {grant}");
         assert_eq!(left > 0, spare, "{what}: a frame that ran out of fuel reports 0 and one that did not reports its remainder");
-        assert!(out.consumed <= grant, "{what}");
+        conserved(&tree.ledger());
     }
 
     // A frame whose child ran out of fuel, and the frame that called it.
@@ -201,8 +219,6 @@ fn a_withheld_compose_lends_back_in_full() {
 
 #[test]
 fn the_ledger_clamps_what_a_runner_reports() {
-    let conserved = |l: &Ledger| assert!(l.pool() + l.held_total() <= l.budget(), "fuel appeared from nowhere: {:?}", l.events());
-
     // A loan above what the frame holds is cut to it.
     let mut l = Ledger::new(1000, Mode::Tree);
     let (f, grant) = l.start("v", 100).expect("a grant");
@@ -253,6 +269,21 @@ fn the_ledger_clamps_what_a_runner_reports() {
 }
 
 #[test]
+fn a_failure_before_the_store_exists_does_not_settle() {
+    let tree = demo_tree(10 * k()).with_wrong_hash();
+    let out = tree.run("burn:a", "echo hi");
+    assert_eq!(out.err().code, "internal", "{:?}", out.err());
+    assert_eq!(out.err().message, "artifact integrity check failed");
+    let grants = out.grants();
+    assert_eq!(grants.len(), 1, "the frame was sent: {:?}", out.events);
+    assert!(out.settles().is_empty(), "no store was built, so nothing settles: {:?}", out.events);
+    // The host charges the grant of a frame that never settles.
+    assert_eq!(out.consumed, grants[0].2, "the grant stays charged: {:?}", out.events);
+    assert_eq!(tree.ledger().held(grants[0].0), grants[0].2);
+    conserved(&tree.ledger());
+}
+
+#[test]
 fn a_spent_tree_sends_no_frame() {
     let out = demo_tree(0).run("burn:a", "echo hi");
     assert_eq!(out.err().code, "cpu-budget");
@@ -272,6 +303,9 @@ fn a_verb_cannot_import_the_fuel_interface() {
     }
 }
 
+/// Both sides of the ledger comparison run natively, so it holds the ledger to restactd's algorithm
+/// and says nothing of the runner pair. The pair's own outcome for each tree is held to restactd's
+/// answer too (its fuel is not compared exactly: test 3 bounds how far the two engines drift).
 #[test]
 fn the_ledger_matches_restactds_lend_and_reclaim() {
     let demo = fixtures::demo();
@@ -295,5 +329,12 @@ fn the_ledger_matches_restactds_lend_and_reclaim() {
         assert_eq!(ours.0, theirs.0, "{what}: the outcome");
         assert_eq!(ours.1, theirs.1, "{what}: the fuel consumed");
         assert!(ours.1 <= budget, "{what}: consumed {} of {budget}", ours.1);
+
+        let pair = demo_tree(budget).run("burn:a", &input);
+        match (&pair.result, &theirs.0) {
+            (Ok(p), Ok(t)) => assert_eq!(p, t, "{what}: the pair's answer"),
+            (Err(p), Err(t)) => assert_eq!(p.code, t.code, "{what}: the pair's code"),
+            (p, t) => panic!("{what}: the pair answered {p:?} where restactd answers {t:?}"),
+        }
     }
 }
