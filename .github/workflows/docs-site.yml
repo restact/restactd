@@ -37,6 +37,9 @@ on:
       # The subsystem notes list ADR paths under `sources:`, and a missing path fails check-c4.
       - "spec/decisions/**"
   pull_request:
+    # ready_for_review: a draft PR builds no site, since every push to one would spend hosted minutes; the build
+    # starts when the PR is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "docs/**"
       - "docs-site/**"
@@ -73,6 +76,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Job-level permissions replace the top-level block, so contents: read is repeated. pages: read
