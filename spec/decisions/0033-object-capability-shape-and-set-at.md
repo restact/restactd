@@ -1,9 +1,9 @@
 ---
 status: accepted
 summary: >-
-  The `object` capability gains `set-at` (write another object's property, gated exactly as a data-plane PUT
-  by the same caller: object write grant AND property ACL) and `shape`/`shape-at` (read-only, ACL-filtered
-  properties/children/verbs). Additive in the `0.1.0` package; foreign writes commit synchronously at the default `conditional` level (buffered under `atomic-invocation`, ADR-0046).
+  The `object` capability gains `set-at` (write another object's property, gated as a data-plane PUT by the
+  same caller) and `shape`/`shape-at` (read-only, ACL-filtered
+  properties/children/verbs). Additive in the `0.1.0` package; foreign writes commit at the default `conditional` level (buffered under `atomic-invocation`, ADR-0046). `shape` lists children by parent (restactd#1583).
 ---
 # ADR-0033 — Object-data capability increment: introspection (`shape`) + arbitrary-path write (`set-at`)
 
@@ -114,8 +114,24 @@ binary values exist via `get-bytes`/`get-bytes-at` ([ADR-0053](0053-data-plane-e
 
 `shape`/`shape-at` examine at most the first 10,000 direct children in sorted path order. The bound counts
 the candidates examined, readable or not, before the per-child read, so it bounds the work whatever a
-principal can read; the readable ones among them are listed. The order is applied above the `Store` trait, so
-every backend examines the same children. The proposed objects-draft text (stackumi/restact#148) sets a floor of 1,000 for any server's
+principal can read; the readable ones among them are listed. Every backend examines the same children: each
+store produces the byte order itself (the amendment below). The proposed objects-draft text (stackumi/restact#148) sets a floor of 1,000 for any server's
 limit, and 10,000 is above it. A verb that needs every child pages with `query` ([ADR-0071](0071-verb-object-query.md)).
+
+## Amendment (2026-11-17, restactd#1583): the children listing and the deadline
+
+- Each store lists an object's direct children by parent through `Store::object_children`, so a `shape` call
+  reads its parent's children and not the whole store:
+  - Mem and Fs skip-scan the sorted path index.
+  - PostgreSQL uses a partial index on the parent path (migration 0021, `object_attrs_parent_path`, keys of at most
+    1,024 bytes).
+
+  Each store produces byte order itself, and store-parity tests pin that every store examines the same children.
+- The call reads the children in chunks of 256 and still examines at most the first 10,000 addressable children.
+- The call checks the invocation's wall-clock deadline before each store read. When it has passed, the invocation
+  ends with `timeout` (504 at the root), as any overrun does. It never returns a partial result, and a JavaScript or
+  Python verb cannot catch it.
+- A call costs O(children examined) store reads.
+- No knob, feature token, `wit/` or spec change.
 
 [ADR-0023]: 0023-object-data-capability.md

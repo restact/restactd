@@ -1134,6 +1134,82 @@ fn probe_over_index(
     Ok(if visited >= bound { Probe::BoundReached } else { Probe::None })
 }
 
+/// Index steps one children page may take before it hands back a resume cursor, so a parent with many
+/// segments that hold only descendants cannot keep Mem's index lock, or one store call, busy for long.
+const CHILDREN_PAGE_STEPS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    static CHILDREN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ordered-set steps the children helper took on this thread since the last call; zeroes the count.
+#[cfg(test)]
+pub(crate) fn children_steps_take() -> usize {
+    CHILDREN_STEPS.with(|c| c.replace(0))
+}
+
+/// One page of the direct children of `parent` in `index` (byte order), strictly after `after`.
+///
+/// A child is a key `parent/seg` with `seg` non-empty, no `/`, and the whole key within
+/// `MAX_OBJECT_PATH_BYTES`. A child's subtree is skipped with one seek to `parent/seg0` (`0` is the byte
+/// after `/`), so the cost is the children plus the child segments that have descendants, never the
+/// store. `Some(resume)` means more may follow; a page may be short, or empty, and still resume.
+fn children_over_index(
+    index: &BTreeSet<String>,
+    parent: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> (Vec<String>, Option<String>) {
+    use std::ops::Bound;
+    let none = (Vec::new(), None);
+    if parent.is_empty() || limit == 0 || parent.contains('\0') || after.is_some_and(|a| a.contains('\0')) {
+        return none;
+    }
+    let pre = format!("{parent}/");
+    let mut lo: (String, bool) = match after {
+        Some(a) if a > pre.as_str() => {
+            let Some(rest) = a.strip_prefix(pre.as_str()) else { return none };
+            match rest.find('/') {
+                Some(i) => (format!("{pre}{}0", &rest[..i]), true),
+                None => (a.to_string(), false),
+            }
+        }
+        _ => (pre.clone(), false),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for steps in 0.. {
+        if steps >= CHILDREN_PAGE_STEPS {
+            // Every step before this one set a cursor, so this is always `Some`.
+            debug_assert!(cursor.is_some());
+            return (out, cursor);
+        }
+        #[cfg(test)]
+        CHILDREN_STEPS.with(|c| c.set(c.get() + 1));
+        let from = if lo.1 { Bound::Included(lo.0.as_str()) } else { Bound::Excluded(lo.0.as_str()) };
+        let Some(k) = index.range::<str, _>((from, Bound::Unbounded)).next() else { break };
+        let Some(rest) = k.strip_prefix(pre.as_str()) else { break };
+        match rest.find('/') {
+            None => {
+                if k.len() <= crate::wasm_exec::MAX_OBJECT_PATH_BYTES {
+                    out.push(k.clone());
+                }
+                cursor = Some(k.clone());
+                lo = (k.clone(), false);
+                if out.len() >= limit {
+                    return (out, cursor);
+                }
+            }
+            Some(i) => {
+                cursor = Some(format!("{pre}{}/", &rest[..i]));
+                lo = (format!("{pre}{}0", &rest[..i]), true);
+            }
+        }
+    }
+    (out, None)
+}
+
 /// The result of [`Store::probe_foreign_descendant`].
 #[derive(Debug)]
 pub enum Probe {
@@ -1849,6 +1925,27 @@ pub trait Store: Send + Sync {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this store does not implement the foreign-descendant probe",
+        ))
+    }
+
+    /// One page of the direct children of `parent`: stored keys `parent/seg` with `seg` non-empty, no `/`,
+    /// and the whole key within `MAX_OBJECT_PATH_BYTES`, in byte order and strictly after `after`
+    /// (everything when `None`), at most `limit` of them. `Some(resume)` means more may follow, so call
+    /// again with `after = resume`; a page may be short, even empty, and still resume; `None` means the
+    /// listing is complete. An empty `parent`, a NUL in `parent` or `after`, or a `limit` of 0 lists
+    /// nothing. The cursor is defined only by byte order and never leaves the host.
+    ///
+    /// Every store must override this: a default built on `list_objects` would silently cost the whole
+    /// store, so the default fails closed.
+    fn object_children(
+        &self,
+        _parent: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this store does not implement the children listing",
         ))
     }
 
@@ -2822,6 +2919,16 @@ impl Store for MemStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        // Borrows the index under its lock, never clones it, and reads no attrs: delete_attrs takes
+        // the attrs lock before this one.
+        Ok(children_over_index(&self.index.lock_safe(), parent, after, limit))
     }
     fn probe_foreign_descendant(
         &self,
@@ -4562,6 +4669,17 @@ impl Store for FsStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    /// Serves the generation-stamped index, as `query` does; the helper runs on that snapshot with no
+    /// lock held, and an unreadable index is an error, not an empty listing.
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Vec<String>, Option<String>)> {
+        let index = self.index_for_read()?;
+        Ok(children_over_index(&index, parent, after, limit))
     }
     /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
     /// process on the same directory is seen, and refuses on an unreadable or unparsable index

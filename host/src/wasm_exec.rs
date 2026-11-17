@@ -3637,7 +3637,7 @@ impl rest_act::plugin::object::Host for HostState {
         };
         let shape = self
             .ctx
-            .object_shape_checked(&object_path, &self.principal)
+            .object_shape_checked_until(&object_path, &self.principal, self.wall.deadline)
             .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
         Ok(object_shape_to_wit(shape))
     }
@@ -3648,7 +3648,7 @@ impl rest_act::plugin::object::Host for HostState {
         }
         let shape = self
             .ctx
-            .object_shape_checked(&path, &self.principal)
+            .object_shape_checked_until(&path, &self.principal, self.wall.deadline)
             .map_err(|e| wasmtime::Error::new(StoreFaultTrap(e)))?;
         Ok(object_shape_to_wit(shape))
     }

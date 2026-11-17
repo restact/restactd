@@ -331,6 +331,16 @@ pub(crate) mod verb_unlinkable_tests;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod spans_tests;
+
+#[cfg(test)]
+pub(crate) mod store_children_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_cost_tests;
+
+#[cfg(test)]
+pub(crate) mod shape_wall_tests;
+
 /// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
 #[cfg(test)]
 pub(crate) mod read_limiter_tests;

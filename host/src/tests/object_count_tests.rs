@@ -605,6 +605,7 @@ impl Store for Spy {
     fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
     fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
         self.probes.fetch_add(1, Ordering::SeqCst);
         self.inner.probe_foreign_descendant(prefix, owner, bound)

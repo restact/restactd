@@ -199,6 +199,7 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
   ones among them. To see every child, page with `obj.query`.
+  A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes
