@@ -56,7 +56,7 @@ fn child(i: usize) -> String {
 }
 
 fn state_file(dir: &Path, path: &str) -> PathBuf {
-    dir.join("state").join(format!("{}.json", crate::store::sha256_hex(path.as_bytes())))
+    crate::store::fs_store_root(dir).join("state").join(format!("{}.json", crate::store::sha256_hex(path.as_bytes())))
 }
 
 /// Opens every FIFO still standing and writes it, so a thread parked on one is released before the
@@ -137,11 +137,11 @@ fn run_rig(what: &'static str, process: bool, js: bool) -> Option<(Result<Vec<u8
     let _guard = FifoGuard(dir.path().to_path_buf());
     let d = dir.path().to_path_buf();
     let out = bounded(what, move |_rt| {
-        let seeder = Arc::new(WasmtimeExecutor::new(Arc::new(FsStore::open(&d).unwrap())).unwrap());
+        let seeder = Arc::new(WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap());
         let exec: Arc<dyn Executor> = if let Some(bin) = bin {
-            let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(&d).unwrap())).unwrap();
+            let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap())).unwrap();
             let mut pe = ProcessExecutor::new(inner, Some(d.to_str().unwrap().to_string())).unwrap();
-            FsStore::open(&d).unwrap().page_token_key(&[7u8; 32]).unwrap();
+            FsStore::open(crate::store::fs_store_root(&d)).unwrap().page_token_key(&[7u8; 32]).unwrap();
             pe.set_exe(bin);
             pe.set_worker_timeout_ms(10_000);
             if let Some(r) = &runner {
@@ -235,7 +235,7 @@ fn shape_wall_http_answers_504_timeout() {
     let d = dir.path().to_path_buf();
     let (spin, shape, took, wrote) = bounded("shape over http", move |rt| {
         rt.block_on(async {
-            let store: Arc<dyn Store> = Arc::new(FsStore::open(&d).unwrap());
+            let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(&d)).unwrap());
             let st = state_on(store);
             let deploy = |q: String| {
                 let (st, wasm) = (st.clone(), wasm.clone());
