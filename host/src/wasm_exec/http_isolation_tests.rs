@@ -205,7 +205,8 @@ impl Rig {
         let mut v = json!({
             "route": route, "kind": kind, "sha256": sha,
             "fuel": 200_000_000u64, "memory_bytes": 32 * 1024 * 1024, "wall_clock_ms": 5_000,
-            "allowed_calls": calls, "imports": imports, "owner": "alice",
+            "allowed_calls": calls, "action_calls": if kind == "action" { calls.to_vec() } else { Vec::new() },
+            "imports": imports, "owner": "alice",
             "read": ["owner"], "write": ["owner"], "execute": ["owner"],
         });
         if let Some(h) = http {
