@@ -169,3 +169,38 @@ fn the_unavailable_seam_does_not_leak_into_in_process_hosts() {
     // No worker, nothing to confine: the in-process executor boots with the seam set and no variable.
     let (_h, _) = start(&[FORCE_UNAVAILABLE]);
 }
+
+// ---- the boot probe applies the real plan ----
+//
+// `RESTACT_TEST_CONFINEMENT_UNAVAILABLE=probe-apply` leaves the kernel probe truthful (Landlock is present) but makes
+// the plan's `apply` fail inside the boot probe's child, as a kernel that reports Landlock yet refuses the ruleset
+// would. Debug builds only.
+const PROBE_APPLY_FAILS: (&str, &str) = ("RESTACT_TEST_CONFINEMENT_UNAVAILABLE", "probe-apply");
+
+#[test]
+fn required_refuses_when_the_boot_probe_cannot_apply_the_real_plan() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    refuses(&[("RESTACT_ISOLATION", "process"), (VAR, "required"), PROBE_APPLY_FAILS], VAR);
+    refuses(&[("RESTACT_ISOLATION", "process"), PROBE_APPLY_FAILS], VAR);
+}
+
+#[test]
+fn best_effort_warns_and_boots_unconfined_when_the_boot_probe_cannot_apply() {
+    if !landlock_here() {
+        eprintln!("SKIP: Landlock is not enabled in /sys/kernel/security/lsm");
+        return;
+    }
+    let (_h, log) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "best-effort"), PROBE_APPLY_FAILS]);
+    let l = log.to_lowercase();
+    assert!(l.contains("warning") && l.contains("unconfined"), "best-effort says the workers run unconfined; log: {log}");
+    assert!(!log.contains("landlock abi"), "no boot line claims rights that did not apply; log: {log}");
+}
+
+#[test]
+fn off_skips_the_boot_probe_and_in_process_never_runs_it() {
+    let (_h, _) = start(&[("RESTACT_ISOLATION", "process"), (VAR, "off"), PROBE_APPLY_FAILS]);
+    let (_h2, _) = start(&[PROBE_APPLY_FAILS]);
+}
