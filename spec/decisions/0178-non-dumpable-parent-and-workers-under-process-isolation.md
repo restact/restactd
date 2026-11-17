@@ -33,7 +33,7 @@ inherits the database URL; only a separate uid or a filesystem and syscall filte
 outside worker and is unchanged. Other platforms ignore it.
 
 **D2. Every worker is non-dumpable.** `exec` resets the flag to 1, so the parent's setting does not carry. A worker
-sets it again as the first thing it does, before it reads stdin or starts telemetry. A worker that cannot exits
+sets it again as the first thing it does, before it reads stdin. A worker that cannot exits
 non-zero with one line on stderr; stdout carries only the response. A short window remains between `exec` and that
 call in which a sibling could open the new worker's descriptors before it has read its request. A filesystem
 confinement of workers that denies other processes' `/proc` would close it.
