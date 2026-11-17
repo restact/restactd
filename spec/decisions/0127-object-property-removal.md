@@ -279,6 +279,11 @@ A removal joins the invocation's write set like a `set` of the same name.
   stored, stamped, published or hooked (#612). A `set` followed by a `remove` on an object that did
   not exist creates no object. This relies on the `admitted.is_empty()`
   early return in `persist_object_data` (restactd #612, `host/src/wasm_exec.rs`).
+- **Presence at a free path.** Where nothing is stored, the invocation sees an object (a later `remove`
+  does not answer `not-found`) and counts a pending create against the owner's object cap only while
+  some buffered write leaves a property or a binary value set there. A `set` then `remove` of the
+  same name leaves nothing, so the path behaves as if neither call had been made. One predicate
+  (`leaves_set`: a written name still in the overlay) decides this for the bound and foreign buffers.
 - **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
   sets and removals is checked on its result.
 
