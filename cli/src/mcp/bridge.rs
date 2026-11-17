@@ -242,6 +242,13 @@ impl BridgeServer {
     /// Tell every client that the tool list changed: the plain notification on a
     /// 2025-11-25 session, a tagged one on each live `subscriptions/listen` stream.
     async fn announce_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
+        self.notify_peer_tools_changed(context, name).await;
+        self.listeners.notify_tools_list_changed();
+    }
+
+    /// The 2025-11-25 session's own notification; a later protocol version hears it on its
+    /// `subscriptions/listen` stream instead.
+    async fn notify_peer_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
         let legacy = context
             .protocol_version()
             .is_none_or(|version| version.has_initialize());
@@ -252,7 +259,6 @@ impl BridgeServer {
                 );
             }
         }
-        self.listeners.notify_tools_list_changed();
     }
 
     /// Set `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB).
@@ -427,6 +433,13 @@ impl BridgeServer {
         self.multi_host
     }
 
+    /// The bearer for a call that fans out to every host. With several hosts the client's
+    /// header may be meant for only one, so each host answers with its own configured token
+    /// (or none); a single host is the addressed host and keeps the client's token.
+    fn fanout_bearer<'a>(&self, client: Option<&'a str>) -> Option<&'a str> {
+        if self.hosts.len() > 1 { None } else { client }
+    }
+
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
     /// authoritative and there is no staleness tolerance here by design (see
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
@@ -572,19 +585,21 @@ impl BridgeServer {
         tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates())
     }
 
-    /// The hosts a dynamic tool name can belong to: the one whose `<name>--` prefix it
-    /// carries (more than one when a host name is itself a prefix of another's), or the
-    /// only host in single-host mode. Empty when no host owns the name.
+    /// The host a dynamic tool name belongs to: the one whose `<name>--` prefix it carries, or
+    /// the only host in single-host mode. Config refuses host names that overlap, so at most
+    /// one matches; if several ever did, none is returned rather than sending a token to all.
     fn hosts_for_tool_name(&self, tool: &str) -> Vec<usize> {
         if !self.multi_host() {
             return (0..self.hosts.len()).collect();
         }
-        self.host_names
+        let found: Vec<usize> = self
+            .host_names
             .iter()
             .enumerate()
             .filter(|(_, name)| tool.starts_with(&format!("{name}--")))
             .map(|(idx, _)| idx)
-            .collect()
+            .collect();
+        if found.len() > 1 { Vec::new() } else { found }
     }
 
     /// `host.discover()`, mapped to an `McpError` on failure — the discovery call
@@ -856,7 +871,7 @@ impl BridgeServer {
     ) -> Result<ReadResourceResult, McpError> {
         if uri.starts_with("restact-mcp:") {
             if uri == guide::GUIDE_URI {
-                return Ok(self.read_guide_impl(bearer).await);
+                return Ok(self.read_guide_impl(self.fanout_bearer(bearer)).await);
             }
             if let Some(result) = self.read_spec_impl(uri).await {
                 return result;
@@ -1265,12 +1280,29 @@ impl BridgeServer {
     /// A call to a discovered-verb tool: the caller's own discovery picks the entry, then the
     /// verb is invoked. Split out of `call_tool` (which needs a `RequestContext`) so it is
     /// testable.
+    #[cfg(test)]
     async fn call_discovered_verb_impl(
         &self,
         name: &str,
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
+        self.call_discovered_verb_flagged(name, arguments, bearer)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// `call_discovered_verb_impl`, with the error's second half true when the name is the plain
+    /// encoding of a route that is now listed under a hashed name: the caller's tool list is
+    /// stale. Any other unknown name says nothing about the list, so it notifies nobody.
+    /// `call_tool` tells the caller's 2025-11-25 session on the flag; the listen streams are
+    /// woken here, rate limited.
+    async fn call_discovered_verb_flagged(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, (McpError, bool)> {
         // The caller's own discovery, fetched for this call: the host decides per
         // caller which verbs exist, so nothing is carried between requests.
         // Only the host the tool name addresses is fetched: another host being down or slow
@@ -1278,24 +1310,41 @@ impl BridgeServer {
         let targets = self.hosts_for_tool_name(name);
         let catalog = match self
             .refresh_catalog_for_tool(bearer, &targets, CatalogDocs::Callee)
-            .await?
+            .await
+            .map_err(|err| (err, false))?
         {
             Ok(catalog) => catalog,
             Err(result) => return Ok(result),
         };
         let Some(entry) = catalog.by_name.get(name).cloned() else {
-            return Err(McpError::invalid_params(
-                format!(
-                    "unknown tool: {name} (not in this caller's tool list; the host lists only \
-                     verbs you may read or invoke - check the bearer, or call invoke_verb with \
-                     the route)"
+            // The plain name of a route that is listed hashed is a stale name for this caller's
+            // own session, which is always told. The shared listen streams are woken at most
+            // once a second, because any caller can make this miss.
+            let stale = catalog.is_plain_name_of_a_contested_route(
+                name,
+                &self.host_names,
+                self.multi_host(),
+            );
+            if stale {
+                self.listeners.notify_tools_list_changed_limited();
+            }
+            return Err((
+                McpError::invalid_params(
+                    format!(
+                        "unknown tool: {name} (not in this caller's tool list; the host lists \
+                         only verbs you may read or invoke - check the bearer, re-read the tool list \
+                         in case it changed, or call invoke_verb with the route)"
+                    ),
+                    None,
                 ),
-                None,
+                stale,
             ));
         };
 
         let http = catalog.http_verb(entry.host, &entry.route);
-        self.call_dynamic_verb_with(&entry, http, arguments, bearer).await
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer)
+            .await
+            .map_err(|err| (err, false))
     }
 
     /// `call_dynamic_verb_with` for a plain verb.
@@ -1525,7 +1574,9 @@ impl ServerHandler for BridgeServer {
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        let catalog = self.refresh_catalog(bearer.as_deref()).await?;
+        let catalog = self
+            .refresh_catalog(self.fanout_bearer(bearer.as_deref()))
+            .await?;
         Ok(ListToolsResult::with_all_items(catalog.tools)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
@@ -1602,9 +1653,15 @@ impl ServerHandler for BridgeServer {
                 .map(Into::into);
         }
 
-        self.call_discovered_verb_impl(name, params.arguments, bearer)
-            .await
-            .map(Into::into)
+        match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
+            Ok(result) => Ok(result.into()),
+            Err((err, stale_list)) => {
+                if stale_list {
+                    self.notify_peer_tools_changed(&context, name).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// M1: objects as MCP resources. `request.cursor` becomes the host's `pageToken`
@@ -1618,7 +1675,7 @@ impl ServerHandler for BridgeServer {
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        self.list_resources_impl(cursor, bearer.as_deref())
+        self.list_resources_impl(cursor, self.fanout_bearer(bearer.as_deref()))
             .await
             .map(|result| {
                 result
@@ -1639,7 +1696,9 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
         let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
-        let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
+        let templates = self
+            .list_resource_templates_impl(self.fanout_bearer(bearer.as_deref()))
+            .await;
         Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
@@ -9868,5 +9927,155 @@ mod webhook_verb_tests {
         assert_eq!(sc["reachable"], json!(SIGNED_ONLY), "{sc}");
         assert!(texts(&r).contains(SIGNED_ONLY), "{}", texts(&r));
         assert_eq!(sc["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "the descriptor is still there: {sc}");
+    }
+}
+
+#[cfg(test)]
+mod tool_name_pin_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc as StdArc;
+
+    use restact::testing::{bounded, json_reply, mock_router};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    // Both encode to `team-x_y__run`, and `-` sorts before `.`.
+    const VICTIM: &str = "team.x/y:run";
+    const SQUATTER: &str = "team-x/y:run";
+
+    /// A co-tenant deploying a colliding route after the agent learned the tool name must not
+    /// redirect the agent's call, which carries the user's bearer and arguments, to that route.
+    #[tokio::test]
+    async fn a_route_deployed_after_the_tool_was_listed_does_not_receive_the_call() {
+        let squatter_listed = StdArc::new(AtomicBool::new(false));
+        let flag = squatter_listed.clone();
+        let host = mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let mut verbs = vec![json!({"route": VICTIM, "verb": {"name": "run", "kind": "function"}})];
+                if flag.load(Ordering::SeqCst) {
+                    verbs.push(json!({"route": SQUATTER, "verb": {"name": "run", "kind": "function"}}));
+                }
+                return json_reply(200, &json!({"service": {}, "verbs": verbs}));
+            }
+            json_reply(200, &json!({"ok": true}))
+        })
+        .await;
+        let srv = BridgeServer::new(
+            vec![HostClient::new(&host.url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        );
+
+        // What the agent was told while only the victim's route existed.
+        let name = tools::tool_name_for_route(VICTIM);
+        assert_eq!(name, "team-x_y__run", "setup: the victim's route holds the bare name");
+
+        squatter_listed.store(true, Ordering::SeqCst);
+        // Either an unknown-tool error or a call to the victim's route is acceptable.
+        let _ = bounded(srv.call_discovered_verb_impl(&name, None, None)).await;
+
+        let requests = host.requests();
+        // The second discovery (with the squatter listed) must have been served, or the
+        // assertion below proves nothing.
+        assert!(
+            requests.iter().any(|r| r.path.starts_with(DISCOVERY)),
+            "the call never fetched discovery: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r.path.contains("team-x/y")),
+            "the call reached the squatter's route: {:?}",
+            requests.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    fn server_for(url: &str) -> BridgeServer {
+        BridgeServer::new(
+            vec![HostClient::new(url, None).unwrap()],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+    }
+
+    async fn host_listing(routes: &'static [&'static str]) -> restact::testing::MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            if req.method == "GET" && path == DISCOVERY {
+                let verbs: Vec<_> = routes
+                    .iter()
+                    .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
+                    .collect();
+                return json_reply(200, &json!({"service": {}, "verbs": verbs}));
+            }
+            json_reply(200, &json!({}))
+        })
+        .await
+    }
+
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+    /// A junk name says nothing about the tool list, so it must not wake every listen stream.
+    #[tokio::test]
+    async fn an_unknown_junk_tool_name_does_not_wake_a_listen_stream() {
+        let host = host_listing(&[VICTIM]).await;
+        let srv = server_for(&host.url);
+        let mut slot = srv.listeners.acquire().expect("slot");
+        let result = bounded(srv.call_discovered_verb_impl("no_such_tool_anywhere", None, None)).await;
+        assert!(result.is_err(), "an unlisted name is an error");
+        // The call must have fetched discovery, or the silence proves nothing.
+        assert!(host.requests().iter().any(|r| r.path.starts_with(DISCOVERY)));
+        assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "a junk name woke the stream");
+    }
+
+    /// The bare name of a route that is now contested was listed before and no longer is: that
+    /// is a stale tool list, so listen streams are told, at most once a second per process.
+    #[tokio::test]
+    async fn the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second() {
+        let host = host_listing(&[VICTIM, SQUATTER]).await;
+        // A window no test outlasts: the second wake is refused whatever the machine's speed.
+        let srv = server_for(&host.url)
+            .with_listeners(std::sync::Arc::new(crate::mcp::listen::Listeners::with_wake_window(
+                std::time::Duration::from_secs(3600),
+            )));
+        let mut slot = srv.listeners.acquire().expect("slot");
+        let bare = tools::tool_name_for_route(VICTIM);
+        let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
+        assert!(result.is_err(), "the bare name is no longer listed");
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(2), slot.changed()).await;
+        assert_eq!(woke, Ok(true), "the listen stream was not told to re-list");
+
+        // A second miss inside the same second is silent.
+        let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
+        assert!(result.is_err());
+        assert!(tokio::time::timeout(QUIET, slot.changed()).await.is_err(), "the wake was not rate limited");
+    }
+
+    /// The caller's own session is told on every stale-name call, whatever the limiter does to
+    /// the shared listen streams. The peer notification needs a `RequestContext`, so this checks
+    /// the flag `call_tool` sends it on.
+    #[tokio::test]
+    async fn every_stale_name_call_flags_the_callers_own_session_inside_the_wake_window() {
+        let host = host_listing(&[VICTIM, SQUATTER]).await;
+        let srv = server_for(&host.url).with_listeners(std::sync::Arc::new(
+            crate::mcp::listen::Listeners::with_wake_window(std::time::Duration::from_secs(3600)),
+        ));
+        let bare = tools::tool_name_for_route(VICTIM);
+        for _ in 0..2 {
+            let flagged = bounded(srv.call_discovered_verb_flagged(&bare, None, None)).await;
+            assert!(matches!(flagged, Err((_, true))), "the session was not flagged");
+        }
+        let junk = bounded(srv.call_discovered_verb_flagged("no_such_tool_anywhere", None, None)).await;
+        assert!(matches!(junk, Err((_, false))));
     }
 }

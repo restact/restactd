@@ -672,46 +672,33 @@ nr_leg() {
 }
 
 # ---- request / response globals (ADR-0161 D16) --------------------------------------------------
-# A verb that is not an HTTP verb still has both globals, with the draft's synthetic request. Its
-# setters are refused naming the call as Python spells it and the declaration they need, and
-# `request.header` refuses every name. The refusal is sticky, so catching it changes nothing.
+# A verb that is not an HTTP verb holds neither global: a call of any function of either, `method()` and
+# `header()` included, ends the invocation as 500 `trap`, and catching the error changes nothing.
 http_globals_matrix() {
   local p="$1"
-  dep "[$p] deploys hg:m (action) reading request.method()" 'hg:m' action 'def invoke(i):
-    return request.method()' '&exec=public'
-  exact "[$p] request.method() is the synthetic POST for an action" 'POST' -X POST --data x "$B/v1/hg:m"
-  dep "[$p] deploys hg:f (function) reading request.method()" 'hg:f' function 'def invoke(i):
-    return request.method()' '&exec=public'
-  exact "[$p] request.method() is the synthetic GET for a function" 'GET' "$B/v1/hg:f"
-
-  local c n v
-  for c in "ss:set_status:response.set_status(201)" "sh:set_header:response.set_header('content-language', 'en')" "sc:set_content_type:response.set_content_type('text/csv')"; do
-    v="${c%%:*}"; c="${c#*:}"; n="${c%%:*}"
-    dep "[$p] deploys hg:$v calling a setter without http=true" "hg:$v" action "def invoke(i):
-    ${c#*:}
-    return 'x'" '&exec=public'
-    code "[$p] response.$n in a plain verb is 500" 500 -X POST --data x "$B/v1/hg:$v"
-    body "[$p] response.$n names invalid-verb-response" 'invalid-verb-response' -X POST --data x "$B/v1/hg:$v"
-    body "[$p] response.$n names the Python spelling" "response.$n" -X POST --data x "$B/v1/hg:$v"
-    body "[$p] response.$n names http=true" 'http=true' -X POST --data x "$B/v1/hg:$v"
-    nbody "[$p] response.$n never uses the JavaScript spelling" 'response.setS' -X POST --data x "$B/v1/hg:$v"
+  local c v
+  for c in "m:request.method()" "h:request.header('x-a')" "ss:response.set_status(201)" "sh:response.set_header('content-language', 'en')" "sc:response.set_content_type('text/csv')"; do
+    v="${c%%:*}"; c="${c#*:}"
+    dep "[$p] deploys hg:$v calling $c without http=true" "hg:$v" action "def invoke(i):
+    $c
+    return 'RAN_OK'" '&exec=public'
+    code "[$p] $c in a plain verb is 500" 500 -X POST --data x "$B/v1/hg:$v"
+    body "[$p] $c names the code trap" 'trap' -X POST --data x "$B/v1/hg:$v"
+    nbody "[$p] $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/v1/hg:$v"
+    dep "[$p] deploys hg:${v}c catching the call" "hg:${v}c" action "def invoke(i):
+    try:
+        $c
+    except Exception:
+        return 'RAN_OK'
+    return 'RAN_OK'" '&exec=public'
+    code "[$p] a caught $c is still 500" 500 -X POST --data x "$B/v1/hg:${v}c"
+    body "[$p] a caught $c names the code trap" 'trap' -X POST --data x "$B/v1/hg:${v}c"
+    nbody "[$p] a caught $c never lets the verb finish" 'RAN_OK' -X POST --data x "$B/v1/hg:${v}c"
   done
 
-  dep "[$p] deploys hg:catch swallowing the refusal" 'hg:catch' action 'def invoke(i):
-    try:
-        response.set_status(201)
-    except Exception:
-        pass
-    return "carried on"' '&exec=public'
-  code "[$p] a caught refusal is still 500 (sticky)" 500 -X POST --data x "$B/v1/hg:catch"
-  nbody "[$p] and the verb's own answer is not served" 'carried on' -X POST --data x "$B/v1/hg:catch"
-
-  dep "[$p] deploys hg:hdr reading a request header" 'hg:hdr' action 'def invoke(i):
-    return str(request.header("x-a"))' '&exec=public'
-  body "[$p] request.header names the call" 'request.header' -X POST --data x "$B/v1/hg:hdr"
-  # A guest that lets the host-handed invalid-input escape is a guest-raised invalid-input: 422 (ADR-0147), not the host's 400.
-  code "[$p] request.header in a plain verb is 422" 422 -X POST --data x "$B/v1/hg:hdr"
-  body "[$p] request.header names http=true" 'http=true' -X POST --data x "$B/v1/hg:hdr"
+  dep "[$p] deploys hg:ok touching neither global" 'hg:ok' action 'def invoke(i):
+    return "RAN_OK"' '&exec=public'
+  exact "[$p] control: a plain verb that touches neither global answers" 'RAN_OK' -X POST --data x "$B/v1/hg:ok"
 
   dep "[$p] deploys hg:shadow assigning both globals" 'hg:shadow' action 'response = "mine"
 request = "also"

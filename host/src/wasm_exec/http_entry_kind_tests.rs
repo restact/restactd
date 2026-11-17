@@ -133,6 +133,7 @@ fn plant(exec: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind) {
             limits: Limits::default(),
             imports: Vec::new(),
             allowed_calls: Default::default(),
+            action_calls: Default::default(),
             policy: Policy::default_for("alice"),
             granted_compose: false,
             granted_data: false,

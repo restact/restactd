@@ -210,7 +210,7 @@ curl -gX POST --data-binary 'one two three four' localhost:8080/v1/wcsdk:summari
 words=4
 ```
 
-The `calls=` list is the declared call graph; the host refuses any edge that is not on it. See [Compose verbs](composition.md).
+The `calls=` list is the declared call graph; the host refuses any edge that is not on it, and records each edge's kind when the verb is deployed (redeploy a caller after a callee changes kind). See [Compose verbs](composition.md).
 
 ## Other ways to produce a component
 

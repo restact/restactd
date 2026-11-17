@@ -93,8 +93,7 @@ pub(crate) fn prop_write_check(
     match props.get(name) {
         Some(p) => {
             if !p.acl.allows_write_ctx(principal, owner, Some(instance)) {
-                return Err(Deny::Forbidden(format!(
-                    "the caller may not write property '{name}'")));
+                return Err(Deny::Forbidden(format!("may not write property '{name}'")));
             }
             let is_shared = p.scope == PropScope::Shared;
             let present = if is_shared {

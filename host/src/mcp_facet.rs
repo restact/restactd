@@ -21,7 +21,7 @@
 //! `405 Method Not Allowed` — no bespoke handling needed here for that half of D2.
 //!
 //! Authentication (D3) is the host's OWN identity chain, run per call inside
-//! [`RestactMcpServer::call_tool_impl`] via `authenticate_request` — the exact
+//! [`RestactMcpServer::call_tool_core`] via `authenticate_request` — the exact
 //! function `handle_v1`'s HTTP dispatch calls for every `/v1` request — over
 //! headers recovered from the HTTP request `rmcp` threads into
 //! `RequestContext::extensions` (`extract_headers`). Path-scoped sub-tokens
@@ -211,6 +211,15 @@ fn extract_headers(extensions: &Extensions) -> axum::http::HeaderMap {
         .get::<axum::http::request::Parts>()
         .map(|parts| parts.headers.clone())
         .unwrap_or_default()
+}
+
+/// What a cancelled `tools/call` answers. rmcp has already dropped the transport, so nobody reads it.
+fn cancelled() -> McpError {
+    McpError::internal_error("the request was cancelled", None)
+}
+
+fn cancelled_result() -> CallToolResult {
+    CallToolResult::structured_error(problem_value(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the request was cancelled".into(), ""))
 }
 
 /// Convert a host HTTP response into an MCP tool result (D6.3: host refusals
@@ -602,7 +611,28 @@ impl RestactMcpServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let headers = extract_headers(&context.extensions);
-        let version = context.protocol_version();
+        let deadline = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
+            .map(|d| d.0);
+        self.call_tool_core(params, headers, context.protocol_version(), deadline, &context.ct).await
+    }
+
+    /// The body of `tools/call` without the rmcp context, so a test can drive it with a token of its own.
+    /// `ct` is cancelled when the client's `POST /mcp` is dropped (ADR-0175 decision 7).
+    async fn call_tool_core(
+        &self,
+        params: CallToolRequestParams,
+        headers: axum::http::HeaderMap,
+        version: Option<ProtocolVersion>,
+        deadline: Option<std::time::Instant>,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        // A call cancelled before it starts takes no permit and reads nothing; its result goes nowhere.
+        if ct.is_cancelled() {
+            return Err(cancelled());
+        }
 
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
@@ -647,20 +677,19 @@ impl RestactMcpServer {
         // carries onto it via the log appender's own extension walk.
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
+        // The refusals above can await, so look again before the first tool runs.
+        if ct.is_cancelled() {
+            return Err(cancelled());
+        }
         match name {
             INVOKE_VERB_TOOL => {
                 let origin = request_origin(&headers);
-                // The timeout layer's deadline for this POST, so a first-use compile ends with the request.
-                let deadline = context
-                    .extensions
-                    .get::<axum::http::request::Parts>()
-                    .and_then(|p| p.extensions.get::<crate::compile_cache::sched::RequestDeadline>())
-                    .map(|d| d.0);
+                // `ct` is not passed on: an invocation that has started runs to its own end.
                 self.invoke_verb(args, principal, headers, deleg, version.as_ref(), &origin, deadline).await
             }
-            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal).await),
-            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers)).await),
-            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers)).await),
+            LIST_VERBS_TOOL => Ok(self.list_verbs(&principal, version.as_ref(), &request_origin(&headers), ct).await),
+            LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
+            GET_OBJECT_TOOL => Ok(self.get_object(args, &principal, version.as_ref(), &request_origin(&headers), ct).await),
             other => Err(McpError::invalid_params(
                 format!("unknown tool '{other}'"),
                 None,
@@ -760,15 +789,24 @@ impl RestactMcpServer {
         Ok(response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(&route))).await)
     }
 
-    async fn list_verbs(&self, principal: &Principal) -> CallToolResult {
+    async fn list_verbs(&self, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
+        // ADR-0175: the read permit moves into the blocking task; a refusal is a structured tool error.
+        let permit = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return cancelled_result(),
+            r = self.state.acquire_read(principal, "") => match r {
+                Ok(p) => p,
+                Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/.well-known/restact")).await,
+            },
+        };
         let (st, pr) = (self.state.clone(), principal.clone());
-        let verbs: Vec<Value> = match crate::invoke::run_blocking_read(move || {
+        let verbs: Vec<Value> = match crate::invoke::run_blocking_read(permit, move || {
             crate::discovery::visible_descriptors(&st, &pr)
                 .iter()
                 .map(|vi| {
                     serde_json::json!({
                         "route": vi.route,
-                        "verb": crate::discovery::verb_descriptor_redacted(&st, vi),
+                        "verb": crate::discovery::verb_descriptor_redacted(vi),
                     })
                 })
                 .collect()
@@ -788,7 +826,7 @@ impl RestactMcpServer {
         CallToolResult::structured(serde_json::json!({ "verbs": verbs }))
     }
 
-    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
+    async fn list_objects(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
         let prefix = args
             .get("prefix")
             .and_then(Value::as_str)
@@ -808,8 +846,16 @@ impl RestactMcpServer {
             Some(i) => prefix.split_at(i + 1),
             None => ("", prefix.as_str()),
         };
+        let permit = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return cancelled_result(),
+            r = self.state.acquire_read(principal, "") => match r {
+                Ok(p) => p,
+                Err(resp) => return response_to_tool_result(resp, version, &format!("{origin}/v1")).await,
+            },
+        };
         let (st, pr, head_owned) = (self.state.clone(), principal.clone(), head.to_string());
-        let resp = crate::invoke::run_blocking_read(move || {
+        let resp = crate::invoke::run_blocking_read(permit, move || {
             list_objects_op(
                 &st,
                 &pr,
@@ -837,7 +883,7 @@ impl RestactMcpServer {
         }
     }
 
-    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str) -> CallToolResult {
+    async fn get_object(&self, args: JsonObject, principal: &Principal, version: Option<&ProtocolVersion>, origin: &str, ct: &tokio_util::sync::CancellationToken) -> CallToolResult {
         let Some(path) = args.get("path").and_then(Value::as_str) else {
             return CallToolResult::structured_error(problem_value(
                 StatusCode::BAD_REQUEST,
@@ -846,8 +892,20 @@ impl RestactMcpServer {
                 "",
             ));
         };
-        let (st, pr, p) = (self.state.clone(), principal.clone(), path.to_string());
-        let resp = crate::invoke::run_wasm_blocking(&self.state.wasm_limiter, move || {
+        // The same admission as a data-plane GET (ADR-0144): the per-principal slot first, then a wasm
+        // permit, with the read on the blocking pool holding both until it ends.
+        let route_uri = format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')));
+        let slot = match self.state.principal_inflight.try_acquire(&self.state, principal, path) {
+            Ok(s) => s,
+            Err(resp) => return response_to_tool_result(resp, version, &route_uri).await,
+        };
+        let (st, p, pr) = (self.state.clone(), path.to_string(), principal.clone());
+        // Only the wait for the permit ends on cancellation; a taken permit runs its read to the end.
+        let Some(permit) = crate::invoke::acquire_wasm_permit_cancellable(&self.state.wasm_limiter, ct).await else {
+            return cancelled_result();
+        };
+        let resp = crate::invoke::run_with_permit(permit, move || {
+            let _slot = slot;
             data_plane_op(
                 &st,
                 &p,
@@ -869,7 +927,7 @@ impl RestactMcpServer {
                 path,
             )
         });
-        response_to_tool_result(resp, version, &format!("{origin}/v1/{}", encode_path(path.trim_start_matches('/')))).await
+        response_to_tool_result(resp, version, &route_uri).await
     }
 }
 
@@ -910,6 +968,8 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::tests::http_tests::{fresh_state, mk_state, with_mcp_enabled};
+    use super::RestactMcpServer;
+    use rmcp::model::{CallToolRequestParams, ProtocolVersion};
     use crate::policy::Policy;
     use crate::store::MemStore;
     use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
@@ -1861,6 +1921,33 @@ mod tests {
             body["result"]["structuredContent"]["restact_code"],
             "forbidden"
         );
+    }
+
+    /// A call whose token is already cancelled does not dispatch: no store read, no permit taken. An rmcp
+    /// `RequestContext` cannot be built in a test, so this drives the core `call_tool_impl` hands off to.
+    #[tokio::test]
+    async fn a_call_cancelled_before_dispatch_reads_nothing_and_takes_no_permit() {
+        let (state, store) = crate::tests::read_limiter_tests::built(false, 2, None, std::time::Duration::from_secs(1));
+        let server = RestactMcpServer { state: state.clone(), recognises_delegation: false };
+        let ct = tokio_util::sync::CancellationToken::new();
+        ct.cancel();
+        let wasm_free = state.wasm_limiter.available_permits();
+        store.record_reads();
+        for (name, args) in [
+            ("list_objects", json!({})),
+            ("list_verbs", json!({})),
+            ("get_object", json!({"path": "doc"})),
+            ("invoke_verb", json!({"route": "gate:run"})),
+        ] {
+            let params = CallToolRequestParams::new(name.to_string()).with_arguments(args.as_object().unwrap().clone());
+            let r = server
+                .call_tool_core(params, axum::http::HeaderMap::new(), Some(ProtocolVersion::V_2025_11_25), None, &ct)
+                .await;
+            assert!(r.is_err(), "{name}: a cancelled call must not dispatch");
+        }
+        assert!(store.recorded_reads().is_empty(), "a cancelled call read the store: {:?}", store.recorded_reads());
+        assert_eq!(state.read_limiter.available().0, 2);
+        assert_eq!(state.wasm_limiter.available_permits(), wasm_free);
     }
 
     // ---- D4: list_objects / get_object -----------------------------------

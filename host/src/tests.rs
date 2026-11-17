@@ -37,6 +37,8 @@ pub(crate) mod limit_env_tests;
 #[cfg(test)]
 pub(crate) mod principal_inflight_http_tests;
 #[cfg(test)]
+pub(crate) mod object_read_shares_tests;
+#[cfg(test)]
 pub(crate) mod idem_claim_tests;
 #[cfg(test)]
 pub(crate) mod idem_lost_worker_tests;
@@ -240,6 +242,10 @@ pub(crate) mod http_verb_deploy_tests;
 #[cfg(test)]
 pub(crate) mod http_verb_off_switch_tests;
 
+// A declared call's kind is recorded at the caller's write; the `calls` parse.
+#[cfg(test)]
+pub(crate) mod call_edge_kind_tests;
+
 // The JavaScript runner's `handle`, `request` and `response` over HTTP.
 #[cfg(test)]
 pub(crate) mod http_verb_js_tests;
@@ -331,3 +337,6 @@ pub(crate) mod identity_key_tests;
 /// ADR-0173 D7: `set-subject` / `set-subject-at` write the real subject; the anonymous differential.
 #[cfg(test)]
 pub(crate) mod set_subject_tests;
+/// ADR-0175: the blocking-read limiter, its parse and the covered surfaces.
+#[cfg(test)]
+pub(crate) mod read_limiter_tests;

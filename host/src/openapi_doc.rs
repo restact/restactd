@@ -285,7 +285,7 @@ fn openapi_paths(state: &AppState, principal: &Principal) -> (serde_json::Map<St
     let mut comps = Vec::new();
     for vi in crate::discovery::visible_descriptors(state, principal) {
         let method = method_for_kind(vi.kind);
-        let descriptor = crate::discovery::verb_descriptor_redacted(state, &vi);
+        let descriptor = crate::discovery::verb_descriptor_redacted(&vi);
         let (object_path, verb) = crate::wasm_exec::split_route(&vi.route);
         let (disambiguated_path, param_names) = disambiguate_path_params(object_path);
         let path_key = format!("/v1/{disambiguated_path}:{verb}");
@@ -469,8 +469,12 @@ pub(crate) async fn openapi_json(State(state): State<Arc<AppState>>, headers: He
         Err(resp) => return with_identity_headers(&state, resp, false),
     };
     let authenticated = principal.subject.is_some();
+    let permit = match state.acquire_read(&principal, "").await {
+        Ok(p) => p,
+        Err(resp) => return with_identity_headers(&state, resp, false),
+    };
     let (st, pr) = (state.clone(), principal.clone());
-    let doc = match crate::invoke::run_blocking_read(move || openapi_document(&st, &pr)).await {
+    let doc = match crate::invoke::run_blocking_read(permit, move || openapi_document(&st, &pr)).await {
         Ok(d) => d,
         Err(j) => {
             return with_identity_headers(

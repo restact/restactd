@@ -177,6 +177,7 @@ pub(crate) fn mk_state_bound(
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
         ready_ping: Default::default(),
@@ -625,6 +626,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
         ready_ping: Default::default(),
@@ -10665,7 +10667,7 @@ async fn deploy_js_llm_grant_follows_connector_availability() {
         assert_eq!(has_iface(&imports, "llm"), want, "{label}: 201 imports {imports:?}");
         let vi = st.exec.verb_info("g932:act").expect("deployed");
         assert_eq!(vi.granted_llm, want, "{label}: stored granted_llm");
-        let d = crate::discovery::verb_descriptor_json(st, &vi);
+        let d = crate::discovery::verb_descriptor_json(&vi);
         let ifaces: Vec<&str> = d["capabilities"]["interfaces"]
             .as_array()
             .unwrap()
@@ -12971,6 +12973,7 @@ fn oidc_state() -> Arc<AppState> {
         secrets_backend: None,
         webhook_keys: None,
         principal_inflight: Arc::new(crate::principal_inflight::PrincipalInflight::new(None, None)),
+        read_limiter: Arc::new(crate::read_limiter::ReadLimiter::off()),
         body_budget: Some(Arc::new(crate::body_budget::BodyBudget::new(crate::body_budget::DEFAULT_BYTES))),
         response_budget: Some(Arc::new(crate::response_budget::ResponseBudget::new(crate::response_budget::DEFAULT_BYTES))),
         ready_ping: Default::default(),

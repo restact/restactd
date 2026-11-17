@@ -1186,7 +1186,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
-        fragment: "[{} {} -> {}] firing failed: {e}",
+        fragment: "[{} {} -> {}] firing failed: {e}{registrant}",
         level: "error",
         // Rule 8: guest-authored text (a verb's own thrown error, via
         // `InvokeError`'s Display) — targets the guest-text literal,

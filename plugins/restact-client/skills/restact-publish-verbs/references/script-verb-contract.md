@@ -49,6 +49,7 @@ function handle(input) {
 | `body` | what `invoke` may return |
 
 Python: `response.set_status/set_header/set_content_type`, `request.method()`, `request.header(name)`.
+Without `http=true` any call of `request` or `response`, `method()` included, ends the call `500 trap`.
 Any other key (e.g. `statusCode`), a refused status or header, or an undeclared content type is
 `500 invalid-verb-response` (the detail names the rule, never your value). A function may answer
 `200 204 400 403 404 409 410 415 422` (and `302` with a `redirects` grant); an action also `201 202` (and

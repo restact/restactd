@@ -108,6 +108,7 @@ mod page_token;
 mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;
+mod read_limiter;
 #[cfg(test)]
 mod tests;
 

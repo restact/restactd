@@ -30,8 +30,9 @@
     "magic": [82, 65],
     "mode_run": 1,
     "mode_validate": 2,
+    "mode_http": 3,
     "header_version": 1,
-    "envelope_version": 1,
+    "envelope_version": 2,
     "header_len": 52
   },
   "limits": {
@@ -65,8 +66,9 @@
   },
   "runner_codes": ["cpu-budget", "memory-limit", "trap", "internal"],
   "wit_package": "rest-act:plugin@0.1.0",
+  "runner_wit_package": "restactd:wasm-runner@0.1.0",
   "worlds": {
     "compiler": "plugin",
-    "runner": "plugin-object-compose-event-llm"
+    "runner": "restactd:wasm-runner/runner"
   }
 }

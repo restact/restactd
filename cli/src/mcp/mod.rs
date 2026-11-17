@@ -104,7 +104,10 @@ fn check_plaintext_targets(
 }
 
 async fn serve(config: config::Config) -> anyhow::Result<()> {
-
+    // Which token each host gets, never its value, before any discovery sends it.
+    for h in &config.hosts {
+        eprintln!("restact mcp: host '{}' token source: {}", h.name, h.token_source.label());
+    }
     let mut hosts = Vec::with_capacity(config.hosts.len());
     let mut host_names = Vec::with_capacity(config.hosts.len());
     for host_config in &config.hosts {

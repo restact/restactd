@@ -31,23 +31,35 @@ pub fn netizen() -> Vec<u8> {
     example("examples/netizen/target/wasm32-wasip2/release/netizen.wasm")
 }
 
+/// The HTTP verb `examples/http-probe` (ADR-0161): it imports `request` and `response`.
+pub fn http_probe() -> Vec<u8> {
+    example("examples/http-probe/target/wasm32-wasip1/release/http_probe.wasm")
+}
+
 /// The probe verb, built with plain cargo for wasm32-wasip2 on first use.
 pub fn probe() -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    let wasm = BUILT.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/probe");
-        let wasm = dir.join("target/wasm32-wasip2/release/wasm_runner_probe.wasm");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let out = std::process::Command::new(cargo)
-            .args(["build", "--release", "--locked", "--target", "wasm32-wasip2", "--manifest-path"])
-            .arg(dir.join("Cargo.toml"))
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .output()
-            .expect("run cargo");
-        assert!(out.status.success(), "building the probe failed:\n{}", String::from_utf8_lossy(&out.stderr));
-        wasm
-    });
-    read(wasm, "the probe build did not produce it")
+    read(BUILT.get_or_init(|| cargo_fixture("probe", "wasm_runner_probe")), "the probe build did not produce it")
+}
+
+/// A verb that imports `object` and calls only its `get`, built like the probe.
+pub fn object_get() -> Vec<u8> {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    read(BUILT.get_or_init(|| cargo_fixture("object-get", "wasm_runner_object_get")), "the object-get build did not produce it")
+}
+
+fn cargo_fixture(dir: &str, artifact: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(dir);
+    let wasm = dir.join(format!("target/wasm32-wasip2/release/{artifact}.wasm"));
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let out = std::process::Command::new(cargo)
+        .args(["build", "--release", "--locked", "--target", "wasm32-wasip2", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("run cargo");
+    assert!(out.status.success(), "building {artifact} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    wasm
 }
 
 pub fn wat(src: &str) -> Vec<u8> {
@@ -75,6 +87,35 @@ pub fn verb_component(extra: &str) -> Vec<u8> {
 /// A valid verb that imports `name` as an empty instance.
 pub fn importing(name: &str) -> Vec<u8> {
     verb_component(&format!(r#"(import "{name}" (instance))"#))
+}
+
+/// The WAT `(import ...)` of `rest-act:plugin/object` with an instance type holding only `functions`, as `wit-component`
+/// writes one for a core module that calls exactly those (a name outside the five below is a test bug).
+pub fn object_import(functions: &[&str]) -> String {
+    let exports: String = functions
+        .iter()
+        .map(|f| match *f {
+            "get" => r#"(export "get" (func (param "name" string) (result (option $pv))))"#,
+            "get-bytes" => r#"(export "get-bytes" (func (result (option (tuple string (list u8))))))"#,
+            "get-bytes-at" => r#"(export "get-bytes-at" (func (param "path" string) (result (option (tuple string (list u8))))))"#,
+            "set-bytes" => r#"(export "set-bytes" (func (param "content-type" string) (param "data" (list u8)) (result (result (error $err)))))"#,
+            "set-bytes-at" => r#"(export "set-bytes-at" (func (param "path" string) (param "content-type" string) (param "data" (list u8)) (result (result (error $err)))))"#,
+            other => panic!("no fixture type for object function {other}"),
+        })
+        .collect();
+    format!(
+        r#"(import "rest-act:plugin/object@0.1.0" (instance
+          (type $pv0 (variant (case "text" string) (case "json" string)))
+          (export "property-value" (type $pv (eq $pv0)))
+          (type $err0 (record (field "code" string) (field "message" string)))
+          (export "invocation-error" (type $err (eq $err0)))
+          {exports}))"#
+    )
+}
+
+/// A valid verb whose only import is [`object_import`]`(functions)`.
+pub fn object_importing(functions: &[&str]) -> Vec<u8> {
+    verb_component(&object_import(functions))
 }
 
 /// `base` with a custom section appended so the whole is exactly `total` bytes.

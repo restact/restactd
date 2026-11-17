@@ -85,6 +85,8 @@ curl -gX POST -H 'Content-Type: text/javascript' \
 
 An action may declare calls to both kinds. This is what keeps `GET` safe: a function's whole tree is free of side effects.
 
+The kind of each edge is recorded when the caller is written (a deploy, a code replacement or a rollback). An edge to a function stays a function call even if that verb is later redeployed as an action, and a call over it is refused `403` `forbidden-side-effect` until the caller is written again. A policy, properties, owner or restore write leaves the recorded kinds as they are. So when a callee changes kind, redeploy the verbs that call it. When both an exact edge and a `*:<verb>` pattern match a call, the exact edge decides.
+
 ## One budget for the whole tree
 
 Every verb in a call tree draws from the same pool of compute, so a request cannot get more compute by splitting work across verbs. Wall-clock time is shared the same way: the whole tree must finish within the root verb's time limit (a tree that overruns ends with `504`), and a composed verb runs in what remains of it, within its own limit if that is smaller. Memory is different: each verb instance has its own cap. In addition, `RESTACT_REQUEST_TIMEOUT_MS` (60 seconds by default) bounds the request as a whole. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
