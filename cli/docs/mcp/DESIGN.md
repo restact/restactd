@@ -625,6 +625,14 @@ parts. This was chosen over a transport secret or a 0600 Unix socket for now: it
 credential to manage and leaves the per-client `Authorization` flow as it was. A listener with
 neither part, and stdio, are unchanged.
 
+**Residual: a client's token follows the host a call addresses.** The bridge cannot tell which host
+issued a client's token, so a call that addresses a host sends the client's `Authorization` header to
+it. The same holds for a built-in tool (deploy, data, admin, `invoke_verb`) called without `host`: it
+goes to the first configured host and carries the client's token. A host also writes its own tool
+descriptions, so a hostile host can lure an agent into calling one of its tools and receive the token
+that way. Listing no longer leaks it, since fan-out calls never carry the client's header. The stricter
+option, a per-host passthrough opt-in (for example `RESTACT_MCP_PASSTHROUGH_<NAME>`), is not built.
+
 ### Multi-host: naming, routing, and the no-cursor-multiplexing decision
 
 `RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `RESTACT_MCP_HOST_URL` entirely

@@ -171,6 +171,8 @@ Unset keeps the default; an empty value is an error.
   `RESTACT_MCP_BEARER_<NAME>` or none. The listing therefore shows what those per-host tokens see,
   not the client's own view. The bridge cannot tell which host issued a client's token, so a call
   addressed to host B sends the header to B.
+  A listed tool can therefore be unknown to the client's own token at call time; such a client calls
+  the route through `invoke_verb` instead.
 
 The bridge picks the first that applies: the request's header (HTTP only), then
 `RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER` (with several hosts, only under `RESTACT_MCP_SHARED_BEARER=1`), then (over stdio, with one server taken
@@ -317,7 +319,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m14-http-verbs.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m15-bearer-per-host.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 
