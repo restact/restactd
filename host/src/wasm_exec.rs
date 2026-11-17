@@ -1045,10 +1045,16 @@ pub(crate) fn fire_hook(
         // audit`: closes the newline vector, leaves spaces alone since
         // nothing follows this field).
         let e_str = e.to_string();
+        // A refusal's text names no principal, so the line names the registrant.
+        let registrant_field = if matches!(e, InvokeError::Forbidden(_)) {
+            format!(" registrant='{}'", crate::egress::escape_field(&owner))
+        } else {
+            String::new()
+        };
         let e = crate::egress::escape_for_audit(&e_str);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-            "[hook {route}] not fired: {e}"
+            "[hook {route}] not fired: {e}{registrant_field}"
         );
     }
 }
@@ -1558,17 +1564,17 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // plane; a no-op without a governing anchor.
                     if !fresh.contains_key("$owner") {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
-                            // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
-                            // B-2(b)): `d.object_path` is the CALLER's written
+                            // ADR-0100 D10: `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
                             // TWICE here: once quoted, and again inside
                             // `check_creation_gate`'s own error text -- whose
                             // ANCHOR branch also names the (different,
-                            // ancestor) governing prefix and the denied
-                            // principal's label, neither of them named by
-                            // `d.object_path` at all, so a targeted replace
-                            // of just that one value can never scrub them.
+                            // ancestor) governing prefix, which `d.object_path`
+                            // never names, so a targeted replace of just that
+                            // one value can never scrub it. The refusal text
+                            // names no principal, so the line carries the
+                            // denied principal as its own field.
                             // Escape the WHOLE rendered `e` once instead
                             // (`escape_for_audit`) -- this is a NEW, local
                             // copy of the text for THIS printed line only;
@@ -1577,17 +1583,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                             // path's live HTTP 403 `detail` byte-identically.
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
                             let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                            let who = crate::egress::escape_field(principal.label());
                             if created {
                                 tracing::warn!(
                                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e}) principal='{who}'",
                                     object_path_esc
                                 );
                             } else {
                                 // restact#375: an existing ownerless object, not a creation.
                                 tracing::warn!(
                                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e})",
+                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e}) principal='{who}'",
                                     object_path_esc
                                 );
                             }
@@ -2047,7 +2054,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 // merged in until after this check succeeds), so it is exactly the
                 // `current`/pre-write attrs `check_creation_gate` expects.
                 let effective = ctx.effective_object_policy(op, &merged);
-                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, principal, &authz)
+                if let Err(e) = data::write_stateless_refusal(&ctx.registry, op, &authz)
                     .and_then(|()| ctx.check_creation_gate(op, &merged, principal, incoming.contains_key("$policy")))
                     // An unresolvable policy is a store fault, answered before the grant rules in the
                     // JSON core's order and returned as such rather than as a discarded write.
@@ -2095,8 +2102,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     if matches!(&e, InvokeError::Unavailable(_)) {
                         return Err(e);
                     }
-                    // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
-                    // B-2(b)): `p.key` echoes TWICE here (once quoted, once
+                    // ADR-0100 D10: `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
                     // `check_object_write`'s error, which can carry a
                     // guest's own foreign `setAt` property name -- neither
@@ -2108,9 +2114,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                     // reaches a live HTTP 403 `detail` byte-identically.
                     let key_esc = crate::egress::escape_field(&p.key);
                     let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                    let who = crate::egress::escape_field(principal.label());
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
+                        "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e}) principal='{who}'",
                         key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
@@ -2940,7 +2947,7 @@ impl HostState {
         let ct = ctx.check_blob_input(&target, &content_type, data.len()).map_err(invoke_error_to_ie)?;
         ExecCtx::check_verb_blob_type(&ct).map_err(invoke_error_to_ie)?;
         // The delegation paths are reserved on every server, as for `set-at`.
-        data::write_stateless_refusal(&ctx.registry, &target, &self.principal, &crate::store::Attrs::new())
+        data::write_stateless_refusal(&ctx.registry, &target, &crate::store::Attrs::new())
             .map_err(invoke_error_to_ie)?;
         let sha = crate::store::sha256_hex(&data);
         if bound {
@@ -3123,7 +3130,7 @@ impl HostState {
         {
             let mut probe = BTreeMap::new();
             probe.insert(name.clone(), value.clone());
-            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &probe) {
+            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &probe) {
                 return Err(invoke_error_to_ie(e));
             }
         }
@@ -3289,7 +3296,7 @@ impl HostState {
         let ctx = self.ctx.clone();
         let mut incoming = crate::store::Attrs::new();
         incoming.insert(name.clone(), serde_json::Value::from(String::new()));
-        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &incoming) {
+        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &incoming) {
             return Err(invoke_error_to_ie(e));
         }
         let d = match self.data.as_mut() {
@@ -4916,7 +4923,7 @@ fn invoke_core_resolved(
         return Err(if principal.is_anonymous() {
             InvokeError::Unauthorized
         } else {
-            InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+            InvokeError::Forbidden(format!("may not execute '{route}'"))
         });
     }
 

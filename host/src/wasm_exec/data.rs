@@ -703,10 +703,7 @@ impl WasmtimeExecutor {
                 if !may_read {
                     return Err(InvokeError::NotFound);
                 }
-                return Err(InvokeError::Forbidden(format!(
-                    "'{}' may not delete object '{object_path}'",
-                    principal.label()
-                )));
+                return Err(InvokeError::Forbidden(format!("may not delete object '{object_path}'")));
             }
             // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
             // `If-Match` / `If-None-Match` run inside the lock, after the
@@ -938,7 +935,7 @@ impl WasmtimeExecutor {
 
             // Refusals independent of stored state come first, so they answer alike
             // for an existing slot and an absent path.
-            write_stateless_refusal(&self.ctx.registry, object_path, principal, &other)?;
+            write_stateless_refusal(&self.ctx.registry, object_path, &other)?;
 
             let mut probe = other.clone();
             probe.insert("version".to_string(), serde_json::Value::from(String::new()));
@@ -1873,7 +1870,7 @@ impl ExecCtx {
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
-        write_stateless_refusal(&self.registry, object_path, principal, &with_removals(incoming, removals, false))?;
+        write_stateless_refusal(&self.registry, object_path, &with_removals(incoming, removals, false))?;
         let mut fresh = self
             .store
             .get_attrs(object_path)
@@ -2283,7 +2280,6 @@ impl ExecCtx {
         blob_len: u64,
         inflight: InflightOf<'_>,
     ) -> std::result::Result<(), InvokeError> {
-        let caller = principal.label();
         // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
         // ADR-0085): a first write under a marked anchor needs the anchor's
         // `write` policy. A binary write can never carry `$policy` (it has no
@@ -2326,7 +2322,7 @@ impl ExecCtx {
                     };
                     return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), buffered, pending, Some((blob_len, inflight))));
                 }
-                return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{path}'")));
+                return Err(InvokeError::Forbidden(format!("may not write '{path}'")));
             }
         }
         // `If-Match` / `If-None-Match` against the object's tag, after the two
@@ -2420,7 +2416,7 @@ impl ExecCtx {
     ) -> std::result::Result<bool, InvokeError> {
         let ct = self.check_blob_input(path, content_type, bytes.len())?;
         // The reserved delegation paths refuse every write route, whether or not the object exists.
-        write_stateless_refusal(&self.registry, path, principal, &BTreeMap::new())?;
+        write_stateless_refusal(&self.registry, path, &BTreeMap::new())?;
         let caller = principal.label().to_string();
         let sha = crate::store::sha256_hex(&bytes);
         let mut created = false;
@@ -3269,7 +3265,7 @@ impl ExecCtx {
             InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
             InvokeError::NotFound => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
             InvokeError::Forbidden(_) if existing => {
-                Deny::Forbidden(format!("'{}' may not write '{object_path}'", principal.label()))
+                Deny::Forbidden(format!("may not write '{object_path}'"))
             }
             InvokeError::Forbidden(m) => Deny::Forbidden(m),
             other => Deny::Forbidden(other.to_string()),
@@ -3314,10 +3310,7 @@ impl ExecCtx {
         // restact#257 / ADR-0109 D12: a bound `set` on a reserved delegation path
         // (reached through compose; the HTTP route is shadowed) is a policy denial.
         if crate::grants::is_reserved_object_path(object_path) {
-            return Err(Deny::Forbidden(format!(
-                "'{}' may not write '{object_path}' (reserved path)",
-                principal.label()
-            )));
+            return Err(Deny::Forbidden(format!("may not write '{object_path}' (reserved path)")));
         }
         // ADR-0087 R1 — see `object_set_at`'s identical check. This is the BOUND
         // `object.set` path (and bound `object.set-at`, which routes through it),
@@ -3369,10 +3362,7 @@ impl ExecCtx {
                         principal,
                         &mut None,
                     ) {
-                        return Err(Deny::Forbidden(format!(
-                            "'{}' may not write '{object_path}'",
-                            principal.label()
-                        )));
+                        return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                     }
                     acl_owner_of(
                         instance_attrs,
@@ -3406,10 +3396,7 @@ impl ExecCtx {
                 let write_allowed =
                     data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
-                    return Err(Deny::Forbidden(format!(
-                        "'{}' may not write '{object_path}'",
-                        principal.label()
-                    )));
+                    return Err(Deny::Forbidden(format!("may not write '{object_path}'")));
                 }
                 Ok(false)
             }
@@ -4361,10 +4348,7 @@ impl ExecCtx {
         // not READ under the anchor, return NotFound (indistinguishable from an
         // empty namespace); otherwise a truthful Forbidden.
         if policy.allows_read_ctx(principal, &owner, Some(&a_attrs)) {
-            Err(InvokeError::Forbidden(format!(
-                "'{}' may not create objects under governed prefix '{anchor}'",
-                principal.label()
-            )))
+            Err(InvokeError::Forbidden(format!("may not create objects under governed prefix '{anchor}'")))
         } else {
             Err(InvokeError::NotFound)
         }
@@ -4886,18 +4870,14 @@ type DeletePreStep<'a> = dyn FnMut(&crate::store::Attrs) -> std::result::Result<
 pub(crate) fn write_stateless_refusal(
     registry: &Registry,
     object_path: &str,
-    principal: &Principal,
     incoming: &crate::store::Attrs,
 ) -> std::result::Result<(), InvokeError> {
-    let caller = principal.label();
     // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
     // The data plane already answers them 404; this is the wasm host-import write
     // paths' (set-at, set-at-if, the atomic foreign buffer and commit) refusal,
     // surfaced like a policy denial and naming nothing about the path's contents.
     if crate::grants::is_reserved_object_path(object_path) {
-        return Err(InvokeError::Forbidden(format!(
-            "'{caller}' may not write '{object_path}' (reserved path)"
-        )));
+        return Err(InvokeError::Forbidden(format!("may not write '{object_path}' (reserved path)")));
     }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
@@ -4957,7 +4937,7 @@ pub(crate) fn check_object_write(
 ) -> std::result::Result<(), InvokeError> {
     let WriteFlags { policy_write_authorized, pending_create } = flags;
     let caller = principal.label();
-    write_stateless_refusal(registry, object_path, principal, incoming)?;
+    write_stateless_refusal(registry, object_path, incoming)?;
     let object_owner = current.str_of("$owner").map(String::from);
     // `effective.allows_write(principal)` does
     // NOT depend on `name` — cached after the FIRST property that needs it,
@@ -4975,7 +4955,7 @@ pub(crate) fn check_object_write(
         let current_owner = object_owner.as_deref().unwrap_or("anonymous");
         if current_owner != caller || incoming_owner != current_owner {
             return Err(InvokeError::Forbidden(format!(
-                "'{caller}' may not change the owner of '{object_path}' (ownership is fixed)"
+                "may not change the owner of '{object_path}' (ownership is fixed)"
             )));
         }
     }
@@ -4986,7 +4966,7 @@ pub(crate) fn check_object_write(
         && !current.is_empty()
         && !data_member_object_grant(current, Some(effective), principal, &mut object_write_allowed)
     {
-        return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+        return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
     }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
@@ -5005,7 +4985,7 @@ pub(crate) fn check_object_write(
                     principal,
                     &mut object_write_allowed,
                 ) {
-                    return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+                    return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(
@@ -5013,9 +4993,7 @@ pub(crate) fn check_object_write(
                     (pending_create || current.is_empty()).then_some(caller),
                 );
                 if !p.acl.allows_write_ctx(principal, &acl_owner, Some(current)) {
-                    return Err(InvokeError::Forbidden(format!(
-                        "'{caller}' may not write property '{name}'"
-                    )));
+                    return Err(InvokeError::Forbidden(format!("may not write property '{name}'")));
                 }
                 if p.final_ && current.contains_key(name) {
                     return Err(InvokeError::PropertyFinal(format!(
@@ -5064,7 +5042,7 @@ pub(crate) fn check_object_write(
                             principal,
                         );
                         if !write_allowed {
-                            return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+                            return Err(InvokeError::Forbidden(format!("may not write '{object_path}'")));
                         }
                     }
                 }

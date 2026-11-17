@@ -556,6 +556,10 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: identity-scrub-test
+identity-scrub-test: build ## Refusal details a verb can read name no principal: JS and Python probes plus the data-plane bodies, both backends (restactd#1495)
+	./scripts/identity-scrub-test.sh
+
 .PHONY: replay-floor-test
 replay-floor-test: build ## Event replay stops at an authorization change: policy, ancestor policy (changed or deleted) and reown (online and offline), the gap rule, durable restart, both backends (ADR-0158)
 	./scripts/replay-floor-test.sh

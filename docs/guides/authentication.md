@@ -124,7 +124,7 @@ curl -i -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
 ```
 
 ```json
-{"detail":"'bob' may not execute 'me:whoami'","restact_code":"forbidden","status":403,…}
+{"detail":"may not execute 'me:whoami'","restact_code":"forbidden","status":403,…}
 ```
 
 Anonymous callers get `401 authentication required` instead, since there is no identity to refuse.

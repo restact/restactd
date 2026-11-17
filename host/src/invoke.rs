@@ -983,7 +983,7 @@ async fn webhook_pipeline(
             let e = if principal.is_anonymous() {
                 InvokeError::Unauthorized
             } else {
-                InvokeError::Forbidden(format!("'{}' may not execute '{route}'", principal.label()))
+                InvokeError::Forbidden(format!("may not execute '{route}'"))
             };
             return Err(Box::new(invoke_error_to_problem(route, e)));
         }
