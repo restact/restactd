@@ -4613,6 +4613,10 @@ fn http_verb_checks(r: &mut Runner, disc: &Resp) {
             ("a backslash in the file name", "attachment; filename=\"a\\\\b.txt\""),
             ("a percent in the file name", "attachment; filename=\"a%2e.txt\""),
             ("an encoded slash", "attachment; filename*=UTF-8''a%2Fb.txt"),
+            ("an unassigned or noncharacter code point (Cn)", "attachment; filename*=UTF-8''a%EF%BF%BEb.txt"),
+            ("a private-use code point (Co)", "attachment; filename*=UTF-8''a%EE%80%80b.txt"),
+            ("a space other than U+0020 (Zs)", "attachment; filename*=UTF-8''a%C2%A0b.txt"),
+            ("a format character (Cf), U+202E", "attachment; filename*=UTF-8''a%E2%80%AEb.txt"),
             ("a file name over 255 bytes", &format!("attachment; filename=\"{}\"", "a".repeat(256))),
         ] {
             let r = httpv_act(c, "httpv-hd:act", &serde_json::json!([httpv_set_header("Content-Disposition", v), body]), &[])?;
