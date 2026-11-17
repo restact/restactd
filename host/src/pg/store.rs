@@ -2457,11 +2457,11 @@ mod tests {
         }
     }
 
-    /// The children page reads the parent index: under a forced generic plan it is an index
-    /// scan on `object_attrs_parent_path`, with no Sort, and over 5,000 grandchildren it
-    /// visits only the children. The expression is spelled out here because the planner
-    /// matches an expression index only on identical text, so this pins the migration's
-    /// expression against the page query's.
+    /// The production children page (`CHILDREN_PAGE_SQL`) reads the parent index: under a forced
+    /// generic plan it is an index scan on `object_attrs_parent_path`, with no Sort, and over
+    /// 5,000 grandchildren it visits only the children. A page query whose parent expression
+    /// differs from the migration's loses the index, so this is the pin on the two agreeing.
+    /// The index is partial: a 2,000-byte `@shared/` key with a 1,998-byte parent must still insert.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_lp_children_page_uses_the_parent_index() {
         use sqlx::Row;
@@ -2487,19 +2487,14 @@ mod tests {
                 .unwrap_or(0)
         );
         let parent = format!("{tag}/x");
-        let parent_expr = "CASE WHEN strpos(object_path, '/') > 0 \
-             THEN left(object_path, length(object_path) - strpos(reverse(object_path), '/')) END";
-        let page = format!(
-            "SELECT object_path FROM object_attrs \
-              WHERE ({parent_expr}) = $1 AND octet_length(object_path) <= 1024 \
-                AND object_path ~>~ $2 \
-              ORDER BY object_path USING ~<~ LIMIT $3"
-        );
         let mut conn = crate::pg::test_support::raw_connect(&url).await.expect("connect");
         let run = async {
             sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
             let seed = format!(
                 "INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '@shared/{tag}/' || (SELECT string_agg(chr(48 + (random() * 74)::int), '') \
+                     FROM generate_series(1, 1990)) || '/c', '{{}}'::jsonb; \
+                 INSERT INTO object_attrs (object_path, attrs) \
                    SELECT '{parent}/c' || n, '{{}}'::jsonb FROM generate_series(1, 3) n; \
                  INSERT INTO object_attrs (object_path, attrs) \
                    SELECT '{parent}/c1/g' || n, '{{}}'::jsonb FROM generate_series(1, 5000) n; \
@@ -2514,7 +2509,8 @@ mod tests {
             sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut conn).await?;
             let name = format!("lc_{}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "PREPARE {name}(text, text, int8) AS {page}"
+                "PREPARE {name}(text, text, int8) AS {}",
+                super::CHILDREN_PAGE_SQL
             )))
             .execute(&mut conn)
             .await?;

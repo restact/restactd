@@ -2093,11 +2093,12 @@ if [ -n "$TOP" ]; then
   t_closed "after V4-V6"
   # V8: shape lists a parent's direct children in byte order on PostgreSQL, through the real
   # binary and migrations. The grandchildren and the unrelated rows must not show.
-  for o in '' /a '/a!' /b /a/x /a/y; do
+  for o in '' /a '/a!' /b /B /a/x /a/y; do
     code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/gct/s8$o" >/dev/null
   done
   pg_sql "INSERT INTO object_attrs (object_path, attrs) SELECT 'gct/u8/' || n, '{}'::jsonb FROM generate_series(1, 2000) n ON CONFLICT DO NOTHING" >/dev/null
-  want='props=[k] children=[gct/s8/a,gct/s8/a!,gct/s8/b] verbs=[]'
+  # B sorts before a in byte order, after b under en_US.utf8.
+  want='props=[k] children=[gct/s8/B,gct/s8/a,gct/s8/a!,gct/s8/b] verbs=[]'
   r=$(tprobe "$A" "gct/t6:probe" "shapeat gct/s8")
   [ "$r" = "$want" ] && ok "V8: shapeat lists the direct children in byte order" || bad "V8: shapeat answered '$r' (want '$want')"
   # A leaf the listing would have found by prefix, not by parent, must not appear.
