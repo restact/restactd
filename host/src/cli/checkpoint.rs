@@ -18,8 +18,8 @@ use super::healthcheck::Failure;
 use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
-    copy_snapshot, fs_store_root, old_layout_refusal, sync_dir, sync_tree, verify_snapshot, FORMAT_FILE, PAGE_TOKEN_KEY_FILE,
-    STORE_ARTIFACTS, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
+    copy_snapshot, fs_store_root, old_layout_refusal, resolve_loose, sync_dir, sync_tree, under_store_root, verify_snapshot, FORMAT_FILE,
+    PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_FORMAT, STORE_SUBDIR, WEBHOOK_REPLAY_LOG,
 };
 
 /// What the command line asked for.
@@ -127,34 +127,6 @@ pub(super) fn shown(p: &Path) -> String {
     one_line(&p.display().to_string())
 }
 
-/// A path that may not exist yet, made absolute and resolved through its deepest existing
-/// ancestor (links and `..` included), without creating anything.
-fn resolve_loose(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(cur) {
-            let mut out = c;
-            for part in rest.iter().rev() {
-                if part == ".." {
-                    out.pop();
-                } else if part != "." {
-                    out.push(part);
-                }
-            }
-            return out;
-        }
-        match (cur.file_name(), cur.parent()) {
-            (Some(n), Some(p)) => {
-                rest.push(n.to_os_string());
-                cur = p;
-            }
-            _ => return abs,
-        }
-    }
-}
-
 /// A path that does not exist yet, resolved through its parent: the parent must exist.
 fn resolve_new(flag: &str, path: &Path) -> Result<PathBuf, Failure> {
     let name = path.file_name().ok_or_else(|| fail(2, format!("{flag} {} has no final name", shown(path))))?;
@@ -173,14 +145,14 @@ fn resolve_new(flag: &str, path: &Path) -> Result<PathBuf, Failure> {
 }
 
 /// `--out`: it must not exist (a snapshot never merges into existing files), its parent must, and
-/// it must not lie inside the store artifacts. Returns the path to write to.
+/// it must not lie under `store/`, the tree workers are granted. Returns the path to write to.
 fn check_out(out: &Path, data: &Path) -> Result<PathBuf, Failure> {
     if std::fs::symlink_metadata(out).is_ok() {
         return Err(fail(2, format!("--out {} already exists", shown(out))));
     }
     let resolved = resolve_new("--out", out)?;
-    if inside_artifacts(&resolved, data) {
-        return Err(fail(2, format!("--out {} lies inside the store artifacts of {}", shown(out), shown(data))));
+    if under_store_root(&resolved, data) {
+        return Err(fail(2, format!("--out {} lies inside the store directory of {}", shown(out), shown(data))));
     }
     Ok(resolved)
 }
@@ -289,12 +261,12 @@ fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: In
         Some((shown, resolved)) => out_target(shown, resolved),
         None => {
             let ckpt = crate::checkpoint_dir_setting(Some(&dir.to_string_lossy()));
-            // Checked before anything is created: a directory inside the artifacts would be
-            // copied into itself, and `wipe_all` would remove it.
-            if inside_artifacts(&resolve_loose(&ckpt), data) {
+            // Checked before anything is created: a directory under `store/` would be copied into
+            // itself or removed by `wipe_all`, and snapshots would sit inside the tree workers are granted.
+            if under_store_root(&resolve_loose(&ckpt), data) {
                 return Err(fail(
                     2,
-                    format!("RESTACT_CHECKPOINT_DIR {} lies inside the store artifacts of {}", shown(&ckpt), shown(data)),
+                    format!("RESTACT_CHECKPOINT_DIR {} lies inside the store directory of {}", shown(&ckpt), shown(data)),
                 ));
             }
             std::fs::create_dir_all(&ckpt)

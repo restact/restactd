@@ -45,6 +45,22 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
         })
 }
 
+/// A checkpoint directory under `<data-dir>/store/` is refused at boot: it would hold snapshots inside
+/// the tree an isolation worker is granted, and a copy would include itself (#1512).
+pub(crate) fn refuse_checkpoint_dir_under_store(data_dir: &str, checkpoint_dir: &std::path::Path) -> Result<(), BootError> {
+    let data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| std::path::PathBuf::from(data_dir));
+    if !crate::store::under_store_root(&crate::store::resolve_loose(checkpoint_dir), &data) {
+        return Ok(());
+    }
+    let msg = format!(
+        "RESTACT_CHECKPOINT_DIR {} lies inside the store directory of RESTACT_DATA_DIR {data_dir}; choose a directory outside {}/",
+        checkpoint_dir.display(),
+        crate::store::STORE_SUBDIR
+    );
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+    Err(BootError::refused(msg))
+}
+
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
@@ -172,8 +188,8 @@ pub(crate) fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object
     })
 }
 
-/// A data directory in the layout before the store moved to `store/` is refused, never migrated or opened
-/// beside (#1512).
+/// A data directory holding the store's files at its top level, not under `store/`, is refused: never
+/// migrated, never opened beside (#1512).
 fn refuse_old_layout(dir: &str) -> Result<(), BootError> {
     match crate::store::old_layout_refusal(std::path::Path::new(dir)) {
         Some(msg) => {

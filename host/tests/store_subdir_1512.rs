@@ -415,13 +415,14 @@ fn round_trip(env: &[(&str, &str)]) {
     assert_eq!(std::fs::read(&logs[0]).unwrap(), rec);
     assert_eq!(std::fs::read(d.path().join("store/page-token.key")).unwrap(), key, "a checkpoint leaves the key alone");
 
-    // Change the directory, then lose the replay log: the restore must bring both back.
+    // Change the directory and the replay log: the restore must bring both back.
     {
         let h = boot(d.path(), env);
         assert_eq!(h.put_json("/v1/things/a", r#"{"v":"new"}"#) / 100, 2);
         h.stop();
     }
-    std::fs::remove_file(d.path().join("webhook-replay.log")).unwrap();
+    let replaced_log = replay_record(0x6B);
+    std::fs::write(d.path().join("webhook-replay.log"), &replaced_log).unwrap();
 
     let rs = run(&["restore", "--from", s.to_str().unwrap()], Some(d.path()), &[]);
     assert_eq!(rs.code, 0, "restore: {}", rs.dump());
@@ -430,6 +431,21 @@ fn round_trip(env: &[(&str, &str)]) {
     assert!(!d.path().join("format.json").exists(), "no store file at the data-dir root after a restore");
     assert_eq!(read_json(&d.path().join("store/format.json"))["format"], NEW_FORMAT);
     assert!(!d.path().join("store/page-token.key").exists(), "a restore moves the page-token key aside");
+    // What the restore replaced is kept in pre-restore-<ts>/, shaped like the data directory.
+    let pre: Vec<PathBuf> = std::fs::read_dir(d.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pre-restore-")))
+        .collect();
+    assert_eq!(pre.len(), 1, "one pre-restore directory: {:?}", walk(d.path()));
+    let kept = &pre[0];
+    assert_eq!(read_json(&kept.join("store/format.json"))["format"], NEW_FORMAT, "the old stamp is kept under store/: {:?}", walk(kept));
+    assert!(kept.join("store/state").is_dir(), "the old state/ is kept under store/: {:?}", walk(kept));
+    assert_eq!(std::fs::read(kept.join("store/page-token.key")).unwrap(), key, "the old page-token key is kept under store/");
+    assert!(!kept.join("format.json").exists() && !kept.join("state").exists(), "nothing of the store sits at the top of pre-restore: {:?}", walk(kept));
+    assert_eq!(std::fs::read(kept.join("webhook-replay.log")).unwrap(), replaced_log, "the replaced replay log is kept at the top of pre-restore, beside store/");
+    assert!(!kept.join("store/webhook-replay.log").exists(), "and not inside its store/");
 
     let h = boot(d.path(), env);
     let (c, b) = h.get("/v1/things/a");
@@ -472,4 +488,90 @@ fn restoring_an_old_format_snapshot_is_refused_and_changes_nothing() {
     assert!(rs.stderr.contains("restact-fsstore/1"), "stderr names the format: {}", rs.dump());
     let after: Vec<String> = walk(d.path()).into_iter().filter(|p| !p.starts_with("locks")).collect();
     assert_eq!(after, before, "nothing staged, nothing moved aside");
+}
+
+// ---- review follow-ups: snapshot shape, checkpoint destination, old-layout detection -------------
+
+/// A data directory holding an empty, stamped store, made by booting and stopping a host.
+fn empty_store_data_dir(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let d = private_tempdir::private_tempdir();
+    boot(d.path(), env).stop();
+    assert!(d.path().join("store/format.json").is_file(), "setup: a store exists: {:?}", walk(d.path()));
+    d
+}
+
+#[test]
+fn restoring_a_snapshot_whose_store_is_a_symlink_is_refused_and_changes_nothing() {
+    let d = empty_store_data_dir(INPROC);
+    let snaps = private_tempdir::private_tempdir();
+    let s = snaps.path().join("S");
+    let cp = run(&["checkpoint", "--out", s.to_str().unwrap()], Some(d.path()), &[]);
+    assert_eq!(cp.code, 0, "setup checkpoint: {}", cp.dump());
+    // The same files, reached through a link: a snapshot's store/ must be a real directory.
+    let real = snaps.path().join("real-store");
+    std::fs::rename(s.join("store"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, s.join("store")).unwrap();
+    let target = private_tempdir::private_tempdir();
+    let rs = run(&["restore", "--from", s.to_str().unwrap()], Some(target.path()), &[]);
+    assert_eq!(rs.code, 1, "a linked store/ is refused: {}", rs.dump());
+    assert!(!target.path().join("store").exists(), "nothing was installed: {:?}", walk(target.path()));
+    assert!(walk(target.path()).iter().all(|p| p.starts_with("locks")), "nothing but the lock was created: {:?}", walk(target.path()));
+}
+
+#[test]
+fn checkpoint_refuses_a_destination_under_the_store_directory() {
+    let d = empty_store_data_dir(INPROC);
+    let under = d.path().join("store/snaps");
+    let o = run(&["checkpoint", "--out", under.to_str().unwrap()], Some(d.path()), &[]);
+    assert_eq!(o.code, 2, "--out under store/: {}", o.dump());
+    assert!(o.stderr.contains("store directory"), "names the store directory: {}", o.dump());
+    assert!(!under.exists(), "nothing was created there");
+
+    let ckpt = d.path().join("store/snapshots");
+    let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", ckpt.to_str().unwrap())]);
+    assert_eq!(o.code, 2, "RESTACT_CHECKPOINT_DIR under store/: {}", o.dump());
+    assert!(!ckpt.exists(), "the directory was not created");
+
+    // Beside store/, not under it, is fine.
+    let ok = d.path().join("snapshots");
+    let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", ok.to_str().unwrap())]);
+    assert_eq!(o.code, 0, "a checkpoint directory beside store/ works: {}", o.dump());
+}
+
+#[test]
+fn the_server_refuses_a_checkpoint_directory_under_the_store_directory() {
+    let d = empty_store_data_dir(INPROC);
+    let ckpt = d.path().join("store/snapshots");
+    match spawn(d.path(), &[("RESTACT_CHECKPOINT_DIR", ckpt.to_str().unwrap())], None) {
+        Outcome::Exited { code, stderr } => {
+            assert_eq!(code, Some(1), "boot refuses: {stderr}");
+            assert!(stderr.contains("RESTACT_CHECKPOINT_DIR") && stderr.contains("store directory"), "names the variable and the store directory: {stderr}");
+        }
+        Outcome::Booted(_) => panic!("the host booted with its checkpoint directory under store/"),
+    }
+    assert!(!ckpt.exists(), "nothing was created there");
+}
+
+#[test]
+fn any_top_level_store_entry_is_the_old_layout_at_boot() {
+    for name in ["deployments.json", "objects.json", "state", "blobs"] {
+        let d = private_tempdir::private_tempdir();
+        let p = d.path().join(name);
+        if name.ends_with(".json") {
+            std::fs::write(&p, "[]").unwrap();
+        } else {
+            std::os::unix::fs::symlink("/nonexistent-target", &p).unwrap();
+        }
+        let err = refused_boot(d.path(), name);
+        assert!(err.to_lowercase().contains("migrat"), "{name}: the refusal says nothing migrates it:\n{err}");
+        assert!(!d.path().join("store").exists(), "{name}: nothing is created under store/");
+    }
+}
+
+#[test]
+fn a_data_dir_set_to_the_store_directory_is_told_so() {
+    let d = empty_store_data_dir(INPROC);
+    let err = refused_boot(&d.path().join("store"), "the store directory as the data dir");
+    assert!(err.contains("store directory") && err.contains("parent"), "says it is the store directory and the data dir is its parent:\n{err}");
+    assert!(!err.to_lowercase().contains("migrat"), "it is not described as the old layout:\n{err}");
 }

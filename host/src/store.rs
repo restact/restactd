@@ -3200,7 +3200,7 @@ impl FsStore {
         // holds data is ADOPTED (refusing would brick every pre-stamp
         // deployment) and stamped going forward.
         //
-        // R2-M2: when a stamp is ALREADY present, this
+        // When a stamp is ALREADY present, this
         // half of the check is read-only (parse + compare, no write), so it
         // runs FIRST — before the two manifest tripwires below. Run after
         // them, a foreign-format root with a coincidentally-unparseable
@@ -3232,7 +3232,7 @@ impl FsStore {
                 ));
             }
         }
-        // M-2: validate BOTH manifests BEFORE any side effect —
+        // Validate BOTH manifests BEFORE any side effect —
         // a refused corrupt manifest must never leave `blobs/`, `state/` or a
         // freshly-written `format.json` behind first. The refusal's own
         // remediation text ("restore <kind> from a backup, or move the file
@@ -4729,16 +4729,65 @@ pub(crate) fn fs_store_root(data_dir: &Path) -> PathBuf {
     data_dir.join(STORE_SUBDIR)
 }
 
-/// The refusal for a data directory in the layout that kept the store's files at its top level, or
-/// `None`. Nothing migrates it: opening it as a store would start an empty one beside the old files.
+/// The top-level entries of the layout that kept the store's files directly in the data directory.
+const TOP_LEVEL_STORE_ENTRIES: [&str; 5] = [FORMAT_FILE, "deployments.json", "objects.json", "state", "blobs"];
+
+/// The refusal for a data directory that holds the store's files at its top level, or `None`. Nothing
+/// migrates it: opening it as a store would start an empty one beside those files. A top-level
+/// `format.json` that already names this host's format means `RESTACT_DATA_DIR` was set to the store
+/// directory itself, which gets its own message.
 pub(crate) fn old_layout_refusal(data_dir: &Path) -> Option<String> {
-    if !fs::symlink_metadata(data_dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false) {
+    let shown = one_line_path(data_dir);
+    let stamp_is_current = fs::symlink_metadata(data_dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
+        && fs::read(data_dir.join(FORMAT_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v.get("format").and_then(|f| f.as_str()) == Some(STORE_FORMAT));
+    if stamp_is_current {
+        return Some(format!(
+            "{shown} is a store directory ({FORMAT_FILE} naming {STORE_FORMAT} at its top level), not a data directory; set RESTACT_DATA_DIR to its parent, which keeps the store in {STORE_SUBDIR}/"
+        ));
+    }
+    if !TOP_LEVEL_STORE_ENTRIES.iter().any(|n| fs::symlink_metadata(data_dir.join(n)).is_ok()) {
         return None;
     }
     Some(format!(
-        "{} holds the old data-directory layout ({FORMAT_FILE} at its top level; this host keeps the store in {STORE_SUBDIR}/ and reads {STORE_FORMAT}); nothing migrates it, so start from a new data directory or restore a current snapshot into one",
-        one_line_path(data_dir)
+        "{shown} has the store's files at its top level ({FORMAT_FILE}, deployments.json, objects.json, state/ or blobs/), a data-directory layout this host does not read; it keeps the store in {STORE_SUBDIR}/ and reads {STORE_FORMAT}, and nothing migrates the old files, so start from a new data directory or restore a current snapshot into one"
     ))
+}
+
+/// A path that may not exist yet, made absolute and resolved through its deepest existing ancestor
+/// (links and `..` included), without creating anything.
+pub(crate) fn resolve_loose(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(p)) => {
+                rest.push(n.to_os_string());
+                cur = p;
+            }
+            _ => return abs,
+        }
+    }
+}
+
+/// Whether the resolved `path` is the store root of `data_dir` or anything inside it: a place an
+/// isolation worker is granted, so a snapshot never goes there. Both are canonical.
+pub(crate) fn under_store_root(path: &Path, data_dir: &Path) -> bool {
+    path.starts_with(fs_store_root(data_dir))
 }
 
 fn one_line_path(p: &Path) -> String {
@@ -4878,7 +4927,36 @@ pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
 
 /// Flush a directory's entries (a rename into it) to disk.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    sync_trace::note(format!("sync {}", dir.display()));
     fs::File::open(dir)?.sync_all()
+}
+
+/// A per-thread trace of directory flushes, so a unit test can pin which directories a step flushes
+/// and in what order relative to the renames it notes itself.
+#[cfg(test)]
+pub(crate) mod sync_trace {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn note(entry: String) {
+        TRACE.with(|t| {
+            if let Some(v) = t.borrow_mut().as_mut() {
+                v.push(entry);
+            }
+        });
+    }
+
+    pub(crate) fn start() {
+        TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn take() -> Vec<String> {
+        TRACE.with(|t| t.borrow_mut().take().unwrap_or_default())
+    }
 }
 
 /// Copy a snapshot of the store at `store_root` into `dest` (created), in [`checkpoint_plan`]'s
@@ -4962,8 +5040,8 @@ fn sha256_of_file(path: &Path) -> io::Result<String> {
 }
 
 /// Check a snapshot directory without writing anything: its `store/` is a store root that
-/// [`verify_store_root`] accepts. A snapshot of the layout before the store moved (the store's files
-/// at its top level) is named as such, and nothing converts it.
+/// [`verify_store_root`] accepts. A directory holding the store's files at its top level, not under
+/// `store/`, is named as such, and nothing converts it.
 pub(crate) fn verify_snapshot(dir: &Path) -> Result<(), String> {
     let store = dir.join(STORE_SUBDIR);
     if !fs::symlink_metadata(&store).map(|m| m.is_dir()).unwrap_or(false) {
@@ -4971,7 +5049,7 @@ pub(crate) fn verify_snapshot(dir: &Path) -> Result<(), String> {
         return Err(if dir.join("memstore.json").is_file() {
             format!("{shown} is an in-memory diagnostic dump (memstore.json), not a filesystem store")
         } else if dir.join(FORMAT_FILE).is_file() {
-            format!("{shown} keeps the store's files at its top level, the snapshot layout before {STORE_SUBDIR}/; this host reads {STORE_FORMAT} snapshots and nothing converts one")
+            format!("{shown} keeps {FORMAT_FILE} at its top level, not under {STORE_SUBDIR}/; this host reads {STORE_FORMAT} snapshots with the store in {STORE_SUBDIR}/ and nothing converts one")
         } else {
             format!("{shown} has no {STORE_SUBDIR}/ directory, so it is not a snapshot")
         });

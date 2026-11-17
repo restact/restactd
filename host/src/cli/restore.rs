@@ -193,6 +193,12 @@ fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String>
             }
         }
     }
+    // The renames above moved entries in and out of `store/` and `previous/store/`, not only the data directory.
+    for dir in [fs_store_root(data), previous.join(STORE_SUBDIR)] {
+        if is_real_dir(&dir) {
+            sync_dir(&dir).map_err(|e| format!("cannot flush {}: {e}", one_line(&dir.display().to_string())))?;
+        }
+    }
     sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
     remove_any(&data.join(RESTORE_MARKER)).map_err(|e| format!("cannot remove the restore marker: {e}"))?;
     sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
@@ -295,7 +301,8 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
             return Err(fail(2, format!("--from {} lies inside the store artifacts of {}", shown(&args.from), shown(data))));
         }
     }
-    if !from.join(STORE_SUBDIR).join(FORMAT_FILE).is_file() {
+    // The snapshot's `store/` must be a real directory, as `checkpoint`'s verification demands, not a link.
+    if !is_real_dir(&from.join(STORE_SUBDIR)) || !from.join(STORE_SUBDIR).join(FORMAT_FILE).is_file() {
         // A diagnostic in-memory dump, a snapshot of the old layout, or not a snapshot at all: say which, touch nothing.
         return Err(fail(1, verify_snapshot(&from).err().unwrap_or_else(|| format!("{} is not a snapshot", shown(&from)))));
     }
@@ -339,16 +346,31 @@ fn swap(data: &Path, staging: &Path, previous: &Path, rename: Rename) -> Result<
         }
     }
     // The moves out must be durable before any move in (a crash between would otherwise be
-    // undecidable from the directory alone).
-    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
-    sync_dir(previous).map_err(|e| format!("cannot flush {}: {e}", one_line(&previous.display().to_string())))?;
+    // undecidable from the directory alone). The artifacts live under `store/`, so its entries are
+    // flushed beside the data directory's (the replay log, `previous/store`'s creation).
+    let (live_store, kept_store) = (fs_store_root(data), previous.join(STORE_SUBDIR));
+    // Either may be absent (a restore onto a fresh volume moves nothing aside).
+    for dir in [&live_store, &kept_store] {
+        if is_real_dir(dir) {
+            flush(dir)?;
+        }
+    }
+    flush(data)?;
+    flush(previous)?;
     for name in &install_order() {
         let staged = staging.join(name);
         if exists(&staged) {
             move_to(&staged, &data.join(name), rename)?;
         }
     }
-    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))
+    flush(&live_store)?;
+    flush(&staging.join(STORE_SUBDIR))?;
+    flush(data)
+}
+
+/// Flush a directory's entries, naming it on failure.
+fn flush(dir: &Path) -> Result<(), String> {
+    sync_dir(dir).map_err(|e| format!("cannot flush {}: {e}", one_line(&dir.display().to_string())))
 }
 
 fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Failure> {

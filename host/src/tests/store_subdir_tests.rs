@@ -88,6 +88,54 @@ fn open_backends_refuses_the_old_layout() {
     assert!(!dir.path().join("store").exists(), "nothing is created under store/");
 }
 
+/// Any one of the old layout's top-level entries, of any file type, marks the layout.
+#[test]
+fn any_top_level_store_entry_is_the_old_layout() {
+    for name in ["deployments.json", "objects.json", "state", "blobs", "format.json"] {
+        for kind in ["file", "dir", "symlink"] {
+            if kind == "dir" && name.ends_with(".json") && name != "format.json" {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(name);
+            match kind {
+                "file" => fs::write(&p, "{}").unwrap(),
+                "dir" => fs::create_dir(&p).unwrap(),
+                _ => std::os::unix::fs::symlink("/nonexistent-target", &p).unwrap(),
+            }
+            let msg = crate::store::old_layout_refusal(dir.path()).unwrap_or_else(|| panic!("{name} as a {kind} at the root is the old layout"));
+            assert!(msg.contains("nothing migrates"), "{name} {kind}: {msg}");
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("locks")).unwrap();
+    fs::create_dir(dir.path().join("store")).unwrap();
+    assert!(crate::store::old_layout_refusal(dir.path()).is_none(), "locks/ and store/ are the current layout");
+}
+
+/// `RESTACT_DATA_DIR` pointed at the store directory itself: the stamp is the current format, so
+/// this is not an old layout; the message says where the data directory is.
+#[test]
+fn a_data_dir_that_is_a_store_directory_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("format.json"), r#"{"format":"restact-fsstore/2","createdAt":1}"#).unwrap();
+    let msg = crate::store::old_layout_refusal(dir.path()).expect("refused");
+    assert!(msg.contains("store directory"), "names the mistake: {msg}");
+    assert!(msg.contains("parent"), "points at the parent as the data directory: {msg}");
+    assert!(!msg.contains("nothing migrates"), "it is not the old layout: {msg}");
+}
+
+#[test]
+fn a_path_under_the_store_root_is_recognised_even_when_it_does_not_exist_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir(data.join("store")).unwrap();
+    assert!(crate::store::under_store_root(&crate::store::resolve_loose(&data.join("store/snaps/new")), &data));
+    assert!(crate::store::under_store_root(&data.join("store"), &data));
+    assert!(!crate::store::under_store_root(&data.join("snapshots"), &data));
+    assert!(!crate::store::under_store_root(&data.join("store-other"), &data));
+}
+
 #[test]
 fn a_store_root_stamped_with_the_old_format_is_refused() {
     let dir = tempfile::tempdir().unwrap();

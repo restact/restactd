@@ -354,3 +354,62 @@ fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
         }
     }
 }
+
+/// The directories a step flushes, in order among the renames it makes: the artifacts live under
+/// `store/`, so the barriers must flush `store/` (and the pre-restore `store/`), not only their
+/// grandparents (ADR-0125 D3).
+fn traced_rename() -> impl FnMut(&Path, &Path) -> io::Result<()> {
+    |a: &Path, b: &Path| {
+        crate::store::sync_trace::note(format!("rename {} {}", a.display(), b.display()));
+        fs::rename(a, b)
+    }
+}
+
+fn position(trace: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {
+    trace.iter().position(|e| pred(e))
+}
+
+fn last_position(trace: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {
+    trace.iter().rposition(|e| pred(e))
+}
+
+#[test]
+fn swap_flushes_the_store_directories_between_the_phases_and_after_phase_b() {
+    let w = world();
+    let sync_of = |p: &Path| format!("sync {}", p.display());
+    let (live_store, prev_store, staged_store) = (w.data.join(STORE_SUBDIR), w.previous.join(STORE_SUBDIR), w.staging.join(STORE_SUBDIR));
+    crate::store::sync_trace::start();
+    let mut rn = traced_rename();
+    swap(&w.data, &w.staging, &w.previous, &mut rn).unwrap();
+    let trace = crate::store::sync_trace::take();
+    let from_staging = |e: &str| e.starts_with("rename ") && e.contains(&format!("{}/", w.staging.display())) && e.contains(&format!(" {}/", w.data.display()));
+    let last_out = last_position(&trace, |e| e.starts_with("rename ") && e.contains(&format!(" {}/", w.previous.display()))).expect("phase A renames");
+    let first_in = position(&trace, from_staging).expect("phase B renames");
+    assert!(last_out < first_in, "phase A precedes phase B: {trace:?}");
+    for dir in [&live_store, &prev_store] {
+        let at = position(&trace, |e| e == sync_of(dir)).unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
+        assert!(last_out < at && at < first_in, "{} is flushed after the moves out and before the first move in: {trace:?}", dir.display());
+    }
+    let last_in = last_position(&trace, from_staging).unwrap();
+    for dir in [&live_store, &staged_store] {
+        let at = last_position(&trace, |e| e == sync_of(dir)).unwrap();
+        assert!(at > last_in, "{} is flushed after phase B: {trace:?}", dir.display());
+    }
+}
+
+#[test]
+fn the_rollback_flushes_the_store_directories_before_it_drops_the_marker() {
+    let w = world();
+    let mut real = |a: &Path, b: &Path| fs::rename(a, b);
+    swap(&w.data, &w.staging, &w.previous, &mut real).unwrap();
+    let sync_of = |p: &Path| format!("sync {}", p.display());
+    crate::store::sync_trace::start();
+    let mut rn = traced_rename();
+    roll_back(&w.data, &Marker { ts: TS.into() }, &mut rn).unwrap();
+    let trace = crate::store::sync_trace::take();
+    let data_flush = position(&trace, |e| e == sync_of(&w.data)).expect("the data directory is flushed");
+    for dir in [w.data.join(STORE_SUBDIR), w.previous.join(STORE_SUBDIR)] {
+        let at = position(&trace, |e| e == sync_of(&dir)).unwrap_or_else(|| panic!("{} is flushed: {trace:?}", dir.display()));
+        assert!(at < data_flush, "{} is flushed before the marker's removal: {trace:?}", dir.display());
+    }
+}
