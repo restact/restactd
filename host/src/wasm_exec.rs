@@ -7305,6 +7305,9 @@ mod http_request_tests;
 mod http_entry_kind_tests;
 
 #[cfg(test)]
+mod shape_bound_tests;
+
+#[cfg(test)]
 mod js_tick_env_tests;
 
 #[cfg(test)]
