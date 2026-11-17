@@ -7014,6 +7014,108 @@ mod tests {
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
     }
 
+    /// A policy narrowed between two store batches of one listing must govern a row fetched in the
+    /// second batch: an ancestor record memoised while judging batch one predates that row.
+    #[test]
+    fn listing_does_not_judge_a_later_batch_row_by_an_ancestor_memoised_earlier() {
+        let mem = Arc::new(MemStore::new());
+        let fs = crate::tests::fault_store_tests::FaultStore::new(mem.clone());
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["public"], &["owner"], &["owner"]))]);
+        // More than one store batch (batch = max(2*(limit+1), 64) = 64) of rows the filter skips.
+        for i in 0..70 {
+            seed(&exec, &format!("ws/r{i:03}"), "alice", &[("kind", "plain")]);
+        }
+        let hook_mem = mem.clone();
+        let narrowed = policy_json(true, &["owner"], &["owner"], &["owner"]);
+        fs.before_query_after(
+            1,
+            Box::new(move || {
+                let mut ws = BTreeMap::new();
+                ws.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+                ws.insert("$policy".to_string(), serde_json::Value::from(narrowed));
+                hook_mem.put_attrs("ws", &ws).expect("narrow the anchor");
+                let mut zz = BTreeMap::new();
+                zz.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+                zz.insert("kind".to_string(), serde_json::Value::from("secret".to_string()));
+                hook_mem.put_attrs("ws/zz", &zz).expect("write the secret row");
+            }),
+        );
+        let (rows, _) = exec
+            .ctx
+            .query_objects_capped(TokenPlane::Listing, "ws/", None, false, Some(("kind", "secret")), 1, None, &bob(), 10_000)
+            .expect("listing");
+        assert!(
+            mem.get_attrs("ws/zz").map(|a| a.contains_key("kind")).unwrap_or(false),
+            "the hook never ran, so the cell proves nothing"
+        );
+        assert!(
+            rows.iter().all(|r| r.path != "ws/zz"),
+            "bob listed ws/zz under an anchor narrowed to owner-only: {:?}",
+            rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+    }
+
+    /// An explicit small read bound ends the page short with a cursor; the pages together are the
+    /// whole listing, in order, each (but the last) non-empty.
+    #[test]
+    fn explicit_read_bound_pages_a_small_fixture() {
+        const N: usize = 20;
+        const D: usize = 10;
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 1);
+        let mut want: Vec<String> = Vec::new();
+        for i in 0..N {
+            let p = deep_path(&format!("t/d{i:03}/"), D, "leaf");
+            seed(&exec, &p, "alice", &[("body", "x")]);
+            want.push(p);
+        }
+        want.sort();
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages: Vec<usize> = Vec::new();
+        for _ in 0..100 {
+            let (page, next) = exec
+                .ctx
+                .query_objects_bounded(TokenPlane::Listing, "t/", None, false, None, 1000, token.as_deref(), &bob(), 10_000, 50)
+                .expect("page");
+            pages.push(page.len());
+            seen.extend(page.iter().map(|o| o.path.clone()));
+            token = next;
+            if token.is_none() {
+                break;
+            }
+        }
+        assert!(token.is_none(), "pagination terminates");
+        assert!(pages.len() > 1 && pages[0] < N, "a bound of 50 reads must split {N} rows of depth {D}: {pages:?}");
+        assert!(pages[..pages.len() - 1].iter().all(|n| *n > 0), "every page but the last has a row: {pages:?}");
+        assert_eq!(seen, want, "same rows, same order, no duplicates");
+    }
+
+    /// `shape` reads each child's attrs, then walks ancestors once for the whole call.
+    #[test]
+    fn shape_over_many_children_reads_each_shared_ancestor_once() {
+        const N: usize = 50;
+        const D: usize = 40;
+        let mem = Arc::new(MemStore::new());
+        let store: Arc<dyn VerbStore> = mem.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        declare_inherit_props(&exec, "t/", 8);
+        let parent = deep_path("t/", D, "parent");
+        seed(&exec, &parent, "alice", &[("body", "x")]);
+        for i in 0..N {
+            seed(&exec, &format!("{parent}/c{i:03}"), "alice", &[("body", "x")]);
+        }
+        let before = mem.read_calls();
+        let shape = exec.ctx.object_shape_checked(&parent, &bob()).expect("no fault");
+        let reads = mem.read_calls() - before;
+        assert_eq!(shape.children.len(), N, "every child is listed");
+        assert!(reads <= 2 * N + 3 * D + 20, "{reads} store reads for {N} children at depth {D}; shared ancestors must be read once");
+    }
+
     // ---- restact#291 / ADR-0071 amendment: sealed cursors ---------------------------
 
     fn token_chars_ok(t: &str) -> bool {
