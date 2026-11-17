@@ -1,12 +1,13 @@
-//! The framed query/answer channel between an isolation parent and its worker (restact#1511 B5,
-//! restact#1495 T5; ADR-0119 amendment). A worker holds no key and no cache, so it asks the parent
-//! over this channel. Both directions are bounded before anything is allocated, and one deadline
-//! covers the whole exchange.
+//! The framed query/answer channel between an isolation parent and its worker
+//!
+//! The worker asks the parent for what it does not hold over its stdio (restact#1511, restact#1495).
+//! Both directions are bounded before anything is allocated, and one deadline covers the whole exchange.
 //!
 //! Wire: `u32` big-endian length (counting the type byte and the payload), a type byte, the payload.
 //! Worker to parent carries `query` and `reply`; parent to worker carries `request` and `answer`.
 
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::Instant;
@@ -18,7 +19,11 @@ pub(crate) const QUERY_JSON_CAP: usize = 4 * 1024;
 /// Each kind's cap counts every query, not only distinct ones, because a well-behaved worker
 /// memoizes: the cap bounds the parent's work even before the deadline.
 pub(crate) const PAIRWISE_QUERY_CAP: usize = 256;
-pub(crate) const ARTIFACT_QUERY_CAP: usize = 16;
+/// Covers a legal call tree: compose depth 8 times fan-out 16 (wasm_exec.rs), the two runners and
+/// lifecycle hooks. One answer is in flight at a time and the one deadline bounds total time.
+pub(crate) const ARTIFACT_QUERY_CAP: usize = 256;
+/// A frame's payload is read in steps of this size, so the buffer tracks the bytes that arrived.
+const READ_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameType {
@@ -101,24 +106,43 @@ pub(crate) fn read_frame<R: Read>(r: &mut R, cap_for: impl Fn(FrameType) -> usiz
     if payload_len > cap {
         return Err(FrameError::TooLarge { ty, len: payload_len, cap });
     }
-    // `take` grows the buffer as bytes arrive, so a peer that claims a large frame and sends nothing
-    // costs nothing up front.
+    // Grow by what is about to be read, never by the claimed length: a peer that claims a large frame
+    // and sends little costs one chunk, not the claim.
     let mut payload = Vec::new();
-    r.by_ref().take(payload_len as u64).read_to_end(&mut payload)?;
-    if payload.len() != payload_len {
-        return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
+    while payload.len() < payload_len {
+        let start = payload.len();
+        let want = (payload_len - start).min(READ_CHUNK);
+        payload.reserve_exact(want);
+        payload.resize(start + want, 0);
+        match r.read(&mut payload[start..]) {
+            Ok(0) => return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into())),
+            Ok(n) => payload.truncate(start + n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => payload.truncate(start),
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(Frame { ty, payload })
 }
 
 pub(crate) fn write_frame<W: Write>(w: &mut W, ty: FrameType, payload: &[u8]) -> Result<(), FrameError> {
-    let len = u32::try_from(payload.len() + 1)
-        .map_err(|_| FrameError::TooLarge { ty, len: payload.len(), cap: u32::MAX as usize - 1 })?;
+    write_frame_parts(w, ty, &[payload])
+}
+
+/// Writes one frame whose payload is the concatenation of `parts`, each as its own write, so a large
+/// part is never joined with another into a second buffer.
+pub(crate) fn write_frame_parts<W: Write>(w: &mut W, ty: FrameType, parts: &[&[u8]]) -> Result<(), FrameError> {
+    let payload_len = parts.iter().fold(0usize, |n, p| n.saturating_add(p.len()));
+    let len = payload_len
+        .checked_add(1)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(FrameError::TooLarge { ty, len: payload_len, cap: u32::MAX as usize - 1 })?;
     let mut head = [0u8; 5];
     head[..4].copy_from_slice(&len.to_be_bytes());
     head[4] = ty.byte();
     w.write_all(&head)?;
-    w.write_all(payload)?;
+    for p in parts {
+        w.write_all(p)?;
+    }
     w.flush()?;
     Ok(())
 }
@@ -136,6 +160,14 @@ impl QueryKind {
         match self {
             QueryKind::Pairwise => "pairwise",
             QueryKind::Artifact => "artifact",
+        }
+    }
+
+    /// How many queries of this kind one exchange may make.
+    fn count_cap(self) -> usize {
+        match self {
+            QueryKind::Pairwise => PAIRWISE_QUERY_CAP,
+            QueryKind::Artifact => ARTIFACT_QUERY_CAP,
         }
     }
 
@@ -195,11 +227,12 @@ pub(crate) fn decode_query(raw: &[u8]) -> Result<Query, FrameError> {
 
 // ---- answers ----
 
-/// An answer is `u32 json_len | json | raw tail`. The JSON is `{id, ok:true, ...}` or
-/// `{id, ok:false, code}`; the worker traps the asking frame `internal` on `ok:false`.
+/// What the parent sends. On the wire an answer is `u32 json_len | json | raw tail`: the JSON is
+/// `{id, ok:true, ...fields}` or `{id, ok:false, code}`, and the worker traps the asking frame
+/// `internal` on `ok:false`. `fields` must be an object.
 #[derive(Debug)]
 pub(crate) enum Answer {
-    Ok { id: u64, fields: Value, tail: Vec<u8> },
+    Ok { id: u64, fields: Value, tail: Arc<[u8]> },
     Err { id: u64, code: String },
 }
 
@@ -211,53 +244,87 @@ impl Answer {
     }
 }
 
-/// `id` and `ok` are always taken from the variant, never from `fields`.
-pub(crate) fn encode_answer(a: &Answer) -> Vec<u8> {
-    let (json, tail): (Map<String, Value>, &[u8]) = match a {
+/// What the worker reads: the same answer with the tail as the buffer it arrived in.
+#[derive(Debug)]
+pub(crate) enum DecodedAnswer {
+    Ok { id: u64, fields: Value, tail: Vec<u8> },
+    Err { id: u64, code: String },
+}
+
+/// An answer ready to write: the small length-prefixed JSON and the tail, which is shared, never copied.
+#[derive(Debug)]
+pub(crate) struct EncodedAnswer {
+    prefix: Vec<u8>,
+    tail: Arc<[u8]>,
+}
+
+impl EncodedAnswer {
+    fn parts(&self) -> [&[u8]; 2] {
+        [&self.prefix, &self.tail]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        [&self.prefix[..], &self.tail[..]].concat()
+    }
+}
+
+/// `id` and `ok` are always taken from the variant, never from `fields`. The encoded size is checked
+/// against `cap` once the JSON is serialized and before anything is built around the tail.
+pub(crate) fn encode_answer(a: Answer, cap: usize) -> Result<EncodedAnswer, FrameError> {
+    let (json, tail): (Map<String, Value>, Arc<[u8]>) = match a {
         Answer::Ok { id, fields, tail } => {
-            let mut m = fields.as_object().cloned().unwrap_or_default();
-            m.insert("id".into(), (*id).into());
+            let Value::Object(mut m) = fields else {
+                return Err(FrameError::Malformed("answer fields are not an object"));
+            };
+            m.insert("id".into(), id.into());
             m.insert("ok".into(), true.into());
             (m, tail)
         }
         Answer::Err { id, code } => {
             let mut m = Map::new();
-            m.insert("id".into(), (*id).into());
+            m.insert("id".into(), id.into());
             m.insert("ok".into(), false.into());
-            m.insert("code".into(), code.clone().into());
-            (m, &[])
+            m.insert("code".into(), code.into());
+            (m, Arc::from(Vec::new()))
         }
     };
-    // Serializing a `Value` cannot fail; an empty result would fail `decode_answer` loudly anyway.
-    let json = serde_json::to_vec(&Value::Object(json)).unwrap_or_default();
-    let mut out = Vec::with_capacity(4 + json.len() + tail.len());
-    out.extend_from_slice(&(json.len() as u32).to_be_bytes());
-    out.extend_from_slice(&json);
-    out.extend_from_slice(tail);
-    out
+    let mut prefix = vec![0u8; 4];
+    serde_json::to_writer(&mut prefix, &Value::Object(json)).map_err(|_| FrameError::Malformed("answer is not JSON"))?;
+    let size = prefix.len().saturating_add(tail.len());
+    if size > cap {
+        return Err(FrameError::TooLarge { ty: FrameType::Answer, len: size, cap });
+    }
+    let json_len = u32::try_from(prefix.len() - 4)
+        .map_err(|_| FrameError::TooLarge { ty: FrameType::Answer, len: prefix.len() - 4, cap: u32::MAX as usize })?;
+    prefix[..4].copy_from_slice(&json_len.to_be_bytes());
+    Ok(EncodedAnswer { prefix, tail })
 }
 
-pub(crate) fn decode_answer(raw: &[u8]) -> Result<Answer, FrameError> {
-    let (len, rest) = raw
-        .split_first_chunk::<4>()
+/// Splits the payload in place: the JSON is parsed off its front and the tail stays in the buffer
+/// that arrived, never copied out.
+pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameError> {
+    let json_len = raw
+        .first_chunk::<4>()
+        .map(|b| u32::from_be_bytes(*b) as usize)
         .ok_or(FrameError::Malformed("answer shorter than its length prefix"))?;
-    let json_len = u32::from_be_bytes(*len) as usize;
-    if json_len > rest.len() {
-        return Err(FrameError::Malformed("answer json length past the payload"));
-    }
-    let (json, tail) = rest.split_at(json_len);
-    let v: Value = serde_json::from_slice(json).map_err(|_| FrameError::Malformed("answer is not JSON"))?;
+    let json_end = 4usize
+        .checked_add(json_len)
+        .filter(|&end| end <= raw.len())
+        .ok_or(FrameError::Malformed("answer json length past the payload"))?;
+    let v: Value = serde_json::from_slice(&raw[4..json_end]).map_err(|_| FrameError::Malformed("answer is not JSON"))?;
     let id = v.get("id").and_then(Value::as_u64).ok_or(FrameError::Malformed("answer has no integer id"))?;
     let ok = v.get("ok").and_then(Value::as_bool).ok_or(FrameError::Malformed("answer has no ok flag"))?;
     if ok {
-        return Ok(Answer::Ok { id, fields: v, tail: tail.to_vec() });
+        raw.drain(..json_end);
+        return Ok(DecodedAnswer::Ok { id, fields: v, tail: raw });
     }
     let code = v
         .get("code")
         .and_then(Value::as_str)
         .ok_or(FrameError::Malformed("ok:false answer has no code"))?
         .to_string();
-    Ok(Answer::Err { id, code })
+    Ok(DecodedAnswer::Err { id, code })
 }
 
 // ---- the per-kind count ----
@@ -275,11 +342,11 @@ impl QueryBudget {
 
     /// Counts one query of `kind`, refusing the one past the kind's cap.
     pub(crate) fn charge(&mut self, kind: QueryKind) -> Result<(), FrameError> {
-        let (used, cap) = match kind {
-            QueryKind::Pairwise => (&mut self.pairwise, PAIRWISE_QUERY_CAP),
-            QueryKind::Artifact => (&mut self.artifact, ARTIFACT_QUERY_CAP),
+        let used = match kind {
+            QueryKind::Pairwise => &mut self.pairwise,
+            QueryKind::Artifact => &mut self.artifact,
         };
-        if *used >= cap {
+        if *used >= kind.count_cap() {
             return Err(FrameError::Budget(kind));
         }
         *used += 1;
@@ -298,16 +365,26 @@ pub(crate) struct ExchangeLimits {
     pub(crate) artifact_answer_cap: usize,
 }
 
+impl ExchangeLimits {
+    fn answer_cap(&self, kind: QueryKind) -> usize {
+        match kind {
+            QueryKind::Pairwise => self.pairwise_answer_cap,
+            QueryKind::Artifact => self.artifact_answer_cap,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ExchangeError {
-    /// The request deadline passed before the reply, or before a query could be answered.
+    /// The request deadline passed before the reply, or before a query could be answered or its
+    /// answer written.
     Deadline,
     /// A read or write failed, a frame was oversize or of an unknown type, a query was malformed or
     /// over its kind's count, or the worker closed its stdout before a reply.
     Frame(FrameError),
     /// The worker sent a frame type that only the parent may send.
     Violation(&'static str),
-    /// The answerer produced more than the kind's cap, or answered a different id.
+    /// The answerer produced an answer over the kind's cap or not encodable, or answered a different id.
     BadAnswer(&'static str),
 }
 
@@ -336,9 +413,12 @@ fn broken_pipe() -> ExchangeError {
 }
 
 /// Writes answers on its own thread so a worker that stops reading stdin cannot hold the exchange
-/// past its deadline. The thread ends when the exchange drops its sender or the pipe breaks.
+/// past its deadline. The thread ends when the exchange drops its sender or the pipe breaks. A write
+/// blocked on a full pipe keeps its answer (the tail included) and the pipe's write end until the
+/// pipe's last reader closes, which can be after the exchange returned; the caller ends that by
+/// killing the worker and anything it forked.
 struct AnswerWriter {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<EncodedAnswer>,
     done: Receiver<Result<(), FrameError>>,
 }
 
@@ -348,16 +428,17 @@ struct LazyWriter<W> {
 }
 
 impl<W: Write + Send + 'static> LazyWriter<W> {
-    fn send(&mut self, payload: Vec<u8>, deadline: Instant) -> Result<(), ExchangeError> {
+    fn send(&mut self, answer: EncodedAnswer, deadline: Instant) -> Result<(), ExchangeError> {
         if self.running.is_none() {
             let mut w = self.idle.take().ok_or_else(broken_pipe)?;
-            let (tx, rx) = sync_channel::<Vec<u8>>(1);
+            let (tx, rx) = sync_channel::<EncodedAnswer>(1);
             let (done_tx, done) = sync_channel::<Result<(), FrameError>>(1);
             thread::Builder::new()
                 .name("frames-writer".into())
                 .spawn(move || {
-                    for payload in rx {
-                        let res = write_frame(&mut w, FrameType::Answer, &payload);
+                    for answer in rx {
+                        let res = write_frame_parts(&mut w, FrameType::Answer, &answer.parts());
+                        drop(answer);
                         let failed = res.is_err();
                         if done_tx.send(res).is_err() || failed {
                             break;
@@ -368,7 +449,7 @@ impl<W: Write + Send + 'static> LazyWriter<W> {
             self.running = Some(AnswerWriter { tx, done });
         }
         let run = self.running.as_ref().ok_or_else(broken_pipe)?;
-        run.tx.send(payload).map_err(|_| broken_pipe())?;
+        run.tx.send(answer).map_err(|_| broken_pipe())?;
         match run.done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(ExchangeError::Frame(e)),
@@ -378,16 +459,49 @@ impl<W: Write + Send + 'static> LazyWriter<W> {
     }
 }
 
+/// Handles one `query` payload: decode, charge, check the deadline, run `answer`, encode under the
+/// kind's cap. `answer` is never called at or after `deadline`, and an answer that finishes after it
+/// is dropped unsent.
+pub(crate) fn answer_query(
+    payload: &[u8],
+    budget: &mut QueryBudget,
+    deadline: Instant,
+    limits: &ExchangeLimits,
+    answer: &mut impl FnMut(Query) -> Answer,
+) -> Result<EncodedAnswer, ExchangeError> {
+    let q = decode_query(payload)?;
+    budget.charge(q.kind)?;
+    if Instant::now() >= deadline {
+        return Err(ExchangeError::Deadline);
+    }
+    let (id, cap) = (q.id, limits.answer_cap(q.kind));
+    let ans = answer(q);
+    if ans.id() != id {
+        return Err(ExchangeError::BadAnswer("answer id differs from the query's"));
+    }
+    // The worker refuses an answer over its cap; sending one only wastes the pipe.
+    let encoded = encode_answer(ans, cap).map_err(|e| match e {
+        FrameError::TooLarge { .. } => ExchangeError::BadAnswer("answer over the kind's cap"),
+        FrameError::Malformed(why) => ExchangeError::BadAnswer(why),
+        other => ExchangeError::Frame(other),
+    })?;
+    if Instant::now() >= deadline {
+        return Err(ExchangeError::Deadline);
+    }
+    Ok(encoded)
+}
+
 /// Drives one worker's stdout until its `reply`, answering each `query` on its stdin.
 ///
-/// One query is outstanding at a time (the next is read only after the previous answer is written),
-/// every query is charged to the per-kind count before `answer` runs, and `answer` is never called at
-/// or after `deadline`. `answer` runs on the calling thread, so the caller bounds its own work (a
-/// compile on a miss) by the same deadline.
+/// One query is outstanding at a time (the next is acted on only after the previous answer is
+/// written), and every query is charged to the per-kind count before `answer` runs. `answer` runs on
+/// the calling thread, so the caller bounds its own work (a compile on a miss) by the same deadline.
 ///
-/// The worker's stdout is read on a helper thread so the deadline holds against a silent worker. On
-/// the deadline this returns and the helper ends at EOF, when the caller kills or reaps the child; it
-/// holds nothing but the pipe until then.
+/// The worker's stdout is read on a helper thread so the deadline holds against a silent worker. The
+/// reader runs at most two frames ahead of the one being answered (one in the channel, one blocked in
+/// `send`), each capped, and stops after a non-query frame. On the deadline this returns and the
+/// helper ends at EOF, when the caller kills or reaps the child; until then it holds the pipe and at
+/// most those two frames.
 pub(crate) fn serve_exchange<R, W>(
     child_stdout: R,
     child_stdin: W,
@@ -407,7 +521,6 @@ where
         FrameType::Reply => reply_cap,
         FrameType::Request | FrameType::Answer => 0,
     };
-    // One frame of read-ahead at most: a worker that streams queries blocks the reader, not memory.
     let (tx, rx) = sync_channel::<Result<Frame, FrameError>>(1);
     thread::Builder::new()
         .name("frames-reader".into())
@@ -439,28 +552,7 @@ where
             }
             FrameType::Query => {}
         }
-        if Instant::now() >= deadline {
-            return Err(ExchangeError::Deadline);
-        }
-        let q = decode_query(&frame.payload)?;
-        budget.charge(q.kind)?;
-        let (id, kind) = (q.id, q.kind);
-        let cap = match kind {
-            QueryKind::Pairwise => limits.pairwise_answer_cap,
-            QueryKind::Artifact => limits.artifact_answer_cap,
-        };
-        let ans = answer(q);
-        if ans.id() != id {
-            return Err(ExchangeError::BadAnswer("answer id differs from the query's"));
-        }
-        let payload = encode_answer(&ans);
-        // The worker refuses an answer over its cap; sending one only wastes the pipe.
-        if payload.len() > cap {
-            return Err(ExchangeError::BadAnswer("answer over the kind's cap"));
-        }
-        if Instant::now() >= deadline {
-            return Err(ExchangeError::Deadline);
-        }
-        writer.send(payload, deadline)?;
+        let encoded = answer_query(&frame.payload, &mut budget, deadline, limits, &mut answer)?;
+        writer.send(encoded, deadline)?;
     }
 }

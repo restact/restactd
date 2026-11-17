@@ -1,17 +1,6 @@
-//! restact#1511 B5 / #1495 T5: the framed query/answer channel between an isolation parent and its
-//! worker (`crate::frames`, ADR-0119 amendment). Workers hold no compile-cache key and ask the parent
-//! for verified artifacts over this channel, so the layer must be bounded in both directions before it
-//! allocates, and an exchange must end at the request deadline whatever the worker or parent does.
-//!
-//! Assumed API (the implementer adds `pub(crate) mod frames;` to lib.rs):
-//!   FrameType { Request=0, Query=1, Answer=2, Reply=3 }  (`from_byte`, `byte`)
-//!   Frame { ty, payload }                                  payload excludes the type byte
-//!   read_frame(&mut impl Read, cap_for: impl Fn(FrameType)->usize) -> Result<Frame, FrameError>
-//!   write_frame(&mut impl Write, FrameType, &[u8]) -> Result<(), FrameError>
-//!   QueryKind { Pairwise, Artifact };  Query { id: u64, kind, body: serde_json::Value }
-//!   encode_query / decode_query, Answer::{Ok{id, fields, tail}, Err{id, code}}, encode_answer / decode_answer
-//!   QueryBudget::new().charge(kind) -> Result<(), FrameError>;  PAIRWISE_QUERY_CAP, ARTIFACT_QUERY_CAP
-//!   serve_exchange(child_stdout, child_stdin, deadline, &ExchangeLimits, answer) -> Result<Vec<u8>, ExchangeError>
+//! The framed query/answer channel between an isolation parent and its worker (`crate::frames`,
+//! restact#1511). The layer must be bounded in both directions before it allocates, and an exchange
+//! must end at the request deadline whatever the worker or the parent does.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::VecDeque;
@@ -22,9 +11,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::frames::{
-    decode_answer, decode_query, encode_answer, encode_query, read_frame, serve_exchange, write_frame, Answer,
-    ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query, QueryBudget, QueryKind,
-    ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
+    answer_query, decode_answer, decode_query, encode_answer, encode_query, read_frame, serve_exchange,
+    write_frame, Answer, DecodedAnswer, ExchangeError, ExchangeLimits, Frame, FrameError, FrameType, Query,
+    QueryBudget, QueryKind, ARTIFACT_QUERY_CAP, PAIRWISE_QUERY_CAP,
 };
 
 const ALL_TYPES: [FrameType; 4] = [FrameType::Request, FrameType::Query, FrameType::Answer, FrameType::Reply];
@@ -124,7 +113,12 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 }
 
 fn ok_answer(q: &Query, tail: Vec<u8>) -> Answer {
-    Answer::Ok { id: q.id, fields: json!({"id": q.id, "ok": true}), tail }
+    Answer::Ok { id: q.id, fields: json!({"id": q.id, "ok": true}), tail: tail.into() }
+}
+
+/// The answer as it travels: `u32 json_len | json | tail`.
+fn wire(a: Answer) -> Vec<u8> {
+    encode_answer(a, usize::MAX).unwrap().to_vec()
 }
 
 // ================= the frame layer =================
@@ -165,7 +159,7 @@ fn a_payload_at_exactly_the_cap_is_read_and_one_over_is_refused() {
     let mut wire = Vec::new();
     write_frame(&mut wire, FrameType::Reply, &[7u8; 100]).unwrap();
     assert_eq!(read_frame(&mut Cursor::new(wire.clone()), cap(100)).unwrap().payload.len(), 100);
-    assert!(read_frame(&mut Cursor::new(wire), cap(99)).is_err());
+    assert!(matches!(read_frame(&mut Cursor::new(wire), cap(99)), Err(FrameError::TooLarge { len: 100, cap: 99, .. })));
 }
 
 #[test]
@@ -190,7 +184,7 @@ fn the_cap_is_chosen_per_frame_type() {
         let only_this = move |t: FrameType| if t == ty { 100 } else { 0 };
         assert!(read_frame(&mut Cursor::new(wire.clone()), only_this).is_ok(), "{ty:?}");
         let all_but_this = move |t: FrameType| if t == ty { 99 } else { 1 << 20 };
-        assert!(read_frame(&mut Cursor::new(wire), all_but_this).is_err(), "{ty:?}");
+        assert!(matches!(read_frame(&mut Cursor::new(wire), all_but_this), Err(FrameError::TooLarge { .. })), "{ty:?}");
     }
 }
 
@@ -208,22 +202,22 @@ fn unknown_type_byte_is_an_error() {
 fn truncated_length_is_an_error() {
     for n in 0..4 {
         let wire = header(10, 0)[..n].to_vec();
-        assert!(read_frame(&mut Cursor::new(wire), cap(1024)).is_err(), "{n} length bytes");
+        assert!(matches!(read_frame(&mut Cursor::new(wire), cap(1024)), Err(FrameError::Io(_))), "{n} length bytes");
     }
 }
 
 #[test]
 fn eof_after_the_length_but_before_the_type_or_payload_is_an_error() {
-    assert!(read_frame(&mut Cursor::new(5u32.to_be_bytes().to_vec()), cap(1024)).is_err());
+    assert!(matches!(read_frame(&mut Cursor::new(5u32.to_be_bytes().to_vec()), cap(1024)), Err(FrameError::Io(_))));
     let mut wire = Vec::new();
     write_frame(&mut wire, FrameType::Reply, b"0123456789").unwrap();
     wire.truncate(wire.len() - 1);
-    assert!(read_frame(&mut Cursor::new(wire), cap(1024)).is_err(), "payload one byte short");
+    assert!(matches!(read_frame(&mut Cursor::new(wire), cap(1024)), Err(FrameError::Io(_))), "payload one byte short");
 }
 
 #[test]
 fn a_zero_length_frame_has_no_type_byte_and_is_an_error() {
-    assert!(read_frame(&mut Cursor::new(0u32.to_be_bytes().to_vec()), cap(1024)).is_err());
+    assert!(matches!(read_frame(&mut Cursor::new(0u32.to_be_bytes().to_vec()), cap(1024)), Err(FrameError::Malformed(_))));
 }
 
 #[test]
@@ -251,32 +245,35 @@ fn query_round_trips_with_its_kind_and_arguments() {
 #[test]
 fn query_json_over_4_kib_is_refused_both_ways() {
     let big = json!({"pad": "x".repeat(4096)});
-    assert!(encode_query(1, QueryKind::Artifact, &big).is_err(), "encode");
+    assert!(matches!(encode_query(1, QueryKind::Artifact, &big), Err(FrameError::TooLarge { .. })), "encode");
     let raw = serde_json::to_vec(&json!({"id": 1, "kind": "artifact", "pad": "x".repeat(4096)})).unwrap();
     assert!(raw.len() > 4096);
-    assert!(decode_query(&raw).is_err(), "decode");
+    assert!(matches!(decode_query(&raw), Err(FrameError::TooLarge { .. })), "decode");
 }
 
 #[test]
 fn query_of_unknown_kind_is_refused() {
     let raw = serde_json::to_vec(&json!({"id": 1, "kind": "shell"})).unwrap();
-    assert!(decode_query(&raw).is_err());
-    assert!(decode_query(b"not json").is_err());
-    assert!(decode_query(&serde_json::to_vec(&json!({"kind": "artifact"})).unwrap()).is_err(), "missing id");
+    assert!(matches!(decode_query(&raw), Err(FrameError::Malformed(_))));
+    assert!(matches!(decode_query(b"not json"), Err(FrameError::Malformed(_))));
+    assert!(
+        matches!(decode_query(&serde_json::to_vec(&json!({"kind": "artifact"})).unwrap()), Err(FrameError::Malformed(_))),
+        "missing id"
+    );
 }
 
 // ---- answers ----
 
 #[test]
 fn answer_ok_round_trips_json_and_raw_tail() {
-    let a = Answer::Ok { id: 9, fields: json!({"id": 9, "ok": true, "len": 3}), tail: vec![0, 255, 1] };
-    let bytes = encode_answer(&a);
+    let a = Answer::Ok { id: 9, fields: json!({"id": 9, "ok": true, "len": 3}), tail: vec![0, 255, 1].into() };
+    let bytes = wire(a);
     // u32 BE json_len | json | tail
     let jl = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
     assert_eq!(bytes.len(), 4 + jl + 3);
     assert_eq!(&bytes[4 + jl..], &[0, 255, 1]);
-    match decode_answer(&bytes).unwrap() {
-        Answer::Ok { id, fields, tail } => {
+    match decode_answer(bytes).unwrap() {
+        DecodedAnswer::Ok { id, fields, tail } => {
             assert_eq!((id, tail), (9, vec![0, 255, 1]));
             assert_eq!(fields["len"], 3);
         }
@@ -286,31 +283,94 @@ fn answer_ok_round_trips_json_and_raw_tail() {
 
 #[test]
 fn answer_not_ok_decodes_to_a_code() {
-    let bytes = encode_answer(&Answer::Err { id: 4, code: "not-deployed".into() });
-    match decode_answer(&bytes).unwrap() {
-        Answer::Err { id, code } => assert_eq!((id, code.as_str()), (4, "not-deployed")),
+    let bytes = wire(Answer::Err { id: 4, code: "not-deployed".into() });
+    match decode_answer(bytes).unwrap() {
+        DecodedAnswer::Err { id, code } => assert_eq!((id, code.as_str()), (4, "not-deployed")),
         other => panic!("{other:?}"),
     }
     // A hand-built ok:false with no tail decodes the same.
     let j = serde_json::to_vec(&json!({"id": 4, "ok": false, "code": "quota"})).unwrap();
     let mut raw = (j.len() as u32).to_be_bytes().to_vec();
     raw.extend(j);
-    assert!(matches!(decode_answer(&raw).unwrap(), Answer::Err { code, .. } if code == "quota"));
+    assert!(matches!(decode_answer(raw).unwrap(), DecodedAnswer::Err { code, .. } if code == "quota"));
 }
 
 #[test]
 fn answer_with_a_json_length_past_the_payload_is_an_error() {
     let mut raw = 1000u32.to_be_bytes().to_vec();
     raw.extend(b"{}");
-    assert!(decode_answer(&raw).is_err());
-    assert!(decode_answer(&[0, 0]).is_err(), "shorter than the length prefix");
+    assert!(matches!(decode_answer(raw), Err(FrameError::Malformed(_))));
+    assert!(matches!(decode_answer(vec![0, 0]), Err(FrameError::Malformed(_))), "shorter than the length prefix");
+    // A length that would overflow when added to the prefix is refused, not wrapped.
+    let mut huge = u32::MAX.to_be_bytes().to_vec();
+    huge.extend(b"{}");
+    assert!(matches!(decode_answer(huge), Err(FrameError::Malformed(_))));
+}
+
+#[test]
+fn an_answer_takes_id_and_ok_from_the_variant_not_from_its_fields() {
+    let a = Answer::Ok { id: 5, fields: json!({"id": 99, "ok": false, "keep": 1}), tail: Vec::new().into() };
+    match decode_answer(wire(a)).unwrap() {
+        DecodedAnswer::Ok { id, fields, .. } => assert_eq!((id, fields["keep"].as_u64()), (5, Some(1))),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn answer_fields_that_are_not_an_object_are_an_error_not_dropped() {
+    for fields in [json!(null), json!([1]), json!("x"), json!(3)] {
+        let a = Answer::Ok { id: 1, fields: fields.clone(), tail: Vec::new().into() };
+        assert!(matches!(encode_answer(a, usize::MAX), Err(FrameError::Malformed(_))), "{fields}");
+    }
+}
+
+#[test]
+fn the_answer_cap_counts_the_whole_encoded_payload() {
+    let mk = || Answer::Ok { id: 1, fields: json!({}), tail: vec![0; 100].into() };
+    let size = wire(mk()).len();
+    assert!(encode_answer(mk(), size).is_ok());
+    assert!(matches!(
+        encode_answer(mk(), size - 1),
+        Err(FrameError::TooLarge { ty: FrameType::Answer, len, cap }) if (len, cap) == (size, size - 1)
+    ));
+}
+
+#[test]
+fn an_answer_tail_is_shared_not_copied() {
+    let tail: Arc<[u8]> = vec![7u8; 1 << 20].into();
+    let a = Answer::Ok { id: 1, fields: json!({}), tail: tail.clone() };
+    let enc = encode_answer(a, usize::MAX).unwrap();
+    assert_eq!(Arc::strong_count(&tail), 2, "the encoded answer holds the caller's allocation");
+    drop(enc);
+    assert_eq!(Arc::strong_count(&tail), 1);
+}
+
+#[test]
+fn decode_answer_leaves_the_tail_in_the_buffer_it_arrived_in() {
+    let tail = vec![9u8; 4096];
+    let raw = wire(Answer::Ok { id: 1, fields: json!({}), tail: tail.clone().into() });
+    let cap_before = raw.capacity();
+    match decode_answer(raw).unwrap() {
+        DecodedAnswer::Ok { tail: got, .. } => {
+            assert_eq!(got, tail);
+            assert_eq!(got.capacity(), cap_before, "split in place, no second buffer");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 // ---- the per-kind count ----
 
 #[test]
 fn the_per_kind_caps_are_the_agreed_numbers() {
-    assert_eq!((PAIRWISE_QUERY_CAP, ARTIFACT_QUERY_CAP), (256, 16));
+    assert_eq!((PAIRWISE_QUERY_CAP, ARTIFACT_QUERY_CAP), (256, 256));
+}
+
+#[test]
+fn the_artifact_cap_covers_the_deepest_legal_call_tree() {
+    // The compose bounds are MAX_DEPTH = 8 and MAX_FANOUT = 16 (wasm_exec.rs, private there), and each
+    // of the two runners asks too. In-process has no such cap, so a lower one would break parity.
+    const { assert!(ARTIFACT_QUERY_CAP >= 8 * 16 + 2) };
 }
 
 #[test]
@@ -320,16 +380,16 @@ fn query_budget_counts_every_query_not_distinct_ones() {
         b.charge(QueryKind::Pairwise).unwrap_or_else(|e| panic!("query {i}: {e:?}"));
     }
     // The same (identical) query again is still counted.
-    assert!(b.charge(QueryKind::Pairwise).is_err(), "257th pairwise");
+    assert!(matches!(b.charge(QueryKind::Pairwise), Err(FrameError::Budget(QueryKind::Pairwise))), "257th pairwise");
 }
 
 #[test]
-fn query_budget_artifact_cap_is_16_and_kinds_are_counted_separately() {
+fn query_budget_artifact_cap_is_enforced_and_kinds_are_counted_separately() {
     let mut b = QueryBudget::new();
     for _ in 0..ARTIFACT_QUERY_CAP {
         b.charge(QueryKind::Artifact).unwrap();
     }
-    assert!(b.charge(QueryKind::Artifact).is_err(), "17th artifact");
+    assert!(matches!(b.charge(QueryKind::Artifact), Err(FrameError::Budget(QueryKind::Artifact))));
     assert!(b.charge(QueryKind::Pairwise).is_ok(), "an exhausted artifact budget leaves pairwise alone");
 }
 
@@ -356,8 +416,8 @@ fn queries_are_answered_in_order_then_the_reply_ends_the_exchange() {
                 .unwrap();
             let f = read_frame(&mut stdin_r, cap(1 << 20)).unwrap();
             assert_eq!(f.ty, FrameType::Answer);
-            match decode_answer(&f.payload).unwrap() {
-                Answer::Ok { id: got, tail, .. } => assert_eq!((got, tail), (id, vec![id as u8; 3])),
+            match decode_answer(f.payload).unwrap() {
+                DecodedAnswer::Ok { id: got, tail, .. } => assert_eq!((got, tail), (id, vec![id as u8; 3])),
                 other => panic!("{other:?}"),
             }
         }
@@ -417,7 +477,27 @@ fn a_query_arriving_after_the_deadline_is_not_answered() {
 }
 
 #[test]
-fn a_deadline_already_past_refuses_a_waiting_query() {
+fn a_query_decoded_after_the_deadline_is_charged_but_never_reaches_the_answerer() {
+    // `serve_exchange` cannot make this timing deterministic, so the step it runs per query is driven
+    // directly: the deadline check sits after decode and charge and before the answerer.
+    let raw = encode_query(1, QueryKind::Artifact, &json!({})).unwrap();
+    let past = Instant::now() - Duration::from_millis(1);
+    let mut budget = QueryBudget::new();
+    let out = answer_query(&raw, &mut budget, past, &limits(), &mut |_| panic!("answered after the deadline"));
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    for _ in 1..ARTIFACT_QUERY_CAP {
+        budget.charge(QueryKind::Artifact).unwrap();
+    }
+    assert!(matches!(budget.charge(QueryKind::Artifact), Err(FrameError::Budget(_))), "the late query was charged");
+    // A malformed or over-count query is reported as such even when the deadline has also passed.
+    let out = answer_query(b"not json", &mut QueryBudget::new(), past, &limits(), &mut |_| panic!());
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Malformed(_)))), "{out:?}");
+    let out = answer_query(&raw, &mut budget, past, &limits(), &mut |_| panic!());
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Budget(QueryKind::Artifact)))), "{out:?}");
+}
+
+#[test]
+fn a_deadline_already_past_ends_the_exchange_without_answering() {
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
     write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
@@ -431,6 +511,28 @@ fn a_deadline_already_past_refuses_a_waiting_query() {
 }
 
 #[test]
+fn an_answer_finished_after_the_deadline_is_not_written() {
+    let (r, mut w) = pipe();
+    let (mut stdin_r, stdin_w) = pipe();
+    write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, deadline, &limits(), |q| {
+            std::thread::sleep(Duration::from_millis(300));
+            ok_answer(&q, vec![1; 16])
+        });
+        // Let a writer that was wrongly started finish before the pipe closes.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::Deadline)), "{out:?}");
+    let mut got = Vec::new();
+    stdin_r.read_to_end(&mut got).unwrap();
+    assert!(got.is_empty(), "an answer finished after the deadline reached the worker");
+}
+
+#[test]
 fn a_worker_that_dies_without_a_reply_is_an_error_not_an_empty_reply() {
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
@@ -439,7 +541,7 @@ fn a_worker_that_dies_without_a_reply_is_an_error_not_an_empty_reply() {
     let out = bounded(move || {
         serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| ok_answer(&q, vec![]))
     });
-    assert!(out.is_err(), "EOF before a reply frame");
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Io(ref e))) if e.kind() == io::ErrorKind::UnexpectedEof), "{out:?}");
 }
 
 #[test]
@@ -457,7 +559,7 @@ fn a_parent_that_dies_mid_query_leaves_the_worker_with_an_error() {
 fn a_parent_that_dies_halfway_through_an_answer_leaves_the_worker_with_an_error() {
     let (mut stdin_r, mut stdin_w) = pipe();
     let mut full = Vec::new();
-    write_frame(&mut full, FrameType::Answer, &encode_answer(&Answer::Ok { id: 1, fields: json!({}), tail: vec![1; 64] }))
+    write_frame(&mut full, FrameType::Answer, &wire(Answer::Ok { id: 1, fields: json!({}), tail: vec![1; 64].into() }))
         .unwrap();
     stdin_w.write_all(&full[..full.len() / 2]).unwrap();
     drop(stdin_w);
@@ -477,7 +579,7 @@ fn a_worker_that_stops_reading_answers_is_an_error_not_a_panic() {
         drop(w);
         res
     });
-    assert!(out.is_err());
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Io(_)))), "{out:?}");
 }
 
 #[test]
@@ -493,7 +595,7 @@ fn a_query_of_an_unknown_kind_is_refused_and_never_reaches_the_answerer() {
         drop(w);
         res
     });
-    assert!(out.is_err());
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Malformed(_)))), "{out:?}");
 }
 
 #[test]
@@ -506,7 +608,7 @@ fn an_unknown_frame_type_from_the_worker_ends_the_exchange() {
         drop(w);
         res
     });
-    assert!(out.is_err());
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::UnknownType(9)))), "{out:?}");
 }
 
 #[test]
@@ -521,7 +623,24 @@ fn a_worker_may_not_send_a_request_or_answer_frame_to_the_parent() {
             drop(w);
             res
         });
-        assert!(out.is_err(), "{ty:?}");
+        // The header cap for these types is 0, so a payload is refused before it is read.
+        assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty: t, .. })) if t == ty), "{ty:?}: {out:?}");
+    }
+}
+
+#[test]
+fn an_empty_parent_only_frame_from_the_worker_is_a_violation() {
+    // An empty payload passes the header cap of 0, so only the type check can refuse it.
+    for ty in [FrameType::Request, FrameType::Answer] {
+        let (r, mut w) = pipe();
+        let (_stdin_r, stdin_w) = pipe();
+        write_frame(&mut w, ty, b"").unwrap();
+        let out = bounded(move || {
+            let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |_| panic!());
+            drop(w);
+            res
+        });
+        assert!(matches!(out, Err(ExchangeError::Violation(_))), "{ty:?}: {out:?}");
     }
 }
 
@@ -535,7 +654,7 @@ fn an_oversize_query_or_reply_from_the_worker_is_refused_without_reading_the_bod
         drop(w);
         res
     });
-    assert!(out.is_err(), "query over 4 KiB");
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty: FrameType::Query, cap: 4096, .. }))), "{out:?}");
 
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
@@ -545,7 +664,7 @@ fn an_oversize_query_or_reply_from_the_worker_is_refused_without_reading_the_bod
         drop(w);
         res
     });
-    assert!(out.is_err(), "reply over the stdout limit");
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::TooLarge { ty: FrameType::Reply, .. }))), "{out:?}");
 }
 
 #[test]
@@ -562,7 +681,7 @@ fn an_answer_over_the_artifact_cap_is_never_delivered() {
         drop(w);
         res
     });
-    assert!(out.is_err(), "the parent must not send what the worker's own cap would refuse");
+    assert!(matches!(out, Err(ExchangeError::BadAnswer(_))), "{out:?}");
     // The worker end sees either nothing or a bounded frame, never the 4 KiB tail.
     let mut got = Vec::new();
     stdin_r.read_to_end(&mut got).unwrap();
@@ -570,7 +689,7 @@ fn an_answer_over_the_artifact_cap_is_never_delivered() {
 }
 
 #[test]
-fn the_17th_artifact_query_ends_the_exchange_and_is_not_answered() {
+fn the_query_past_the_artifact_count_ends_the_exchange_and_is_not_answered() {
     let (r, mut w) = pipe();
     let (_stdin_r, stdin_w) = pipe();
     let feeder = std::thread::spawn(move || {
@@ -592,8 +711,8 @@ fn the_17th_artifact_query_ends_the_exchange_and_is_not_answered() {
         })
     });
     let _w = feeder.join().unwrap();
-    assert!(out.is_err());
-    assert_eq!(*calls.lock().unwrap(), ARTIFACT_QUERY_CAP, "exactly 16 answered, the 17th refused");
+    assert!(matches!(out, Err(ExchangeError::Frame(FrameError::Budget(QueryKind::Artifact)))), "{out:?}");
+    assert_eq!(*calls.lock().unwrap(), ARTIFACT_QUERY_CAP, "every counted query answered, the next refused");
 }
 
 #[test]
@@ -603,7 +722,7 @@ fn an_ok_false_answer_is_forwarded_so_the_worker_can_trap_the_asking_frame() {
     let worker = std::thread::spawn(move || {
         write_frame(&mut w, FrameType::Query, &encode_query(3, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
         let f = read_frame(&mut stdin_r, cap(1 << 20)).unwrap();
-        let a = decode_answer(&f.payload).unwrap();
+        let a = decode_answer(f.payload).unwrap();
         write_frame(&mut w, FrameType::Reply, b"after-refusal").unwrap();
         a
     });
@@ -613,24 +732,184 @@ fn an_ok_false_answer_is_forwarded_so_the_worker_can_trap_the_asking_frame() {
             code: "not-deployed".into(),
         })
     });
-    assert!(matches!(worker.join().unwrap(), Answer::Err { id: 3, code } if code == "not-deployed"));
+    assert!(matches!(worker.join().unwrap(), DecodedAnswer::Err { id: 3, code } if code == "not-deployed"));
     assert_eq!(out.unwrap(), b"after-refusal");
 }
 
-// ================= end to end: need the #1393 seam in process_exec / wasm_exec =================
+// ---- answer limits ----
 
 #[test]
-#[ignore = "needs #1393's lazy.rs accessor and B5a/B5b wiring"]
-fn a_worker_has_no_compile_cache_key_or_key_file_and_still_runs_a_js_verb() {
-    // Spawn under process isolation: the worker env and WireRequest carry no RESTACT_COMPILE_CACHE_KEY or key
-    // path, <root>/key is unreadable from it, and a JS verb still answers 200 through the artifact channel.
-    unimplemented!("B5b");
+fn an_answer_is_checked_against_the_cap_by_its_encoded_size() {
+    let enc_len = wire(Answer::Ok { id: 1, fields: json!({}), tail: vec![0; 100].into() }).len();
+    for (cap, want_ok) in [(enc_len, true), (enc_len - 1, false)] {
+        let (r, mut w) = pipe();
+        let (mut stdin_r, stdin_w) = pipe();
+        let mut lim = limits();
+        lim.artifact_answer_cap = cap;
+        let worker = std::thread::spawn(move || {
+            write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
+            // The worker applies the same cap to its own read.
+            if read_frame(&mut stdin_r, |_| cap).is_ok() {
+                write_frame(&mut w, FrameType::Reply, b"r").unwrap();
+            }
+            w
+        });
+        let out = bounded(move || {
+            serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &lim, |q| ok_answer(&q, vec![0; 100]))
+        });
+        let _w = worker.join().unwrap();
+        if want_ok {
+            assert_eq!(out.unwrap(), b"r", "cap {cap}");
+        } else {
+            assert!(matches!(out, Err(ExchangeError::BadAnswer(_))), "cap {cap}: {out:?}");
+        }
+    }
 }
 
 #[test]
-#[ignore = "needs #1393's lazy.rs accessor and B5a wiring"]
-fn an_artifact_answer_is_sealed_under_a_per_boot_key_and_a_forged_one_fails_open() {
-    // The artifact answer opens under the parent's K_b, differs from the on-disk entry's seal, and a copy
-    // with one flipped byte or sealed under any other key is refused before deserialize.
-    unimplemented!("B5a");
+fn each_kinds_answer_cap_is_its_own() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let mut lim = limits();
+    lim.pairwise_answer_cap = 16;
+    lim.artifact_answer_cap = 1 << 20;
+    write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Pairwise, &json!({})).unwrap()).unwrap();
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &lim, |q| ok_answer(&q, vec![0; 64]));
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::BadAnswer(_))), "{out:?}");
+}
+
+#[test]
+fn an_answer_for_a_different_id_is_refused_and_not_sent() {
+    let (r, mut w) = pipe();
+    let (mut stdin_r, stdin_w) = pipe();
+    write_frame(&mut w, FrameType::Query, &encode_query(7, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| {
+            Answer::Ok { id: q.id + 1, fields: json!({}), tail: Vec::new().into() }
+        });
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::BadAnswer(why)) if why.contains("id")), "{out:?}");
+    let mut got = Vec::new();
+    stdin_r.read_to_end(&mut got).unwrap();
+    assert!(got.is_empty(), "a mismatched answer reached the worker");
+}
+
+#[test]
+fn an_answer_whose_fields_are_not_an_object_is_refused_and_not_sent() {
+    let (r, mut w) = pipe();
+    let (mut stdin_r, stdin_w) = pipe();
+    write_frame(&mut w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
+    let out = bounded(move || {
+        let res = serve_exchange(r, stdin_w, Instant::now() + Duration::from_secs(5), &limits(), |q| {
+            Answer::Ok { id: q.id, fields: json!([1, 2]), tail: Vec::new().into() }
+        });
+        drop(w);
+        res
+    });
+    assert!(matches!(out, Err(ExchangeError::BadAnswer(_))), "{out:?}");
+    let mut got = Vec::new();
+    stdin_r.read_to_end(&mut got).unwrap();
+    assert!(got.is_empty());
+}
+
+// ---- stalls and bounds on real kernel pipes ----
+
+#[test]
+fn a_worker_that_stops_reading_stdin_while_holding_it_open_ends_at_the_deadline() {
+    // A kernel pipe holds 64 KiB, so a 1 MiB answer blocks the write for good: the exchange must end
+    // at the deadline, not when the write does.
+    let (out_r, mut out_w) = std::io::pipe().unwrap();
+    let (in_r, in_w) = std::io::pipe().unwrap();
+    write_frame(&mut out_w, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
+    let mut lim = limits();
+    lim.artifact_answer_cap = 4 << 20;
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(400);
+    let out = bounded(move || {
+        let res = serve_exchange(out_r, in_w, deadline, &lim, |q| ok_answer(&q, vec![7u8; 1 << 20]));
+        // Both ends stay open past the return, as a live worker's would.
+        (res, out_w, in_r, t0.elapsed())
+    });
+    assert!(matches!(out.0, Err(ExchangeError::Deadline)), "{:?}", out.0);
+    assert!(out.3 >= Duration::from_millis(350), "returned before the deadline: {:?}", out.3);
+    assert!(out.3 < Duration::from_secs(3), "returned long after the deadline: {:?}", out.3);
+}
+
+#[test]
+fn the_reader_runs_a_bounded_number_of_frames_ahead() {
+    let (r, mut w) = pipe();
+    let (_stdin_r, stdin_w) = pipe();
+    let mut one = Vec::new();
+    write_frame(&mut one, FrameType::Query, &encode_query(1, QueryKind::Artifact, &json!({})).unwrap()).unwrap();
+    for _ in 0..10 {
+        w.write_all(&one).unwrap();
+    }
+    let taken = Arc::new(Mutex::new(0usize));
+    let reader = Counting { inner: r, taken: taken.clone() };
+    let t2 = taken.clone();
+    let seen = Arc::new(Mutex::new(None));
+    let s2 = seen.clone();
+    let out = bounded(move || {
+        let res = serve_exchange(reader, stdin_w, Instant::now() + Duration::from_millis(800), &limits(), move |q| {
+            if s2.lock().unwrap().is_none() {
+                // While the first answer is pending, let the reader run as far ahead as it can.
+                std::thread::sleep(Duration::from_millis(300));
+                *s2.lock().unwrap() = Some(*t2.lock().unwrap());
+            }
+            ok_answer(&q, vec![])
+        });
+        drop(w);
+        res
+    });
+    let consumed = seen.lock().unwrap().unwrap();
+    // The frame being answered, one in the channel, one blocked in `send`.
+    assert!(consumed <= 3 * one.len(), "read ahead {} frames: {out:?}", consumed / one.len());
+}
+
+/// Records the largest buffer it is asked to fill.
+struct WidestRead<R> {
+    inner: R,
+    widest: Arc<Mutex<usize>>,
+}
+impl<R: Read> Read for WidestRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut w = self.widest.lock().unwrap();
+        *w = (*w).max(buf.len());
+        drop(w);
+        self.inner.read(buf)
+    }
+}
+
+#[test]
+fn a_frame_claiming_more_than_it_sends_costs_a_bounded_buffer() {
+    // Within the cap, but only 10 bytes follow: the buffer offered to the reader must not be the claim.
+    let mut wire = header(1 << 20, FrameType::Reply.byte());
+    wire.extend([0u8; 10]);
+    let widest = Arc::new(Mutex::new(0usize));
+    let mut r = WidestRead { inner: Cursor::new(wire), widest: widest.clone() };
+    let err = read_frame(&mut r, cap(2 << 20)).unwrap_err();
+    assert!(matches!(&err, FrameError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof), "{err:?}");
+    assert!(*widest.lock().unwrap() <= 64 * 1024, "asked to fill {} bytes", widest.lock().unwrap());
+}
+
+#[test]
+fn a_large_frame_arrives_whole_through_small_reads() {
+    struct Dribble(Cursor<Vec<u8>>);
+    impl Read for Dribble {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(1000);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let mut wire = Vec::new();
+    write_frame(&mut wire, FrameType::Reply, &body).unwrap();
+    let f = read_frame(&mut Dribble(Cursor::new(wire)), cap(1 << 20)).unwrap();
+    assert_eq!(f.payload, body);
 }
